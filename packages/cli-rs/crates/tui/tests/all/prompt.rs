@@ -217,6 +217,18 @@ pub(crate) fn session_route() -> Route {
     support::session_route("ses_a")
 }
 
+/// Older drafts can still carry shell mode. Restore one through the actual
+/// stash path, since typing a leading exclamation mark now enters plain text.
+pub(crate) fn restore_legacy_shell(h: &Harness, text: &str) {
+    h.tui
+        .prompt
+        .stash
+        .push(&h.tui, json!({ "text": text, "files": [], "agents": [], "skills": [], "pasted": [], "mode": "shell" }));
+    h.tui.keymap.dispatch("prompt.stash.pop", None);
+    h.wait_for("Shell");
+    assert_eq!(h.textarea().text(), text);
+}
+
 #[test]
 fn proteus_local_commands_and_model_alias_use_the_filtered_registry() {
     let setup = Setup::new(session_route());
@@ -388,20 +400,27 @@ fn queue_and_empty_submit_and_exit_words() {
     let steers = setup.wait_request("PATCH", &format!("/api/session/ses_a/inbox/{id}"), 1);
     assert_eq!(steers[0]["delivery"], "steer");
 
-    // Shell prompts cannot be queued; the text stays.
+    // A leading exclamation mark is ordinary text, including in the queue.
     setup.app.type_text("!ls");
     setup.app.press("ctrl+x");
     setup.app.press("return");
-    setup.wait_for("This prompt cannot be queued");
-    assert_eq!(setup.textarea().text(), "ls");
-    setup.app.press("escape");
-    setup.app.press("ctrl+c");
+    let prompts = setup.wait_request("POST", "/prompt", 2);
+    assert_eq!(prompts[1]["delivery"], "queue");
+    assert_eq!(prompts[1]["text"], "!ls");
+    assert!(setup.requests("POST", "/shell").is_empty());
+    assert_eq!(setup.textarea().text(), "");
 
-    // `exit`, `quit`, and `:q` exit instead of sending.
+    // Exit remains a local action, so queueing it must leave the input intact.
     setup.app.type_text(":q");
+    setup.app.press("ctrl+x");
+    setup.app.press("return");
+    setup.wait_for("This prompt cannot be queued");
+    assert_eq!(setup.textarea().text(), ":q");
+    assert!(!setup.app.app().is_quitting());
+
     setup.app.press("return");
     assert!(setup.app.app().is_quitting());
-    assert_eq!(setup.requests("POST", "/prompt").len(), 1);
+    assert_eq!(setup.requests("POST", "/prompt").len(), 2);
 }
 
 #[test]
@@ -453,7 +472,7 @@ fn history_steps_through_submitted_prompts_and_is_written_as_typescript_writes_i
     assert_eq!(setup.textarea().text(), "one\ntwo");
 }
 
-/// With history unbound, Down still moves through a multi-line prompt before it opens the subagent picker (#64301).
+/// With history unbound, Down moves through the draft. There is no subagent picker without child sessions.
 #[test]
 fn down_moves_through_a_multiline_prompt_when_history_is_unbound() {
     let setup = Setup::new(session_route());
@@ -477,15 +496,16 @@ fn down_moves_through_a_multiline_prompt_when_history_is_unbound() {
     assert_eq!(textarea.cursor_offset(), "one\ntwo\n".len() as u32);
     assert!(setup.app.app().focused().is_some_and(|widget| widget.id() == textarea.id()));
     setup.app.press("down");
-    setup.wait("the subagent picker", || setup.app.text().contains("No active subagents"));
+    assert!(setup.app.app().focused().is_some_and(|widget| widget.id() == textarea.id()));
+    assert!(!setup.app.text().contains("No active subagents"));
+    assert_eq!(textarea.text(), "one\ntwo\nthree");
 }
 
 #[test]
 fn popping_a_stashed_shell_draft_restores_shell_mode() {
     let setup = Setup::new(session_route());
     setup.ready();
-    setup.app.type_text("!echo pen");
-    setup.wait_for("Shell");
+    restore_legacy_shell(&setup, "echo pen");
     setup.tui.keymap.dispatch("prompt.stash", None);
     setup.wait_gone("echo pen");
     setup.wait_gone("Shell");
@@ -500,8 +520,7 @@ fn popping_a_stashed_shell_draft_restores_shell_mode() {
 fn selecting_a_stashed_shell_draft_from_the_stash_list_restores_shell_mode() {
     let setup = Setup::new(session_route());
     setup.ready();
-    setup.app.type_text("!echo pen");
-    setup.wait_for("Shell");
+    restore_legacy_shell(&setup, "echo pen");
     setup.tui.keymap.dispatch("prompt.stash", None);
     setup.wait_gone("echo pen");
     setup.wait_gone("Shell");
@@ -520,8 +539,7 @@ fn down_past_the_newest_entry_restores_the_draft_text_and_shell_mode() {
     setup.app.type_text("previous");
     setup.app.press("return");
     setup.wait_history(1);
-    setup.app.type_text("!echo pen");
-    setup.wait_for("Shell");
+    restore_legacy_shell(&setup, "echo pen");
     setup.app.press("ctrl+a");
     setup.app.press("up");
     assert_eq!(setup.textarea().text(), "previous");
@@ -551,12 +569,10 @@ fn clearing_a_recalled_entry_drops_the_draft_so_down_stays_empty() {
 }
 
 #[test]
-fn shell_mode_runs_the_command_and_its_keys_leave_it() {
+fn legacy_shell_drafts_cannot_run_or_queue_and_new_bang_prompts_stay_literal() {
     let setup = Setup::new(session_route());
     setup.ready();
-    setup.app.type_text("!");
-    setup.wait_for("Shell");
-    assert_eq!(setup.textarea().text(), "");
+    restore_legacy_shell(&setup, "");
     setup.app.press("backspace");
     setup.wait_for("Build");
     setup.app.type_text("a!");
@@ -564,23 +580,32 @@ fn shell_mode_runs_the_command_and_its_keys_leave_it() {
     setup.app.press("ctrl+c");
     assert_eq!(setup.textarea().text(), "");
 
-    setup.app.type_text("!");
-    setup.wait_for("Shell");
+    restore_legacy_shell(&setup, "old draft");
+    setup.app.press("return");
+    setup.wait_for("Режим оболочки недоступен");
+    setup.app.press("ctrl+x");
+    setup.app.press("return");
+    assert_eq!(setup.textarea().text(), "old draft");
+    assert!(setup.requests("POST", "/model").is_empty());
+    assert!(setup.requests("POST", "/shell").is_empty());
+    assert!(setup.requests("POST", "/prompt").is_empty());
     setup.app.press("escape");
     setup.wait_for("Build");
+    assert_eq!(setup.textarea().text(), "old draft");
+    setup.app.press("ctrl+c");
 
     setup.app.type_text("!ls -la");
     setup.app.press("return");
-    let shells = setup.wait_request("POST", "/api/session/ses_a/shell", 1);
-    assert_eq!(shells[0]["command"], "ls -la");
-    assert!(setup.requests("POST", "/prompt").is_empty());
-    setup.wait_for("Build");
+    let sent = setup.wait_request("POST", "/api/session/ses_a/prompt", 1);
+    assert_eq!(sent[0]["text"], "!ls -la");
+    assert!(setup.requests("POST", "/shell").is_empty());
     let history = setup.wait_history(1);
-    assert!(history.ends_with("\"mode\":\"shell\"}\n"), "{history}");
-    // Up restores the entry in shell mode.
+    let entry: Value = serde_json::from_str(history.trim()).unwrap();
+    assert_eq!(entry["mode"], "normal");
+    assert_eq!(entry["text"], "!ls -la");
     setup.app.press("up");
-    assert_eq!(setup.textarea().text(), "ls -la");
-    setup.wait_for("Shell");
+    assert_eq!(setup.textarea().text(), "!ls -la");
+    assert!(!setup.app.text().contains("Shell"));
 }
 
 #[test]
@@ -639,9 +664,10 @@ fn escape_twice_interrupts_a_running_session() {
     assert!(setup.requests("POST", "/interrupt").is_empty());
     setup.app.press("escape");
     setup.wait_request("POST", "/api/session/ses_a/interrupt", 1);
-    // `session.background` is Ctrl+B while it runs.
+    // The native adapter supports interrupt, but has no background operation.
+    assert!(setup.tui.keymap.shortcut_all("session.background").is_none());
     setup.app.press("ctrl+b");
-    setup.wait_request("POST", "/api/session/ses_a/background", 1);
+    assert!(setup.requests("POST", "/api/session/ses_a/background").is_empty());
 }
 
 #[test]
@@ -705,7 +731,7 @@ fn home_prompt_shows_a_placeholder_example_and_a_shell_one_in_shell_mode() {
     let screen = setup.wait_for("Ask anything… \"");
     let examples = ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"];
     assert!(examples.iter().any(|example| screen.contains(&format!("Ask anything… \"{example}\""))), "{screen}");
-    setup.app.type_text("!");
+    restore_legacy_shell(&setup, "");
     let screen = setup.wait_for("Run a command… \"");
     assert!(
         ["ls -la", "git status", "pwd"].iter().any(|example| screen.contains(&format!("\"{example}\""))),
@@ -722,7 +748,7 @@ fn a_theme_switch_restyles_home_in_place() {
         || Setup::new(Route::Home),
         |setup| {
             setup.ready();
-            setup.app.type_text("!ls -la");
+            restore_legacy_shell(setup, "ls -la");
         },
         |screen| screen.contains("ls -la") && screen.contains("Shell"),
     );
@@ -763,10 +789,9 @@ fn an_early_enter_is_dropped_when_the_text_changes_before_the_catalog_loads() {
     assert_eq!(setup.textarea().text(), "Reply with ok");
 }
 
-/// Check history-file interoperability in both directions.
+/// Exercise the wire format even in the standalone fork, where the TS workspace is optional.
 #[test]
-fn history_file_is_shared_with_typescript() {
-    let Some(root) = support::ts_root() else { return };
+fn history_file_round_trips_literal_bang_prompts_and_foreign_entries() {
     let setup = Setup::new(session_route());
     setup.ready();
     setup.app.type_text("first");
@@ -780,25 +805,32 @@ fn history_file_is_shared_with_typescript() {
 
     let entry =
         json!({ "text": "from typescript", "files": [], "agents": [], "skills": [], "pasted": [], "mode": "normal" });
-    let moves = support::solid_oracle(
-        "E.2-history.ts",
-        &root,
-        &[&state],
-        &json!([
-            { "move": [-1, ""] },
-            { "move": [-1, "second \"quoted\" ünïcode"] },
-            { "move": [-1, "ls -la"] },
-            { "move": [-1, "first"] },
-            { "append": entry },
-        ]),
-    );
-    assert_eq!(moves, json!(["second \"quoted\" ünïcode", "ls -la", "first", null]));
-    let typescript = std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap();
-    assert_eq!(typescript, format!("{rust}{}\n", entry));
+    let expected = format!("{rust}{entry}\n");
+    let persisted = if let Some(root) = support::ts_root() {
+        let moves = support::solid_oracle(
+            "E.2-history.ts",
+            &root,
+            &[&state],
+            &json!([
+                { "move": [-1, ""] },
+                { "move": [-1, "second \"quoted\" ünïcode"] },
+                { "move": [-1, "!ls -la"] },
+                { "move": [-1, "first"] },
+                { "append": entry },
+            ]),
+        );
+        assert_eq!(moves, json!(["second \"quoted\" ünïcode", "!ls -la", "first", null]));
+        let typescript = std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap();
+        assert_eq!(typescript, expected);
+        typescript
+    } else {
+        // The standalone native suite uses a synthetic entry in the same JSONL format.
+        expected
+    };
 
     let home = opencode_util::temp::TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join("state")).unwrap();
-    std::fs::copy(state.join("prompt-history.jsonl"), home.path().join("state/prompt-history.jsonl")).unwrap();
+    std::fs::write(home.path().join("state/prompt-history.jsonl"), persisted).unwrap();
     let again = Setup::with_home(session_route(), home);
     again.ready();
     let loaded = again.app.wait_until(WAIT, || {
@@ -813,6 +845,9 @@ fn history_file_is_shared_with_typescript() {
     assert!(loaded, "{:?}", again.textarea().text());
     again.app.press("up");
     assert_eq!(again.textarea().text(), "second \"quoted\" ünïcode");
+    again.app.press("up");
+    assert_eq!(again.textarea().text(), "!ls -la");
+    assert!(!again.app.text().contains("Shell"));
 }
 
 fn interrupt_undo_harness(
@@ -836,11 +871,6 @@ fn interrupt_undo_harness(
         ("GET", p) if p == format!("/api/session/{id}/inbox") => (200, json!({ "data": pending })),
         ("GET", p) if p == format!("/api/session/{id}/message") => (200, json!({ "data": [reply, ask], "cursor": {} })),
         ("POST", p) if p == format!("/api/session/{id}/interrupt") => (200, json!({ "interrupted": interrupted })),
-        ("POST", p) if p == format!("/api/experimental/session/{id}/wait") => (204, Value::Null),
-        ("POST", p) if p == format!("/api/session/{id}/revert/stage") => {
-            (200, json!({ "data": { "messageID": seen.body["messageID"] } }))
-        }
-        ("POST", p) if p == format!("/api/session/{id}/revert/commit") => (204, Value::Null),
         _ => support::base(seen, dir),
     });
     let log = fake.log();
@@ -876,93 +906,50 @@ fn interrupt_calls(log: &support::Log) -> Vec<(String, Value)> {
         .collect()
 }
 
-#[test]
-fn interrupting_before_the_model_answers_takes_the_prompt_back() {
-    let (h, log, _home) =
-        interrupt_undo_harness(json!([{ "type": "reasoning", "text": "Thinking it over" }]), json!([]), true);
+/// Core interruption leaves the turn in the transcript. A follow-up wait or
+/// revert would change the active session, even before an answer was visible.
+fn expect_plain_interrupt(h: &Harness, log: &support::Log, draft: &str) {
     h.app.press("escape");
     h.wait_for("again to interrupt");
     h.app.press("escape");
-    assert!(
-        h.app.wait_until(WAIT, || interrupt_calls(&log).len() == 4
-            && h.app.text().matches("Reword this prompt").count() == 2),
-        "calls={:?}\n{}",
-        interrupt_calls(&log),
-        h.app.text()
-    );
-    let id = "ses_interrupt_undo";
-    assert_eq!(
-        interrupt_calls(&log),
-        vec![
-            (format!("POST /api/session/{id}/interrupt"), Value::Null),
-            (format!("POST /api/experimental/session/{id}/wait"), Value::Null),
-            (format!("POST /api/session/{id}/revert/stage"), json!({ "messageID": "msg_ask", "files": false })),
-            (format!("POST /api/session/{id}/revert/commit"), Value::Null),
-        ]
-    );
+    h.wait("session interrupt", || !interrupt_calls(log).is_empty());
+    h.app.wait_until(Duration::from_millis(100), || interrupt_calls(log).len() > 1);
+    assert_eq!(interrupt_calls(log), [("POST /api/session/ses_interrupt_undo/interrupt".to_owned(), Value::Null)]);
+    assert_eq!(h.app.text().matches("Reword this prompt").count(), 1);
+    assert_eq!(h.textarea().text(), draft);
+}
+
+#[test]
+fn interrupting_before_the_model_answers_keeps_the_prompt_in_the_transcript() {
+    let (h, log, _home) =
+        interrupt_undo_harness(json!([{ "type": "reasoning", "text": "Thinking it over" }]), json!([]), true);
+    expect_plain_interrupt(&h, &log, "");
 }
 
 #[test]
 fn interrupting_after_answer_with_draft_with_pending_or_already_stopping_only_interrupts() {
-    let id = "ses_interrupt_undo";
-    let interrupt = format!("POST /api/session/{id}/interrupt");
-    let wait = format!("POST /api/experimental/session/{id}/wait");
-
-    // After the model answered with text: interrupts and waits, does not revert or restore.
     {
         let (h, log, _home) =
             interrupt_undo_harness(json!([{ "type": "text", "text": "Here you go" }]), json!([]), true);
-        h.app.press("escape");
-        h.wait_for("again to interrupt");
-        h.app.press("escape");
-        assert!(h.app.wait_until(WAIT, || interrupt_calls(&log).len() == 2));
-        h.app.wait_until(Duration::from_millis(100), || false);
-        assert_eq!(
-            interrupt_calls(&log).into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            vec![interrupt.clone(), wait.clone()]
-        );
-        assert_eq!(h.app.text().matches("Reword this prompt").count(), 1);
+        expect_plain_interrupt(&h, &log, "");
     }
-
-    // With a draft in the composer: only interrupts.
     {
         let (h, log, _home) = interrupt_undo_harness(json!([]), json!([]), true);
         h.app.type_text("something else");
         h.wait_for("something else");
-        h.app.press("escape");
-        h.wait_for("again to interrupt");
-        h.app.press("escape");
-        assert!(h.app.wait_until(WAIT, || interrupt_calls(&log).len() == 1));
-        h.app.wait_until(Duration::from_millis(100), || false);
-        assert_eq!(interrupt_calls(&log).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![interrupt.clone()]);
-        assert_eq!(h.app.text().matches("Reword this prompt").count(), 1);
+        expect_plain_interrupt(&h, &log, "something else");
     }
-
-    // With a pending prompt in the inbox: only interrupts.
     {
         let pending = json!([{
-            "id": "msg_next", "sessionID": id, "time": { "created": 3 }, "type": "user",
+            "id": "msg_next", "sessionID": "ses_interrupt_undo", "time": { "created": 3 }, "type": "user",
             "delivery": "queue", "payload": { "text": "follow up" },
         }]);
         let (h, log, _home) = interrupt_undo_harness(json!([]), pending, true);
-        h.app.press("escape");
-        h.wait_for("again to interrupt");
-        h.app.press("escape");
-        assert!(h.app.wait_until(WAIT, || interrupt_calls(&log).len() == 1));
-        h.app.wait_until(Duration::from_millis(100), || false);
-        assert_eq!(interrupt_calls(&log).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![interrupt.clone()]);
-        assert_eq!(h.app.text().matches("Reword this prompt").count(), 1);
+        h.wait_for("1 queued");
+        expect_plain_interrupt(&h, &log, "");
     }
-
-    // Repeated press when execution is already stopping (`interrupted: false`): only interrupts.
     {
         let (h, log, _home) = interrupt_undo_harness(json!([]), json!([]), false);
-        h.app.press("escape");
-        h.wait_for("again to interrupt");
-        h.app.press("escape");
-        assert!(h.app.wait_until(WAIT, || interrupt_calls(&log).len() == 1));
-        h.app.wait_until(Duration::from_millis(100), || false);
-        assert_eq!(interrupt_calls(&log).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![interrupt]);
-        assert_eq!(h.app.text().matches("Reword this prompt").count(), 1);
+        expect_plain_interrupt(&h, &log, "");
     }
 }

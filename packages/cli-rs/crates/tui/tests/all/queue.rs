@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_tui::Deps;
+use opencode_tui::features::links::testing;
 use serde_json::{Value, json};
 
 const LOCATION: &str = "/project";
@@ -35,10 +36,6 @@ fn fake(messages: Vec<Value>, inbox: Vec<Value>, fail: bool) -> Fake {
                 (409, json!({ "_tag": "SessionInboxConflict", "message": "already delivered" }))
             }
             ("PATCH" | "DELETE", _) if in_inbox => (204, Value::Null),
-            ("POST", p) if p == format!("{base}/revert/stage") => {
-                (200, json!({ "data": { "messageID": seen.body["messageID"] } }))
-            }
-            ("POST", p) if p == format!("{base}/fork") => (200, json!({ "data": session("ses_fork") })),
             ("GET", _) => support::base(seen, LOCATION),
             _ => support::not_found(),
         }
@@ -194,15 +191,27 @@ fn undo_takes_a_queued_prompt_back_into_the_composer() {
 }
 
 #[test]
-fn undo_waits_for_shell_mode_to_end() {
+fn undo_waits_for_a_restored_shell_draft_to_return_to_normal_mode() {
     let kit = Kit::new(queued());
-    kit.app.type_text("!ls");
+    crate::prompt::restore_legacy_shell(&kit, "ls");
     kit.app.press("ctrl+x");
     kit.app.press("q");
     kit.wait_for("Search queued prompts");
     kit.app.press("ctrl+u");
     kit.wait_for("Leave shell mode before undoing a queued prompt");
     assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    assert_eq!(kit.prompt_text(), "ls");
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    kit.app.press("escape");
+    kit.wait_gone("Shell");
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+    kit.app.press("ctrl+u");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    kit.wait_gone("Search queued prompts");
+    assert_eq!(kit.prompt_text(), "ls\n\nFirst queued\nquestion");
 }
 
 #[test]
@@ -238,34 +247,43 @@ fn a_pending_steer_moves_to_the_queue_or_is_deleted() {
 }
 
 #[test]
-fn message_actions_revert_and_fork() {
+fn message_actions_jump_and_copy_without_reverting_or_forking() {
+    let clipboard = testing::capture();
     let kit = Kit::new(vec![]);
+    kit.app.type_text("keep draft");
     kit.click("Read the parser");
     let screen = kit.wait_for("Search actions");
-    for option in ["Jump to", "Revert", "Copy", "Fork"] {
+    for option in ["Jump to", "Copy"] {
         assert!(screen.contains(option), "{option}: {screen}");
+    }
+    for unavailable in ["Revert", "Fork"] {
+        assert!(!screen.contains(unavailable), "{unavailable}: {screen}");
     }
     kit.app.press("enter");
     kit.wait_gone("Search actions");
     assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    assert!(clipboard.0.copied.borrow().is_empty());
 
     kit.click("Read the parser");
     kit.wait_for("Search actions");
-    kit.app.press("down");
+    // Search cannot recover a filtered server action.
+    kit.app.type_text("fork");
+    kit.wait_for("No results found");
     kit.app.press("enter");
-    assert_eq!(kit.wait_writes(1), [r#"POST /api/session/ses_a/revert/stage {"messageID":"msg_01"}"#]);
-    let found = kit.app.wait_until(WAIT, || kit.prompt_text() == "Read the parser");
-    assert!(found, "{:?}", kit.prompt_text());
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+    kit.app.press("escape");
+    kit.wait_gone("Search actions");
 
-    let kit = Kit::new(vec![]);
     kit.click("Read the parser");
     kit.wait_for("Search actions");
     // Typing filters the actions in the title row's search box (#65903).
-    kit.app.type_text("fork");
-    kit.wait_gone("Revert");
+    kit.app.type_text("copy");
+    kit.wait_gone("Jump to");
     kit.app.press("enter");
-    assert_eq!(kit.wait_writes(1), [r#"POST /api/session/ses_a/fork {"before":"msg_01"}"#]);
-    kit.wait_for("Forked session");
+    kit.wait_gone("Search actions");
+    assert_eq!(*clipboard.0.copied.borrow(), ["Read the parser"]);
+    assert_eq!(kit.prompt_text(), "keep draft");
+    assert!(kit.writes().is_empty(), "{:?}", kit.writes());
 }
 
 #[test]
