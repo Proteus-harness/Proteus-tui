@@ -42,7 +42,10 @@ const CONTEXT: &str = "opencode.sidebar.context";
 
 fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     let goals = Rc::new(Goals::default());
-    goals.register(setup);
+    let goals_enabled = crate::features::commands::supported("prompt.goal.show");
+    if goals_enabled {
+        goals.register(setup);
+    }
     let shown = goals.clone();
     let sidebars = Sidebars::default();
     let open = sidebars.clone();
@@ -61,7 +64,9 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         let waker = setup.waker();
         move |host, event| {
             match event {
-                Event::Mount { mounted, slot: Some(SlotInput { session_id: Some(session), .. }), .. } => {
+                Event::Mount { mounted, slot: Some(SlotInput { session_id: Some(session), .. }), .. }
+                    if goals_enabled =>
+                {
                     goals.mounted(host, session, *mounted);
                 }
                 Event::Hover { node, inside } if node == INDICATOR && hovered.replace(*inside) != *inside => {
@@ -378,7 +383,7 @@ fn view(model: &Model, session: &str) -> Node {
             }
         }
         children.push(Node::row(status).layout(Layout::default().shrink(shrink).min_width(0)));
-    } else if details && shortcuts && (model.home || agents_fit) {
+    } else if details && shortcuts && !model.keys.agents.is_empty() && (model.home || agents_fit) {
         children.push(hint(&model.keys.agents, "agents"));
     }
     if details && shortcuts && (commands.is_some() || model.home) {

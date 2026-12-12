@@ -42,7 +42,11 @@ fn view(read: &dyn abi::Read, session: &str) -> Node {
     let dismissed = read.storage_get(KEY).and_then(|value| value.get("dismissed")?.as_bool()).unwrap_or(false);
     let mut children = Vec::new();
     // The connection check walks every model, so only a card that could show asks it.
-    if info.size.1 >= 22 && !dismissed && !connected(read, &location).unwrap_or(true) {
+    if crate::features::commands::supported("provider.connect")
+        && info.size.1 >= 22
+        && !dismissed
+        && !connected(read, &location).unwrap_or(true)
+    {
         children.push(card());
     }
     let home = opencode_local::paths::home();

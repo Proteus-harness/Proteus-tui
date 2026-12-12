@@ -91,7 +91,7 @@ impl Catalog {
     }
 
     pub fn labels(&self, choice: Option<&Choice>) -> (String, String) {
-        let Some(choice) = choice else { return ("No provider selected".into(), "Connect a provider".into()) };
+        let Some(choice) = choice else { return ("Модель не выбрана".into(), "Proteus".into()) };
         let provider = self
             .providers
             .iter()

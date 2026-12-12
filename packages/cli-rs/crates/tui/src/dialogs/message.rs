@@ -10,7 +10,7 @@ pub fn show(tui: &Tui, session: SessionID, message: String) {
         let (weak, session, message) = (tui.weak(), session.clone(), message.clone());
         bind!(weak, |tui, dialogs: &Dialogs| run(&tui, dialogs, &session, &message))
     };
-    let options = vec![
+    let mut options = vec![
         SelectOption::new("Jump to", "message.jump")
             .description("view message in session")
             .on_select(|dialogs| dialogs.clear()),
@@ -20,6 +20,7 @@ pub fn show(tui: &Tui, session: SessionID, message: String) {
         SelectOption::new("Copy", "message.copy").description("message text to clipboard").on_select(action(copy)),
         SelectOption::new("Fork", "session.fork").description("create a new session").on_select(action(fork)),
     ];
+    options.retain(|option| crate::features::commands::supported(option.value));
     tui.dialogs.replace(
         move |cx| {
             let mut props = SelectProps::new("Message Actions", options.clone());

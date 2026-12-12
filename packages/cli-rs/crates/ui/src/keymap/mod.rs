@@ -332,6 +332,7 @@ struct ModeEntry {
 /// The TUI's keymap: the engine with OpenCode's addons, config, layers, and modes.
 pub struct TuiKeymap<T> {
     keymap: Keymap<T>,
+    allow: fn(&str) -> bool,
     keybinds: RefCell<Rc<Keybinds<T>>>,
     /// Every live layer from [`Self::layer`], as declared, and its registration: new keybinds register each again,
     /// as `createLayer` reads the configured bindings reactively.
@@ -375,6 +376,12 @@ struct Shortcuts {
 
 impl<T: Clone + PartialEq + 'static> TuiKeymap<T> {
     pub fn new(keybinds: Keybinds<T>, options: Options) -> Self {
+        Self::filtered(keybinds, options, |_| true)
+    }
+
+    /// Exclude unavailable commands at registration, including bindings in a
+    /// different layer and dialog shortcuts. Rebinding reuses the filtered layer.
+    pub fn filtered(keybinds: Keybinds<T>, options: Options, allow: fn(&str) -> bool) -> Self {
         let keymap = Keymap::new();
         let addons = vec![
             addons::comma_bindings(&keymap),
@@ -393,6 +400,7 @@ impl<T: Clone + PartialEq + 'static> TuiKeymap<T> {
         let format = format_options(leader_key.as_ref());
         let tui = Self {
             keymap,
+            allow,
             keybinds: RefCell::new(Rc::new(keybinds)),
             layers: Rc::default(),
             next_layer: Cell::new(0),
@@ -507,7 +515,10 @@ impl<T: Clone + PartialEq + 'static> TuiKeymap<T> {
         }
     }
 
-    pub fn layer(&self, layer: KeymapLayer<T>) -> Result<Disposer, String> {
+    pub fn layer(&self, mut layer: KeymapLayer<T>) -> Result<Disposer, String> {
+        layer.commands.retain(|command| command.id.as_deref().is_none_or(self.allow));
+        layer.bindings.retain(|id| (self.allow)(id));
+        layer.keys.retain(|(_, id)| (self.allow)(id));
         let engine = self.keymap.register_layer(self.compile(layer.clone())?);
         let id = self.next_layer.get();
         self.next_layer.set(id + 1);

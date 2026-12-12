@@ -62,6 +62,7 @@ struct Inner {
     tab: Cell<Option<Tab>>,
     /// The session is a child; it shows the composer instead of a prompt while it has no form.
     child: Cell<bool>,
+    has_family: Cell<bool>,
     forms: Cell<bool>,
     permissions: Cell<bool>,
     /// The open state and tab list the last refresh applied.
@@ -119,6 +120,7 @@ impl Composer {
             requested: Cell::new(false),
             tab: Cell::new(None),
             child: Cell::new(false),
+            has_family: Cell::new(false),
             forms: Cell::new(false),
             permissions: Cell::new(false),
             open: Cell::new(false),
@@ -160,8 +162,12 @@ impl Composer {
 
     pub fn sync(&self, tui: &Tui, forms: bool, permissions: bool, muted: bool) {
         let inner = &self.0;
-        let child = tui.data.read(|state| state.session(&inner.session).is_some_and(|info| info.parent_id.is_some()));
+        let (child, has_family) = tui.data.read(|state| {
+            let child = state.session(&inner.session).is_some_and(|info| info.parent_id.is_some());
+            (child, child || state.family(&inner.session).len() > 1)
+        });
         inner.child.set(child);
+        inner.has_family.set(has_family);
         inner.forms.set(forms);
         inner.permissions.set(permissions);
         if muted {
@@ -253,7 +259,8 @@ impl Inner {
         .title("Toggle subagent picker")
         .group("Session")
         .bind(Bind::Off)
-        .palette();
+        .enabled(self.condition(|inner| inner.has_family.get()))
+        .palette_when(self.condition(|inner| inner.has_family.get()));
         let layers = [
             KeymapLayer::new(vec![
                 TuiCommand::inline("left", self.run(|inner, tui| inner.switch(tui, -1)))
@@ -369,11 +376,14 @@ impl Inner {
     fn refresh(self: &Rc<Self>, tui: &Tui) {
         let open = !self.permissions.get() && (self.requested.get() || (self.child.get() && !self.forms.get()));
         let mut tabs = self.tabs.take();
-        tabs.splice(.., [Tab::Subagents, Tab::Shell]);
-        if scripts::shown(self, tui) {
+        tabs.splice(.., [Tab::Subagents]);
+        if crate::features::commands::supported("composer.shell.select") {
+            tabs.push(Tab::Shell);
+        }
+        if crate::features::commands::supported("composer.script.cancel") && scripts::shown(self, tui) {
             tabs.push(Tab::Scripts);
         }
-        if tui.terminals.available() {
+        if crate::features::commands::supported("session.terminal") && tui.terminals.available() {
             tabs.push(Tab::Terminals);
         }
         let default = self.tab.get().or_else(|| self.child.get().then_some(Tab::Subagents));

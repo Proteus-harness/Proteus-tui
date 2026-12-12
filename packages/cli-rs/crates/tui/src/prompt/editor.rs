@@ -1023,8 +1023,9 @@ impl Inner {
         )));
         if self.interrupt.get() >= 2 {
             // A draft or a pending prompt means the user has moved on to something else, so keep the plain interrupt.
-            let take_back =
-                self.textarea.text().trim().is_empty() && tui.data.read(|state| state.pending(&session).is_empty());
+            let take_back = crate::features::commands::supported("session.undo")
+                && self.textarea.text().trim().is_empty()
+                && tui.data.read(|state| state.pending(&session).is_empty());
             tui.prompt.interrupt(tui, session, take_back);
             self.interrupt.set(0);
         }

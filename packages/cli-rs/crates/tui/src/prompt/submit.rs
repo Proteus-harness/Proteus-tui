@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 use opencode_api::client::Client;
 use opencode_api::generated::{
     AbsolutePath, AgentID, LocationPublicRef, ModelRef, SessionCommandInput, SessionInboxDelivery, SessionInboxInfo,
-    SessionPromptInput, SessionRevertCommitInput, SessionShellInput, SessionSwitchAgentInput, SessionSwitchModelInput,
+    SessionPromptInput, SessionRevertCommitInput, SessionSwitchAgentInput, SessionSwitchModelInput,
     SessionSyntheticInput,
 };
 use opencode_store::Gate;
@@ -14,6 +14,7 @@ use super::autocomplete::parts;
 use super::draft::Draft;
 use super::editor::{Inner, Mode};
 
+use crate::features::commands::{self, Submission};
 use crate::prelude::*;
 
 pub fn submit(prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
@@ -38,8 +39,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     let text = prompt.textarea.text();
     let trimmed = text.trim();
     let queue = delivery == SessionInboxDelivery::Queue;
-    let mode = prompt.mode.get();
-    if trimmed.is_empty() && (prompt.session.is_none() || mode == Mode::Shell || queue) {
+    // A draft restored from older history may still carry the old shell mode.
+    if prompt.mode.get() == Mode::Shell {
+        warn(tui, "Режим оболочки недоступен. Нажмите Esc, чтобы вернуться к вводу.");
+        return false;
+    }
+    if trimmed.is_empty() && (prompt.session.is_none() || queue) {
         // An empty Enter in a session steers its first queued prompt.
         return match (&prompt.session, queue) {
             (Some(session), false) => steer_first_queued(tui, session),
@@ -48,8 +53,8 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     }
     let exit = matches!(trimmed, "exit" | "quit" | ":q");
     let text = super::paste::expanded_text(prompt);
-    let slash = argument_slash(tui, &text);
-    if queue && (mode == Mode::Shell || exit || slash.is_some()) {
+    let slash = local_slash(tui, &text);
+    if queue && (exit || slash.is_some()) {
         warn(tui, "This prompt cannot be queued");
         return false;
     }
@@ -79,20 +84,18 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return true;
     };
     prompt.startup.take();
+    let Some(submission) = commands::submission(&text, |name| catalog.commands.iter().any(|item| item.name == name))
+    else {
+        warn(tui, "Неизвестная команда. Начните с //, чтобы отправить текст с символом /.");
+        return false;
+    };
     let session = prompt.session_info(tui);
     let Some(selection) = crate::dialogs::model::prompt_selection(tui) else { return false };
     let Some(model) = selection.model.clone() else {
-        tui.toasts.show(
-            ToastOptions::new(Variant::Warning, "Connect an integration to send prompts")
-                .duration(std::time::Duration::from_secs(3)),
-        );
-        if !tui.local.connected() {
-            crate::dialogs::integration::show(&tui.local, None);
-        }
+        warn(tui, "Модель не выбрана. Откройте /models или проверьте профиль Proteus.");
         return false;
     };
-    let uses_model = prompt.session.is_none() || mode != Mode::Shell;
-    if uses_model && !catalog.available(&model) {
+    if !catalog.available(&model) {
         tui.toasts.show(
             ToastOptions::new(
                 Variant::Warning,
@@ -102,10 +105,6 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         );
         return false;
     }
-    let head = slash_head(&text);
-    let command =
-        head.as_ref().filter(|(name, _)| catalog.commands.iter().any(|command| command.name == *name)).cloned();
-
     // Kept files still being read again go once they are read (`await readKeptAttachments`).
     if let Some((_, waiting)) = prompt.kept.borrow_mut().as_mut() {
         *waiting = Some(delivery);
@@ -188,9 +187,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         switch_agent: session.as_ref().is_some_and(|session| session.agent.as_ref() != Some(&agent)).then_some(agent),
         model,
     };
-    if trimmed.is_empty() || mode != Mode::Shell {
-        tui.local.track_commit(&target, &commit.model, &selection.agent.id.0);
-    }
+    tui.local.track_commit(&target, &commit.model, &selection.agent.id.0);
 
     if trimmed.is_empty() {
         // A blank Enter commits the selection, then steers the first queued prompt.
@@ -217,33 +214,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         startup_id,
         entry,
     };
-    match (mode, command) {
-        (Mode::Shell, _) => {
-            let client = tui.data.client().clone();
-            let input = SessionShellInput { session_id: target.clone(), id: None, command: text };
-            let interrupted = tui.prompt.interrupted(&target);
-            tui.app.spawn(
-                async move {
-                    interrupted.await;
-                    if let Some(creation) = creation {
-                        creation.await?;
-                    }
-                    if let Some(variables) = environment {
-                        opencode_store::environment::upload(&client, &input.session_id, variables)
-                            .await
-                            .map_err(Error::new)?;
-                    }
-                    client.session_shell(&input).await.map_err(Error::new)
-                },
-                move |_, result| failure.check("Failed to run shell command", result),
-            );
-            prompt.set_mode(Mode::Normal);
-        }
-        (Mode::Normal, Some((name, arguments))) => {
+    match submission {
+        Submission::Command { name, arguments } => {
             let input = SessionCommandInput {
                 session_id: target.clone(),
-                name,
-                text: arguments,
+                name: name.to_owned(),
+                text: arguments.to_owned(),
                 files,
                 agents,
                 skills,
@@ -261,12 +237,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 move |_, result| failure.check("Failed to run command", result),
             );
         }
-        (Mode::Normal, None) => {
+        Submission::Text(text) => {
             // The store admits the prompt at once and rolls it back if the server rejects it; it
             // waits for a session being created.
             let input = SessionPromptInput {
                 session_id: target.clone(),
-                text,
+                text: text.to_owned(),
                 files,
                 agents,
                 skills,
@@ -442,24 +418,13 @@ fn steer_first_queued(tui: &Tui, session: &SessionID) -> bool {
     true
 }
 
-fn argument_slash(tui: &Tui, text: &str) -> Option<(String, String)> {
-    let (name, arguments) = slash_head(text)?;
+fn local_slash(tui: &Tui, text: &str) -> Option<(String, String)> {
+    let (name, arguments) = commands::slash_head(text)?;
     tui.keymap.commands().into_iter().find_map(|command| {
-        let slash = command.slash.as_ref().filter(|slash| slash.arguments)?;
-        (slash.name == name || slash.aliases.contains(&name)).then(|| (command.id.clone(), arguments.clone()))
+        let slash = command.slash.as_ref().filter(|slash| slash.arguments || arguments.trim().is_empty())?;
+        (slash.name == name || slash.aliases.iter().any(|alias| alias == name))
+            .then(|| (command.id.clone(), arguments.to_owned()))
     })
-}
-
-/// `parseSlashHead(text, /\s/)`: the name after `/` and the text after the first whitespace.
-fn slash_head(text: &str) -> Option<(String, String)> {
-    let rest = text.strip_prefix('/')?;
-    match rest.find(char::is_whitespace) {
-        None => Some((rest.to_owned(), String::new())),
-        Some(end) => {
-            let separator = rest[end..].chars().next().map_or(1, char::len_utf8);
-            Some((rest[..end].to_owned(), rest[end + separator..].to_owned()))
-        }
-    }
 }
 
 fn warn(tui: &Tui, message: &str) {

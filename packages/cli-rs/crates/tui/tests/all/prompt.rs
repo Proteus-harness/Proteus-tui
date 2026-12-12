@@ -218,6 +218,112 @@ pub(crate) fn session_route() -> Route {
 }
 
 #[test]
+fn proteus_local_commands_and_model_alias_use_the_filtered_registry() {
+    let setup = Setup::new(session_route());
+    setup.ready();
+    let commands = setup.tui.keymap.commands();
+    for id in ["session.new", "session.list", "session.export", "session.copy", "model.list", "variant.list"] {
+        assert!(commands.iter().any(|item| item.id == id), "{id}");
+    }
+    for id in [
+        "provider.connect",
+        "agent.list",
+        "session.rename",
+        "session.delete",
+        "session.fork",
+        "session.undo",
+        "session.compact",
+        "session.move",
+        "session.cd",
+        "session.terminal",
+        "server.pair",
+        "prompt.skills",
+        "diff.open",
+        "stats.open",
+        "session.aside",
+        "plugins.list",
+    ] {
+        assert!(!commands.iter().any(|item| item.id == id), "{id}");
+        assert!(setup.tui.keymap.shortcut_all(id).is_none(), "{id}");
+    }
+    setup.tui.keymap.dispatch("provider.connect", None);
+    assert!(!setup.tui.dialogs.is_open());
+    setup.app.type_text("/model");
+    setup.wait_for("Switch model");
+    setup.app.press("return");
+    setup.wait_for("Search models");
+    assert!(setup.tui.keymap.shortcut_all("model.dialog.provider").is_none());
+    assert!(setup.tui.keymap.shortcut_all("model.dialog.favorite").is_some());
+    assert!(setup.requests("POST", "/prompt").is_empty());
+}
+
+#[test]
+fn proteus_core_command_in_palette_is_prepared_and_only_submitted_on_request() {
+    let commands = list("/project", json!([{ "name": "compact", "description": "Shorten context" }]));
+    let setup = Setup::serving(session_route(), vec![("/api/command", commands)], 100);
+    setup.ready();
+    setup.app.type_text("/comp");
+    setup.wait_for("Shorten context");
+    setup.app.press("escape");
+    assert_eq!(setup.textarea().text(), "");
+    setup.app.press("ctrl+p");
+    setup.wait_for("Search commands");
+    setup.app.type_text("compact");
+    setup.wait_for("/compact");
+    setup.app.press("return");
+    setup.wait("prepared Core command", || setup.textarea().text() == "/compact ");
+    assert!(setup.requests("POST", "/command").is_empty());
+    setup.app.type_text("  test");
+    setup.app.press("shift+return");
+    setup.app.type_text("next");
+    setup.app.press("return");
+    let sent = setup.wait_request("POST", "/api/session/ses_a/command", 1);
+    assert_eq!(sent[0]["name"], "compact");
+    assert_eq!(sent[0]["text"], "  test\nnext");
+    assert_eq!(sent[0]["delivery"], "steer");
+    assert!(setup.requests("POST", "/prompt").is_empty());
+    assert!(setup.requests("POST", "/compact").is_empty());
+}
+
+#[test]
+fn proteus_palette_preserves_a_home_draft_without_creating_a_session() {
+    let setup = Setup::new(Route::Home);
+    setup.ready();
+    setup.app.type_text("pending");
+    setup.app.press("ctrl+p");
+    setup.wait_for("Search commands");
+    setup.app.type_text("review");
+    setup.wait_for("/review");
+    setup.app.press("return");
+    setup.wait_for("В поле уже есть текст");
+    assert_eq!(setup.textarea().text(), "pending");
+    assert!(setup.requests("POST", "/session").is_empty());
+}
+
+#[test]
+fn proteus_unknown_command_stays_in_draft_and_double_slash_is_literal() {
+    let setup = Setup::new(session_route());
+    setup.ready();
+    setup.app.type_text("/disconnected example");
+    setup.app.press("return");
+    setup.wait_for("Неизвестная команда");
+    assert_eq!(setup.textarea().text(), "/disconnected example");
+    assert!(setup.requests("POST", "/model").is_empty());
+    setup.app.press("ctrl+c");
+    setup.app.type_text("//review now");
+    setup.app.press("return");
+    let sent = setup.wait_request("POST", "/prompt", 1);
+    assert_eq!(sent[0]["text"], "/review now");
+    assert!(setup.wait_history(1).contains("//review now"));
+    assert!(setup.requests("POST", "/command").is_empty());
+    setup.app.type_text("!example");
+    setup.app.press("return");
+    let sent = setup.wait_request("POST", "/prompt", 2);
+    assert_eq!(sent[1]["text"], "!example");
+    assert!(setup.requests("POST", "/shell").is_empty());
+}
+
+#[test]
 fn typing_edits_through_the_input_layer_and_enter_submits() {
     let setup = Setup::new(session_route());
     setup.ready();

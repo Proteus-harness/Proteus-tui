@@ -132,9 +132,7 @@ impl StepError {
                     None => "You've used today's free messages.".to_owned(),
                 };
                 let second = vec![
-                    Span::styled("Upgrade to OpenCode Go → ", Style::new().fg(muted)),
-                    Span::styled("/connect", Style::new().fg(base)),
-                    Span::styled(" · Switch model → ", Style::new().fg(muted)),
+                    Span::styled("Сменить модель → ", Style::new().fg(muted)),
                     Span::styled("/models", Style::new().fg(base)),
                 ];
                 self.notice.add(
@@ -435,7 +433,7 @@ fn stopped(tui: &Tui, recalled: Option<String>, offer: Option<Option<String>>) {
         textarea.set_text(text);
     }
     let Some(reset) = offer else { return };
-    if tui.dialogs.is_open() {
+    if !crate::features::commands::supported("provider.connect") || tui.dialogs.is_open() {
         return;
     }
     let expected = textarea.text();

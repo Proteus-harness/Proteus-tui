@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod clear;
+pub(crate) mod commands;
 pub mod console_copy;
 pub mod devtools;
 pub mod drive;

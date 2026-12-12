@@ -259,6 +259,9 @@ fn variant(name: &str) -> Variant {
 /// Toasts once when an MCP server enters a failed or needs-auth state; a server that recovers can alert
 /// again.
 fn mcp_toasts(tui: &Tui) {
+    if !crate::features::commands::supported("mcp.list") {
+        return;
+    }
     let servers: Vec<(String, Option<&'static str>)> = tui.data.read(|state| {
         state
             .location(None)

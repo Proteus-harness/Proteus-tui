@@ -406,9 +406,9 @@ pub const SETTINGS: &[Setting] = &[
         "Shortcut hints",
         "Input",
         &["prompt", "hints"],
-        "Whether agent and command shortcuts are shown under the prompt",
+        "Whether command shortcuts are shown under the prompt",
         true,
-        &["footer hints", "keybind hints", "tab agents", "ctrl+p commands", "prompt"],
+        &["footer hints", "keybind hints", "ctrl+p commands", "prompt"],
     ),
     number(
         "Leader timeout",
@@ -449,14 +449,6 @@ pub const SETTINGS: &[Setting] = &[
             format: |value| format!("{}%", (value * 100.0 + 0.5).floor()),
         },
         &["sound volume", "audio volume"],
-    ),
-    toggle(
-        "Release highlights",
-        "Alerts",
-        &["highlights"],
-        "Whether release highlights are shown after an update",
-        true,
-        &["what's new", "changelog", "release notes"],
     ),
     toggle(
         "Window title",

@@ -57,6 +57,11 @@ pub fn command_options(keymap: &Rc<DialogKeymap>, run: Option<&Run>) -> Vec<(Sel
 
 /// Rows a caller finds from the filter itself, shown before the commands while filtering.
 pub trait Lookup {
+    /// Additional application actions shown alongside registered commands, also before filtering.
+    fn commands(&self) -> Vec<SelectOption<String>> {
+        Vec::new()
+    }
+
     fn options(&self, filter: &str) -> Vec<SelectOption<String>>;
     fn on_filter(self: Rc<Self>, filter: &str);
     /// Shown in place of `No results found`.
@@ -70,7 +75,10 @@ pub fn palette(
     run: Option<&Run>,
     lookup: Option<Rc<dyn Lookup>>,
 ) -> (View, Select<String>) {
-    let commands = command_options(&cx.keymap, run);
+    let mut commands = command_options(&cx.keymap, run);
+    if let Some(source) = &lookup {
+        commands.extend(source.commands().into_iter().map(|option| (option, false)));
+    }
     let found = lookup.clone();
     let options = Rc::new(move |filter: &str| {
         if !filter.is_empty() {

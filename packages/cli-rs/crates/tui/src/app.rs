@@ -542,7 +542,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         log::warn!("invalid keybinds config: {error}");
         Keybinds::defaults()
     });
-    let keymap = Rc::new(DialogKeymap::new(
+    let keymap = Rc::new(DialogKeymap::filtered(
         keybinds,
         opencode_ui::keymap::Options {
             leader_timeout: deps.config.leader_timeout,
@@ -558,6 +558,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
                 })
             },
         },
+        crate::features::commands::supported,
     ));
 
     opencode_ui::motion::set_running(app, opencode_ui::motion::enabled(deps.config.info.animations));
@@ -677,7 +678,6 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     if let Some(status) = status {
         pump(&tui.app, status);
     }
-    crate::features::highlights::install(&tui, deps.continue_);
     crate::features::devtools::mount(&tui, &shell);
     crate::media::install(&tui);
     crate::features::startup::run(&tui, deps.continue_);

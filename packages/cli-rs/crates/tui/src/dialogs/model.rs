@@ -104,10 +104,6 @@ fn tier(row: &Row, search: &str) -> u8 {
 }
 
 pub fn show(local: &Rc<Local>, integration: Option<String>) {
-    if !local.connected() && integration.is_none() {
-        crate::dialogs::free_models::show(local);
-        return;
-    }
     open(local, integration, String::new());
 }
 
@@ -703,7 +699,7 @@ pub fn install(tui: &Rc<Tui>) {
             .title("Switch model")
             .palette()
             .suggested(opentui::keymap::Condition::Always)
-            .slash(slash("models", &[])),
+            .slash(slash("models", &["model"])),
         command("model.cycle_recent", |local| local.cycle(1)).title("Model cycle"),
         command("model.cycle_recent_reverse", |local| local.cycle(-1)).title("Model cycle reverse"),
         command("model.cycle_favorite", |local| local.cycle_favorite(1)).title("Favorite cycle"),
@@ -779,7 +775,7 @@ pub fn startup(local: &Rc<Local>, agent: Option<String>, model: Option<Model>) {
 /// Warn once per model as it approaches and reaches a limit.
 pub fn usage_alerts(local: &Local) {
     use crate::dialogs::usage::{Level, format_dollars, format_reset, level};
-    if local.route().is_none() {
+    if !crate::features::commands::supported("usage.show") || local.route().is_none() {
         return;
     }
     let Some((model, usage)) = local.current_usage() else { return };

@@ -30,7 +30,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         let list = read.mcp_servers(None).unwrap_or_default();
         let count = |tag: &str| list.iter().filter(|item| item.status.tag() == tag).count();
         let mut row = Vec::new();
-        if !list.is_empty() {
+        if crate::features::commands::supported("mcp.list") && !list.is_empty() {
             let (connected, failed) = (count("connected"), count("failed"));
             let spans = if failed > 0 {
                 vec![Span::new("⊙ ").fg("text.feedback.error.base"), Span::new(format!("{failed} MCP failed"))]
@@ -45,7 +45,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             let fixed = Layout::default().shrink(false);
             row.push(Node::row(mcp).gap(1).layout(fixed).on_click(Click::command("mcp.list")));
         }
-        if info.failed_plugins > 0 {
+        if crate::features::commands::supported("plugins.list") && info.failed_plugins > 0 {
             let failed = info.failed_plugins;
             let plural = if failed == 1 { "" } else { "s" };
             let spans = vec![

@@ -69,6 +69,46 @@ struct State {
 }
 
 impl Lookup for Palette {
+    fn commands(&self) -> Vec<SelectOption<String>> {
+        let Some(tui) = self.tui.upgrade() else { return Vec::new() };
+        let Some(prompt) = tui.prompt.current.borrow().upgrade() else { return Vec::new() };
+        let Some(catalog) = prompt.catalog.borrow().clone() else { return Vec::new() };
+        if !prompt.submittable(&tui) {
+            return Vec::new();
+        }
+        catalog
+            .commands
+            .iter()
+            .map(|command| {
+                let label = format!("/{}", command.name);
+                let input = format!("{label} ");
+                let weak = prompt.this.clone();
+                let mut row = SelectOption::new(label, format!("proteus.command:{}", command.name))
+                    .category("Proteus")
+                    .on_select(move |dialogs: &Dialogs| {
+                        dialogs.clear();
+                        let Some(prompt) = weak.upgrade() else { return };
+                        let Some(tui) = prompt.tui.upgrade() else { return };
+                        if !prompt.submittable(&tui) {
+                            return;
+                        }
+                        tui.app.focus(&prompt.textarea);
+                        // Picking an action prepares it for review, without sending or replacing a draft.
+                        if !prompt.textarea.text().is_empty() {
+                            tui.toasts.show(ToastOptions::new(
+                                Variant::Warning,
+                                "В поле уже есть текст. Сначала сохраните или очистите черновик.",
+                            ));
+                            return;
+                        }
+                        prompt.textarea.insert(&input);
+                    });
+                row.description = command.description.clone();
+                row
+            })
+            .collect()
+    }
+
     fn options(&self, filter: &str) -> Vec<SelectOption<String>> {
         self.session_option(filter).into_iter().collect()
     }

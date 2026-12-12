@@ -288,6 +288,9 @@ impl Local {
     /// `useUsageLimits().load`: loads the current location's limits into the store once, or again with `refresh`,
     /// keeping the loaded ones meanwhile.
     pub fn load_usage(&self, refresh: bool) {
+        if !crate::features::commands::supported("usage.show") {
+            return;
+        }
         let location = self.catalog_location();
         if refresh {
             self.data.catalog_invalidate(Catalog::UsageLimits, Some(&location));
@@ -666,7 +669,7 @@ impl Local {
 
     pub fn parsed(&self) -> (String, String, bool) {
         let Some(selection) = self.selection() else {
-            return ("Connect a provider".into(), "No provider selected".into(), false);
+            return ("Proteus".into(), "Модель не выбрана".into(), false);
         };
         let provider = self
             .provider(&selection.model.provider_id)

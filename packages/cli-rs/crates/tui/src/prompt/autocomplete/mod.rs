@@ -478,6 +478,10 @@ impl State {
         let textarea = &prompt.textarea;
         let offset = textarea.cursor_offset();
         let before = &value[..prompt_input::index_at(textarea, offset)];
+        if self.visible.get() == Some(Mode::Command) && value.starts_with("//") {
+            self.hide(false);
+            return;
+        }
         if let Some(index) = directory_argument(&tui, before) {
             self.show(Mode::Directory, prompt_input::offset_at(textarea, index));
             return;
@@ -942,7 +946,7 @@ impl State {
             let failed = results.mode == Some(mode) && results.failed;
             let loading = self.loading.get();
             let message = match mode {
-                Mode::Command => "No matching commands",
+                Mode::Command => "Команда не найдена. Для обычного текста начните с //",
                 Mode::Directory if loading => "Searching…",
                 Mode::Directory if failed => "Could not search directories. Keep typing to try again.",
                 Mode::Directory => "No matching directories",

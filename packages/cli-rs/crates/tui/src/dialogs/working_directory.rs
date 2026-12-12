@@ -80,7 +80,7 @@ fn options(tui: &Rc<Tui>, path: &str, folder: Option<&str>, moves: bool) -> Vec<
                 )),
         );
     }
-    if moves {
+    if moves && crate::features::commands::supported("session.move") {
         options.push(
             SelectOption::new("Workspaces", "session.move".to_owned())
                 .description("to another working directory")
