@@ -6,7 +6,7 @@ use opencode_api::generated::{SessionMessageAssistant, SessionMessageAssistantRe
 use opencode_util::time::{self, Zone};
 
 use super::list::Context;
-use crate::dialogs::{go_upsell, usage};
+use crate::dialogs::usage;
 use crate::prelude::*;
 
 const DAY_MS: f64 = 86_400_000.0;
@@ -47,7 +47,7 @@ impl ExecutionError {
     }
 }
 
-/// The footer's error: the free-limit notice, a usage-limit notice, or `Error: …`, then the retry line.
+/// The step's diagnostic and optional retry line, independent of the turn footer.
 pub struct StepError {
     root: View,
     notice: View,
@@ -64,11 +64,10 @@ enum Notice {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct LimitNotice {
-    pub title: String,
-    pub body: String,
-    pub key: Option<String>,
-    pub link: Option<(String, String)>,
+struct LimitNotice {
+    title: String,
+    reset: Option<String>,
+    key: String,
 }
 
 impl StepError {
@@ -126,10 +125,8 @@ impl StepError {
             }
             Notice::FreeLimit(reset) => {
                 let first = match reset {
-                    Some(reset) => {
-                        format!("You've used today's free messages. They reset at {reset}.")
-                    }
-                    None => "You've used today's free messages.".to_owned(),
+                    Some(reset) => format!("Лимит бесплатных запросов исчерпан. Сброс в {reset}."),
+                    None => "Лимит бесплатных запросов исчерпан.".to_owned(),
                 };
                 let second = vec![
                     Span::styled("Сменить модель → ", Style::new().fg(muted)),
@@ -139,17 +136,17 @@ impl StepError {
                     &View::new(app)
                         .column()
                         .padding_edge(Edge::Left, 3)
-                        .child(&Text::new(app, first).fg(muted))
-                        .child(&Text::new(app, second).fg(muted)),
+                        .child(&Text::new(app, first).fg(muted).wrap(WrapMode::Word))
+                        .child(&Text::new(app, second).fg(muted).wrap(WrapMode::Word)),
                 );
             }
             Notice::Limit(limit) => {
-                let mut body = vec![Span::styled(limit.body.clone(), Style::new().fg(muted))];
-                if let Some(key) = &limit.key {
-                    body.push(Span::styled(" ", Style::new().fg(muted)));
-                    body.push(Span::styled(key.clone(), Style::new().fg(base)));
-                    body.push(Span::styled(" to continue.", Style::new().fg(muted)));
+                let mut body = Vec::new();
+                if let Some(reset) = &limit.reset {
+                    body.push(Span::styled(format!("Сброс в {reset}. "), Style::new().fg(muted)));
                 }
+                body.push(Span::styled("Сменить модель → ", Style::new().fg(muted)));
+                body.push(Span::styled(limit.key.clone(), Style::new().fg(base)));
                 let view = View::new(app)
                     .column()
                     .margin_edge(Edge::Left, 2)
@@ -159,17 +156,8 @@ impl StepError {
                     .padding_edge(Edge::Left, 1)
                     .padding_edge(Edge::Top, 1)
                     .padding_edge(Edge::Bottom, 1)
-                    .child(&Text::new(app, limit.title.as_str()).fg(base))
+                    .child(&Text::new(app, limit.title.as_str()).fg(base).wrap(WrapMode::Word))
                     .child(&Text::new(app, body).fg(muted).wrap(WrapMode::Word));
-                if let Some((label, href)) = &limit.link {
-                    view.add(
-                        &View::new(app)
-                            .column()
-                            .padding_edge(Edge::Top, 1)
-                            .child(&Text::new(app, label.as_str()).fg(muted).wrap(WrapMode::Word))
-                            .child(&Text::new(app, href.as_str()).fg(base)),
-                    );
-                }
                 self.notice.add(&view);
             }
         }
@@ -248,79 +236,45 @@ impl RetryInner {
     }
 }
 
-/// `useLimitNotice`: why a turn stopped at a usage limit or for lack of credits, and how to go on.
+/// Keep the provider's time window and offer the model picker available in
+/// Proteus, regardless of which service produced the original refusal.
 fn limit_notice(
     cx: &Context<'_>,
     message: &SessionMessageAssistant,
     error: &SessionStructuredError,
 ) -> Option<LimitNotice> {
-    let local = &cx.tui.local;
-    let body = error.response.as_ref().map(|response| response.body.as_str());
-    let reset = body.and_then(refusal_reset).or_else(|| {
-        retry_reset(
-            error.retry_after_ms.map(|delay| delay as f64),
-            message.time.completed.unwrap_or(message.time.created),
-        )
-    });
-    let resets = reset.map_or_else(String::new, |at| format!("Resets {}. ", usage::format_reset(at)));
-    let key = Some(cx.keys.model_list.clone().unwrap_or_else(|| "/models".to_owned()));
-    let name = local.models(|models| {
-        models
-            .iter()
-            .find(|model| model.provider_id == message.model.provider_id && model.id == message.model.id)
-            .map_or_else(|| message.model.id.clone(), |model| model.name.clone())
-    });
-    match error.r#type.as_str() {
-        "provider.go-limit" => {
-            let title = match body.and_then(|body| json_string(body, "limitName")) {
-                Some(limit) => format!("OpenCode Go {limit} usage limit reached"),
-                None => "OpenCode Go usage limit reached".to_owned(),
-            };
-            let link = match body.and_then(|body| json_string(body, "workspace")).filter(|id| {
-                (id.starts_with("org_") || id.starts_with("wrk_"))
-                    && id[4..].chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                    && id.len() > 4
-            }) {
-                Some(workspace) => format!("https://opencode.ai/console/{workspace}/go"),
-                None => "https://opencode.ai/console".to_owned(),
-            };
-            Some(LimitNotice {
-                title,
-                body: format!("{resets}Switch to a free model with"),
-                key,
-                link: Some(("Or turn on Extra Usage on your Go page to keep going now:".to_owned(), link)),
-            })
-        }
-        "provider.model-budget-limit" => Some(LimitNotice {
-            title: format!("{name} usage limit reached"),
-            body: format!("{resets}Switch model with"),
-            key,
-            link: None,
-        }),
-        "provider.budget-limit" => Some(LimitNotice {
-            title: "Usage limit reached".to_owned(),
-            body: format!("{resets}Paid models are paused. Switch to a free model with"),
-            key,
-            link: None,
-        }),
+    let title = match error.r#type.as_str() {
+        "provider.go-limit" | "provider.budget-limit" => "Лимит запросов исчерпан".to_owned(),
+        "provider.model-budget-limit" => format!("Исчерпан лимит модели {}", cx.model_name(&message.model)),
+        "provider.go-access" => "Нет доступа к этой модели".to_owned(),
         _ if error.status == Some(402)
-            && usage::served_by_console(local.provider(message.model.provider_id.as_str()).as_ref()) =>
+            && usage::served_by_console(cx.tui.local.provider(message.model.provider_id.as_str()).as_ref()) =>
         {
-            let workspace = local.usage().flatten().and_then(|info| info.workspace.name.clone());
-            Some(LimitNotice {
-                title: format!("{} is out of credits", workspace.as_deref().unwrap_or("Your workspace")),
-                body: "Paid models are paused until an admin adds credits in OpenCode Console.".to_owned(),
-                key: None,
-                link: None,
-            })
+            "Недостаточно средств для запроса".to_owned()
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let reset = error
+        .response
+        .as_ref()
+        .and_then(|response| refusal_reset(&response.body))
+        .or_else(|| {
+            retry_reset(
+                error.retry_after_ms.map(|delay| delay as f64),
+                message.time.completed.unwrap_or(message.time.created),
+            )
+        })
+        .and_then(|at| reset_time(at, now()));
+    let key = cx.keys.model_list.clone().unwrap_or_else(|| "/models".to_owned());
+    Some(LimitNotice { title, reset, key })
 }
 
 pub fn free_limit_reset(delay: Option<f64>, base: f64, now: f64) -> Option<String> {
     let delay = delay.filter(|delay| delay.is_finite() && *delay >= 0.0 && *delay <= 7.0 * DAY_MS)?;
-    let at = base + delay;
+    reset_time(base + delay, now)
+}
+
+fn reset_time(at: f64, now: f64) -> Option<String> {
     let date = Zone::Local.at(at as i64)?;
     let today = Zone::Local.at(now as i64)?;
     let time = date.short_time();
@@ -362,9 +316,8 @@ pub fn now() -> f64 {
     time::now_ms() as f64
 }
 
-/// The free-limit and Go-limit stops (`session.step.failed`): restore the stopped prompt when the prompt is empty, and
-/// offer OpenCode Go on the first free-limit stop of a day. Only stops seen live count: an error that is already
-/// there when a message first shows is history.
+/// Restore a stopped prompt only for limits encountered live. A failure
+/// already present when a message first appears belongs to history.
 #[derive(Default)]
 pub struct LimitWatch {
     /// Assistant messages seen while they had no error.
@@ -374,14 +327,15 @@ pub struct LimitWatch {
 
 /// A limit stop to act on once the store is unlocked.
 pub struct Stop {
-    recalled: Option<String>,
-    /// The free limit's reset time, for the Go offer; `None` for a Go limit, which only restores the prompt.
-    offer: Option<Option<String>>,
+    recalled: String,
 }
 
 impl Stop {
     pub fn run(self, tui: &Tui) {
-        stopped(tui, self.recalled, self.offer);
+        let Some(textarea) = tui.textarea.borrow().clone() else { return };
+        if textarea.text().trim().is_empty() {
+            textarea.set_text(&self.recalled);
+        }
     }
 }
 
@@ -397,8 +351,7 @@ impl LimitWatch {
                 }
                 continue;
             };
-            let free = error.r#type == "provider.free-limit";
-            if !(free || error.r#type == "provider.go-limit" || error.r#type == "provider.go-access")
+            if !matches!(error.r#type.as_str(), "provider.free-limit" | "provider.go-limit" | "provider.go-access")
                 || !self.live.borrow().contains(assistant.id.as_str())
                 || !self.handled.borrow_mut().insert(assistant.id.0.clone())
             {
@@ -413,43 +366,12 @@ impl LimitWatch {
                     SessionMessageInfo::User(user) if !pending(user.id.as_str()) => Some(user.text.clone()),
                     _ => None,
                 });
-            let reset = free_limit_reset(
-                error.retry_after_ms.map(|delay| delay as f64),
-                assistant.time.completed.unwrap_or(assistant.time.created),
-                now(),
-            );
-            stops.push(Stop { recalled, offer: free.then_some(reset) });
+            if let Some(recalled) = recalled {
+                stops.push(Stop { recalled });
+            }
         }
         stops
     }
-}
-
-fn stopped(tui: &Tui, recalled: Option<String>, offer: Option<Option<String>>) {
-    let Some(textarea) = tui.textarea.borrow().clone() else { return };
-    if !textarea.text().trim().is_empty() {
-        return;
-    }
-    if let Some(text) = &recalled {
-        textarea.set_text(text);
-    }
-    let Some(reset) = offer else { return };
-    if !crate::features::commands::supported("provider.connect") || tui.dialogs.is_open() {
-        return;
-    }
-    let expected = textarea.text();
-    let weak = tui.weak();
-    let check = textarea.clone();
-    go_upsell::offer(
-        &tui.local,
-        go_upsell::Offer {
-            reset,
-            can_continue: Rc::new(move || weak.upgrade().is_some() && check.text() == expected),
-            on_subscribe: Rc::new(bind!(tui, |tui| {
-                tui.keymap.dispatch("prompt.submit", None);
-            })),
-        },
-        now(),
-    );
 }
 
 #[cfg(test)]

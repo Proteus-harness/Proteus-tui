@@ -1,0 +1,420 @@
+//! Text results use the same two limits as the Desktop transcript. Only the
+//! footer changes the visible prefix. The header belongs to the tool itself.
+
+use super::dispatch::{ICON_WIDTH, Inline, InlineTool};
+use crate::prelude::*;
+use crate::routes::session::messages::list::{Context, Events, Switch, Toggles};
+use opencode_ui::theme::tint;
+use opentui::input::strip_ansi_sequences;
+use std::borrow::Cow;
+use unicode_width::UnicodeWidthChar;
+
+const PEEK_LINES: usize = 12;
+const PEEK_BYTES: usize = 2_000;
+const FULL_LINES: usize = 400;
+const FULL_BYTES: usize = 40_000;
+
+pub(crate) fn clean(text: &str) -> Cow<'_, str> {
+    if text.contains(['\x1b', '\u{9b}', '\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u{9f}']) {
+        strip_ansi_sequences(text).into()
+    } else {
+        text.into()
+    }
+}
+
+pub(crate) fn one_line(text: &str, width: usize) -> String {
+    let (line, _, _) = super::super::messages::shell::collapse_command(text, 1, width.max(1));
+    line
+}
+
+fn more_label(hidden: usize) -> String {
+    if hidden == 0 {
+        return "Показать больше".into();
+    }
+    let noun = match (hidden % 100, hidden % 10) {
+        (11..=14, _) => "строк",
+        (_, 1) => "строку",
+        (_, 2..=4) => "строки",
+        _ => "строк",
+    };
+    format!("Показать ещё {hidden} {noun}")
+}
+
+/// Keep the beginning of the result at exactly the same position on expansion.
+/// Count wrapped cells too, so one very long line cannot fill many screens.
+fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
+    let (lines, bytes) = if full { (FULL_LINES, FULL_BYTES) } else { (PEEK_LINES, PEEK_BYTES) };
+    let mut row = 1;
+    let mut col = 0;
+    let mut end = text.floor_char_boundary(bytes);
+    for (at, ch) in text[..end].char_indices() {
+        let cells = if ch == '\t' { 4 } else { ch.width().unwrap_or_default() };
+        if ch == '\n' || col > 0 && col + cells > width {
+            row += 1;
+            col = 0;
+            if row > lines {
+                end = at;
+                break;
+            }
+        }
+        col += cells;
+    }
+    (text[..end].trim_end(), end < text.len())
+}
+
+fn faded(text: &str, fg: Color, bg: Color, width: usize) -> Vec<Span<'static>> {
+    // Fade the last two lines, including the end of a wrapped single line.
+    let cut = |s: &str| {
+        let line = s.rfind('\n').map_or(0, |i| i + 1);
+        let tail = s.char_indices().rev().nth(width.saturating_sub(1)).map_or(0, |(i, _)| i);
+        line.max(tail)
+    };
+    let last = cut(text);
+    let prior = cut(text[..last].trim_end_matches('\n'));
+    vec![
+        Span::raw(text[..prior].to_owned()),
+        Span::styled(text[prior..last].to_owned(), Style::new().fg(tint(fg, bg, 0.28))),
+        Span::styled(text[last..].to_owned(), Style::new().fg(tint(fg, bg, 0.58))),
+    ]
+}
+
+/// Bodies are built only for open rows. Dropping a body also drops its text
+/// and handlers. Disclosure state lives in the transcript across remounts.
+pub(crate) struct Panel {
+    root: View,
+    tui: Weak<Tui>,
+    toggles: Toggles,
+    events: Events,
+    blocks: RefCell<Vec<Rc<Block>>>,
+}
+
+impl Panel {
+    pub(crate) fn new(cx: &Context<'_>) -> Self {
+        Self {
+            root: View::new(cx.app).column().padding_edge(Edge::Left, 3 + ICON_WIDTH).visible(false),
+            tui: cx.tui.weak(),
+            toggles: cx.toggles.clone(),
+            events: cx.events.clone(),
+            blocks: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn root(&self) -> &View {
+        &self.root
+    }
+
+    /// Only an explicit close resets a long preview. A row temporarily
+    /// removed by virtualization must keep its expansion state.
+    pub(crate) fn close(&self) {
+        for block in self.blocks.borrow().iter() {
+            if block.full.get() {
+                block.full.flip();
+            }
+        }
+        self.clear();
+    }
+
+    pub(crate) fn clear(&self) {
+        if !self.blocks.borrow().is_empty() {
+            self.root.clear();
+            self.blocks.borrow_mut().clear();
+            self.root.visible(false);
+        }
+    }
+
+    pub(crate) fn restyle(&self) {
+        for block in self.blocks.borrow().iter() {
+            block.paint();
+        }
+    }
+
+    pub(crate) fn show(&self, key: &str, width: usize, result: &str, error: Option<&str>, failed: bool) {
+        self.show_code(key, width, result, error, failed, None);
+    }
+
+    pub(super) fn show_code(
+        &self,
+        key: &str,
+        width: usize,
+        result: &str,
+        error: Option<&str>,
+        failed: bool,
+        code: Option<&str>,
+    ) {
+        let Some(tui) = self.tui.upgrade() else { return };
+        let result = clean(result);
+        let error = clean(error.unwrap_or_default());
+        let code = clean(code.unwrap_or_default());
+        let sections = [
+            (if code.is_empty() { "result" } else { "Вывод" }, result.as_ref(), failed),
+            ("error", if error.trim() == result.trim() { "" } else { error.as_ref() }, true),
+            ("JavaScript", if code.trim() == result.trim() { "" } else { code.as_ref() }, false),
+        ];
+        let visible = sections.into_iter().filter(|(_, text, _)| !text.trim().is_empty());
+        let width = width.saturating_sub(8).max(1);
+        if self
+            .blocks
+            .borrow()
+            .iter()
+            .map(|b| (b.key.as_str(), b.width, b.part, b.text.as_str(), b.failed))
+            .eq(visible.clone().map(|(part, text, failed)| (key, width, part, text, failed)))
+        {
+            return;
+        }
+        self.clear();
+        for (part, text, failed) in visible {
+            let block = Block::new(&tui, key.to_owned(), width, part, text.to_owned(), failed, self);
+            self.root.add(&block.root);
+            self.blocks.borrow_mut().push(block);
+        }
+        self.root.visible(!self.blocks.borrow().is_empty());
+    }
+}
+
+struct Block {
+    key: String,
+    width: usize,
+    part: &'static str,
+    text: String,
+    failed: bool,
+    full: Switch,
+    theme: Live,
+    root: View,
+    body: Text,
+    heading: Option<Text>,
+    more: Text,
+    copy: Text,
+}
+
+impl Block {
+    fn new(
+        tui: &Tui,
+        key: String,
+        width: usize,
+        part: &'static str,
+        text: String,
+        failed: bool,
+        panel: &Panel,
+    ) -> Rc<Self> {
+        let full = panel.toggles.switch();
+        full.key(format!("tool block {part} {key}"));
+        let app = &tui.app;
+        let body = Text::new(app, "").wrap(WrapMode::Char);
+        let button = |label| {
+            Text::new(app, label)
+                .wrap(WrapMode::None)
+                .truncate(true)
+                .selectable(false)
+                .mouse_pointer(MousePointer::POINTER)
+        };
+        let more = button("").grow(1.0).min_width(0);
+        let copy = button("Копировать").shrink(0.0);
+        let controls = View::new(app).row().gap(1).justify(Justify::End).child(&more).child(&copy);
+        let root = View::new(app).column().shrink(0.0).padding_edge(Edge::Left, 1).padding_edge(Edge::Right, 1);
+        let heading = matches!(part, "JavaScript" | "Вывод").then(|| Text::new(app, part).selectable(false));
+        if let Some(title) = &heading {
+            root.add(title);
+        }
+        root.add(&body);
+        root.add(&controls);
+        let block = Rc::new(Self {
+            key,
+            width,
+            part,
+            text,
+            failed,
+            full,
+            theme: tui.live_theme(),
+            root,
+            body,
+            heading,
+            more,
+            copy,
+        });
+        let events = panel.events.clone();
+        block.more.on_click(bind!(block, |block, cx, _| {
+            cx.stop_propagation();
+            if !cx.app().selected_text().is_some_and(|s| !s.is_empty()) {
+                events.hold_for_disclosure();
+                block.full.flip();
+                block.paint();
+            }
+        }));
+        let weak = tui.weak();
+        block.copy.on_click(bind!(block, |block, cx, _| {
+            cx.stop_propagation();
+            if let Some(tui) = weak.upgrade() {
+                crate::features::selection::copy(&tui, &block.text, "Текст скопирован");
+            }
+        }));
+        for (button, more) in [(&block.more, true), (&block.copy, false)] {
+            button.on_hover(bind!(block, |block, _, hovered| {
+                let theme = block.theme.get();
+                let text = if more { &block.more } else { &block.copy };
+                text.fg(if hovered { theme.text.base } else { theme.text.action.secondary.base });
+            }));
+        }
+        block.paint();
+        block
+    }
+
+    fn paint(&self) {
+        let theme = self.theme.get();
+        let bg = theme.background.raised.base;
+        let fg = if self.failed { theme.text.feedback.error.base } else { theme.text.base };
+        let text = self.text.trim_end();
+        let (peek, long) = prefix(text, self.width, false);
+        let full = long && self.full.get();
+        self.root.bg(bg);
+        if let Some(title) = &self.heading {
+            title.fg(theme.syntax.keyword);
+        }
+        self.body.fg(fg);
+        if full {
+            let (shown, clipped) = prefix(text, self.width, true);
+            self.body.set_text(if clipped {
+                format!("{shown}\n… Текст обрезан")
+            } else {
+                shown.to_owned()
+            });
+        } else if long {
+            self.body.set_text(faded(peek, fg, bg, self.width));
+        } else {
+            self.body.set_text(peek);
+        }
+        self.more.visible(long).fg(theme.text.action.secondary.base);
+        if long {
+            let label = if full {
+                "Свернуть".to_owned()
+            } else if text.len() > FULL_BYTES {
+                more_label(0)
+            } else {
+                more_label(text.lines().count().saturating_sub(peek.lines().count()))
+            };
+            self.more.set_text(label);
+        }
+        self.copy.fg(theme.text.action.secondary.base);
+    }
+}
+
+/// Both a shell message and a shell tool keep their own paging lifecycle.
+pub(crate) struct CommandRow {
+    root: View,
+    pub(crate) header: InlineTool,
+    panel: Panel,
+    pub(crate) expanded: Switch,
+    clickable: Cell<bool>,
+}
+
+pub(crate) struct Command<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    pub width: usize,
+    pub running: bool,
+    pub background: bool,
+    pub permission: bool,
+    pub has_pages: bool,
+    pub output: &'a str,
+    pub error: Option<&'a str>,
+}
+
+impl CommandRow {
+    pub(crate) fn new(cx: &Context<'_>) -> Self {
+        let header = InlineTool::new(cx);
+        let panel = Panel::new(cx);
+        let root = View::new(cx.app).column().shrink(0.0).child(header.root()).child(panel.root());
+        Self { root, header, panel, expanded: cx.toggles.switch(), clickable: Cell::new(false) }
+    }
+
+    pub(crate) fn root(&self) -> &View {
+        &self.root
+    }
+
+    pub(crate) fn restyle(&self) {
+        self.header.restyle();
+        self.panel.restyle();
+    }
+
+    pub(crate) fn toggle(&self) -> Option<bool> {
+        if !self.clickable.get() {
+            return None;
+        }
+        self.panel.events.hold_for_disclosure();
+        let open = self.expanded.flip();
+        if !open {
+            self.panel.close();
+        }
+        Some(open)
+    }
+
+    pub(crate) fn paint(&self, cmd: Command<'_>) {
+        let clean = clean(cmd.text);
+        let width = cmd.width.saturating_sub(6 + if cmd.background { 7 } else { 0 });
+        let short = one_line(&clean, width);
+        let long = short.as_str() != clean.as_ref();
+        let failed = cmd.error.is_some();
+        let clickable = long || cmd.has_pages || failed || !cmd.output.trim().is_empty();
+        self.clickable.set(clickable);
+        self.header.set(Inline {
+            id: cmd.id.to_owned(),
+            icon: if failed {
+                "✗"
+            } else if cmd.permission {
+                "!"
+            } else {
+                "✓"
+            },
+            color: None,
+            complete: true,
+            pending: String::new(),
+            spinner: cmd.running && !cmd.permission,
+            text: if long && self.expanded.get() {
+                super::super::messages::shell::collapse_command(&clean, PEEK_LINES, width.max(1)).0
+            } else {
+                short
+            },
+            permission: cmd.permission,
+            error: cmd.error.map(|text| one_line(text, width)),
+            clickable,
+            badge: cmd.background.then(|| "В фоне".to_owned()),
+            counts: None,
+            error_click: true,
+        });
+        if !clickable || !self.expanded.get() {
+            self.panel.clear();
+            return;
+        }
+        self.panel.show(cmd.id, cmd.width, cmd.output, cmd.error, failed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_counts_only_missing_lines_and_keeps_the_same_prefix() {
+        let source = (1..=25).map(|i| format!("  строка {i}")).collect::<Vec<_>>().join("\n");
+        let (peek, long) = prefix(&source, 100, false);
+        assert!(long);
+        assert_eq!(peek.lines().count(), 12);
+        assert!(peek.starts_with("  строка 1\n"));
+        assert_eq!(prefix(&source, 100, true), (source.as_str(), false));
+        for (n, noun) in [(1, "строку"), (2, "строки"), (11, "строк"), (12, "строк"), (21, "строку"), (114, "строк")]
+        {
+            assert_eq!(more_label(n), format!("Показать ещё {n} {noun}"));
+        }
+        assert_eq!(more_label(0), "Показать больше");
+    }
+
+    #[test]
+    fn one_long_line_respects_real_cells_and_both_byte_caps() {
+        let text = format!("a{}", "я🦀".repeat(10_000));
+        let (peek, more) = prefix(&text, 500, false);
+        let (full, clipped) = prefix(&text, 500, true);
+        assert!(more && clipped && full.starts_with(peek));
+        assert!(peek.len() <= PEEK_BYTES && full.len() <= FULL_BYTES);
+        assert_eq!(prefix(&"a".repeat(121), 10, false).0.len(), 120);
+        assert_eq!(prefix(&"я".repeat(401), 1, true).0.chars().count(), 400);
+    }
+}

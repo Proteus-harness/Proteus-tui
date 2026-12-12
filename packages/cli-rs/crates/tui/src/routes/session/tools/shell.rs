@@ -3,41 +3,34 @@
 use std::borrow::Cow;
 
 use opencode_api::generated::ShellID;
-use opencode_ui::motion::Spinner;
 use opencode_ui::tool_info::ShellInput;
-use opentui::input::strip_ansi_sequences;
 
-use super::dispatch::{Block, BlockTool, Header, Props, Status, content_width, format_path, paint_badge, status_badge};
+use super::dispatch::{Props, Status, format_path};
+use super::output::{Command, CommandRow};
 use crate::prelude::*;
-use crate::routes::session::messages::list::{Context, Switch};
-use crate::routes::session::messages::shell::{Output, collapse_shell_output};
-
-const MAX_LINES: usize = 10;
+use crate::routes::session::messages::list::Context;
+use crate::routes::session::messages::shell::Output;
 
 pub struct Shell(Rc<Inner>);
 
 struct Inner {
     tui: Weak<Tui>,
     app: App,
-    theme: Live,
-    block: BlockTool,
-    /// Restyles the body in place, so a running spinner keeps its frame.
-    paints: Paints,
-    body: View,
+    row: CommandRow,
     call: RefCell<Option<Call>>,
     /// The output of a call without a shell ID, or of a stopped one: kept apart from [`Call`], so an update that
     /// changes nothing compares it instead of copying it.
     printed: RefCell<Option<String>>,
-    expanded: Switch,
     output: RefCell<Output>,
     was_running: Cell<bool>,
     listed: Cell<bool>,
     interval: Cell<Option<TimerId>>,
-    painted: RefCell<Option<Paint>>,
 }
 
 #[derive(Clone, PartialEq)]
 struct Call {
+    id: String,
+    exec: bool,
     shell: Option<String>,
     command: Option<String>,
     workdir: String,
@@ -45,46 +38,25 @@ struct Call {
     background: bool,
     permission: bool,
     error: Option<String>,
-    width: i64,
+    width: usize,
     directory: Option<String>,
-}
-
-#[derive(PartialEq)]
-struct Paint {
-    command: bool,
-    running: bool,
-    streaming: bool,
-    expanded: bool,
-    input: String,
-    output: String,
-    background: bool,
-    permission: bool,
 }
 
 impl Shell {
     pub fn new(cx: &Context<'_>) -> Self {
-        let block = BlockTool::new(cx);
-        let body = View::new(cx.app).column().gap(1);
-        block.children().add(&body);
-        block.show_children(true);
         let inner = Rc::new(Inner {
             tui: cx.tui.weak(),
             app: cx.app.clone(),
-            theme: cx.tui.live_theme(),
-            block,
-            paints: Paints::default(),
-            body,
+            row: CommandRow::new(cx),
             call: RefCell::default(),
             printed: RefCell::default(),
-            expanded: cx.toggles.switch(),
             output: RefCell::default(),
             was_running: Cell::new(false),
             listed: Cell::new(false),
             interval: Cell::new(None),
-            painted: RefCell::default(),
         });
-        inner.block.on_click(bind!(inner, |inner| {
-            let expanded = inner.expanded.flip();
+        inner.row.header.on_click(bind!(inner, |inner| {
+            let Some(expanded) = inner.row.toggle() else { return };
             inner.refresh();
             if expanded {
                 inner.load(!inner.background_running());
@@ -96,12 +68,11 @@ impl Shell {
     }
 
     pub fn root(&self) -> &View {
-        self.0.block.root()
+        self.0.row.root()
     }
 
-    pub fn restyle(&self, cx: &Context<'_>) {
-        self.0.block.restyle();
-        self.0.paints.restyle(cx.theme);
+    pub fn restyle(&self, _cx: &Context<'_>) {
+        self.0.row.restyle();
     }
 
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
@@ -126,24 +97,33 @@ impl Shell {
         if !same {
             *self.0.printed.borrow_mut() = printed().map(Cow::into_owned);
         }
+        let input = ShellInput(props.input);
+        let exec = props.part.name == "exec_command";
+        let command = if exec {
+            input.cmd().non_empty().or(input.command().non_empty())
+        } else {
+            input.command().non_empty().or(input.cmd().non_empty())
+        };
         let call = Call {
+            id: props.part.id.clone(),
+            exec,
             shell,
-            command: ShellInput(props.input).command().str().map(str::to_owned),
-            workdir: format_path(cx, ShellInput(props.input).workdir().str()),
+            command: command.map(str::to_owned),
+            workdir: format_path(cx, input.workdir().non_empty().or(input.cwd().non_empty())),
             status,
             background: status == Status::Completed
                 && props.metadata.get("status").and_then(serde_json::Value::as_str) == Some("running"),
             permission: props.permission,
             error: stopped.map(|(_, notice)| notice).or(props.error()).map(str::to_owned),
-            width: content_width(cx),
+            width: cx.content_width(),
             directory,
         };
         let listed = call.shell.as_ref().is_some_and(|id| cx.state.shell(&ShellID(id.clone())).is_some());
         let unchanged = self.0.listed.replace(listed) == listed && same && self.0.call.borrow().as_ref() == Some(&call);
         let first = self.0.call.replace(Some(call)).is_none();
-        self.0.expanded.key(format!("shell {}", props.part.id));
+        self.0.row.expanded.key(format!("shell {}", props.part.id));
         // A row built again for a call the reader opened reads its output, as the click that opened it did.
-        if first && self.0.expanded.get() {
+        if first && self.0.row.expanded.get() {
             self.0.load(!self.0.background_running());
         }
         self.0.watch();
@@ -194,9 +174,13 @@ impl Inner {
             }
             return;
         }
-        self.was_running.set(true);
         let background = self.call.borrow().as_ref().is_some_and(|call| call.background);
-        if background && !self.expanded.get() {
+        // A named foreground process already has a live stream. Show it once,
+        // but let the reader close it while polling continues.
+        if !self.was_running.replace(true) && !background && !self.row.expanded.get() {
+            self.row.expanded.flip();
+        }
+        if background && !self.row.expanded.get() {
             self.stop();
             return;
         }
@@ -256,116 +240,51 @@ impl Inner {
     fn paint(&self) {
         let call = self.call.borrow();
         let Some(call) = call.as_ref() else { return };
-        let theme = &self.theme.get();
-        let expanded = self.expanded.get();
-        let running = call.status == Status::Running || self.background_running();
-        let output = self.output_text(call, expanded);
-        let max_chars = MAX_LINES * (call.width - 8 - if running { 2 } else { 0 }).max(20) as usize;
-        let prefix = if !call.workdir.is_empty() && call.workdir != "." {
-            format!("cd {} && ", call.workdir)
-        } else {
+        let running = matches!(call.status, Status::Running | Status::Streaming) || self.background_running();
+        let mut label = if call.exec {
+            "exec_command".to_owned()
+        } else if running {
             String::new()
+        } else {
+            "$".to_owned()
         };
-        let input = match &call.command {
-            Some(command) if !command.is_empty() => {
-                format!("{}{prefix}{command}", if running { "" } else { "$ " })
+        if let Some(command) = &call.command {
+            if !label.is_empty() {
+                label.push(' ');
             }
-            _ => String::new(),
+            if !call.workdir.is_empty() && call.workdir != "." {
+                label.push_str(&format!("cd {} && ", call.workdir));
+            }
+            label.push_str(command);
+        } else if !call.exec {
+            label = if running { "Writing command…" } else { "shell" }.to_owned();
+        }
+
+        let printed = self.printed.borrow();
+        let pages = self.output.borrow();
+        let use_page = call.shell.is_some() && !(call.status == Status::Completed && printed.is_some());
+        let output = if use_page && !pages.text.is_empty() {
+            pages.text.as_str()
+        } else {
+            printed.as_deref().unwrap_or_default()
         };
-        let collapsed = collapse_shell_output(&input, &output, MAX_LINES, max_chars);
-        self.block.set(Block {
-            header: Header::None,
-            spinner: false,
-            permission: call.permission,
-            error: call.error.clone(),
-            clickable: call.shell.is_some() || collapsed.overflow,
+        let truncated;
+        let output = if use_page && pages.truncated && self.row.expanded.get() {
+            truncated = format!("[Начало вывода пропущено]\n{output}");
+            &truncated
+        } else {
+            output
+        };
+        self.row.paint(Command {
+            id: &call.id,
+            text: &label,
             width: call.width,
-        });
-        let paint = Paint {
-            command: call.command.as_deref().is_some_and(|command| !command.is_empty()),
             running,
-            streaming: call.status == Status::Streaming,
-            expanded,
-            input: if expanded { input } else { collapsed.input },
-            output: if expanded { output } else { collapsed.output },
             background: call.background,
             permission: call.permission,
-        };
-        if self.painted.borrow().as_ref() == Some(&paint) {
-            return;
-        }
-        let app = &self.app;
-        let body = &self.body;
-        body.clear();
-        self.paints.clear();
-        let wrap = if expanded { WrapMode::Word } else { WrapMode::Char };
-        let limit = |text: Text| if expanded { text } else { text.max_height(2) };
-        let permission = paint.permission;
-        let color = move |theme: &Theme| if permission { theme.text.feedback.warning.base } else { theme.text.base };
-        let spinner = |spinner: Spinner| {
-            let painted = spinner.clone();
-            self.paints.add(theme, move |theme| painted.set_color(color(theme)));
-            spinner
-        };
-        let text = |text: Text, fg: fn(&Theme) -> Color| {
-            let painted = text.clone();
-            self.paints.add(theme, move |theme| {
-                painted.fg(fg(theme));
-            });
-            text
-        };
-        if !paint.command {
-            if paint.running || paint.streaming {
-                body.add(&spinner(Spinner::new(app).label("Writing command…")));
-            } else {
-                body.add(&text(Text::new(app, "Writing command…"), |theme| theme.text.muted));
-            }
-        } else {
-            if paint.running {
-                let spinner = spinner(Spinner::new(app));
-                let input = limit(Text::new(app, paint.input.clone()).wrap(wrap).grow(1.0).min_width(0));
-                let painted = input.clone();
-                self.paints.add(theme, move |theme| {
-                    painted.fg(color(theme));
-                });
-                body.add(&View::new(app).row().gap(1).child(&spinner).child(&input));
-            } else {
-                body.add(&text(limit(Text::new(app, paint.input.clone()).wrap(wrap)), |theme| theme.text.base));
-            }
-            if !paint.output.is_empty() {
-                body.add(&text(Text::new(app, paint.output.clone()), |theme| theme.text.muted));
-            }
-        }
-        if paint.background {
-            let badge = status_badge(app, theme, "Background", true);
-            body.add(&badge);
-            self.paints.keep(move |theme| paint_badge(&badge, theme, true));
-        }
-        *self.painted.borrow_mut() = Some(paint);
-    }
-
-    fn output_text(&self, call: &Call, expanded: bool) -> String {
-        if call.status == Status::Streaming {
-            return String::new();
-        }
-        let printed = self.printed.borrow();
-        if call.shell.is_none() {
-            return strip_ansi_sequences(printed.as_deref().unwrap_or_default().trim());
-        }
-        if call.background && !expanded {
-            return String::new();
-        }
-        if call.status == Status::Completed
-            && let Some(output) = printed.as_deref()
-        {
-            return strip_ansi_sequences(output.trim());
-        }
-        let loaded = self.output.borrow();
-        let source = if loaded.text.is_empty() { printed.as_deref().unwrap_or_default() } else { loaded.text.as_str() };
-        let text = strip_ansi_sequences(source.trim());
-        if loaded.truncated {
-            return format!("[earlier output omitted]\n{text}");
-        }
-        text
+            has_pages: call.shell.is_some(),
+            output,
+            error: call.error.as_deref(),
+        });
     }
 }

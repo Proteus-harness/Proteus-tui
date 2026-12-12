@@ -102,6 +102,7 @@ fn clickable_elements_show_the_hand_and_everything_else_the_default() {
             ("user message", pointer_over(app, "Run the tools")),
             ("subagent row", pointer_over(app, "Check the docs")),
             ("link", pointer_over(app, "the docs site")),
+            ("prompt hint", pointer_over(app, "commands")),
         ];
         let (prompt, _) = find(app, "╹");
         let defaults = [
@@ -109,7 +110,6 @@ fn clickable_elements_show_the_hand_and_everything_else_the_default() {
             ("transcript text", pointer_over(app, "Plain words")),
             ("transcript gap", pointer_at(app, 50, 12)),
             ("prompt", pointer_at(app, prompt + 4, HEIGHT - 4)),
-            ("prompt hint", pointer_over(app, "commands")),
         ];
         assert_shapes(app, &hands, MousePointer::POINTER);
         assert_shapes(app, &defaults, MousePointer::DEFAULT);
@@ -158,7 +158,7 @@ fn the_sidebar_working_directory_shows_the_hand() {
             .skip(1)
             .find_map(|(row, line)| line.rfind("Write the docs").map(|byte| (line[..byte].chars().count(), row)))
             .unwrap();
-        assert_eq!(pointer_at(app, title as u16, y as u16), MousePointer::DEFAULT, "sidebar title:\n{screen}");
+        assert_eq!(pointer_at(app, title as u16, y as u16), MousePointer::POINTER, "sidebar title:\n{screen}");
     });
 }
 

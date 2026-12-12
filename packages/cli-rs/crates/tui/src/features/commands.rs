@@ -156,7 +156,7 @@ fn caption(id: &str) -> Option<&'static str> {
         "session.new" => "Новый чат",
         "session.clear" => "Закрыть текущую вкладку",
         "model.list" => "Выбрать модель",
-        "variant.list" => "Вариант модели",
+        "variant.list" => "Глубина рассуждений",
         "theme.switch" => "Выбрать тему",
         "opencode.settings" => "Настройки",
         "session.timeline" => "Перейти к сообщению",

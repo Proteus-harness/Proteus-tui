@@ -634,7 +634,18 @@ pub fn layout_view(
     inset: u32,
     footer_gap: u32,
 ) -> View {
-    let root = View::new(&cx.app).padding_x(inset).padding_edge(Edge::Bottom, 1).gap(1);
+    // Round standard pickers inside their existing vertical padding. Side
+    // rules use the two cells the dialog host already reserves. Custom plugin
+    // surfaces keep ownership of their full scrollable content rectangle.
+    let root = View::new(&cx.app)
+        .margin_edge(Edge::Top, -1)
+        .margin_edge(Edge::Left, -1)
+        .margin_edge(Edge::Right, -1)
+        .border(BorderStyle::Rounded)
+        .border_color(crate::theme::tint(cx.theme.background.base, cx.theme.text.base, 0.21))
+        .bg(cx.theme.background.base)
+        .padding_x(inset)
+        .gap(1);
     root.add(header);
     let wrapper = View::new(&cx.app).child(body);
     // A gap of 0 lets a raised bleed body meet the footer band.
@@ -715,9 +726,8 @@ pub fn footer(cx: &DialogCx, props: FooterProps) -> View {
         let inset = DIALOG_INSET + props.inset.unwrap_or(0) - 1;
         root.margin_edge(Edge::Left, -(DIALOG_INSET as i32))
             .margin_edge(Edge::Right, -(DIALOG_INSET as i32))
-            .margin_edge(Edge::Bottom, -1)
             .padding_x(inset)
-            .padding_y(1)
+            .padding_edge(Edge::Top, 1)
             .bg(theme.background.raised.high);
     } else if let Some(inset) = props.inset {
         root.padding_x(inset);

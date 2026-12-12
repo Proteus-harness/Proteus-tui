@@ -6,6 +6,7 @@ pub mod edit;
 pub mod execute;
 pub mod generic;
 mod inline;
+pub(crate) mod output;
 pub mod patch;
 pub mod question;
 pub mod read;

@@ -4,6 +4,7 @@ use opencode_plugin::abi::interact::{Event, Handled};
 use opencode_plugin::abi::v2::{ContentRef, MountId, Node, Place, Source, Surface, SurfaceInput};
 use opencode_plugin::abi::{self, Absolute, Click, Layout, Placement, PromptInput, SlotInput, Span, Width, Wrap};
 use opencode_plugin::slot;
+use opencode_ui::keymap::COMMAND_PALETTE_COMMAND;
 use unicode_width::UnicodeWidthStr;
 
 use super::goal::{self, Goal, Goals};
@@ -20,6 +21,7 @@ pub fn plugin() -> abi::Plugin {
 }
 
 const ROOT: &str = "footer";
+const PALETTE_CLICK: &str = "prompt.footer.palette";
 
 /// The context percent shows from here, in the warning role.
 const NEAR: i64 = 80;
@@ -41,6 +43,13 @@ const INDICATOR: &str = "indicator";
 const CONTEXT: &str = "opencode.sidebar.context";
 
 fn setup(setup: &mut abi::Setup) -> Result<(), String> {
+    // A node's left release also ends a text selection. Keep this callback
+    // out of the palette and delegate a plain click to the user's command.
+    setup.command(abi::Command::new(PALETTE_CLICK), |host, _| {
+        if host.interactive() && host.selection().is_none() {
+            host.dispatch(COMMAND_PALETTE_COMMAND, None);
+        }
+    });
     let goals = Rc::new(Goals::default());
     let goals_enabled = crate::features::commands::supported("prompt.goal.show");
     if goals_enabled {
@@ -242,7 +251,7 @@ impl Footer {
             keys: Keys {
                 child: live.then(|| read.shortcut("session.child.first")).flatten(),
                 agents: read.shortcut("agent.cycle").unwrap_or_default(),
-                commands: read.shortcut("command.palette.show"),
+                commands: read.shortcut(COMMAND_PALETTE_COMMAND),
             },
             hints: self.hints,
             interactive: read.interactive(),
@@ -315,7 +324,7 @@ fn view(model: &Model, session: &str) -> Node {
     let shortcuts = if model.home { model.hints && model.width >= 44 } else { hint_fits };
     let details = model.prompt.show_details;
     let hint = |key: &str, label: &str| match model.interactive {
-        true => text(vec![Span::new(format!("{key} ")).fg("text.base"), Span::new(label).fg("text.muted")]),
+        true => text(vec![Span::new(format!("{key} ")).fg("text.base"), Span::new(label)]).fg("text.muted"),
         false => {
             let span = Span { dim: true, ..Span::new(format!("{key} {label}")).fg("text.action.primary.disabled") };
             text(vec![span])
@@ -387,7 +396,12 @@ fn view(model: &Model, session: &str) -> Node {
         children.push(hint(&model.keys.agents, "agents"));
     }
     if details && shortcuts && (commands.is_some() || model.home) {
-        children.push(hint(commands.map(String::as_str).unwrap_or_default(), "commands"));
+        let palette = hint(commands.map(String::as_str).unwrap_or_default(), "commands");
+        children.push(if model.interactive {
+            palette.hover_fg("text.base").on_click(Click::command(PALETTE_CLICK))
+        } else {
+            palette
+        });
     }
     root(busy && shrink, children)
 }

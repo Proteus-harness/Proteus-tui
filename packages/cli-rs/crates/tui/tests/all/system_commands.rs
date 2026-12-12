@@ -113,6 +113,76 @@ fn copies_drop_nul() {
     assert_eq!(*capture.0.copied.borrow(), ["ab"]);
 }
 
+fn navigation(width: u16, route: Route, keys: Value) -> support::Harness {
+    let fake = Fake::new(|seen| support::base(seen, support::DIRECTORY));
+    let config = support::config(support::component_info(json!({
+        "keybinds": keys, "terminal": {"copy": "manual"}, "tabs": {"mode": "off"}
+    })));
+    support::mount_still(width, 30, Deps { route, config, ..support::deps(Arc::new(fake)) })
+}
+
+/// Both labels remain selectable. Finishing a drag must not run the click.
+fn assert_selectable_action(h: &support::Harness, x: u16, y: u16, word: &str) {
+    let color = || h.app.render().cell(u32::from(x), u32::from(y)).unwrap().fg;
+    let idle = color();
+    h.app.hover(x, y);
+    assert_eq!(h.app.mouse_pointer(), MousePointer::POINTER);
+    assert_ne!(color(), idle, "no hover on {word}:\n{}", h.app.text());
+    h.app.hover(0, 0);
+    assert_eq!(color(), idle);
+    h.app.drag((x, y), (x + word.chars().count() as u16 - 1, y));
+    assert_eq!(h.tui.app.selected_text().as_deref(), Some(word));
+    assert!(!h.tui.dialogs.is_open(), "a drag opened a dialog:\n{}", h.app.text());
+    h.app.press("escape");
+    h.app.advance(Duration::from_millis(600));
+}
+
+#[test]
+fn the_prompt_hint_opens_the_palette_on_home_and_in_a_session() {
+    for (route, keys, shortcut) in [
+        (Route::Home, json!({}), "ctrl+p"),
+        (support::session_route("ses_a"), json!({"command.palette.show": "f4"}), "f4"),
+    ] {
+        let h = navigation(100, route, keys);
+        let screen = h.wait_for(&format!("{shortcut} commands"));
+        let (x, y) = support::at(&screen, &format!("{shortcut} commands")).unwrap();
+        let label = x + shortcut.len() as u16 + 1;
+        assert_selectable_action(&h, label, y, "commands");
+        h.app.type_text("draft");
+        for cell in [x, label] {
+            h.app.click(cell, y);
+            h.wait_for("Search commands");
+            h.app.press("escape");
+            h.wait_gone("Search commands");
+            assert_eq!(h.text(), "draft");
+            h.app.advance(Duration::from_millis(600));
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_title_opens_sessions_and_preserves_the_current_chat() {
+    for width in [100, 170] {
+        let h = navigation(width, support::session_route("ses_a"), json!({}));
+        h.wait_for("ctrl+p commands");
+        h.app.type_text("draft");
+        if width == 100 {
+            h.dispatch("session.sidebar.toggle");
+        }
+        h.wait_for("Fix the parser");
+        let (x, y) = h.find("Fix the parser");
+        assert!(x > width / 2, "expected the sidebar title:\n{}", h.app.text());
+        assert_selectable_action(&h, x, y, "Fix");
+        h.app.click(x, y);
+        h.wait_for("Search sessions");
+        h.app.press("escape");
+        h.wait_gone("Search sessions");
+        assert_eq!(*h.tui.route(), support::session_route("ses_a"));
+        assert_eq!(h.text(), "draft");
+        assert!(h.app.text().contains("Fix the parser"));
+    }
+}
+
 #[test]
 fn the_location_opens_the_working_directory_dialog() {
     let capture = testing::capture();
@@ -121,7 +191,8 @@ fn the_location_opens_the_working_directory_dialog() {
     let (x, y) = find(&app, "/project");
     app.click(x + 2, y);
     let dialog = wait_for(&app, "Working directory");
-    for row in ["Copy path", "Open folder", "in system file manager", "Workspaces", "to another working directory"] {
+    assert!(!dialog.contains("Workspaces") && !dialog.contains("to another working directory"), "{dialog}");
+    for row in ["Copy path", "Open folder", "in system file manager"] {
         assert!(dialog.contains(row), "{row}: {dialog}");
     }
     app.press("return");
@@ -169,52 +240,37 @@ fn a_plain_click_opens_a_link_and_modified_clicks_and_drags_do_not() {
 }
 
 #[test]
-fn system_commands_run_from_their_keys_and_the_palette() {
+fn proteus_does_not_offer_upstream_server_or_developer_actions() {
     let capture = testing::capture();
     let app = TestApp::new(100, 30);
     let tui = mount(&app, support::component_info(json!({})), None);
     app.press("ctrl+p");
     app.type_text("open docs");
-    app.press("return");
-    assert_eq!(*capture.0.opened.borrow(), ["https://opencode.ai/docs"]);
-    assert!(!tui.dialogs.is_open());
-
-    let palette: Vec<String> = tui
-        .keymap
-        .commands()
-        .into_iter()
-        .filter(|command| command.palette)
-        .map(|command| command.id)
-        .filter(|id| {
-            [
-                "docs.open",
-                "app.console",
-                "location.reload",
-                "app.debug",
-                "terminal.title.toggle",
-                "app.toggle.animations",
-            ]
-            .contains(&id.as_str())
-        })
-        .collect();
-    assert_eq!(palette, ["location.reload", "docs.open", "app.console"]);
-
-    tui.keymap.dispatch("location.reload", None);
-    wait_for(&app, "Configuration reloaded");
-
-    tui.keymap.dispatch("app.debug", None);
-    assert!(app.app().debug_overlay().is_some());
-    tui.keymap.dispatch("app.debug", None);
+    assert!(!app.text().contains("Open docs"));
+    app.press("escape");
+    for id in ["location.reload", "docs.open", "app.console", "app.debug"] {
+        assert!(!tui.keymap.commands().iter().any(|command| command.id == id && command.palette), "{id}");
+        tui.keymap.dispatch(id, None);
+    }
+    app.render();
+    assert!(capture.0.opened.borrow().is_empty());
+    assert!(!app.app().console().is_visible());
     assert!(app.app().debug_overlay().is_none());
+    assert!(!app.text().contains("Configuration reloaded"));
+    tui.keymap.dispatch("opencode.settings", None);
+    wait_for(&app, "Search settings");
+    assert!(tui.dialogs.is_open());
 }
 
 #[test]
 fn ctrl_y_in_the_console_copies_its_selection() {
     let capture = testing::capture();
     let app = TestApp::new(100, 30);
-    let tui = mount(&app, select(), None);
+    let _tui = mount(&app, select(), None);
     app.app().console().log(opentui::console::LogLevel::Info, "hello from the console");
-    tui.keymap.dispatch("app.console", None);
+    // The console is intentionally omitted from the Proteus palette. Exercise
+    // the underlying copy handler independently of the hidden opener.
+    app.app().console().show();
     assert!(app.app().console().is_visible());
     let (x, y) = find(&app, "hello from the console");
     app.drag((x, y), (x + 4, y));
@@ -226,7 +282,7 @@ fn ctrl_y_in_the_console_copies_its_selection() {
 }
 
 #[test]
-fn toggles_write_cli_json_as_typescript_does_and_typescript_reads_them() {
+fn toggles_persist_in_cli_json_and_survive_a_fresh_mount() {
     let original = format!(
         "{{\n  // my settings\n  \"keybinds\": {},\n  \"prompt\": {{ \"image_preview\": true }}\n}}\n",
         keybinds()
@@ -274,23 +330,15 @@ fn toggles_write_cli_json_as_typescript_does_and_typescript_reads_them() {
         assert_eq!(title(id).as_deref(), Some(expected), "{id}");
     }
 
-    let twin = opencode_util::temp::tempdir().unwrap();
-    let twin_file = support::xdg_paths(twin.path()).config.join("cli.json");
-    std::fs::create_dir_all(twin_file.parent().unwrap()).unwrap();
-    std::fs::write(&twin_file, &original).unwrap();
-    for (_, path, value) in &toggles {
-        let Some(result) = support::ts_config(twin.path(), json!({ "update": [[path, value]] })) else { return };
-        assert!(result.get("ok").is_some(), "{result}");
+    // Check the file independently of the config loader. Setting a nested field
+    // must keep the sibling that was already present and every custom key binding.
+    assert!(text.contains("// my settings"), "{text}");
+    let raw = opencode_local::jsonc::parse(&text).unwrap();
+    assert_eq!(raw["keybinds"], keybinds());
+    assert_eq!(raw["prompt"]["image_preview"], true);
+    for (_, path, expected) in &toggles {
+        assert_eq!(path.iter().try_fold(&raw, |node, key| node.get(*key)), Some(expected), "{path:?} in {text}");
     }
-    assert_eq!(std::fs::read_to_string(&twin_file).unwrap(), text);
-    let read = support::ts_config(home.path(), json!({ "get": true })).unwrap();
-    let ok = &read["ok"];
-    assert_eq!(ok["animations"], json!(false), "{read}");
-    assert_eq!(ok["diffs"]["wrap"], json!("none"), "{read}");
-    assert_eq!(ok["prompt"]["editor"], json!(false), "{read}");
-    assert_eq!(ok["prompt"]["paste"], json!("full"), "{read}");
-    assert_eq!(ok["prompt"]["image_preview"], json!(true), "{read}");
-    assert_eq!(ok["terminal"]["title"], json!(false), "{read}");
 
     app.press("f6");
     assert!(app.wait_until(WAIT, || { tui.settings.info().to_value()["diffs"]["wrap"] == json!("word") }));

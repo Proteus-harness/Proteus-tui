@@ -45,19 +45,15 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             let fixed = Layout::default().shrink(false);
             row.push(Node::row(mcp).gap(1).layout(fixed).on_click(Click::command("mcp.list")));
         }
-        if crate::features::commands::supported("plugins.list") && info.failed_plugins > 0 {
+        if info.failed_plugins > 0 {
             let failed = info.failed_plugins;
             let plural = if failed == 1 { "" } else { "s" };
             let spans = vec![
                 Span::new("⊙ ").fg("text.feedback.error.base"),
                 Span::new(format!("{failed} plugin{plural} failed")),
             ];
-            let mut plugins = vec![Node::text(spans)];
-            if width >= 80 {
-                plugins.push(Node::text([Span::new("/plugins")]).fg("text.muted"));
-            }
-            let fixed = Layout::default().shrink(false);
-            row.push(Node::row(plugins).gap(1).layout(fixed).on_click(Click::command("plugins.list")));
+            // Proteus reports failures even though the external manager is unavailable.
+            row.push(Node::row(vec![Node::text(spans)]).layout(Layout::default().shrink(false)));
         }
         row.push(Node::slot(slot::HOME_FOOTER_STATUS));
         row.push(Node::column(Vec::new()).layout(Layout::default().grow()));

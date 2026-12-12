@@ -136,6 +136,18 @@ impl Inner {
     fn install(&self, tui: &Tui) {
         self.configure(&tui.settings.info());
         let weak = self.this.clone();
+        super::messages::pixel_scroll::install(
+            tui,
+            self.transcript.scroll(),
+            self.transcript.fixed_header(),
+            self.transcript.status(),
+            move |tui, rows| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.move_by(tui, f64::from(rows));
+                }
+            },
+        );
+        let weak = self.this.clone();
         *self.settings.borrow_mut() = Some(tui.settings.subscribe(bind!(weak, |inner, tui| {
             inner.configure(&tui.settings.info());
             inner.register(tui);

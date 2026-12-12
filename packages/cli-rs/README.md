@@ -1,8 +1,11 @@
 # Сборка Proteus TUI
 
 Клиент собирается из исходников Rust. OpenTUI связывается статически.
-Для загрузки библиотеки нужен Python 3 со стандартной библиотекой. При
-запуске достаточно нативного файла `proteus-tui` и поставки Proteus Core.
+Для загрузки библиотеки нужен Python 3 со стандартной библиотекой. На Linux
+для отрисовки текста используется FreeType. При сборке пригодятся
+`pkg-config` и заголовки FreeType. Для плавной прокрутки в Kitty установите
+`fc-match` из Fontconfig и семейство DejaVu Sans Mono. Клиент ищет четыре
+начертания один раз и рисует только область сообщений во время движения.
 
 ## Локальная сборка
 
@@ -38,7 +41,9 @@ export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 python3 -B script/opentui_native.py --archive /path/to/opentui-native-v0.9.15-linux-x64.zip
 cargo build --offline --locked -p proteus-tui
 cargo test --offline --locked -p proteus-tui
-cargo test --offline --locked -p opencode-ui -p opencode-tui --lib
+cargo test --offline --locked -p opencode-ui -p opencode-tui -p opencode-plugin --lib
+cargo test --offline --locked -p opencode-local --test all
+cargo test --offline --locked -p opencode-tui --test all -- middle_scroll:: turn_footer:: tools::
 ```
 
 Для работы без сети заранее заполните кэш Cargo, в том числе закреплённые
@@ -64,7 +69,10 @@ Git-зависимости. В режиме по умолчанию скрипт
 `crates/store`. Разрешения, инструменты, модели и сохранённые чаты остаются
 в Core. Загрузка сторонних расширений и запуск другого сервера исключены.
 Встроенные обработчики формул и диаграмм работают на Rust.
-Bun, Node.js и TypeScript для сборки и запуска этого клиента не требуются.
+Для сборки и запуска достаточно нативных инструментов и Python. Тесты
+конфигурации используют сохранённые примеры данных и второй процесс Rust.
+Проверки экрана работают с локальными записями. Внешние скрипты, Bun и
+дерево зависимостей исходного клиента для них не нужны.
 
 ## Происхождение
 

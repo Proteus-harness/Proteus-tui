@@ -1,0 +1,303 @@
+//! Kitty uses a source crop and a destination offset within each cell.
+//! Only replace our temporary placements, never the terminal's other images.
+use super::{
+    Grid,
+    raster::{Cell, Raster},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use opentui::native::Session;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
+
+const MAX_UPLOAD: usize = 640 * 1024;
+type Strip = Vec<Vec<Cell>>;
+
+const MAX_STRIP: usize = 8;
+
+struct Row {
+    cells: Vec<Cell>,
+    image: u32,
+    source: u32,
+}
+
+/// Adjacent rows of the same texture can move as one rectangle. If a
+/// streamed update replaces a line in the middle, its neighbours remain
+/// valid, with distinct placement IDs for the resulting fragments.
+#[derive(Debug, PartialEq, Eq)]
+struct Placement {
+    image: u32,
+    id: u32,
+    cell: u32,
+    offset: i32,
+    crop: i32,
+    height: i32,
+}
+
+fn placements(rows: &BTreeMap<i32, Row>, grid: Grid, top: i32) -> Option<Vec<Placement>> {
+    let mut result: Vec<Placement> = vec![];
+    let h = grid.h as i32;
+    let start = top.div_euclid(h);
+    for i in 0..=grid.rows as i32 {
+        let at = i * h - top.rem_euclid(h);
+        let Some((cell, offset, crop, size)) = place(at, h, grid.height() as i32) else {
+            continue;
+        };
+        let row = rows.get(&(start + i))?;
+        let crop = crop + row.source as i32 * h;
+        if let Some(last) = result.last_mut()
+            && last.image == row.image
+            && last.crop + last.height == crop
+        {
+            last.height += size;
+        } else {
+            result.push(Placement { image: row.image, id: row.source + 1, cell, offset, crop, height: size });
+        }
+    }
+    Some(result)
+}
+
+pub(super) struct Layer {
+    session: Session,
+    grid: Grid,
+    rows: BTreeMap<i32, Row>,
+    images: BTreeMap<u32, usize>,
+    shown: HashSet<(u32, u32)>,
+    queue: String,
+}
+
+impl Layer {
+    pub(super) fn new(session: &Session, grid: Grid) -> Self {
+        Self {
+            session: session.clone(),
+            grid,
+            rows: BTreeMap::new(),
+            images: BTreeMap::new(),
+            shown: HashSet::new(),
+            queue: String::new(),
+        }
+    }
+
+    pub(super) fn extend(&mut self, shown: i32, start: i32, lines: Strip, raster: &mut Raster) -> Option<()> {
+        // Compare by transcript position, not by screen position. Only newly
+        // exposed or edited rows need an upload on subsequent ticks.
+        let keep = retained(shown, start, self.grid);
+        self.rows.retain(|row, _| keep.contains(row));
+        let dirty: Vec<_> = lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, cells)| {
+                let row = start + i as i32;
+                (!self.rows.get(&row).is_some_and(|old| old.cells == cells)).then_some((row, cells))
+            })
+            .collect();
+        let mut dirty = dirty.into_iter().peekable();
+        let mut allocated: usize = self.images.values().sum();
+        let mut rgb = Vec::new();
+        while let Some(&(first, _)) = dirty.peek() {
+            let id = rand::random::<u32>() | 0x8000_0000;
+            if self.images.contains_key(&id) {
+                return None;
+            }
+            let mut n = 0;
+            rgb.clear();
+            while n < MAX_STRIP
+                && let Some((row, cells)) = dirty.next_if(|(row, _)| *row == first + n as i32)
+            {
+                rgb.extend_from_slice(&raster.row(&cells)?);
+                self.rows.insert(row, Row { cells, image: id, source: n as u32 });
+                n += 1;
+            }
+            // Count complete textures, including hidden portions of a strip
+            // kept alive by only one row. A fragmented page falls back to text.
+            allocated += n;
+            if allocated > self.grid.rows as usize * 3 {
+                return None;
+            }
+            self.images.insert(id, n);
+            upload(&mut self.queue, id, &rgb, self.grid.width(), n as u32 * self.grid.h);
+            if self.queue.len() > MAX_UPLOAD {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn paint(&mut self, top: i32) -> Option<()> {
+        let grid = self.grid;
+        let next = placements(&self.rows, grid, top)?;
+        let shown: HashSet<_> = next.iter().map(|p| (p.image, p.id)).collect();
+        let retained: HashSet<_> = self.rows.values().map(|row| row.image).collect();
+        self.queue.push_str("\x1b[?2026h\x1b7");
+        // Kitty replaces placements with the same (image, placement) pair.
+        // Only remove rectangles that actually left this frame.
+        for (id, p) in self.shown.difference(&shown) {
+            if retained.contains(id) {
+                write!(self.queue, "\x1b_Ga=d,d=i,i={id},p={p},q=2\x1b\\").ok()?;
+            }
+        }
+        for id in self.images.keys() {
+            if !retained.contains(id) {
+                write!(self.queue, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\").ok()?;
+            }
+        }
+        let x = grid.x + 1;
+        let width = grid.width();
+        for Placement { image, id, cell, offset, crop, height } in next {
+            let y = grid.y + 1 + cell;
+            write!(
+                self.queue,
+                "\x1b[{y};{x}H\x1b_Ga=p,i={image},p={id},q=2,C=1,z=1,Y={offset},y={crop},w={width},h={height}\x1b\\"
+            )
+            .ok()?;
+        }
+        self.queue.push_str("\x1b8\x1b[?2026l");
+        self.session.write(self.queue.as_bytes()).ok()?;
+        self.queue.clear();
+        self.images.retain(|id, _| retained.contains(id));
+        self.shown = shown;
+        Some(())
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        if self.images.is_empty() {
+            return;
+        }
+        let mut clear = String::from("\x1b[?2026h");
+        for id in self.images.keys() {
+            let _ = write!(clear, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+        }
+        clear.push_str("\x1b[?2026l");
+        let _ = self.session.write(clear.as_bytes());
+    }
+}
+
+fn retained(shown: i32, target: i32, grid: Grid) -> std::ops::RangeInclusive<i32> {
+    let first = shown.div_euclid(grid.h as i32);
+    let last = first + i32::from(shown.rem_euclid(grid.h as i32) != 0);
+    first.min(target)..=last.max(target) + grid.rows as i32 - 1
+}
+
+fn place(at: i32, cell: i32, height: i32) -> Option<(u32, i32, i32, i32)> {
+    let start = at.max(0);
+    let size = (at + cell).min(height) - start;
+    (size > 0).then(|| ((start / cell) as u32, start % cell, start - at, size))
+}
+
+fn upload(out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) {
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(rgb, 1);
+    let bytes = STANDARD.encode(compressed);
+    for (k, chunk) in bytes.as_bytes().chunks(4096).enumerate() {
+        out.push_str("\x1b_G");
+        if k == 0 {
+            let _ = write!(out, "a=t,i={id},o=z,f=24,s={w},v={h},");
+        }
+        let more = u8::from((k + 1) * 4096 < bytes.len());
+        let _ = write!(out, "q=2,m={more};");
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+        out.push_str("\x1b\\");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_reversals_keep_both_visible_edges_and_bound_storage() {
+        let grid = Grid { x: 3, y: 2, cols: 76, rows: 20, w: 8, h: 17 };
+        for pixel in -430..=430 {
+            let row = i32::div_euclid(pixel, 17);
+            for target in row - 19..=row + 19 {
+                let range = retained(pixel, target, grid);
+                assert!(range.contains(&row));
+                assert!(range.contains(&(pixel + grid.height() as i32 - 1).div_euclid(17)));
+                assert!(range.contains(&target) && range.contains(&(target + 19)));
+                assert!(range.count() <= 40);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_rows_move_together_even_at_fractional_offsets_and_after_a_partial_repaint() {
+        let grid = Grid { x: 4, y: 2, cols: 82, rows: 35, w: 10, h: 21 };
+        let mut rows = BTreeMap::new();
+        for i in -36i32..72 {
+            let image = (i.div_euclid(8) + 16) as u32;
+            rows.insert(i, Row { cells: vec![], image, source: i.rem_euclid(8) as u32 });
+        }
+        assert_eq!(placements(&rows, grid, 0).unwrap().len(), 5);
+        rows.insert(2, Row { cells: vec![], image: 100, source: 0 });
+        let split = placements(&rows, grid, 0).unwrap();
+        assert_eq!(split.len(), 7);
+        assert_eq!(split[0].image, split[2].image);
+        assert_ne!(split[0].id, split[2].id);
+        for top in -735..=735 {
+            let frame = placements(&rows, grid, top).unwrap();
+            let mut edge = 0;
+            let mut ids = HashSet::new();
+            for p in &frame {
+                assert!(ids.insert((p.image, p.id)));
+                assert_eq!(p.cell as i32 * 21 + p.offset, edge);
+                assert!(p.height > 0 && p.crop >= 0 && p.crop + p.height <= 8 * 21);
+                for pixel in 0..p.height {
+                    let y = top + edge + pixel;
+                    let row = &rows[&y.div_euclid(21)];
+                    assert_eq!(p.image, row.image);
+                    assert_eq!(p.crop + pixel, row.source as i32 * 21 + y.rem_euclid(21));
+                }
+                edge += p.height;
+            }
+            assert_eq!(edge, grid.height() as i32);
+        }
+        rows.remove(&3);
+        assert!(placements(&rows, grid, 0).is_none());
+    }
+
+    #[test]
+    fn uploads_are_chunked_lossless_rgb() {
+        let mut rng = 5334_u32;
+        let rgb = (0..768 * 17 * 3)
+            .map(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 24) as u8
+            })
+            .collect::<Vec<_>>();
+        let mut out = String::new();
+        upload(&mut out, 42, &rgb, 768, 17);
+        let mut data = String::new();
+        let mut commands = out.split_terminator("\x1b\\").peekable();
+        while let Some(cmd) = commands.next() {
+            let (control, payload) = cmd.split_once(';').unwrap();
+            if data.is_empty() {
+                assert!(control.starts_with("\x1b_Ga=t,i=42,o=z,f=24,s=768,v=17,"));
+            }
+            assert!(payload.len() <= 4096);
+            assert!(control.ends_with(if commands.peek().is_some() { "m=1" } else { "m=0" }));
+            data.push_str(payload);
+        }
+        assert!(data.len() > 4096);
+        let bytes = STANDARD.decode(data).unwrap();
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).unwrap(), rgb);
+    }
+
+    #[test]
+    fn any_fraction_of_a_row_covers_only_the_transcript() {
+        for cell in [13_i32, 19, 24, 31] {
+            for top in -5 * cell..5 * cell {
+                let mut next = 0;
+                for i in 0..=17 {
+                    let at = (top.div_euclid(cell) + i) * cell - top;
+                    let Some((row, y, crop, size)) = place(at, cell, cell * 17) else {
+                        continue;
+                    };
+                    assert_eq!(row as i32 * cell + y, next);
+                    assert!(crop >= 0 && crop + size <= cell);
+                    assert!(size > 0 && y < cell);
+                    next += size;
+                }
+                assert_eq!(next, cell * 17);
+            }
+        }
+    }
+}

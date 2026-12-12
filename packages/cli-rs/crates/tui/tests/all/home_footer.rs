@@ -190,25 +190,22 @@ fn mount_failing(width: u16, failed: &'static [&'static str]) -> Harness {
 
 #[test]
 fn the_footer_counts_failed_plugins_and_a_toast_tells_of_them() {
-    let h = mount_failing(100, &["team-audit"]);
-    let screen = h.wait_for("1 plugin failed");
-    let line = screen.lines().find(|line| line.contains("1 plugin failed")).unwrap();
-    assert!(line.contains("⊙ 1 plugin failed /plugins"), "{screen}");
-    let screen = h.wait_for("Plugin failed: team-audit");
-    assert!(screen.contains("Run /plugins to view details.") && screen.contains("Open plugins"), "{screen}");
-    h.tui.toasts.dismiss();
-    h.wait_gone("Open plugins");
-    let (x, y) = support::at(&h.app.text(), "/plugins").unwrap();
-    h.app.click(x, y);
-    h.wait_for("Plugins");
-    h.wait_for("team-audit");
-
-    let h = mount_failing(70, &["one", "two"]);
-    let screen = h.wait_for("⊙ 2 plugins failed");
-    let line = screen.lines().find(|line| line.contains("⊙ 2 plugins failed")).unwrap();
-    assert!(!line.contains("/plugins"), "{screen}");
-    let screen = h.wait_for("one, two");
-    assert!(screen.contains("2 plugins failed") && screen.contains("Open plugins"), "{screen}");
+    for (width, failed, count, name) in [
+        (100, &["team-audit"][..], "⊙ 1 plugin failed", "Plugin failed: team-audit"),
+        (70, &["one", "two"][..], "⊙ 2 plugins failed", "one, two"),
+    ] {
+        let h = mount_failing(width, failed);
+        let screen = h.wait_for_all(&[count, name]);
+        let notice = h.tui.toasts.current().expect("the failure notice");
+        assert!(notice.action.is_none() && notice.message.contains("недоступны"), "{screen}");
+        assert!(!screen.contains("/plugins") && !screen.contains("Open plugins"), "{screen}");
+        h.tui.toasts.dismiss();
+        let screen = h.wait_for(count);
+        let (x, y) = support::at(&screen, count).unwrap();
+        h.app.click(x, y);
+        assert!(!h.tui.dialogs.is_open(), "the status opened an unavailable manager");
+        assert!(h.app.text().contains(count));
+    }
 }
 
 #[test]

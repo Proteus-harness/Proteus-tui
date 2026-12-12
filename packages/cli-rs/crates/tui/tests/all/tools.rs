@@ -184,7 +184,7 @@ fn a_failed_call_shows_its_error_on_click() {
     assert!(!h.app.text().contains("No such directory"));
     h.click("Glob \"*.md\"");
     let screen = h.wait_for("No such directory");
-    assert!(screen.contains("     No such directory\n"), "{screen}");
+    assert!(screen.contains("No such directory\n"), "{screen}");
     // Apart from the first click, so the two are not a double click that selects a word.
     h.app.advance(Duration::from_secs(1));
     h.click("Glob \"*.md\"");
@@ -206,24 +206,29 @@ fn shell_blocks_collapse_their_output_and_read_a_named_shell_on_click() {
         tool("call_4", "shell", failed(json!({ "command": "false" }), "Command failed")),
     ]);
     let h = open(100, 60, messages, Vec::new());
-    // Running: the spinner beside the command, with the working directory as a `cd` relative to the location, whose
-    // read can land after the transcript's. Finished: the command, then the output's tail under a count of the lines
-    // it hides.
-    let screen =
-        h.wait_for_all(&["$ false", "⋯ cd web && npm test", "$ seq 20", "(13 earlier lines)", "line 20", "$ echo hi"]);
-    let theme = h.tui.page();
-    assert!(!screen.contains("line 13\n"), "{screen}");
+    let screen = h.wait_for_all(&["✗ $ false", "⋯ cd web && npm test", "✓ $ seq 20", "$ echo hi"]);
+    assert!(!screen.contains("line 1\n") && !screen.contains("Command failed"), "{screen}");
     assert!(!screen.contains("<shell status>"), "{screen}");
-    assert_eq!(h.fg("Command failed"), theme.text.feedback.error.base);
-    assert_eq!(h.bg("$ seq 20"), theme.background.raised.base);
-    let (x, y) = h.find("$ seq 20");
-    let capture = h.app.render();
-    let rule = capture.cell(u32::from(x) - 3, u32::from(y)).unwrap();
-    assert_eq!(rule.symbol, "┃");
-
+    let theme = h.tui.page();
     h.click("$ seq 20");
-    let screen = h.wait_for("line 1\n");
-    assert!(!screen.contains("earlier lines"), "{screen}");
+    let screen = h.wait_for_all(&["line 1\n", "line 12\n", "Показать ещё 8 строк"]);
+    assert!(!screen.contains("line 13\n"), "{screen}");
+    assert_ne!(h.fg("line 1"), h.fg("line 12"));
+    assert_eq!(h.bg("line 1"), theme.background.raised.base);
+    let header = h.find("$ seq 20");
+    let first = h.find("line 1");
+    assert!(h.find("Показать ещё").1 > h.find("line 12").1);
+    h.click("Показать ещё");
+    let screen = h.wait_for_all(&["line 20", "Свернуть"]);
+    assert_eq!(header, h.find("$ seq 20"), "{screen}");
+    assert_eq!(first, h.find("line 1"), "{screen}");
+    assert!(h.find("Свернуть").1 > h.find("line 20").1);
+    h.click("Свернуть");
+    h.wait_for("Показать ещё 8 строк");
+    h.wait_gone("line 20");
+    h.click("$ false");
+    h.wait_for("Command failed");
+    assert_eq!(h.fg("Command failed"), theme.text.feedback.error.base);
 
     h.click("$ echo hi");
     h.wait_for("hi from the shell");
@@ -336,16 +341,157 @@ fn a_theme_switch_restyles_the_tool_rows_in_place() {
             h.app.advance(Duration::from_secs(1));
             h.click("mcp_fetch");
         },
-        |screen| {
-            ["No such directory", "line 1\n", "url: https://example.com", "Loaded c.md"]
-                .iter()
-                .all(|text| screen.contains(text))
-        },
+        |screen| ["No such directory", "line 1\n", "fetched", "Loaded c.md"].iter().all(|text| screen.contains(text)),
     );
 }
 
 #[test]
-fn the_edit_diff_splits_in_a_session_pane_above_120_columns() {
+fn proteus_patch_and_git_output_have_numbered_unified_rows() {
+    for key in ["input", "patch"] {
+        let mut args = json!({});
+        args[key] =
+            json!("*** Begin Patch\n*** Update File: src/один.rs\n@@\n before();\n-old();\n+new();\n*** End Patch");
+        let messages = turn(vec![
+            tool("p1", "apply_patch", completed(args, "Done", json!({}))),
+            tool(
+                "g1",
+                "git_diff",
+                completed(
+                    json!({}),
+                    "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -42,1 +42,1 @@\n-was();\n+now();\n",
+                    json!({}),
+                ),
+            ),
+        ]);
+        let h = open(130, 50, messages, Vec::new());
+        let before = h.wait_for_all(&["✓ apply_patch src/один.rs +1 −1", "✓ git_diff b.rs +1 −1"]);
+        assert!(!before.contains("old();") && !before.contains("now();") && !before.contains("Копировать"), "{before}");
+        assert_eq!(h.fg("✓ apply_patch"), h.tui.page().text.feedback.success.base);
+        assert_eq!(h.fg("+1"), h.tui.page().diff.text.added);
+        assert_eq!(h.fg("−1"), h.tui.page().diff.text.removed);
+        h.click("src/один.rs");
+        let first = h.wait_for_all(&["2 - old();", "2 + new();", "Копировать"]);
+        assert_eq!(first.matches("src/один.rs").count(), 1, "{first}");
+        assert!(!first.contains("was();"), "{first}");
+        h.click("git_diff");
+        let screen = h.wait_for_all(&["2 - old();", "2 + new();", "42 - was();", "42 + now();"]);
+        assert_eq!(screen.matches("b.rs").count(), 1, "{screen}");
+        assert_eq!(screen.matches("Копировать").count(), 2, "{screen}");
+        assert_ne!(h.find("was();").1, h.find("now();").1, "{screen}");
+        h.click("src/один.rs");
+        assert!(h.app.wait_until(WAIT, || !h.app.text().contains("old();")));
+        assert!(h.app.text().contains("42 + now();"));
+        h.app.advance(Duration::from_secs(1));
+        h.click("apply_patch");
+        h.wait_for("2 + new();");
+    }
+}
+
+#[test]
+fn a_multifile_call_opens_only_the_selected_file() {
+    let input =
+        json!({"input":"*** Begin Patch\n*** Add File: a.rs\n+alpha();\n*** Add File: b.rs\n+beta();\n*** End Patch"});
+    let h = open(100, 45, turn(vec![tool("p1", "apply_patch", completed(input, "Done", json!({})))]), Vec::new());
+    let closed = h.wait_for("✓ apply_patch · Файлов: 2 +2");
+    assert!(!closed.contains("a.rs") && !closed.contains("b.rs") && !closed.contains("Копировать"), "{closed}");
+    h.click("apply_patch");
+    let before = h.wait_for_all(&["Файлов: 2", "a.rs", "b.rs", "Копировать"]);
+    assert!(!before.contains("alpha();") && !before.contains("beta();"));
+    h.click("b.rs");
+    let after = h.wait_for("1 + beta();");
+    assert!(!after.contains("alpha();"));
+    h.click("a.rs");
+    h.wait_for_all(&["1 + alpha();", "1 + beta();"]);
+    h.click("b.rs");
+    h.wait_gone("beta();");
+    h.click("apply_patch");
+    h.wait_gone("a.rs");
+    assert!(!h.app.text().contains("Копировать"));
+    h.app.advance(Duration::from_secs(1));
+    h.click("apply_patch");
+    let restored = h.wait_for_all(&["1 + alpha();", "b.rs"]);
+    assert!(!restored.contains("beta();"), "{restored}");
+}
+
+#[test]
+fn proteus_patch_states_distinguish_work_errors_and_an_empty_diff() {
+    let input = json!({"patch":"*** Begin Patch\n*** Update File: broken.rs\n@@\n-old_line\n+new_line\n*** End Patch"});
+    let messages = turn(vec![
+        tool("p1", "apply_patch", streaming("{\"input\":")),
+        tool("p2", "apply_patch", failed(input, "context mismatch")),
+        tool("g1", "git_diff", running(json!({ "path": "wait.rs" }), json!({}))),
+        tool("g2", "git_diff", completed(json!({}), "(no diff)", json!({}))),
+        tool("g3", "git_diff", failed(json!({"path":"missing.rs"}), "path not found")),
+        tool(
+            "g4",
+            "git_diff",
+            completed(
+                json!({ "stat": true }),
+                " src/stats.rs | 501 +++-\n 1 file changed, 500 insertions(+), 1 deletion(-)\n",
+                json!({}),
+            ),
+        ),
+    ]);
+    let h = open(96, 42, messages, Vec::new());
+    let before = h.wait_for_all(&[
+        "⋯ apply_patch",
+        "✗ apply_patch broken.rs +1 −1",
+        "⋯ git_diff wait.rs",
+        "✓ git_diff · Изменений нет",
+        "✗ git_diff missing.rs",
+        "✓ git_diff src/stats.rs +500 −1",
+    ]);
+    assert!(!before.contains("✓ apply_patch") && !before.contains("context mismatch"), "{before}");
+    assert!(!before.contains("Копировать") && !before.contains("new_line"), "{before}");
+    assert_eq!(h.fg("✗ apply_patch"), h.tui.page().text.feedback.error.base);
+    h.click("broken.rs");
+    h.wait_for_all(&["context mismatch", "1 - old_line", "1 + new_line"]);
+    h.click("missing.rs");
+    h.wait_for("path not found");
+    h.click("src/stats.rs");
+    h.wait_for("1 file changed, 500 insertions(+), 1 deletion(-)");
+}
+
+#[test]
+fn proteus_patch_plain_git_output_reopens_with_a_short_preview() {
+    let output = (1..=20).map(|n| format!("git-row-{n}")).collect::<Vec<_>>().join("\n");
+    let messages = turn(vec![tool("g1", "git_diff", completed(json!({}), &output, json!({})))]);
+    let h = open(90, 42, messages, Vec::new());
+    let closed = h.wait_for("✓ git_diff");
+    assert!(!closed.contains("git-row-") && !closed.contains("Копировать"), "{closed}");
+    h.click("git_diff");
+    h.wait_for_all(&["git-row-12", "Показать ещё 8 строк", "Копировать"]);
+    h.click("Показать ещё");
+    h.wait_for_all(&["git-row-20", "Свернуть"]);
+    h.click("git_diff");
+    h.wait_gone("git-row-");
+    h.app.advance(Duration::from_secs(1));
+    h.click("git_diff");
+    let second = h.wait_for_all(&["git-row-12", "Показать ещё 8 строк"]);
+    assert!(!second.contains("git-row-20"), "{second}");
+}
+
+#[test]
+fn proteus_patch_metadata_keeps_one_header_and_reopens_a_numbered_diff() {
+    let metadata = json!({ "files": [{
+        "relativePath": "src/edit.rs", "status": "modified", "additions": 1, "deletions": 1,
+        "patch": "--- a/src/edit.rs\n+++ b/src/edit.rs\n@@ -28 +28 @@\n-previous\n+replacement\n",
+    }] });
+    let messages = turn(vec![tool("p1", "apply_patch", completed(json!({}), "Done", metadata))]);
+    let h = open(80, 32, messages, Vec::new());
+    let closed = h.wait_for("✓ apply_patch src/edit.rs +1 −1");
+    assert!(!closed.contains("previous") && !closed.contains("Копировать"), "{closed}");
+    h.click("apply_patch");
+    let open = h.wait_for_all(&["28 - previous", "28 + replacement", "Копировать"]);
+    assert_eq!(open.matches("src/edit.rs").count(), 1, "{open}");
+    h.app.advance(Duration::from_secs(1));
+    h.click("src/edit.rs");
+    h.wait_gone("previous");
+    assert!(!h.app.text().contains("Копировать"));
+}
+
+#[test]
+fn the_edit_diff_stays_unified_in_a_session_pane_above_120_columns() {
     let patch = "--- src/a.rs\n+++ src/a.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old();\n+    new();\n }\n";
     let messages = turn(vec![tool(
         "call_1",
@@ -367,11 +513,13 @@ fn the_edit_diff_splits_in_a_session_pane_above_120_columns() {
     opencode_tui::dialogs::settings::update(&h.tui, |draft| {
         opencode_tui::dialogs::settings::set_path(draft, &["session", "sidebar"], json!("hide"))
     });
-    let split = h.app.wait_until(WAIT, || {
+    assert!(h.app.wait_until(WAIT, || {
         h.app.render();
-        h.find("old();").1 == h.find("new();").1
-    });
-    assert!(split, "{}", h.app.text());
+        !h.tui.frame.sidebar_shown()
+    }));
+    h.app.advance(Duration::from_millis(100));
+    let screen = h.wait_for_all(&["2 -     old();", "2 +     new();"]);
+    assert_ne!(h.find("old();").1, h.find("new();").1, "{screen}");
 }
 
 /// A write or edit block keeps no copy of its file or patch: the store holds the text, and OpenTUI's views their own.
@@ -411,7 +559,7 @@ fn write_and_edit_blocks_keep_no_second_copy_of_the_text() {
 }
 
 #[test]
-fn the_generic_tool_lists_its_inputs_and_output_on_click() {
+fn a_generic_tool_keeps_its_arguments_in_the_heading_only() {
     let input = json!({ "url": "https://example.com", "depth": 2, "options": { "deep": true } });
     let messages = turn(vec![
         tool("call_1", "mcp_fetch", completed(input.clone(), "\u{1b}[1mfetched\u{1b}[0m 3 pages", json!({}))),
@@ -421,7 +569,10 @@ fn the_generic_tool_lists_its_inputs_and_output_on_click() {
     let h = open(100, 40, messages, Vec::new());
     let screen = h.wait_for("mcp_fetch");
     let theme = h.tui.page();
-    assert!(screen.contains("   ✓ mcp_fetch [url=https://example.com, depth=2]\n"), "{screen}");
+    assert!(
+        screen.contains("   ✓ mcp_fetch [url=https://example.com, depth=2, options={\"deep\":true}]\n"),
+        "{screen}"
+    );
     assert!(screen.contains("   ⋯ mcp_scan [target=a b]\n"), "{screen}");
     assert!(screen.contains("   ✗ mcp_drop\n"), "{screen}");
     assert_eq!(h.fg("mcp_drop"), theme.text.feedback.error.base);
@@ -432,11 +583,138 @@ fn the_generic_tool_lists_its_inputs_and_output_on_click() {
     assert_eq!(h.fg("mcp_fetch"), theme.text.base);
 
     h.click("mcp_fetch");
-    let screen = h.wait_for("output: fetched 3 pages");
-    assert!(screen.contains("     url: https://example.com\n"), "{screen}");
-    assert!(screen.contains("     depth: 2\n"), "{screen}");
-    assert!(screen.contains("     options: {\n"), "{screen}");
-    assert!(screen.contains("\"deep\": true"), "{screen}");
+    let screen = h.wait_for("fetched 3 pages");
+    for token in ["https://example.com", "depth=2", "options={\"deep\":true}"] {
+        assert_eq!(screen.matches(token).count(), 1, "{screen}");
+        assert_eq!(h.find("mcp_fetch").1, h.find(token).1);
+    }
+    assert!(!screen.contains("[1m") && !screen.contains("url: "), "{screen}");
+}
+
+#[test]
+fn code_mode_folds_its_own_descendants_without_swallowing_parallel_calls() {
+    let nested = |id: &str, name: &str, parent: &str| {
+        tool(
+            id,
+            name,
+            completed(json!({"path":"src/one.rs"}), "child result", json!({"proteus":{"parentCallId":parent}})),
+        )
+    };
+    let messages = turn(vec![
+        tool("root", "code_mode", completed(json!({"code":"return run()"}), "script result", json!({}))),
+        tool("independent", "parallel_job", completed(json!({}), "another result", json!({}))),
+        nested("child", "child_job", "root"),
+        nested("other", "other_job", "independent"),
+        nested("leaf", "leaf_job", "child"),
+        nested("orphan", "older_page_job", "earlier"),
+    ]);
+    let h = open(112, 55, messages, Vec::new());
+    let screen = h.wait_for_all(&["Code Mode", "parallel_job", "other_job", "older_page_job"]);
+    for hidden in ["return run()", "script result", "child_job", "leaf_job"] {
+        assert!(!screen.contains(hidden), "{screen}");
+    }
+    assert_eq!(h.find("Code Mode").0, h.find("parallel_job").0);
+    assert!(h.find("other_job").0 > h.find("parallel_job").0);
+    h.click("Code Mode");
+    let screen = h.wait_for_all(&["Вывод", "script result", "JavaScript", "return run()", "child_job", "leaf_job"]);
+    assert_eq!(screen.matches("return run()").count(), 1, "{screen}");
+    assert!(h.find("Code Mode").0 < h.find("child_job").0 && h.find("child_job").0 < h.find("leaf_job").0);
+    assert!(h.find("child_job").1 < h.find("other_job").1 && h.find("other_job").1 < h.find("leaf_job").1);
+    h.click("Code Mode");
+    h.wait_gone("child_job");
+    let screen = h.app.text();
+    assert!(
+        screen.contains("other_job") && !screen.contains("leaf_job") && !screen.contains("return run()"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_stdin_poll_shows_its_session_and_limits_once_and_resets_its_result_on_close() {
+    let input = json!({"chars":"", "max_output_tokens":2300,"session_id":1002,"yield_time_ms":1000});
+    let lines = (1..=34).map(|i| format!("entry {i:02}")).collect::<Vec<_>>().join("\n");
+    let h = open(114, 60, turn(vec![tool("poll", "write_stdin", completed(input, &lines, json!({})))]), Vec::new());
+    let label = "write_stdin [session_id=1002, max_output_tokens=2300, yield_time_ms=1000]";
+    h.wait_for(label);
+    h.click("write_stdin");
+    let preview = h.wait_for("Показать ещё 22 строки");
+    assert!(!preview.contains("chars") && !preview.contains("entry 34"), "{preview}");
+    assert!(preview.contains(label));
+    for key in ["session_id", "max_output_tokens", "yield_time_ms"] {
+        assert_eq!(preview.matches(key).count(), 1, "{preview}");
+    }
+    h.click("Показать ещё");
+    h.wait_for("entry 34");
+    h.click("write_stdin");
+    h.wait_gone("entry 01");
+    h.click("write_stdin");
+    let preview = h.wait_for("Показать ещё 22 строки");
+    assert!(!preview.contains("entry 34"), "{preview}");
+}
+
+#[test]
+fn proteus_command_footer_copies_the_whole_result_without_toggling_it() {
+    let sink = opencode_tui::features::links::testing::capture();
+    let result = (1..=25).map(|n| format!("  строка {n}\n")).collect::<String>();
+    let messages = turn(vec![tool(
+        "call_exec",
+        "exec_command",
+        completed(json!({"cmd":"seq 25", "workdir":"/project/web", "yield_time_ms": 3000}), &result, json!({})),
+    )]);
+    let h = open(100, 50, messages, Vec::new());
+    let screen = h.wait_for("exec_command cd web && seq 25");
+    assert!(!screen.contains("строка 1"), "{screen}");
+    h.click("exec_command");
+    let screen = h.wait_for_all(&["строка 1\n", "строка 12", "Показать ещё 13 строк", "Копировать"]);
+    assert!(!screen.contains("строка 25"), "{screen}");
+    h.click("Копировать");
+    assert_eq!(sink.0.copied.borrow().as_slice(), &[result]);
+    assert!(h.app.text().contains("Показать ещё 13 строк"));
+    h.click("Показать ещё");
+    h.wait_for_all(&["строка 25", "Свернуть"]);
+    h.click("exec_command");
+    h.wait_gone("строка 1");
+    h.app.advance(Duration::from_secs(1));
+    h.click("exec_command");
+    let reopened = h.wait_for_all(&["строка 12", "Показать ещё 13 строк"]);
+    assert!(!reopened.contains("строка 25"), "{reopened}");
+    assert!(!h.log().iter().any(|request| request.contains("/api/shell/")));
+}
+
+#[test]
+fn proteus_read_search_and_unknown_tools_open_the_result_not_just_input() {
+    let mut failed_with_text = failed(json!({"path":"src/b.rs"}), "command returned one");
+    failed_with_text["content"] = json!([{"type": "text", "text": "partial output"}]);
+    let messages = turn(vec![
+        tool(
+            "c1",
+            "read_file",
+            completed(
+                json!({"path":"/project/src/a.rs","start_line":7,"limit":2}),
+                "  source line\nlast line",
+                json!({}),
+            ),
+        ),
+        tool("c2", "web_fetch", completed(json!({"url":"https://example.com"}), "page body", json!({}))),
+        tool("c3", "web_search", completed(json!({"query":"term"}), "found link", json!({}))),
+        tool("c4", "grep", completed(json!({"pattern":"TODO"}), "a.rs:55", json!({}))),
+        tool("c5", "other_tool", failed_with_text),
+    ]);
+    let h = open(110, 65, messages, Vec::new());
+    h.wait_for_all(&["read_file src/a.rs:7-8", "web_fetch", "web_search", "Grep", "other_tool"]);
+    for (header, result) in [
+        ("read_file", "  source line"),
+        ("web_fetch", "page body"),
+        ("web_search", "found link"),
+        ("Grep", "a.rs:55"),
+        ("other_tool", "partial output"),
+    ] {
+        assert!(!h.app.text().contains(result));
+        h.click(header);
+        h.wait_for(result);
+    }
+    let screen = h.wait_for_all(&["command returned one", "other_tool [path=src/b.rs]"]);
+    assert_eq!(screen.matches("src/b.rs").count(), 1, "{screen}");
 }
 
 #[test]
@@ -618,10 +896,26 @@ fn a_theme_switch_restyles_these_rows_in_place() {
     support::assert_restyles_in_place(
         || open(100, 80, messages.clone(), Vec::new()),
         |h| {
-            h.wait_for_all(&["read [path=src/a.rs]", "-3 lines", "# Patch failed", "Check the docs"]);
+            h.wait_for_all(&[
+                "read [path=src/a.rs]",
+                "✓ apply_patch · Файлов: 2 +1 −4",
+                "✗ apply_patch a.rs",
+                "Check the docs",
+            ]);
+            h.click("✓ apply_patch");
+            h.wait_for_all(&["› a.rs", "− gone.rs"]);
+            h.click("› a.rs");
+            h.wait_for("1 + new");
+            h.click("✗ apply_patch");
+            h.wait_for("context mismatch");
             h.click("read [path=src/a.rs]");
         },
-        |screen| screen.contains("path: src/a.rs") && screen.contains("Skill \"writing-doc\""),
+        |screen| {
+            screen.contains("path: src/a.rs")
+                && screen.contains("Skill \"writing-doc\"")
+                && screen.contains("1 + new")
+                && screen.contains("context mismatch")
+        },
     );
 }
 
@@ -655,6 +949,8 @@ fn a_subagent_row_opens_its_child_session() {
     ]);
     assert!(!screen.contains("Background"), "{screen}");
 
+    h.app.type_text("parent draft");
+    h.wait_for("parent draft");
     h.click("Check the docs");
     let found = h.app.wait_until(WAIT, || *h.tui.route() == Route::Session { id: SessionID("ses_child".into()) });
     assert!(found, "still on {:?}", h.tui.route());
@@ -663,6 +959,108 @@ fn a_subagent_row_opens_its_child_session() {
         .app
         .wait_until(WAIT, || support::lines(&h.seen).iter().any(|line| line == "GET /api/session/ses_child/message"));
     assert!(read, "{:?}", support::lines(&h.seen));
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t", "ses_child"]);
+    assert!(h.text().is_empty());
+    h.app.type_text("child draft");
+    h.wait_for("child draft");
+
+    opencode_tui::tabs::select(&h.tui, "ses_t");
+    h.wait_for_all(&["Survey the views", "parent draft"]);
+    assert_eq!(h.text(), "parent draft");
+    // This running row points at the already-open child. Show that tab again
+    // with its own draft and leave the parent's place in the strip unchanged.
+    h.click("Survey the views");
+    h.wait_for("child draft");
+    assert_eq!(*h.tui.route(), support::session_route("ses_child"));
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t", "ses_child"]);
+    assert_eq!(h.text(), "child draft");
+}
+
+#[test]
+fn a_subagent_row_stays_reachable_at_low_verbosity_with_or_without_tabs() {
+    use opencode_local::cli_config::{Tabs, TabsMode};
+
+    for (mode, name) in [(TabsMode::On, "task"), (TabsMode::Off, "subagent")] {
+        let messages = turn(vec![
+            tool("ordinary", "read", completed(json!({ "path": "notes.md" }), "notes", json!({}))),
+            tool(
+                "child",
+                name,
+                running(
+                    json!({ "agent": "explore", "description": "Inspect source" }),
+                    json!({ "sessionID": "ses_child" }),
+                ),
+            ),
+        ]);
+        let info = Info {
+            animations: Some(false),
+            tabs: Some(Tabs { mode: Some(mode), ..Tabs::default() }),
+            session: Some(Session { verbosity: Some(Verbosity::Low), ..Session::default() }),
+            ..Info::default()
+        };
+        let deps = Deps {
+            config: support::config(info),
+            route: support::session_route("ses_t"),
+            ..support::deps(Arc::new(fake(messages, Vec::new())))
+        };
+        let h = support::mount(100, 30, deps);
+        let screen = h.wait_for("⋯ Explore Subagent — Inspect source");
+        assert!(!screen.contains("notes.md"), "ordinary tool should remain folded:\n{screen}");
+        let (x, y) = h.find("Inspect source");
+        h.app.click(x, y);
+        h.wait("child session", || *h.tui.route() == support::session_route("ses_child"));
+        if mode == TabsMode::On {
+            assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t", "ses_child"]);
+        } else {
+            assert!(h.tui.tabs.tabs(&h.tui).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_subagent_row_needs_a_bridge_address_and_keeps_unlinked_errors_expandable() {
+    let messages = turn(vec![
+        tool("c1", "task", completed(json!({ "description": "No address" }), "done", json!({}))),
+        tool(
+            "c2",
+            "task",
+            completed(json!({ "description": "Thread only" }), "done", json!({ "sessionID": "thread_42" })),
+        ),
+        tool(
+            "c3",
+            "task",
+            completed(json!({ "description": "Input only", "sessionID": "ses_child" }), "done", json!({})),
+        ),
+        tool("c4", "task", failed(json!({ "description": "Failed to start" }), "cannot delegate")),
+    ]);
+    let h = open(100, 32, messages, Vec::new());
+    let screen = h.wait_for_all(&["No address", "Thread only", "Input only", "✗ General Subagent — Failed to start"]);
+    assert!(!screen.contains("cannot delegate"), "{screen}");
+    for title in ["No address", "Thread only", "Input only"] {
+        let color = h.fg(title);
+        let (x, y) = h.find(title);
+        h.app.hover(x, y);
+        h.app.advance(Duration::from_millis(1));
+        assert_eq!(h.fg(title), color, "unroutable link highlighted: {title}");
+        h.click(title);
+        assert_eq!(*h.tui.route(), support::session_route("ses_t"));
+    }
+    h.click("Failed to start");
+    h.wait_for("cannot delegate");
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t"]);
+    assert!(!h.log().iter().any(|line| line.contains("ses_child") || line.contains("thread_42")));
+}
+
+#[test]
+fn a_subagent_row_with_a_failed_child_still_opens_the_child_transcript() {
+    let mut error = failed(json!({ "agent": "review", "description": "Failed review" }), "review interrupted");
+    error["metadata"] = json!({ "sessionID": "ses_child" });
+    let h = open(100, 32, turn(vec![tool("failed", "task", error)]), Vec::new());
+    h.wait_for("✗ Review Subagent — Failed review");
+    h.click("Failed review");
+    h.wait("failed child session", || *h.tui.route() == support::session_route("ses_child"));
+    h.wait_for("Child work");
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t", "ses_child"]);
 }
 
 #[test]
@@ -719,8 +1117,9 @@ fn execute_lists_its_calls_and_opens_the_dialog() {
         "   › glob\n",
         "   ✓ execute\n",
         "   ✗ execute\n",
-        "\n     ↳ Error: boom\n",
-        "\n         at main\n",
+        "Error: boom\n",
+        "  at main\n",
+        "Logs:\n",
     ]);
     let theme = h.tui.page();
     assert_eq!(h.fg("✗ execute"), theme.text.feedback.error.base);
@@ -815,9 +1214,14 @@ fn a_patch_without_a_diff_shows_its_counts_like_a_script() {
         ),
     )]);
     let h = open(100, 60, messages, Vec::new());
-    let screen =
-        h.wait_for_all(&["# Deleted gone.rs", "-1 line\n", "# Deleted empty.rs", "← Patched mode.sh", "+3 lines"]);
-    assert!(!screen.contains("-0 lines"), "{screen}");
+    let closed = h.wait_for("✓ apply_patch · Файлов: 4 +3 −1");
+    assert!(!closed.contains("gone.rs") && !closed.contains("bin.dat"), "{closed}");
+    h.click("apply_patch");
+    let screen = h.wait_for_all(&["− gone.rs", "− empty.rs", "mode.sh", "bin.dat"]);
+    let row = |name: &str| screen.lines().find(|line| line.contains(name)).unwrap();
+    assert!(row("gone.rs").ends_with("−1") && row("bin.dat").ends_with("+3"), "{screen}");
+    assert!(row("empty.rs").ends_with("empty.rs") && row("mode.sh").ends_with("mode.sh"), "{screen}");
+    assert!(!screen.contains("−0") && !screen.contains("+0"), "{screen}");
 }
 
 /// The dialog's scroll box is as tall as the code and output wrapped by character: the last row shows unscrolled.

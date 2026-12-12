@@ -394,7 +394,7 @@ fn a_failed_transcript_read_toasts_its_message() {
 #[test]
 fn groups_open_on_click_and_follow_grouping_and_verbosity() {
     let screen = open(turns(3), Info::default()).app.text();
-    assert!(screen.contains("+ 2 reads") && !screen.contains("Explored"), "{screen}");
+    assert!(screen.contains("✓ Инструменты · 2  ›") && !screen.contains("Explored"), "{screen}");
 
     let medium =
         Info { session: Some(Session { verbosity: Some(Verbosity::Medium), ..Session::default() }), ..Info::default() };
@@ -426,7 +426,7 @@ fn groups_open_on_click_and_follow_grouping_and_verbosity() {
     let header = lines.iter().rposition(|line| line.contains("→ Explored")).unwrap();
     assert!(lines[header + 1].contains(read), "{screen}");
     let screen = settle(&h, h.dispatch("session.verbosity.cycle"));
-    assert!(screen.contains("+ 2 reads"), "{screen}");
+    assert!(screen.contains("✓ Инструменты · 2  ›"), "{screen}");
     assert!(!screen.contains("Explored"), "{screen}");
 }
 

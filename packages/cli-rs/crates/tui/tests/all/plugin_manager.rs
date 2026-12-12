@@ -1,4 +1,5 @@
-//! Exercise plugin-manager actions, subscriptions, and resources held while disabled.
+//! Proteus keeps the linked plugin registry and its subscriptions. The external
+//! plugin manager and its package actions are not reachable through the TUI.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -39,8 +40,7 @@ fn open_with(config: serde_json::Value, extra: Vec<opencode_plugin::Builtin>) ->
     let now = std::time::Instant::now();
     harness.tui.plugins.monitor().set_clock(move || now);
     settle(&harness);
-    // The host's own read of the server plugins as it starts, which a loaded machine may send late: rows that count
-    // the manager's reads count from after it.
+    // Distinguish the host's initial read from requests a hidden command must not cause.
     harness.wait("the host's own read", || reads(&log) >= 1);
     (harness, log)
 }
@@ -60,10 +60,23 @@ fn commands(harness: &Harness) -> BTreeSet<String> {
     harness.tui.keymap.commands().into_iter().map(|command| command.id).collect()
 }
 
-/// The screen, without Home's random placeholder.
 fn screen(harness: &Harness) -> String {
-    let text = harness.app.render().text();
-    text.lines().filter(|line| !line.contains("Ask anything")).collect::<Vec<_>>().join("\n")
+    harness.app.render().text()
+}
+
+fn assert_no_manager(harness: &Harness) {
+    let names = commands(harness);
+    assert!(names.iter().all(|id| !id.starts_with("plugins.") && !id.starts_with("opencode.plugins.")), "{names:?}");
+    harness.dispatch("plugins.list");
+    settle(harness);
+    assert!(!harness.tui.dialogs.is_open(), "{}", screen(harness));
+    let text = screen(harness);
+    assert!(!text.contains("/plugins") && !text.contains("Open plugins"), "{text}");
+}
+
+fn assert_no_package_actions(log: &Log) {
+    let log = log.lock().unwrap();
+    assert!(log.iter().all(|seen| !seen.path.starts_with("/api/plugin/")), "{log:?}");
 }
 
 fn toggle(harness: &Harness, id: &str, active: bool) {
@@ -77,30 +90,31 @@ fn toggle(harness: &Harness, id: &str, active: bool) {
 fn a_disabled_manager_holds_nothing_and_matches_one_never_enabled() {
     let (harness, log) = open(&[]);
     let before = reads(&log);
-    harness.dispatch("plugins.list");
-    harness.wait_for("show internal");
-    // The list's read goes out as it opens, and a loaded machine logs it late: the count after the toggle is taken
-    // from once it is in (preview 44324450162, Windows).
-    harness.wait("the list's read", || reads(&log) > before);
-    let (with, read) = (commands(&harness), reads(&log));
-    assert!(with.contains("plugins.list") && with.contains("opencode.plugins.check"), "{with:?}");
+    let manager = opencode_plugin::Entry::plugin_key(ID);
+    assert_eq!(status_of(&harness, &manager), Some((opencode_plugin::Status::Active, true)));
+    assert_no_manager(&harness);
     toggle(&harness, ID, false);
-    assert!(!harness.tui.dialogs.is_open(), "the manager's list stayed:\n{}", screen(&harness));
+    assert_eq!(status_of(&harness, &manager), Some((opencode_plugin::Status::Inactive, false)));
     let (twin, _) = open(&["-opencode.plugins"]);
     assert_eq!(commands(&harness), commands(&twin));
     assert_eq!(screen(&harness), screen(&twin));
     harness.tui.plugins.tell_plugins();
-    harness.dispatch("plugins.list");
-    settle(&harness);
-    assert!(!harness.tui.dialogs.is_open());
-    assert_eq!(reads(&log), read, "a disabled manager read the list");
+    assert_no_manager(&harness);
     toggle(&harness, ID, true);
-    harness.dispatch("plugins.list");
-    harness.wait_for("show internal");
+    assert_eq!(status_of(&harness, &manager), Some((opencode_plugin::Status::Active, true)));
+    assert_no_manager(&harness);
+    assert_eq!(reads(&log), before);
+    assert_no_package_actions(&log);
+    harness.app.press("ctrl+p");
+    harness.wait_for("Search commands");
+    harness.app.type_text("plugins");
+    let shown = screen(&harness);
+    assert!(!shown.contains("Plugins") && !shown.contains("check for updates"), "{shown}");
+    harness.app.press("escape");
+    harness.wait_gone("Search commands");
 }
 
-/// A configured native plugin library is listed as skipped, says why in `/plugins`, and nothing of it is
-/// opened.
+/// A configured library is visible as a skipped entry, never a runnable plugin.
 #[test]
 fn a_native_library_is_listed_as_skipped() {
     let root = opencode_util::temp::tempdir().unwrap();
@@ -117,39 +131,76 @@ fn a_native_library_is_listed_as_skipped() {
     let entry = harness.tui.plugins.entries().into_iter().find(|entry| entry.target.as_deref() == Some(&*target));
     let skipped = opencode_plugin::Status::Skipped(opencode_plugin::SKIPPED_NATIVE.to_owned());
     assert_eq!(entry.map(|entry| entry.status), Some(skipped));
-    let toast = harness.wait_for("1 plugin not loaded");
-    assert!(!toast.contains("TypeScript"), "{toast}");
-    harness.dispatch("plugins.list");
-    harness.wait_for("probe");
-    harness.app.press("enter");
-    harness.wait_for("does not load native plugin libraries");
+    let screen = harness.wait_for_all(&["1 plugin not loaded", "probe"]);
+    let toast = harness.tui.toasts.current().unwrap();
+    assert!(toast.action.is_none() && toast.message.contains("внешние библиотеки плагинов"), "{screen}");
+    assert!(!toast.message.contains(&*root.path().to_string_lossy()));
+    assert!(!harness.tui.plugins.loaded(&target));
+    assert_no_manager(&harness);
+}
+
+/// A linked test plugin uses the normal ABI to show a keyed select, including
+/// real host toggles. This exercises filtering, focus and updates without
+/// enabling the legacy manager or registering its commands.
+fn inspector() -> abi::Plugin {
+    fn show(host: &dyn abi::Host) {
+        let mut rows = host.plugins();
+        rows.retain(|entry| entry.id.starts_with("test.") || entry.origin == abi::PluginOrigin::Configured);
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let options = rows
+            .into_iter()
+            .map(|entry| {
+                let footer = format!("{:?}", entry.status).to_ascii_lowercase();
+                let row = abi::SelectOption::new(entry.id, entry.key.clone()).footer(footer);
+                // Select omits disabled rows. Configured entries use the read-only
+                // refresh action; only linked plugins get a toggle.
+                if entry.origin == abi::PluginOrigin::Configured { row } else { row.toggle(entry.key) }
+            })
+            .collect();
+        let select = abi::Select::new("Native registry", options, abi::Action::command("inspect.open")).key("inspect");
+        host.dialog(abi::Dialog::Select(select));
+    }
+    fn setup(setup: &mut abi::Setup) -> Result<(), String> {
+        setup.command(Command::new("inspect.open"), |host, _| show(host));
+        setup.on_plugins(|host| {
+            if host.dialog_open("inspect") {
+                show(host);
+            }
+        });
+        Ok(())
+    }
+    abi::Plugin { id: "registry.inspector", setup }
 }
 
 #[test]
-fn the_manager_shows_the_plugins_only_while_its_list_shows() {
-    let (harness, log) = open(&["./broken.ts"]);
+fn a_native_select_observes_skipped_entries_without_activating_them() {
+    let (harness, log) = open_with(serde_json::json!({"plugins":["legacy-report"]}), vec![inspector().into()]);
     harness.tui.plugins.tell_plugins();
     settle(&harness);
-    assert!(!harness.tui.dialogs.is_open(), "a change opened the manager");
+    assert_no_manager(&harness);
     let read = reads(&log);
-    harness.dispatch("plugins.list");
-    harness.wait_for("skipped, local");
-    harness.wait("the manager's read", || reads(&log) == read + 1);
-    assert!(!harness.app.text().contains("check for updates"), "{}", harness.app.text());
+    harness.dispatch("inspect.open");
+    let shown = harness.wait_for_all(&["Native registry", "legacy-report", "skipped"]);
+    assert!(!shown.contains("check for updates"), "{shown}");
+    harness.app.press("enter");
+    settle(&harness);
+    harness.wait_for_all(&["Native registry", "legacy-report", "skipped"]);
+    let skipped = "target:legacy-report";
+    assert_eq!(
+        status_of(&harness, skipped),
+        Some((opencode_plugin::Status::Skipped(opencode_plugin::SKIPPED_OFF.into()), false))
+    );
+    assert_eq!(harness.tui.plugins.toggle_entry(&host(&harness.tui), skipped, true), None);
     opencode_tui::plugins::host::add(&harness.tui, watcher().into());
     harness.wait_for("test.watch");
-    harness.app.press("enter");
-    harness.wait_for("TUI plugin error");
     toggle(&harness, "test.watch", false);
-    assert!(harness.app.text().contains("TUI plugin error"), "{}", harness.app.text());
+    harness.wait_for_all(&["test.watch", "inactive", "legacy-report", "skipped"]);
     harness.app.press("escape");
-    let shown = harness.wait_for("inactive");
-    assert!(shown.contains("view error enter"), "Back is not on the skipped row:\n{shown}");
-    assert_eq!(reads(&log), read + 1, "a change read the server list");
-    harness.app.press("escape");
-    settle(&harness);
+    harness.wait_gone("Native registry");
     toggle(&harness, "test.watch", true);
-    assert!(!harness.tui.dialogs.is_open(), "a change opened the closed manager:\n{}", harness.app.text());
+    assert_no_manager(&harness);
+    assert_eq!(reads(&log), read);
+    assert_no_package_actions(&log);
 }
 
 thread_local! {
@@ -220,14 +271,9 @@ fn a_plugin_hears_each_change_of_the_plugin_list_once() {
             let step = (n >> 16) % 6;
             match step {
                 0 => {
-                    harness.dispatch("plugins.list");
-                    harness.wait_for("show internal");
-                    harness.app.type_text("opencode.home.footer");
-                    harness.app.press("ctrl+a");
-                    harness.wait_for("hide internal");
-                    harness.app.press("enter");
-                    settle(&harness);
-                    harness.app.press("escape");
+                    let id = "opencode.home.footer";
+                    let active = harness.tui.plugins.entries().iter().any(|entry| entry.id == id && entry.active);
+                    toggle(&harness, id, !active);
                 }
                 1 => {
                     let active = harness.tui.plugins.entries().iter().any(|e| e.id == "opencode.stats" && e.active);
@@ -237,12 +283,22 @@ fn a_plugin_hears_each_change_of_the_plugin_list_once() {
                     added = true;
                     opencode_tui::plugins::host::add(&harness.tui, boom().into());
                 }
-                2 | 3 => harness.dispatch("boom.boom"),
-                4 => {
-                    harness.dispatch("plugins.list");
-                    harness.wait_for("show internal");
-                    harness.app.press("escape");
+                2 | 3 => {
+                    // Deliberately panic in the plugin. The host catches the first call,
+                    // revokes the command and keeps the observer alive for later changes.
+                    harness.dispatch("boom.boom");
+                    if added {
+                        assert!(matches!(
+                            status_of(&harness, "plugin:test.boom"),
+                            Some((opencode_plugin::Status::Failed(_), true))
+                        ));
+                        assert_eq!(
+                            status_of(&harness, "plugin:test.watch"),
+                            Some((opencode_plugin::Status::Active, true))
+                        );
+                    }
                 }
+                4 => assert_no_manager(&harness),
                 _ => {
                     opencode_tui::plugins::host::tell_plugins(&harness.tui);
                     settle(&harness);
@@ -261,23 +317,15 @@ fn a_plugin_hears_each_change_of_the_plugin_list_once() {
     }
 }
 
-thread_local! {
-    static SHADOW_FAILS: Cell<bool> = const { Cell::new(false) };
-}
-
 fn status_of(harness: &Harness, key: &str) -> Option<(opencode_plugin::Status, bool)> {
     let entries = harness.tui.plugins.entries();
     entries.into_iter().find(|entry| entry.key == key).map(|entry| (entry.status, entry.active))
 }
 
-thread_local! {
-    static READ: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-/// A transport that holds each read of the server plugins at `/tmp/other`, where the manager opens, until the test answers
-/// it, and sends the rest to `inner`, the host's own reads of its default location included.
+/// Hold the one background catalog read open while a stale keybinding
+/// attempts to dispatch the manager. No second read or dialog may appear.
 struct Gated {
-    inner: opencode_api::memory::Memory,
+    inner: Fake,
     held: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<opencode_api::transport::Response>>>,
 }
 
@@ -286,8 +334,7 @@ impl opencode_api::transport::Transport for Gated {
         &self,
         request: opencode_api::transport::Request,
     ) -> opencode_api::transport::BoxFuture<'_, Result<opencode_api::transport::Response, String>> {
-        let other = request.url.query().is_some_and(|query| query.contains("%2Ftmp%2Fother"));
-        if request.method != "GET" || request.url.path() != "/api/plugin" || !other {
+        if request.method != "GET" || request.url.path() != "/api/plugin" {
             return self.inner.send(request);
         }
         let (send, answer) = tokio::sync::oneshot::channel();
@@ -296,56 +343,43 @@ impl opencode_api::transport::Transport for Gated {
     }
 }
 
-impl Gated {
-    /// Answers the held reads, the newest first: the newest with a package `newest`, the others with `older`.
-    fn answer(&self, harness: &Harness, newest: &str, older: &str) {
-        let held: Vec<_> = self.held.lock().unwrap().drain(..).collect();
-        for (index, send) in held.into_iter().enumerate().rev() {
-            let id = if index == 0 { older } else { newest };
-            let plugins = serde_json::json!([{
-                "id": id, "source": { "type": "package", "target": id, "version": "1.0.0" },
-                "features": { "server": true }, "state": { "status": "active" },
-            }]);
-            let body = serde_json::json!({ "location": support::location("/tmp/app"), "data": plugins });
-            let _ = send.send(support::respond(200, &body));
-            settle(harness);
-        }
-    }
-}
-
 #[test]
-fn the_newest_server_list_shows_whatever_order_the_replies_come_in() {
-    use opencode_api::memory::{Memory, Route as MemoryRoute};
-    let memory = Memory::new(vec![
-        MemoryRoute::json("GET", "/api/location", 200, &support::location("/tmp/app")),
-        MemoryRoute::json("GET", "/api/session", 200, &serde_json::json!({ "data": [], "cursor": {} })),
-    ]);
-    let gated = Arc::new(Gated { inner: memory.clone(), held: Default::default() });
-    let deps = Deps { route: Route::Home, events: true, ..support::deps(gated.clone()) };
-    let harness = support::mount(100, 30, deps);
-    opencode_tui::features::location::navigate_home(&harness.tui, Some(opencode_store::Location::new("/tmp/other")));
-    settle(&harness);
-    harness.dispatch("plugins.list");
-    harness.wait_for("show internal");
-    assert!(harness.app.wait_until(support::WAIT, || gated.held.lock().unwrap().len() == 1));
-    memory.emit(&serde_json::json!({ "id": "evt_1", "created": 1, "type": "plugin.updated", "data": {} }));
-    assert!(harness.app.wait_until(support::WAIT, || gated.held.lock().unwrap().len() == 2));
-    settle(&harness);
-    gated.answer(&harness, "newest.pkg", "older.pkg");
-    let shown = harness.wait_for("newest.pkg");
-    assert!(!shown.contains("older.pkg"), "{shown}");
-    // Across opens: the first open's read answers after the second's.
-    harness.app.press("escape");
-    settle(&harness);
-    harness.dispatch("plugins.list");
-    settle(&harness);
-    harness.app.press("escape");
-    settle(&harness);
-    harness.dispatch("plugins.list");
-    assert!(harness.app.wait_until(support::WAIT, || gated.held.lock().unwrap().len() == 2));
-    gated.answer(&harness, "second.pkg", "first.pkg");
-    let shown = harness.wait_for("second.pkg");
-    assert!(!shown.contains("first.pkg"), "{shown}");
+fn a_late_catalog_reply_reports_an_unavailable_plugin_without_opening_a_manager() {
+    let root = opencode_util::temp::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    let inner = Fake::new(|seen| support::base(seen, support::DIRECTORY));
+    let log = inner.log();
+    let gated = Arc::new(Gated { inner, held: Default::default() });
+    let deps = Deps { route: Route::Home, ..support::deps(gated.clone()) };
+    let harness = support::mount_still(100, 30, deps);
+    harness.wait("a pending catalog read", || !gated.held.lock().unwrap().is_empty());
+    opencode_tui::plugins::host::external(
+        &harness.tui,
+        opencode_tui::plugins::host::External {
+            config_dir: root.path().join("config"),
+            cwd: root.path().to_path_buf(),
+        },
+    );
+    for _ in 0..2 {
+        assert_no_manager(&harness);
+    }
+    let mut pending = std::mem::take(&mut *gated.held.lock().unwrap());
+    assert_eq!(pending.len(), 1);
+    let plugins = serde_json::json!([{
+        "id":"late", "source":{"type":"package","target":"late.pkg","version":"1.0.0"},
+        "features":{"server":true,"tui":true}, "state":{"status":"active"},
+    }]);
+    let body = support::list(support::DIRECTORY, plugins);
+    assert!(pending.pop().unwrap().send(support::respond(200, &body)).is_ok());
+    let shown = harness.wait_for_all(&["late.pkg", "1 plugin not loaded"]);
+    assert!(!shown.contains("check for updates"), "{shown}");
+    assert_eq!(
+        status_of(&harness, "target:late.pkg"),
+        Some((opencode_plugin::Status::Skipped(opencode_plugin::SKIPPED_OFF.into()), false))
+    );
+    assert_no_manager(&harness);
+    assert!(gated.held.lock().unwrap().is_empty());
+    assert_no_package_actions(&log);
 }
 
 fn quiet(id: &'static str) -> abi::Plugin {
@@ -357,16 +391,16 @@ fn quiet(id: &'static str) -> abi::Plugin {
 
 #[test]
 fn toggles_in_one_filtered_open_reach_the_selected_plugin_alone() {
-    let deps = Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) };
-    let harness = support::mount(100, 30, deps);
+    let (harness, log) = open_with(serde_json::json!({"plugins":["legacy-report"]}), vec![inspector().into()]);
     for id in ["test.a", "test.b"] {
         opencode_tui::plugins::host::add(&harness.tui, quiet(id).into());
     }
     opencode_tui::plugins::host::add(&harness.tui, boom().into());
     settle(&harness);
-    harness.dispatch("plugins.list");
-    harness.wait_for("show internal");
+    harness.dispatch("inspect.open");
+    harness.wait_for_all(&["Native registry", "legacy-report", "test.boom"]);
     harness.app.type_text("test.");
+    harness.wait_gone("legacy-report");
     harness.wait_for("test.boom");
     let state = |harness: &Harness| -> Vec<(String, bool)> {
         ["test.a", "test.b", "test.boom"]
@@ -408,10 +442,7 @@ fn toggles_in_one_filtered_open_reach_the_selected_plugin_alone() {
     settle(&harness);
     assert!(!state(&harness)[2].1, "the failed plugin stayed active");
     assert_eq!(selected(&harness), "test.boom");
-}
-
-thread_local! {
-    static PICKED: Cell<u32> = const { Cell::new(0) };
+    assert_no_package_actions(&log);
 }
 
 #[test]
@@ -424,6 +455,7 @@ fn the_managers_own_commands_open_nothing() {
         assert!(!harness.tui.dialogs.is_open(), "{name}: {}", harness.app.text());
     }
     assert_eq!(reads(&log), read);
+    assert_no_package_actions(&log);
 }
 
 #[test]
@@ -436,7 +468,15 @@ fn a_slow_built_in_gets_no_toast_and_an_added_plugin_does() {
     opencode_plugin::Host::slow(&*harness.tui, "opencode.stats", "2.0 ms a frame");
     assert!(harness.tui.toasts.current().is_none());
     opencode_plugin::Host::slow(&*harness.tui, "test.slowly", "2.0 ms a frame");
-    assert!(harness.tui.toasts.current().is_some_and(|toast| toast.action.is_some()));
+    let toast = harness.tui.toasts.current().expect("the added plugin was slow");
+    assert_eq!(toast.title.as_deref(), Some("Plugin is slow: test.slowly"));
+    assert_eq!(toast.message, "2.0 ms a frame");
+    let action = toast.action.expect("the local disable action");
+    assert_eq!(action.label, "Disable");
+    (action.run)();
+    settle(&harness);
+    assert_eq!(status_of(&harness, "plugin:test.slowly"), Some((opencode_plugin::Status::Inactive, false)));
+    assert_no_manager(&harness);
 }
 
 #[test]
@@ -453,11 +493,14 @@ fn a_skipped_entry_added_to_the_config_is_heard() {
     settle(&harness);
     HEARD.take();
     opencode_tui::dialogs::settings::update(&harness.tui, |draft| {
-        opencode_tui::dialogs::settings::set_path(draft, &["plugins"], serde_json::json!(["./added.ts"]));
+        opencode_tui::dialogs::settings::set_path(draft, &["plugins"], serde_json::json!(["legacy-added"]));
     });
     settle(&harness);
     let heard = HEARD.take();
-    assert!(heard.last().is_some_and(|list| list.iter().any(|row| row.starts_with("./added.ts Skipped"))), "{heard:?}");
+    assert!(
+        heard.last().is_some_and(|list| list.iter().any(|row| row.starts_with("legacy-added Skipped"))),
+        "{heard:?}"
+    );
 }
 
 #[test]
@@ -472,6 +515,7 @@ fn external_plugins_are_reported_once_and_listed() {
         }
         _ => support::base(seen, "/tmp/app"),
     });
+    let log = fake.log();
     let config = serde_json::json!({ "animations": false, "plugins": ["opencode-tokens@0.1.3"] });
     let deps = Deps {
         route: Route::Home,
@@ -496,117 +540,96 @@ fn external_plugins_are_reported_once_and_listed() {
     });
     let toast = harness.tui.toasts.current().expect("the notice");
     assert_eq!(toast.title.as_deref(), Some("3 plugins not loaded"));
-    // Legacy entries from config, local discovery and the server have one reason.
-    let reason = format!(": {}.", opencode_plugin::SKIPPED_OFF);
-    let line = toast.message.lines().find(|line| line.ends_with(&reason)).unwrap_or_default();
+    // Entries from config, local discovery and the server share a single reason.
+    let shown = harness.wait_for("3 plugins not loaded");
+    assert!(toast.action.is_none());
+    assert!(toast.message.contains("Внешние плагины в Proteus отключены."), "{shown}");
+    let entries = harness.tui.plugins.entries();
     for name in ["opencode-tokens@0.1.3", "opencode-pulse-ticker", "opencode-energy@1.0.0"] {
-        assert!(line.contains(name), "{name} in {:?}", toast.message);
+        assert_eq!(toast.message.matches(name).count(), 1, "{name} in {:?}", toast.message);
+        let entry = entries.iter().find(|entry| entry.id == name).unwrap();
+        assert!(!entry.active && matches!(entry.status, opencode_plugin::Status::Skipped(_)));
+        assert!(entry.key.starts_with("target:"));
+        assert_eq!(harness.tui.plugins.toggle_entry(&host(&harness.tui), &entry.key, true), None);
     }
-    assert!(toast.message.lines().any(|known| known == "Run /plugins to view details."), "{:?}", toast.message);
+    assert!(!toast.message.contains(&*pulse.to_string_lossy()));
+    assert_no_manager(&harness);
     harness.tui.toasts.dismiss();
     opencode_tui::plugins::host::reconcile(&harness.tui);
     settle(&harness);
     assert!(harness.tui.toasts.current().is_none(), "told again");
-    harness.tui.keymap.dispatch("plugins.list", None);
-    harness.wait("the list", || {
-        settle(&harness);
-        screen(&harness).contains("opencode-energy@1.0.0")
-    });
-    let screen = screen(&harness);
-    for row in ["opencode-pulse-ticker", "opencode-tokens@0.1.3", "opencode-energy@1.0.0", "energy"] {
-        assert!(screen.contains(row), "{row}: {screen}");
-    }
-    assert!(!screen.contains(&*pulse.to_string_lossy()), "{screen}");
-}
-
-/// A gate the test opens, which a server's check waits on.
-type Gate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
-
-fn open_gate(gate: &Gate) {
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
-}
-
-/// A server that lists one package `pkg`, as `state` says, and answers check and update with `status`; a check waits
-/// until `gate` opens.
-fn package_server(state: serde_json::Value, status: u16, gate: Gate) -> Fake {
-    Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("GET", "/api/plugin") => {
-            let plugin = support::merge(
-                serde_json::json!({
-                    "id": "pkg", "source": { "type": "package", "target": "pkg", "version": "1.0.0", "outdated": true },
-                    "features": { "server": true },
-                }),
-                state.clone(),
-            );
-            (200, serde_json::json!({ "location": support::location("/tmp/app"), "data": [plugin] }))
-        }
-        ("POST", "/api/plugin/check" | "/api/plugin/update") => {
-            if seen.path == "/api/plugin/check" {
-                let open = gate.0.lock().unwrap();
-                drop(gate.1.wait_timeout_while(open, Duration::from_secs(10), |open| !*open).unwrap());
-            }
-            (status, serde_json::json!({ "_tag": "Broken", "message": "the registry is down" }))
-        }
-        _ => support::base(seen, "/tmp/app"),
-    })
-}
-
-fn open_on(fake: Fake) -> (Harness, Log) {
-    let log = fake.log();
-    let deps = Deps { route: Route::Home, ..support::deps(Arc::new(fake)) };
-    let harness = support::mount(100, 30, deps);
-    settle(&harness);
-    (harness, log)
+    assert_no_package_actions(&log);
 }
 
 #[test]
-fn the_server_rows_follow_typescript() {
-    let hash = "0123456789abcdef".repeat(4);
-    let failed = serde_json::json!({
-        "source": { "type": "package", "target": "pkg", "version": hash, "outdated": true },
-        "state": { "status": "failed", "error": "boom" },
-    });
-    let opened: Gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
-    let (harness, _) = open_on(package_server(failed, 500, opened.clone()));
-    harness.dispatch("plugins.list");
-    let shown = harness.wait_for("update ctrl+u");
-    assert!(shown.contains("0123456") && !shown.contains("01234567"), "{shown}");
-    let footer = shown.lines().find(|line| line.contains("update ctrl+u")).unwrap();
-    assert!(footer.find("update ctrl+u") < footer.find("view error enter"), "{footer}");
-    let updating = serde_json::json!({
-        "source": { "type": "package", "target": "pkg", "version": "1.0.0", "updating": true },
-        "state": { "status": "active" },
-    });
-    let (harness, _) = open_on(package_server(updating, 500, opened));
-    harness.dispatch("plugins.list");
-    let shown = harness.wait_for("updating");
-    let row = shown.lines().find(|line| line.contains("pkg") && line.contains("updating")).unwrap();
-    let gutter = row.split("pkg").next().unwrap();
-    assert!(gutter.chars().any(|c| !c.is_whitespace() && c != '┃'), "no spinner: {row:?}");
-    let gate: Gate = Arc::default();
-    let (harness, log) =
-        open_on(package_server(serde_json::json!({ "state": { "status": "active" } }), 500, gate.clone()));
-    harness.dispatch("plugins.list");
-    harness.wait_for("check for updates");
-    let shown = harness.wait_for("update available");
-    assert!(shown.contains("1.0.0"), "{shown}");
-    let checks = || log.lock().unwrap().iter().filter(|seen| seen.path == "/api/plugin/check").count();
-    harness.app.press("ctrl+r");
-    harness.wait_for("checking for updates");
-    harness.app.press("ctrl+r");
-    settle(&harness);
-    open_gate(&gate);
-    harness.wait("the check's toast", || {
-        harness.tui.toasts.current().is_some_and(|toast| toast.message.contains("the registry is down"))
-    });
-    assert_eq!(checks(), 1);
-    harness.wait_for("check for updates");
-    harness.tui.toasts.dismiss();
-    harness.app.press("ctrl+u");
-    harness.wait("the update's toast", || {
-        harness.tui.toasts.current().is_some_and(|toast| toast.message.contains("the registry is down"))
-    });
+fn server_package_states_never_offer_unsupported_checks_or_updates() {
+    for (status, version, updating) in [
+        ("failed", "0123456789abcdef0123456789abcdef01234567", false),
+        ("active", "1.0.0", true),
+        ("active", "1.0.0", false),
+    ] {
+        let root = opencode_util::temp::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let fake = Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/plugin") => {
+                let state = if status == "failed" {
+                    serde_json::json!({"status":"failed","error":"unavailable package"})
+                } else {
+                    serde_json::json!({"status":"active"})
+                };
+                let packages = serde_json::json!([{
+                    "id":"pkg", "source":{"type":"package", "target":"pkg", "version":version, "outdated":true, "updating":updating},
+                    "features":{"server":true, "tui":true}, "state":state
+                }]);
+                (200, support::list(support::DIRECTORY, packages))
+            }
+            ("POST", "/api/plugin/check" | "/api/plugin/update") => {
+                (500, serde_json::json!({"_tag":"Broken","message":"the registry is down"}))
+            }
+            _ => support::base(seen, support::DIRECTORY),
+        });
+        let log = fake.log();
+        let deps = Deps { route: Route::Home, ..support::deps(Arc::new(fake)) };
+        let h = support::mount_still(100, 30, deps);
+        opencode_tui::plugins::host::external(
+            &h.tui,
+            opencode_tui::plugins::host::External {
+                config_dir: root.path().join("config"),
+                cwd: root.path().to_path_buf(),
+            },
+        );
+        let shown = if status == "failed" {
+            h.wait_for_all(&["Plugin failed: pkg", "⊙ 1 plugin failed"])
+        } else {
+            h.wait_for_all(&["1 plugin not loaded", "pkg"])
+        };
+        assert!(h.tui.toasts.current().is_some_and(|notice| notice.action.is_none()), "{shown}");
+        for missing in
+            ["update ctrl+u", "view error enter", "checking for updates", "update available", "updating", "01234567"]
+        {
+            assert!(!shown.contains(missing), "{shown}");
+        }
+        let initial = reads(&log);
+        assert_no_manager(&h);
+        for action in ["check", "check", "update"] {
+            h.tui.keymap.dispatch(&format!("opencode.plugins.{action}"), Some("server:pkg"));
+            settle(&h);
+        }
+        assert_eq!(reads(&log), initial);
+        assert_no_package_actions(&log);
+        assert!(!h.tui.dialogs.is_open());
+    }
+}
+
+#[test]
+fn an_external_request_does_not_invite_approval_or_open_a_manager() {
+    let (h, log) = open(&[]);
+    opencode_plugin::Host::pending(&*h.tui, "local-report");
+    let shown = h.wait_for("Plugin not loaded: local-report");
+    let notice = h.tui.toasts.current().expect("the blocked request");
+    assert!(notice.message.contains("Внешние плагины в Proteus отключены.") && notice.action.is_none(), "{shown}");
+    assert_no_manager(&h);
+    assert_no_package_actions(&log);
 }
 
 /// A plugin whose handler of the plugin list panics.

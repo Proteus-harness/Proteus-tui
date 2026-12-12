@@ -17,80 +17,119 @@ use serde_json::json;
 /// panel background (the background under the fixture's first title letter).
 #[track_caller]
 fn assert_dialog(app: &TestApp, name: &str, title: &str) {
-    let expected = Fixture::load(fixtures_dir().join(format!("{name}.json"))).unwrap();
+    let mut expected = Fixture::load(fixtures_dir().join(format!("{name}.json"))).unwrap();
     let at = (0..expected.height)
         .find_map(|y| {
             let row: String = (0..expected.width).map(|x| expected.cell(x, y).unwrap().symbol.clone()).collect();
             row.find(title).map(|x| (x as u32, y))
         })
         .unwrap_or_else(|| panic!("{title:?} is not in {name}"));
-    let panel = expected.cell(at.0, at.1).unwrap().bg;
+    // A selected result has its own highlight. Use the first panel row
+    // above the title so a highlighted title does not shrink the bounds.
+    let backdrop = expected.cell(0, 0).unwrap().bg;
+    let panel =
+        (0..=at.1).map(|y| expected.cell(expected.width / 2, y).unwrap().bg).find(|bg| *bg != backdrop).unwrap();
+    // The native picker occupies the same cells as the old fixture. Its
+    // blank top and bottom lines now carry the rounded frame.
+    let bounds =
+        |row: u32| (0..expected.width).filter(|&x| expected.cell(x, row).unwrap().bg == panel).collect::<Vec<_>>();
+    let lines: Vec<_> = (0..expected.height).filter(|&row| !bounds(row).is_empty()).collect();
+    let (top, bottom) = (lines[0], *lines.last().unwrap());
+    let cols = bounds(top);
+    let (left, right) = (cols[0], *cols.last().unwrap());
+    let actual = Fixture::from_capture(&app.render());
+    for (row, a, b) in [(top, "╭", "╮"), (bottom, "╰", "╯")] {
+        assert_eq!(actual.cell(left - 1, row).unwrap().symbol, a, "{name}");
+        assert_eq!(actual.cell(right + 1, row).unwrap().symbol, b, "{name}");
+        for x in left..=right {
+            let cell = expected.cell_mut(x, row).unwrap();
+            assert_eq!(cell.symbol, " ", "{name}: content cell unexpectedly replaced");
+            cell.symbol = "─".to_owned();
+            cell.fg = opentui::prelude::Color::rgb(0x45, 0x45, 0x45);
+        }
+    }
     if let Err(message) = support::panel_diff(app, name, &expected, |cell| cell.bg == panel) {
         panic!("{message}");
     }
 }
 
-// Check the supported native settings even in the standalone workspace.
-// Where the upstream oracle is present it also covers the unchanged rows.
+/// Freeze the paths, defaults and ordering used in this client, including native scrolling.
 #[test]
 fn settings_table_omits_service_highlights_and_advertises_only_command_hints() {
     let hints = settings::SETTINGS.iter().find(|setting| setting.path == ["prompt", "hints"]).unwrap();
     assert_eq!(hints.description, "Whether command shortcuts are shown under the prompt");
     assert!(!hints.keywords.contains(&"tab agents"));
-    assert!(settings::SETTINGS.iter().all(|setting| setting.path != ["highlights"]));
-    if support::ts_root().is_none() {
-        return;
+    let unavailable: &[&[&str]] = &[
+        &["highlights"],
+        &["session", "permissions"],
+        &["session", "footer_cost"],
+        &["diffs", "view"],
+        &["diffs", "tree"],
+        &["diffs", "single"],
+    ];
+    assert!(settings::SETTINGS.iter().all(|setting| !unavailable.contains(&setting.path)));
+    let expected = [
+        ("theme.name", json!("opencode")),
+        ("theme.mode", json!("system")),
+        ("animations", json!(true)),
+        ("session.sidebar", json!("auto")),
+        ("session.scrollbar", json!(false)),
+        ("session.submit_scroll", json!("bottom")),
+        ("session.thinking", json!("hide")),
+        ("session.markdown", json!("rendered")),
+        ("session.grouping", json!("auto")),
+        ("session.verbosity", json!("low")),
+        ("session.image_preview", json!(false)),
+        ("session.tps", json!(true)),
+        ("session.new_location", json!("launch")),
+        ("tabs.mode", json!("auto")),
+        ("tabs.scope", json!("cwd")),
+        ("tabs.layout", json!("horizontal")),
+        ("tabs.indicators", json!("status")),
+        ("diffs.wrap", json!("word")),
+        ("scroll.kitty_smooth", json!(true)),
+        ("scroll.middle_button", json!(true)),
+        ("scroll.speed", json!(3)),
+        ("scroll.acceleration", json!(false)),
+        ("mouse", json!(true)),
+        ("prompt.editor", json!(true)),
+        ("prompt.paste", json!("compact")),
+        ("prompt.image_preview", json!(false)),
+        ("prompt.hints", json!(true)),
+        ("leader.timeout", json!(2000)),
+        ("attention.notifications", json!(false)),
+        ("attention.sound", json!(false)),
+        ("attention.volume", json!(0.4)),
+        ("terminal.title", json!(true)),
+        ("terminal.copy", json!(if cfg!(windows) { "manual" } else { "select" })),
+        ("debug.devtools", json!(false)),
+    ];
+    assert_eq!(settings::SETTINGS.len(), expected.len());
+    for (setting, (id, default)) in settings::SETTINGS.iter().zip(expected) {
+        assert_eq!(setting.id(), id);
+        assert!(opencode_local::jsonc::same(&setting.default.value(), &default), "{id}");
+        assert!(!setting.title.is_empty() && !setting.category.is_empty() && !setting.description.is_empty(), "{id}");
+        assert!(setting.labels.is_empty() || setting.labels.len() == setting.values.len(), "{id}");
+        if id != "theme.name" && setting.range.is_none() {
+            assert!(setting.values.contains(&setting.default), "{id}");
+        }
+        let rich = matches!(id, "prompt.image_preview" | "session.image_preview").then(|| json!(true));
+        assert_eq!(setting.rich_media_default.map(|value| value.value()), rich, "{id}");
+        if let Some(range) = setting.range {
+            let (min, max, step, label) = match id {
+                "scroll.speed" => (0.25, 10., 0.25, "3.00"),
+                "leader.timeout" => (250., 10_000., 250., "2000 ms"),
+                "attention.volume" => (0., 1., 0.1, "40%"),
+                _ => panic!("unexpected numeric setting {id}"),
+            };
+            assert_eq!((range.min, range.max, range.step), (min, max, step), "{id}");
+            assert_eq!((range.format)(default.as_f64().unwrap()), label, "{id}");
+        }
     }
-    let parity = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity");
-    let output =
-        std::process::Command::new("bun").arg("oracle/E.18a-settings.ts").current_dir(&parity).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let mut expected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    // The upstream table includes release news and an agent-switch shortcut.
-    expected.as_array_mut().unwrap().retain(|item| item["path"] != json!(["highlights"]));
-    let reference =
-        expected.as_array_mut().unwrap().iter_mut().find(|item| item["path"] == json!(["prompt", "hints"])).unwrap();
-    reference["description"] = json!("Whether command shortcuts are shown under the prompt");
-    reference["keywords"].as_array_mut().unwrap().retain(|item| item != "tab agents");
-    // Rust's own rows, recorded in parity/deviations/Q01-quiet-chrome.md, have no TypeScript counterpart.
-    let rust_only: &[&[&str]] = &[&["session", "footer_cost"]];
-    let actual: Vec<serde_json::Value> = settings::SETTINGS
-        .iter()
-        .filter(|setting| !rust_only.contains(&setting.path))
-        .zip(expected.as_array().unwrap().iter().chain(std::iter::repeat(&serde_json::Value::Null)))
-        .map(|(setting, expected)| {
-            let range = setting.range.map(|range| {
-                let formatted: Vec<_> = expected["range"]["formatted"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|pair| json!([pair[0], (range.format)(pair[0].as_f64().unwrap())]))
-                    .collect();
-                json!({ "step": range.step, "min": range.min, "max": range.max, "formatted": formatted })
-            });
-            json!({
-                "title": setting.title,
-                "category": setting.category,
-                "path": setting.path,
-                "description": setting.description,
-                "default": setting.default.value(),
-                "values": setting.values.iter().map(|value| value.value()).collect::<Vec<_>>(),
-                "labels": setting.labels,
-                "range": range,
-                "keywords": setting.keywords,
-                "richMediaDefault": setting.rich_media_default.map(|lit| lit.value()),
-            })
-        })
-        .collect();
-    let expected = expected.as_array().unwrap();
-    for (actual, expected) in actual.iter().zip(expected) {
-        assert!(opencode_local::jsonc::same(actual, expected), "Rust {actual}\nTypeScript {expected}");
-    }
-    assert_eq!(actual.len(), expected.len(), "SETTINGS has {} rows, TypeScript {}", actual.len(), expected.len());
 }
 
 #[test]
-fn settings_dialog_matches_typescript() {
+fn settings_dialog_keeps_the_opening_panel_and_finds_native_scrolling() {
     let app = TestApp::new(80, 30);
     let tui = support::mount_empty(&app, support::component_info(json!({})), None);
     settings::show(&tui, None);
@@ -103,11 +142,11 @@ fn settings_dialog_matches_typescript() {
 
     settings::show(&tui, None);
     app.type_text("scroll");
-    assert_dialog(&app, "E.18a/settings-filter", "Scrollbar");
+    support::wait_for_all(&app, &["Scrollbar", "Прокрутка", "Плавная прокрутка в Kitty"]);
 }
 
 #[test]
-fn settings_dialog_shows_configured_values_as_typescript() {
+fn settings_dialog_shows_configured_speed_and_image_options() {
     let app = TestApp::new(80, 30);
     let tui = support::mount_empty(
         &app,
@@ -121,7 +160,8 @@ fn settings_dialog_shows_configured_values_as_typescript() {
     );
     settings::show(&tui, None);
     app.type_text("speed");
-    assert_dialog(&app, "E.18a/settings-config", "Scroll speed");
+    wait_for(&app, "Скорость прокрутки");
+    assert_eq!(footer(&app, "Скорость прокрутки"), "2.50");
 
     let app = TestApp::new(80, 30);
     let tui =
@@ -129,6 +169,76 @@ fn settings_dialog_shows_configured_values_as_typescript() {
     settings::show(&tui, None);
     app.type_text("images");
     assert_dialog(&app, "E.18a/settings-rich-media", "Transcript images");
+}
+
+#[test]
+fn proteus_scroll_preferences_default_on_without_overriding_animation_or_mouse_settings() {
+    let info = opencode_local::cli_config::Info::default();
+    assert!(info.kitty_smooth_scroll());
+    assert!(info.middle_button_scroll());
+    assert_eq!(info.to_value(), json!({}));
+
+    let app = TestApp::new(100, 30);
+    let info = support::component_info(json!({"mouse": false, "scroll": {"speed": 2, "acceleration": true}}));
+    let tui = support::mount_empty(&app, info, None);
+    app.type_text("/settings");
+    wait_for(&app, "Настройки");
+    app.press("return");
+    wait_for(&app, "Search settings");
+    app.type_text("kitty");
+    support::wait_for_all(&app, &["Прокрутка", "Плавная прокрутка в Kitty", "без tmux"]);
+    assert_eq!(footer(&app, "Плавная прокрутка в Kitty"), "вкл");
+    app.press("left");
+    assert!(!tui.settings.info().kitty_smooth_scroll());
+    assert!(tui.settings.info().middle_button_scroll());
+    app.press("right");
+    assert!(tui.settings.info().kitty_smooth_scroll());
+    assert_eq!(tui.settings.info().animations, Some(false));
+    assert_eq!(tui.settings.info().mouse, Some(false));
+}
+
+#[test]
+fn proteus_scroll_preferences_survive_reopen_without_rewriting_legacy_options() {
+    let home = opencode_util::temp::tempdir().unwrap();
+    let paths = support::xdg_paths(home.path());
+    std::fs::create_dir_all(&paths.config).unwrap();
+    let file = CliConfig::with_content(&paths, None);
+    std::fs::write(
+        file.path(),
+        r#"{
+  // keep existing preferences
+  "scroll": { "speed": 2.5, "acceleration": true },
+  "session": { "permissions": "prompt", "footer_cost": true },
+  "diffs": { "view": "split", "tree": false, "single": true }
+}
+"#,
+    )
+    .unwrap();
+    let info = file.get().unwrap();
+    assert!(info.kitty_smooth_scroll() && info.middle_button_scroll());
+    let app = TestApp::new(100, 30);
+    let tui = support::mount_empty(&app, info, Some(Roots { paths: paths.clone(), storage_channel: "test".into() }));
+    for (id, title) in
+        [("scroll.kitty_smooth", "Плавная прокрутка в Kitty"), ("scroll.middle_button", "Прокрутка средней кнопкой")]
+    {
+        settings::show(&tui, Some(id));
+        wait_for(&app, title);
+        assert_eq!(footer(&app, title), "вкл");
+        app.press("return");
+        assert!(app.wait_until(WAIT, || tui.settings.pending_writes() == 0 && footer(&app, title) == "выкл"));
+        app.press("escape");
+    }
+    let saved = CliConfig::with_content(&paths, None).get().unwrap();
+    assert!(!saved.kitty_smooth_scroll() && !saved.middle_button_scroll());
+    let value = saved.to_value();
+    assert_eq!(
+        value["scroll"],
+        json!({"speed": 2.5, "acceleration": true, "kitty_smooth": false, "middle_button": false})
+    );
+    assert_eq!(value["session"]["permissions"], "prompt");
+    assert_eq!(value["session"]["footer_cost"], true);
+    assert_eq!(value["diffs"], json!({"view":"split","tree":false,"single":true}));
+    assert!(std::fs::read_to_string(file.path()).unwrap().contains("// keep existing preferences"));
 }
 
 #[test]
@@ -148,7 +258,7 @@ fn a_wheel_step_in_a_dialog_scrolls_by_scroll_speed() {
 }
 
 #[test]
-fn experiments_dialog_matches_typescript() {
+fn experiments_dialog_matches_recorded_cells() {
     let app = TestApp::new(80, 24);
     let tui = support::mount_empty(&app, support::component_info(json!({})), None);
     experiments::show(&tui);
@@ -176,9 +286,16 @@ fn column(line: &str, needle: &str) -> u16 {
 
 /// The footer of the row titled `title`, without the marks of the selected row's `‹ value ›` or `value ↵`.
 fn footer(app: &TestApp, title: &str) -> String {
-    let screen = app.text();
-    let line = screen
-        .lines()
+    // The home logo may be visible on either side of a centered dialog.
+    // Only match text belonging to the panel, including its selection gutter.
+    let screen = app.render();
+    let width = opencode_ui::dialog::DialogSize::Medium.width().min(screen.width);
+    let left = (screen.width - width) / 2;
+    let panel: Vec<_> = (0..screen.height)
+        .map(|y| screen.row(y).chars().skip(left as usize).take(width as usize).collect::<String>())
+        .collect();
+    let line = panel
+        .iter()
         .find_map(|line| {
             let at = line.find(title)?;
             let gutter = line[..at].trim().trim_end_matches('▪');
@@ -488,7 +605,7 @@ fn a_devtools_click_survives_redraws_between_press_and_release() {
 const ORIGINAL: &str = "{\n  // my settings\n  \"$schema\": \"https://opencode.ai/v2/cli.json\",\n  \"session\": { \"thinking\": \"hide\" }\n}\n";
 
 #[test]
-fn settings_writes_match_typescript_and_typescript_reads_them() {
+fn settings_writes_preserve_comments_and_reload_external_changes() {
     let home = opencode_util::temp::tempdir().unwrap();
     let paths = support::xdg_paths(home.path());
     std::fs::create_dir_all(&paths.config).unwrap();
@@ -512,28 +629,26 @@ fn settings_writes_match_typescript_and_typescript_reads_them() {
         text,
         "{\n  // my settings\n  \"$schema\": \"https://opencode.ai/v2/cli.json\",\n  \"session\": {\n    \"thinking\": \"show\"\n  },\n  \"experimental\": {\n    \"client-mcp\": true\n  }\n}\n"
     );
-    // A whole number is written without a fraction, as JavaScript writes it.
+    // A whole number is written without a fractional suffix.
     settings::show(&tui, None);
     app.type_text("leader");
     app.press("right");
     let written = || std::fs::read_to_string(&file).unwrap();
     assert!(app.wait_until(WAIT, || written().contains("\"timeout\": 2250\n")), "{}", written());
 
-    let twin = opencode_util::temp::tempdir().unwrap();
-    let twin_file = support::xdg_paths(twin.path()).config.join("cli.json");
-    std::fs::create_dir_all(twin_file.parent().unwrap()).unwrap();
-    std::fs::write(&twin_file, ORIGINAL).unwrap();
-    let Some(_) = support::ts_config(twin.path(), json!({ "update": [[["session", "thinking"], "show"]] })) else {
-        return;
-    };
-    support::ts_config(twin.path(), json!({ "update": [[["experimental", "client-mcp"], true]] })).unwrap();
-    assert_eq!(std::fs::read_to_string(&twin_file).unwrap(), text);
-
-    let read = support::ts_config(home.path(), json!({ "get": true })).unwrap();
-    assert_eq!(read["ok"]["session"]["thinking"], json!("show"), "{read}");
-    assert_eq!(read["ok"]["experimental"]["client-mcp"], json!(true), "{read}");
-    let written = support::ts_config(home.path(), json!({ "update": [[["mouse"], false]] })).unwrap();
-    assert!(written.get("ok").is_some(), "{written}");
+    let second = CliConfig::with_content(&paths, None);
+    let read = second.get().unwrap().to_value();
+    assert_eq!(read["session"]["thinking"], "show");
+    assert_eq!(read["experimental"]["client-mcp"], true);
+    assert_eq!(read["leader"]["timeout"], 2250);
+    second.update_value(|draft| draft["mouse"] = json!(false)).unwrap();
+    let persisted = written();
+    assert!(persisted.contains("// my settings"));
+    let raw = opencode_local::jsonc::parse(&persisted).unwrap();
+    assert_eq!(raw["mouse"], false);
+    assert_eq!(raw["session"], read["session"]);
+    assert_eq!(raw["experimental"], read["experimental"]);
+    assert_eq!(raw["leader"], read["leader"]);
     let app = TestApp::new(80, 30);
     let tui = support::mount_empty(&app, CliConfig::new(&paths).get().unwrap(), None);
     settings::show(&tui, None);
@@ -559,6 +674,7 @@ fn a_settings_step_while_saving_is_ignored_after_a_theme_change() {
     );
     settings::show(&tui, Some("animations"));
     wait_for(&app, "Animations");
+    assert_eq!(footer(&app, "Animations"), "on");
     let lock = opencode_local::lock::acquire(
         &paths.state.join("locks"),
         &config.path().to_string_lossy(),
@@ -572,7 +688,7 @@ fn a_settings_step_while_saving_is_ignored_after_a_theme_change() {
     assert_eq!(tui.settings.pending_writes(), 1, "the step after the theme change was written too");
     lock.release().unwrap();
     assert!(app.wait_until(WAIT, || tui.settings.pending_writes() == 0));
-    assert_eq!(footer(&app, "Animations"), "on");
+    assert_eq!(footer(&app, "Animations"), "off");
 }
 
 #[test]

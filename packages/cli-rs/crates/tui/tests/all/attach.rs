@@ -436,8 +436,7 @@ fn stash_pushes_pops_and_lists_with_delete_confirm() {
 }
 
 #[test]
-fn stash_file_is_shared_with_typescript() {
-    let Some(root) = support::ts_root() else { return };
+fn stash_survives_an_independent_pop_and_append() {
     let setup = Setup::new();
     setup.app.type_text("from rust");
     setup.dispatch("prompt.stash");
@@ -446,17 +445,16 @@ fn stash_file_is_shared_with_typescript() {
     let rust = setup.wait_stash_file(|file| file.lines().count() == 2);
     let state = setup.home.path().join("state");
 
-    let typescript = json!({ "text": "from typescript", "files": [], "agents": [], "skills": [], "pasted": [] });
-    let results = support::solid_oracle(
-        "E.4-stash.ts",
-        &root,
-        &[&state],
-        &json!([{ "list": true }, { "pop": true }, { "push": typescript }, { "list": true }]),
-    );
-    assert_eq!(
-        results,
-        json!([["from rust", "[Pasted ~3 lines] "], "[Pasted ~3 lines] ", ["from rust", "from typescript"],])
-    );
+    let mut second = opencode_local::jsonl::Stash::load(&state);
+    let texts = |stash: &opencode_local::jsonl::Stash| {
+        stash.list().iter().map(|entry| entry["prompt"]["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&second), ["from rust", "[Pasted ~3 lines] "]);
+    let popped = second.pop().unwrap();
+    assert_eq!(popped["prompt"]["text"], "[Pasted ~3 lines] ");
+    assert!(!popped["prompt"]["pasted"].as_array().unwrap().is_empty());
+    second.push(json!({ "text": "second window", "files": [], "agents": [], "skills": [], "pasted": [] }), 17);
+    assert_eq!(texts(&second), ["from rust", "second window"]);
     let file = std::fs::read_to_string(state.join("prompt-stash.jsonl")).unwrap();
     let lines: Vec<&str> = file.lines().collect();
     assert_eq!(lines[0], rust.lines().next().unwrap());
@@ -469,7 +467,7 @@ fn stash_file_is_shared_with_typescript() {
     let loaded = again.app.wait_until(WAIT, || !again.tui.prompt.stash.is_empty());
     assert!(loaded);
     again.dispatch("prompt.stash.pop");
-    again.wait_text("from typescript");
+    again.wait_text("second window");
     again.app.press("ctrl+c");
     again.dispatch("prompt.stash.pop");
     again.wait_text("from rust");
@@ -477,7 +475,7 @@ fn stash_file_is_shared_with_typescript() {
 }
 
 /// Append one unlocked line as an independent stash writer.
-fn ts_stash(state: &Path, text: &str) {
+fn append_stash(state: &Path, text: &str) {
     use std::io::Write;
     let line = json!({
         "prompt": { "text": text, "files": [], "agents": [], "skills": [], "pasted": [] },
@@ -499,19 +497,19 @@ fn a_stash_another_tui_made_survives_pop() {
     setup.app.type_text("mine");
     setup.dispatch("prompt.stash");
     setup.wait_stash_file(|file| file.contains("\"mine\""));
-    ts_stash(&setup.home.path().join("state"), "ts-important-draft");
+    append_stash(&setup.home.path().join("state"), "independent-draft");
     // Pop takes this TUI's newest entry, and drops only its line.
     setup.dispatch("prompt.stash.pop");
     setup.wait_text("mine");
     let file = setup.wait_stash_file(|file| !file.contains("\"mine\""));
-    assert!(file.contains("ts-important-draft"), "{file:?}");
+    assert!(file.contains("independent-draft"), "{file:?}");
 }
 
 #[test]
 fn a_stash_made_while_the_stash_loads_is_kept() {
     let home = opencode_util::temp::TempDir::new().unwrap();
     let state = home.path().join("state");
-    ts_stash(&state, "old");
+    append_stash(&state, "old");
     // Broken lines keep the load busy past the first frames; it heals them away.
     let file = state.join("prompt-stash.jsonl");
     let mut text = std::fs::read_to_string(&file).unwrap();

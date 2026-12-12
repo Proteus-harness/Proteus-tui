@@ -2,8 +2,7 @@
 
 use crate::support::{self, Harness, WAIT, deref_harness};
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use opencode_api::generated::{EventKind, SessionID, V2Event};
@@ -632,33 +631,26 @@ fn a_split_panel_shows_beside_the_session_and_resizes() {
 }
 
 #[test]
-fn tabs_and_layout_are_shared_with_the_typescript_client() {
-    let Some(script) = support::oracle("E.12-tabs.ts") else { return };
+fn another_window_can_reorder_tabs_and_change_the_rail_width() {
     let h = mount(120, json!({ "animations": false, "tabs": { "layout": "vertical" } }));
     h.open("ses_b");
     h.wait_file("tabs", |file| file["cwd"][cwd()]["tabs"] == both_tabs());
     h.app.drag((41, 10), (30, 10));
     h.wait_file("layout", |layout| layout["verticalTabsWidth"] == 31);
 
-    let state = h.state.to_string_lossy().into_owned();
-    let read = run(&script, &["load", &state, CHANNEL]);
-    assert_eq!(read["tabs"]["cwd"][cwd()]["tabs"], both_tabs());
-    assert_eq!(read["layout"]["verticalTabsWidth"], 31);
-
-    run(&script, &["move", &state, CHANNEL, &cwd(), "ses_b", "0"]);
-    run(&script, &["width", &state, CHANNEL, "50"]);
+    let second = opencode_local::storage::Storage::new(&h.state, CHANNEL).unwrap();
+    assert_eq!(second.load("tabs", &json!({})).unwrap()["cwd"][cwd()]["tabs"], both_tabs());
+    assert_eq!(second.load("layout", &json!({})).unwrap()["verticalTabsWidth"], 31);
+    second
+        .update("tabs", &json!({}), |state| {
+            let tabs = state["cwd"][cwd()]["tabs"].as_array_mut().unwrap();
+            assert_eq!(tabs[1]["sessionID"], "ses_b");
+            tabs.swap(0, 1);
+        })
+        .unwrap();
+    second.update("layout", &json!({}), |layout| layout["verticalTabsWidth"] = json!(50)).unwrap();
     let reloaded = h.app.wait_until(WAIT, || h.ids() == ["ses_b", "ses_a"] && h.tui.frame.rail_width(&h.tui) == 50);
     assert!(reloaded, "tabs {:?}, rail {}", h.ids(), h.tui.frame.rail_width(&h.tui));
-}
-
-fn run(script: &Path, args: &[&str]) -> Value {
-    let mut command = Command::new("bun");
-    command
-        .current_dir(script.parent().unwrap().parent().unwrap())
-        .arg(script)
-        .args(args)
-        .env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", std::env::temp_dir().join("opencode-rs-e12-bun-cache"));
-    support::bun_json(&mut command, None)
 }
 
 #[test]
@@ -722,7 +714,7 @@ fn a_reload_keeps_the_rail_width_a_drag_committed() {
     assert_eq!(h.tui.frame.rail_width(&h.tui), 6, "a reload reset the rail a drag committed");
     lock.release().expect("release");
     h.wait_file("layout", |layout| layout["verticalTabsWidth"] == 6);
-    // Once that write has landed, another client's width applies, as the TypeScript client's does.
+    // Once that write has landed, another window's width applies.
     storage.update("layout", &json!({}), |value| value["verticalTabsWidth"] = json!(50)).expect("write layout");
     let applied = h.app.wait_until(WAIT, || {
         opencode_tui::frame::reload(&h.tui, &storage);

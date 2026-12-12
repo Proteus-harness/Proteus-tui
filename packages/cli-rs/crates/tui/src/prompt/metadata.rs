@@ -90,6 +90,16 @@ impl Catalog {
         self.models.iter().find(|info| info.provider_id.as_str() == provider && info.id == model)
     }
 
+    /// A default label is for display only. The submitted model still omits an unset level.
+    pub(super) fn effort(&self, choice: &Choice) -> Option<String> {
+        let model = self.info(&choice.provider_id, &choice.model_id)?;
+        model
+            .variants
+            .iter()
+            .any(|v| !v.id.is_empty() && v.id != "default")
+            .then(|| choice.variant.as_deref().unwrap_or("auto").to_owned())
+    }
+
     pub fn labels(&self, choice: Option<&Choice>) -> (String, String) {
         let Some(choice) = choice else { return ("Модель не выбрана".into(), "Proteus".into()) };
         let provider = self
@@ -153,19 +163,86 @@ pub struct Display {
     pub limit: Option<(String, bool)>,
 }
 
+/// Individual widgets keep hit testing in terminal cells, including after a resize or a wide glyph.
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+    Model,
+    Provider,
+    Effort,
+}
+
+impl Field {
+    pub(super) const ALL: [Self; 3] = [Self::Model, Self::Provider, Self::Effort];
+
+    pub(super) fn command(self) -> &'static str {
+        match self {
+            Self::Model | Self::Provider => "model.list",
+            Self::Effort => "variant.list",
+        }
+    }
+}
+
 pub struct Row {
-    text: Text,
+    root: View,
+    prefix: Text,
+    model: Text,
+    provider: Text,
+    separator: Text,
+    effort: Text,
+    limit: Text,
     /// The row's own width once laid out: beside the session tabs the prompt is narrower than the terminal.
     measured: Cell<Option<u16>>,
 }
 
 impl Row {
     pub fn new(app: &App) -> Self {
-        Self { text: Text::new(app, "").truncate(true).wrap(WrapMode::None).min_height(1), measured: Cell::new(None) }
+        let label = || Text::new(app, "").wrap(WrapMode::None).truncate(true).shrink(0.0).visible(false);
+        let button = || label().mouse_pointer(MousePointer::POINTER).selectable(false);
+        let prefix = label();
+        let model = button().min_width(0).shrink(1.0);
+        let provider = button().margin_edge(Edge::Left, 1);
+        let separator = label().set_text("·").margin_edge(Edge::Left, 1).margin_edge(Edge::Right, 1);
+        let effort = button().bold();
+        let limit = label().margin_edge(Edge::Left, 2);
+        let root = View::new(app)
+            .row()
+            .height(2)
+            .shrink(0.0)
+            .overflow(Overflow::Hidden)
+            .padding_edge(Edge::Top, 1)
+            .child(&prefix)
+            .child(&model)
+            .child(&provider)
+            .child(&separator)
+            .child(&effort)
+            .child(&limit);
+        Self { root, prefix, model, provider, separator, effort, limit, measured: Cell::new(None) }
     }
 
-    pub fn root(&self) -> &Text {
-        &self.text
+    pub fn root(&self) -> &View {
+        &self.root
+    }
+
+    pub(super) fn label(&self, field: Field) -> &Text {
+        match field {
+            Field::Model => &self.model,
+            Field::Provider => &self.provider,
+            Field::Effort => &self.effort,
+        }
+    }
+
+    pub(super) fn hover(&self, field: Field, hovered: bool) {
+        let style = if matches!(field, Field::Effort) { Attributes::BOLD } else { Attributes::NONE };
+        self.label(field).attributes(if hovered { style | Attributes::UNDERLINE } else { style });
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        for field in Field::ALL {
+            self.label(field).mouse_pointer(opencode_ui::click_pointer(enabled));
+            if !enabled {
+                self.hover(field, false);
+            }
+        }
     }
 
     /// Records the width the row was laid out at; true when it changed.
@@ -174,72 +251,84 @@ impl Row {
     }
 
     pub fn set(&self, theme: &Theme, mode: Mode, display: &Display, highlight: Color, terminal_width: u16) {
-        let spans: Vec<Span> = match mode {
-            Mode::Shell => vec![display.agent.clone().unwrap_or_else(|| "Shell".into()).fg(highlight)],
-            Mode::Normal if display.agent.is_none() => Vec::new(),
-            Mode::Normal => {
-                let width = self.measured.get().map_or_else(
-                    || usize::from(terminal_width).saturating_sub(if terminal_width < 44 { 9 } else { 13 }),
-                    usize::from,
-                );
-                let layout = layout(width, terminal_width, display);
-                let mut spans = Vec::new();
-                if let Some(agent) = &layout.agent {
-                    spans.push(agent.clone().fg(highlight));
-                }
-                // Leave gaps transparent so the color underneath remains visible.
-                let gap = || " ".fg(Color::TRANSPARENT);
-                if layout.auto {
-                    spans.extend([gap(), "auto".fg(theme.text.muted)]);
-                }
-                if !layout.model.is_empty() {
-                    if layout.agent.is_some() {
-                        spans.extend([gap(), "·".fg(theme.text.muted), gap()]);
-                    }
-                    spans.push(layout.model.clone().fg(theme.text.base));
-                    if !layout.provider.is_empty() {
-                        spans.extend([gap(), layout.provider.clone().fg(theme.text.muted)]);
-                    }
-                    if let Some(variant) = layout.variant {
-                        spans.extend([gap(), "·".fg(theme.text.muted), gap()]);
-                        spans.push(variant.fg(theme.text.feedback.warning.base).bold());
-                    }
-                    if let Some((limit, danger)) = layout.limit {
-                        let color = if danger { theme.text.feedback.error.base } else { theme.text.muted };
-                        spans.extend([gap(), gap(), limit.fg(color)]);
-                    }
-                }
-                spans
-            }
+        let width = self.measured.get().map_or_else(
+            || usize::from(terminal_width).saturating_sub(if terminal_width < 44 { 9 } else { 13 }),
+            usize::from,
+        );
+        let layout = match mode {
+            Mode::Shell => Display { agent: Some("Shell".into()), ..Display::default() },
+            Mode::Normal if display.agent.is_none() => Display::default(),
+            Mode::Normal => layout(width, terminal_width, display),
         };
-        self.text.set_text(spans);
+        let mut prefix = Vec::new();
+        if let Some(agent) = layout.agent {
+            prefix.push(agent.fg(highlight));
+            if layout.auto {
+                prefix.extend([" ".fg(Color::TRANSPARENT), "auto".fg(theme.text.muted)]);
+            }
+            if !layout.model.is_empty() {
+                prefix.push(" · ".fg(theme.text.muted));
+            }
+        }
+        self.prefix.visible(!prefix.is_empty()).set_text(prefix);
+        self.model.visible(!layout.model.is_empty()).fg(theme.text.base).set_text(layout.model);
+        self.provider.visible(!layout.provider.is_empty()).fg(theme.text.muted).set_text(layout.provider);
+        self.separator.visible(layout.variant.is_some()).fg(theme.text.muted);
+        self.effort.visible(layout.variant.is_some());
+        if let Some(level) = layout.variant {
+            self.effort.fg(theme.text.feedback.warning.base).set_text(level);
+        }
+        self.limit.visible(layout.limit.is_some());
+        if let Some((limit, danger)) = layout.limit {
+            let color = if danger { theme.text.feedback.error.base } else { theme.text.muted };
+            self.limit.fg(color).set_text(limit);
+        }
     }
 }
 
 fn layout(width: usize, terminal_width: u16, display: &Display) -> Display {
-    let narrow = terminal_width < 44;
-    let agent = if narrow { None } else { display.agent.clone() };
-    let provider = if narrow { String::new() } else { display.provider.clone() };
-    let full = Display { agent: agent.clone(), provider, ..display.clone() };
-    let candidates = [
-        full.clone(),
-        Display { auto: false, ..full.clone() },
-        Display { auto: false, provider: String::new(), ..full },
-    ];
-    if let Some(fit) = candidates.into_iter().find(|candidate| flat(candidate).width() <= width) {
-        return fit;
+    let mut row = display.clone();
+    if terminal_width < 44 {
+        row.agent = None;
+        row.auto = false;
+        row.provider.clear();
     }
-    let prefix = agent.as_ref().map_or(0, |agent| format!("{agent} · ").width());
-    let suffix = display.variant.as_ref().map_or(0, |variant| format!(" · {variant}").width())
-        + display.limit.as_ref().map_or(0, |(limit, _)| format!("  {limit}").width());
-    Display {
-        agent,
-        auto: false,
-        model: truncate(&display.model, width.saturating_sub(prefix + suffix).max(9)),
-        provider: String::new(),
-        variant: display.variant.clone(),
-        limit: display.limit.clone(),
+    if flat(&row).width() <= width {
+        return row;
     }
+    row.auto = false;
+    if flat(&row).width() <= width {
+        return row;
+    }
+    row.provider.clear();
+    // Leave the model and effort reachable even in a narrow split pane.
+    let prefix = row.agent.as_ref().map_or(0, |agent| agent.width() + 3);
+    let level = row.variant.as_ref().map_or(0, |name| name.width() + 3);
+    let limit = row.limit.as_ref().map_or(0, |(label, _)| label.width() + 2);
+    let minimum = row.model.width().min(9);
+    let mut room = width;
+    if prefix + minimum + level + limit <= room {
+        room -= prefix;
+    } else {
+        row.agent = None;
+    }
+    if minimum + level + limit <= room {
+        room -= limit;
+    } else {
+        row.limit = None;
+    }
+    if let Some(name) = &row.variant {
+        if room < 5 {
+            row.variant = None;
+        } else {
+            // One cell per action plus the separator is the smallest useful pair.
+            let level = truncate(name, (room - 3).saturating_sub(row.model.width().min(4)).max(1));
+            room -= level.width() + 3;
+            row.variant = Some(level);
+        }
+    }
+    row.model = truncate(&row.model, room);
+    row
 }
 
 fn flat(layout: &Display) -> String {
@@ -272,6 +361,9 @@ fn flat(layout: &Display) -> String {
 
 /// `Locale.truncateWidth(text, width)` with the trailing space before `…` dropped.
 fn truncate(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if text.width() <= width {
         return text.to_owned();
     }
@@ -311,7 +403,7 @@ mod tests {
         }
         assert_eq!(layout(30, 100, &full).provider, "");
         let narrow = layout(18, 100, &full);
-        assert_eq!(narrow.model, "Claude S…");
+        assert_eq!(flat(&narrow), "Claude Son… · high");
         assert_eq!(layout(30, 40, &full).agent, None);
         // `auto` goes first.
         let auto = Display { auto: true, ..full };
@@ -328,10 +420,28 @@ mod tests {
             ..display("Claude Sonnet", "OpenCode / Anthropic", Some("high"))
         };
         assert_eq!(flat(&full), "Build · Claude Sonnet OpenCode / Anthropic · high  $5 left");
-        // The provider goes before the limit does, and the model truncates around it.
+        // The provider and profile label go before the remaining limit does.
         assert_eq!(layout(40, 100, &full).provider, "");
         let narrow = layout(30, 100, &full);
-        assert_eq!(narrow.model, "Claude S…");
+        assert_eq!(flat(&narrow), "Claude Sonnet · high  $5 left");
         assert_eq!(narrow.limit, full.limit);
+    }
+
+    #[test]
+    fn narrow_metadata_keeps_the_two_click_targets_in_bounds() {
+        for model in ["Claude Sonnet", "Модель", "東京"] {
+            for level in ["auto", "persistent", "высокий"] {
+                let full = display(model, "provider", Some(level));
+                for terminal in [40, 100] {
+                    for width in 0..80 {
+                        let shown = layout(width, terminal, &full);
+                        assert!(flat(&shown).width() <= width, "{width} {shown:?}");
+                        if width >= 5 {
+                            assert!(!shown.model.is_empty() && shown.variant.is_some(), "{width} {shown:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

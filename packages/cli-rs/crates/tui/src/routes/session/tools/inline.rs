@@ -1,4 +1,5 @@
-use super::dispatch::{Inline, InlineTool, Props, ToolView, finite, format_path, number};
+use super::dispatch::{Inline, Props, ToolView, finite, format_path, number};
+use super::generic::Disclosure;
 use crate::routes::session::messages::list::Context;
 use opencode_ui::tool_info::{SearchInput, SkillInput, WebFetchInput, WebSearchInput, web_search_provider_name};
 use opentui::prelude::View;
@@ -6,10 +7,10 @@ use opentui::prelude::View;
 type Line = fn(&Context<'_>, &Props<'_>) -> Inline;
 
 pub(super) fn row(cx: &Context<'_>, line: Line) -> Box<dyn ToolView> {
-    Box::new(Row(InlineTool::new(cx), line))
+    Box::new(Row(Disclosure::new(cx), line))
 }
 
-struct Row(InlineTool, Line);
+struct Row(Disclosure, Line);
 
 impl ToolView for Row {
     fn root(&self) -> &View {
@@ -19,7 +20,20 @@ impl ToolView for Row {
         self.0.restyle();
     }
     fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
-        self.0.set((self.1)(cx, props));
+        let mut inline = (self.1)(cx, props);
+        if matches!(props.part.name.as_str(), "web_fetch" | "web_search") {
+            inline.icon = if props.error().is_some() { "✗" } else { "✓" };
+            inline.pending = props.part.name.clone();
+            inline.text = format!(
+                "{} {}",
+                props.part.name,
+                props.input.get(if props.part.name == "web_fetch" { "url" } else { "query" }).text()
+            );
+        }
+        if !matches!(props.status(), super::dispatch::Status::Running | super::dispatch::Status::Streaming) {
+            inline.complete = true;
+        }
+        self.0.set(cx, props, inline);
     }
 }
 

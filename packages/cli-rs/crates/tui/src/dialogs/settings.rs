@@ -107,6 +107,16 @@ const fn toggle(
     choice(title, category, path, description, Lit::Bool(default), OFF_ON, OFF_ON_LABELS, keywords)
 }
 
+const fn scroll_toggle(
+    title: &'static str,
+    path: &'static [&'static str],
+    description: &'static str,
+    default: bool,
+    keywords: &'static [&'static str],
+) -> Setting {
+    choice(title, "Прокрутка", path, description, Lit::Bool(default), OFF_ON, &["выкл", "вкл"], keywords)
+}
+
 const fn number(
     title: &'static str,
     category: &'static str,
@@ -134,7 +144,8 @@ use Lit::Str as S;
 
 use crate::prelude::*;
 
-/// Settings in display order.
+/// Settings in display order. Core reports no prices and requires approvals.
+/// Change the permission mode with Core's /mode command.
 pub const SETTINGS: &[Setting] = &[
     choice(
         "Theme",
@@ -161,8 +172,8 @@ pub const SETTINGS: &[Setting] = &[
         "Appearance",
         &["animations"],
         "Whether spinners and transitions animate",
-        false,
-        &["motion", "effects"],
+        true,
+        &["motion", "effects", "анимации"],
     ),
     choice(
         "Sidebar",
@@ -251,14 +262,6 @@ pub const SETTINGS: &[Setting] = &[
         true,
         &["tokens per second", "throughput"],
     ),
-    toggle(
-        "Session cost",
-        "Session",
-        &["session", "footer_cost"],
-        "Whether the session's cost is shown in the footer",
-        false,
-        &["spend", "cost", "price", "footer", "money"],
-    ),
     choice(
         "New session location",
         "Session",
@@ -268,16 +271,6 @@ pub const SETTINGS: &[Setting] = &[
         &[S("launch"), S("inherit")],
         &["launch directory", "active session"],
         &["directory", "cwd", "inherit"],
-    ),
-    choice(
-        "Permissions",
-        "Session",
-        &["session", "permissions"],
-        "Whether permission requests ask you or auto accept",
-        S("prompt"),
-        &[S("prompt"), S("autoaccept")],
-        &["prompt", "auto accept"],
-        &["approve", "accept", "permission requests"],
     ),
     choice(
         "Mode",
@@ -319,16 +312,7 @@ pub const SETTINGS: &[Setting] = &[
         &["status icons", "always show numbers"],
         &["tab numbers", "number mode", "status icons"],
     ),
-    choice(
-        "Layout",
-        "Diffs",
-        &["diffs", "view"],
-        "Whether diffs are side by side or in one column",
-        S("auto"),
-        &[S("auto"), S("split"), S("unified")],
-        &[],
-        &["diff layout", "split diff", "unified diff"],
-    ),
+    // Only wrapping is configurable in the bundled unified diff.
     choice(
         "Wrapping",
         "Diffs",
@@ -339,38 +323,35 @@ pub const SETTINGS: &[Setting] = &[
         &[],
         &["diff wrap", "word wrap", "line wrap"],
     ),
-    toggle(
-        "File tree",
-        "Diffs",
-        &["diffs", "tree"],
-        "Whether a file tree is shown next to diffs",
+    scroll_toggle(
+        "Плавная прокрутка в Kitty",
+        &["scroll", "kitty_smooth"],
+        "В Kitty без tmux. Нужны анимации (Animations).",
         true,
-        &["diff files"],
+        &["scroll", "kitty_smooth", "плавность"],
     ),
-    toggle(
-        "Single patch",
-        "Diffs",
-        &["diffs", "single"],
-        "Whether diffs show one file at a time",
-        false,
-        &["one file", "selected file"],
+    scroll_toggle(
+        "Прокрутка средней кнопкой",
+        &["scroll", "middle_button"],
+        "Выше точки нажатия — вверх, ниже — вниз.",
+        true,
+        &["scroll", "middle_button", "колесо", "мышь"],
     ),
     number(
-        "Scroll speed",
-        "Input",
+        "Скорость прокрутки",
+        "Прокрутка",
         &["scroll", "speed"],
-        "How far each scroll step moves",
+        "Число строк за шаг колеса без ускорения.",
         3.0,
         Range { step: 0.25, min: 0.25, max: 10.0, format: |value| format!("{value:.2}") },
-        &["scrolling"],
+        &["scroll speed", "scrolling", "колесо"],
     ),
-    toggle(
-        "Acceleration",
-        "Input",
+    scroll_toggle(
+        "Ускорение",
         &["scroll", "acceleration"],
-        "Whether scrolling speeds up the faster you scroll",
+        "Чем быстрее крутите колесо, тем дальше шаг.",
         false,
-        &["scroll acceleration"],
+        &["scroll acceleration", "прокрутка", "колесо"],
     ),
     toggle("Mouse", "Input", &["mouse"], "Whether the interface responds to the mouse", true, &["mouse capture"]),
     toggle(

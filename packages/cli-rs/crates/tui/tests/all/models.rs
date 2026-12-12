@@ -1,379 +1,131 @@
-//! Model selection and usage dialogs against recorded cells and server responses.
+//! Proteus model selection, reasoning levels and preferences on a synthetic Core catalog.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use opencode_api::client::Client;
-use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_local::model_pref::Model;
-use opencode_local::storage::Storage;
-use opencode_parity::fixtures_dir;
-use opencode_store::{Data, Options as StoreOptions};
-use opencode_tui::dialogs::go_upsell::{self, Offer};
 use opencode_tui::dialogs::model;
-use opencode_tui::dialogs::{agent, usage, usage_model, variant};
-use opencode_tui::local::{Files, Local};
+use opencode_tui::local::Local;
 use opencode_tui::{Deps, Route};
-use opencode_ui::dialog::{DialogKeymap, Dialogs, route_keys};
-use opencode_ui::keymap::{Keybinds, Options};
 use opencode_ui::select;
-use opencode_ui::theme::{Catalog, Theme, ThemeMode};
-use opencode_ui::toast::Toasts;
-use opentui::prelude::*;
-use opentui::testing::TestApp;
+use opentui::prelude::{Attributes, MousePointer, Widget};
 use serde_json::{Value, json};
 
-use crate::support::{self, Harness, WAIT, deref_harness};
-
-struct Server {
-    routes: Value,
-    seen: Mutex<Vec<(String, String)>>,
-    writes: Mutex<Vec<(String, Value)>>,
-    /// Answers `/api/model` with an empty list, as the server does before its providers settle.
-    models_empty: std::sync::atomic::AtomicBool,
-}
-
-impl Server {
-    fn new() -> Arc<Self> {
-        let text = std::fs::read_to_string(fixtures_dir().join("E.16/server.json")).unwrap();
-        let mut server: Value = serde_json::from_str(&text).unwrap();
-        shift_resets(&mut server["routes"]);
-        Arc::new(Self {
-            routes: server["routes"].clone(),
-            seen: Mutex::default(),
-            writes: Mutex::default(),
-            models_empty: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
-
-    fn seen(&self) -> Vec<(String, String)> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-impl Transport for Server {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
-        let path = request.url.path().to_owned();
-        let query = request.url.query().map_or(String::new(), |q| format!("?{q}"));
-        self.seen.lock().unwrap().push((request.method.to_owned(), format!("{path}{query}")));
-        let location = json!({ "directory": "/project" });
-        let sent =
-            request.body.as_deref().and_then(|body| serde_json::from_slice::<Value>(body).ok()).unwrap_or(Value::Null);
-        if request.method != "GET" {
-            self.writes.lock().unwrap().push((path.clone(), sent.clone()));
-        }
-        let (status, body) = match (request.method, path.as_str()) {
-            ("POST", "/api/session") => (
-                200,
-                json!({ "data": {
-                    "id": sent["id"], "projectID": "project", "cost": 0,
-                    "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
-                    "time": { "created": 1, "updated": 1 }, "location": location,
-                } }),
-            ),
-            ("POST", path) if path.ends_with("/prompt") => (
-                200,
-                json!({ "data": {
-                    "id": sent["id"], "sessionID": path.split('/').nth(3), "time": { "created": 1 },
-                    "type": "user", "payload": { "text": sent["text"] }, "delivery": "steer",
-                } }),
-            ),
-            ("GET", "/api/config") => (200, json!([])),
-            ("GET", "/api/model") if self.models_empty.load(std::sync::atomic::Ordering::SeqCst) => {
-                (200, json!({ "location": location, "data": [] }))
-            }
-            ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
-            ("GET", path) if self.routes.get(path).is_some() => {
-                (200, json!({ "location": location, "data": self.routes[path] }))
-            }
-            _ => (404, json!({})),
-        };
-        Box::pin(async move { Ok(support::respond(status, &body)) })
-    }
-}
-
-/// Shift reset times by the local offset; the fixture records them in UTC.
-fn shift_resets(value: &mut Value) {
-    match value {
-        Value::Object(fields) => fields.iter_mut().for_each(|(key, field)| match field.as_i64() {
-            Some(at) if key == "resetsAt" => {
-                *field = json!(at - i64::from(opencode_util::time::Zone::Local.offset(at)) * 1000)
-            }
-            _ => shift_resets(field),
-        }),
-        Value::Array(items) => items.iter_mut().for_each(shift_resets),
-        _ => {}
-    }
-}
-
-fn preferences() -> Value {
-    let text = std::fs::read_to_string(fixtures_dir().join("E.16/server.json")).unwrap();
-    serde_json::from_str::<Value>(&text).unwrap()["preferences"].clone()
-}
-
-fn theme() -> Theme {
-    Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme
-}
-
-/// A temporary state directory holding the fixture's `model.json`.
-fn state() -> opencode_util::temp::TempDir {
-    let dir = opencode_util::temp::tempdir().unwrap();
-    std::fs::write(dir.path().join("model.json"), preferences().to_string()).unwrap();
-    dir
-}
-
-struct Kit {
-    app: TestApp,
-    local: Rc<Local>,
-    data: Data,
-    fixture: Arc<Server>,
-    _state: opencode_util::temp::TempDir,
-}
-
-fn kit(width: u16, height: u16) -> Kit {
-    kit_with(width, height, Server::new())
-}
-
-fn kit_with(width: u16, height: u16, fixture: Arc<Server>) -> Kit {
-    let app = support::dark_app(width, height);
-    let keymap = Rc::new(DialogKeymap::new(Keybinds::defaults(), Options::default()));
-    route_keys(&app, keymap.clone());
-    let toasts = Toasts::new(&app, theme(), &app.root());
-    let dialogs = Dialogs::new(&app, keymap, theme());
-    let client = Client::with_transport("http://opencode.local", fixture.clone()).unwrap();
-    let state = state();
-    let data = support::store(&app, client, StoreOptions { directory: "/project".into(), ..StoreOptions::default() });
-    let local = Local::new(
-        &app,
-        data.clone(),
-        dialogs,
-        toasts,
-        Some(Files { state: state.path().to_owned(), storage: None }),
-        std::rc::Weak::new(),
-    );
-    local.load();
-    local.load_usage(false);
-    let loaded = app.wait_until(WAIT, || {
-        local.ready()
-            && local.catalog_ready()
-            && local.integrations().is_some()
-            && matches!(local.usage(), Some(Some(_)))
-            && !local.agents().is_empty()
-            && !local.providers(|providers| providers.is_empty())
-    });
-    assert!(loaded, "the catalog never loaded: {:?}", fixture.seen());
-    Kit { app, local, data, fixture, _state: state }
-}
-
-impl Kit {
-    fn wait_for(&self, text: &str) {
-        let found = self.app.wait_until(WAIT, || self.app.text().contains(text));
-        assert!(found, "{text:?} never showed:\n{}", self.app.text());
-    }
-}
-
-#[test]
-fn a_connection_reads_the_catalogs_again_after_the_server_answered_before_its_providers() {
-    // The model route lists "the current snapshot", which may precede the providers' settlement; the
-    // `model.updated` that announces the settlement is not replayed to a subscription that opens after it. The
-    // client reads the catalogs before the stream connects, so the connection itself reads them again.
-    let fixture = Server::new();
-    fixture.models_empty.store(true, std::sync::atomic::Ordering::SeqCst);
-    let kit = kit_with(90, 34, fixture.clone());
-    assert_eq!(kit.local.models(|models| models.len()), 0);
-    assert!(kit.local.current().is_none());
-
-    fixture.models_empty.store(false, std::sync::atomic::Ordering::SeqCst);
-    kit.local.sync(&opencode_store::Changes::everything(&kit.data));
-    let loaded = kit.app.wait_until(WAIT, || !kit.local.models(|models| models.is_empty()));
-    assert!(loaded, "the catalogs were not read again: {:?}", fixture.seen());
-    let reads =
-        fixture.seen().iter().filter(|(method, path)| method == "GET" && path.starts_with("/api/model")).count();
-    assert_eq!(reads, 2, "{:?}", fixture.seen());
-}
-
-/// Closing frees each dialog's select, which its own handlers reach only while it is open.
-#[test]
-fn closing_the_model_and_usage_dialogs_frees_their_rows() {
-    let (kit, marker) = (kit(90, 60), Rc::new(()));
-    model::show(&kit.local, None);
-    kit.wait_for("Claude Haiku");
-    support::mark_at(&kit.app, "Claude Haiku", 3, &marker);
-    // Usage replaces the picker, then closes.
-    usage::show(&kit.local);
-    kit.wait_for("$0.50 left");
-    support::mark_at(&kit.app, "$0.50 left", 3, &marker);
-    kit.local.dialogs.clear();
-    assert!(kit.app.wait_until(WAIT, || Rc::strong_count(&marker) == 1), "a closed dialog kept its rows");
-}
-
-#[test]
-fn agent_and_variant_dialogs_match_typescript() {
-    let kit = kit(90, 34);
-    agent::show(&kit.local);
-    kit.wait_for("plan");
-    support::wait_fixture(&kit.app, "E.16/agent");
-    variant::show(&kit.local);
-    kit.wait_for("high");
-    support::wait_fixture(&kit.app, "E.16/variant");
-}
-
-#[test]
-fn usage_dialogs_match_typescript() {
-    let kit = kit(90, 34);
-    usage::show(&kit.local);
-    kit.wait_for("left");
-    support::wait_fixture(&kit.app, "E.16/usage");
-    kit.app.press("down");
-    kit.wait_for("Grok Code");
-    support::wait_fixture(&kit.app, "E.16/usage-down");
-    let sonnet = kit.local.models(|models| models[0].clone());
-    usage_model::show(&kit.local, sonnet);
-    kit.wait_for("remaining");
-    support::wait_fixture(&kit.app, "E.16/usage-model");
-}
-
-/// The Go allowance comes above the Console limits.
-#[test]
-fn a_go_allowance_matches_typescript() {
-    let mut server = Arc::into_inner(Server::new()).unwrap();
-    let limits = &mut server.routes["/api/experimental/usage/limits"];
-    let at = limits["budgets"][0]["resetsAt"].clone();
-    let meter = |percent: f64| json!({ "percent": percent, "limited": percent == 100.0, "resetsAt": at });
-    limits["go"] = json!({ "rolling": meter(100.0), "weekly": meter(61.5), "monthly": meter(0.4) });
-    let kit = kit_with(90, 34, Arc::new(server));
-    usage::show(&kit.local);
-    kit.wait_for("5-hour");
-    support::wait_fixture(&kit.app, "E.16/usage-go");
-}
-
-/// A limit on whole vendors names them as a list, and its price floor in dollars.
-#[test]
-fn a_vendor_limit_names_its_vendors_and_its_price_floor() {
-    let mut server = Arc::into_inner(Server::new()).unwrap();
-    let budgets = server.routes["/api/experimental/usage/limits"]["budgets"].as_array_mut().unwrap();
-    let mut vendors = budgets[1].clone();
-    vendors["id"] = json!("vendors");
-    vendors["per"] = json!("set");
-    vendors["vendors"] = json!(["Anthropic", "OpenAI", "xAI"]);
-    vendors["inputPriceAtLeast"] = json!(1234.5);
-    budgets.push(vendors);
-    let kit = kit_with(90, 34, Arc::new(server));
-    let sonnet = kit.local.models(|models| models[0].clone());
-    usage_model::show(&kit.local, sonnet);
-    let words = || kit.app.text().split_whitespace().collect::<Vec<_>>().join(" ");
-    let named =
-        kit.app.wait_until(WAIT, || words().contains("Anthropic, OpenAI, and xAI models over $1,234.50 per 1M"));
-    assert!(named, "{}", kit.app.text());
-}
-
-#[test]
-fn go_upsell_matches_typescript_when_compact() {
-    let kit = kit(80, 20);
-    go_upsell::show(
-        &kit.local,
-        Offer { reset: Some("3:00 PM".into()), can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) },
-    );
-    kit.wait_for("subscribe");
-    support::wait_fixture(&kit.app, "E.16/go-upsell");
-}
-
-#[test]
-fn go_upsell_art_moves_while_animations_run() {
-    let kit = kit(90, 34);
-    go_upsell::show(
-        &kit.local,
-        Offer { reset: Some("3:00 PM".into()), can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) },
-    );
-    kit.wait_for("subscribe");
-    let first = opencode_parity::Fixture::from_capture(&kit.app.render());
-    kit.app.advance(Duration::from_millis(500));
-    let later = opencode_parity::Fixture::from_capture(&kit.app.render());
-    assert!(!opencode_parity::compare(&first, &later).is_equal());
-}
-
-#[test]
-fn go_upsell_art_matches_typescript_when_still() {
-    let kit = kit(90, 34);
-    opencode_ui::motion::set_running(&kit.app, false);
-    go_upsell::show(
-        &kit.local,
-        Offer { reset: Some("3:00 PM".into()), can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) },
-    );
-    kit.wait_for("subscribe");
-    support::wait_fixture(&kit.app, "E.16/go-upsell-art");
-    // Without truecolor the reference uses full blocks for the logo; this renderer keeps its half blocks.
-    let fixtures = opencode_parity::fixtures_dir();
-    let expected = opencode_parity::Fixture::load(fixtures.join("E.16/go-upsell-art-256.json")).unwrap();
-    let comparison = opencode_parity::compare(&expected, &opencode_parity::Fixture::from_capture(&kit.app.render()));
-    assert!(fixtures.join("../deviations/DLG07-go-upsell-art.md").exists());
-    assert_eq!(comparison.differences.len(), 7, "{comparison}");
-    assert!(
-        comparison.differences.iter().all(|&(x, y)| expected.cell(x, y).is_some_and(|cell| cell.symbol == "█")),
-        "{comparison}"
-    );
-    opencode_ui::motion::set_running(&kit.app, true);
-}
-
-#[test]
-fn dialogs_send_reads_only() {
-    let kit = kit(90, 34);
-    model::show(&kit.local, None);
-    kit.wait_for("favorite");
-    usage::show(&kit.local);
-    kit.wait_for("left");
-    let seen = kit.fixture.seen();
-    assert!(seen.iter().all(|(method, _)| method == "GET"), "{seen:?}");
-    assert!(seen.iter().all(|(_, path)| !path.contains("session/stats")), "{seen:?}");
-    let paths: Vec<&str> = seen.iter().map(|(_, path)| path.split('?').next().unwrap()).collect();
-    for read in [
-        "/api/model",
-        "/api/provider",
-        "/api/agent",
-        "/api/integration",
-        "/api/config",
-        "/api/experimental/usage/limits",
-    ] {
-        assert!(paths.contains(&read), "{read} was not read: {seen:?}");
-    }
-    assert!(
-        seen.iter().all(|(_, path)| path.contains("location%5Bdirectory%5D=%2Fproject")
-            || path.contains("location[directory]=/project")),
-        "{seen:?}"
-    );
-}
+use crate::support::{self, DIRECTORY, Harness, Log, WAIT, deref_harness};
 
 struct Models {
     harness: Harness,
-    fixture: Arc<Server>,
+    log: Log,
+    available: Arc<AtomicBool>,
     state: PathBuf,
     _home: opencode_util::temp::TempDir,
 }
 
 deref_harness!(Models);
 
+fn model_ref(provider: &str, model: &str) -> Value {
+    json!({ "providerID": provider, "modelID": model })
+}
+
+fn preferences() -> Value {
+    json!({
+        "recent": [model_ref("anthropic", "claude-haiku")],
+        "favorite": [model_ref("openai", "gpt-5")],
+        "variant": {},
+    })
+}
+
+/// The bridge exports only the current profile, its models and the effort IDs each supports.
+/// No integration, prices, release dates or context limits are inferred on the terminal side.
+fn profile_model(provider: &str, id: &str, name: &str, efforts: &[&str]) -> Value {
+    let variants: Vec<_> = efforts.iter().map(|id| json!({ "id": id })).collect();
+    support::merge(
+        support::model(provider, id, name),
+        json!({"package": "proteus", "limit": {"context": 0, "output": 0}, "variants": variants}),
+    )
+}
+
+fn profile_provider(id: &str) -> Value {
+    json!({"id": id, "name": id, "activation": "enabled", "package": "proteus", "settings": {}})
+}
+
 fn mount() -> Models {
+    mount_with(true, preferences())
+}
+
+fn mount_with(available: bool, saved: Value) -> Models {
     let home = opencode_util::temp::tempdir().unwrap();
     let paths = support::home_paths(home.path());
     std::fs::create_dir_all(&paths.state).unwrap();
-    std::fs::write(paths.state.join("model.json"), preferences().to_string()).unwrap();
+    std::fs::write(paths.state.join("model.json"), saved.to_string()).unwrap();
     let state = paths.state.clone();
-    let fixture = Server::new();
-    let deps = Deps { roots: support::roots(paths, "test"), route: Route::Home, ..support::deps(fixture.clone()) };
-    let harness = support::mount(100, 34, deps);
-    let local = harness.tui.local.clone();
-    let loaded = harness.app.wait_until(WAIT, || {
-        local.ready() && local.catalog_ready() && local.integrations().is_some() && !local.agents().is_empty()
+    let ready = Arc::new(AtomicBool::new(available));
+    let serving = ready.clone();
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+        ("GET", "/api/model" | "/api/provider") if !serving.load(Ordering::SeqCst) => {
+            (200, support::list(DIRECTORY, json!([])))
+        }
+        ("GET", "/api/model") => (
+            200,
+            support::list(
+                DIRECTORY,
+                json!([
+                    profile_model("anthropic", "claude-sonnet", "Claude Sonnet", &["low", "high"]),
+                    profile_model("anthropic", "claude-haiku", "Claude Haiku", &[]),
+                    profile_model("openai", "gpt-5", "GPT-5", &[]),
+                    profile_model("openai", "gpt-5-mini", "GPT-5 mini", &[]),
+                    profile_model("openai_codex", "astra", "Astra", &["low", "medium", "persistent"]),
+                ]),
+            ),
+        ),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                DIRECTORY,
+                json!([profile_provider("anthropic"), profile_provider("openai"), profile_provider("openai_codex")]),
+            ),
+        ),
+        ("GET", "/api/agent") => {
+            let model = serving
+                .load(Ordering::SeqCst)
+                .then(|| json!({"providerID": "anthropic", "id": "claude-sonnet", "variant": "high"}));
+            let agent = support::merge(
+                support::agent("proteus", "primary", false),
+                json!({
+                    "name": "Proteus", "description": "Профиль Proteus", "model": model
+                }),
+            );
+            (200, support::list(DIRECTORY, json!([agent])))
+        }
+        ("POST", "/api/session") => {
+            let body = &seen.body;
+            let session = support::merge(
+                support::session(body["id"].as_str().unwrap(), "Test"),
+                json!({
+                    "agent": body["agent"], "model": body["model"],
+                }),
+            );
+            (200, json!({"data": session}))
+        }
+        _ => support::base(seen, DIRECTORY),
     });
-    assert!(loaded, "the catalog never loaded: {:?}", fixture.seen());
-    // Keys go to the home prompt once it shows its agent and model.
-    let harness = Models { harness, fixture, state, _home: home };
-    harness.wait_for("Build · Claude Sonnet");
-    harness.app.wait_until(Duration::from_millis(100), || false);
-    harness
+    let log = fake.log();
+    let deps = Deps { roots: support::roots(paths, "test"), route: Route::Home, ..support::deps(Arc::new(fake)) };
+    let h = Models { harness: support::mount(100, 34, deps), log, available: ready, state, _home: home };
+    let local = &h.tui.local;
+    h.wait("the profile catalog", || {
+        local.ready()
+            && local.catalog_ready()
+            && local.integrations().is_some()
+            && !local.agents().is_empty()
+            && local.providers(|providers| providers.is_empty() != available)
+    });
+    h.wait_for(if available { "Proteus · Claude Sonnet" } else { "Модель не выбрана" });
+    h
 }
 
 impl Models {
@@ -381,7 +133,7 @@ impl Models {
         serde_json::from_str(&std::fs::read_to_string(self.state.join("model.json")).unwrap()).unwrap()
     }
 
-    /// Waits until `model.json` satisfies `check` (writes run on a worker thread).
+    /// Waits until model.json satisfies the predicate. Writes run on a worker thread.
     fn wait_file(&self, check: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
         let found = self.app.wait_until(WAIT, || {
@@ -391,10 +143,322 @@ impl Models {
         assert!(found, "model.json never matched: {last}");
         last
     }
+
+    fn picker(&self) -> String {
+        self.leader("m");
+        self.wait_for("Search models")
+    }
+
+    fn choose(&self, query: &str, label: &str) {
+        self.picker();
+        self.app.type_text(query);
+        self.wait_for(label);
+        self.app.press("return");
+        self.wait_gone("Search models");
+    }
+
+    fn no_writes(&self) {
+        let seen = self.log.lock().unwrap();
+        for request in &*seen {
+            assert_eq!(request.method, "GET", "unexpected mutation of {}", request.path);
+            assert!(!request.path.contains("session/stats") && !request.path.contains("/usage"), "{}", request.path);
+        }
+    }
+
+    /// Exercise the complete home submit. Core receives the model in both the creation and
+    /// the subsequent selection, and the prompt must come after the selection succeeds.
+    fn submit(&self, expected: Value) {
+        self.no_writes();
+        self.app.type_text("hello");
+        self.app.press("return");
+        self.wait("a prompt after selecting the model", || {
+            self.log.lock().unwrap().iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt"))
+        });
+        let log = self.log.lock().unwrap();
+        let posts: Vec<_> = log.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        assert_eq!(posts[0].path, "/api/session");
+        assert_eq!(posts[0].body["agent"], "proteus");
+        assert_eq!(posts[0].body["model"], expected);
+        let id = posts[0].body["id"].as_str().unwrap();
+        assert_eq!(posts[1].path, format!("/api/session/{id}/model"));
+        assert_eq!(posts[1].body, json!({"model": expected}));
+        assert_eq!(posts[2].path, format!("/api/session/{id}/prompt"));
+        assert_eq!(posts[2].body["text"], "hello");
+    }
 }
 
-fn model_ref(provider: &str, model: &str) -> Value {
-    json!({ "providerID": provider, "modelID": model })
+#[test]
+fn a_connection_reads_the_catalogs_again_after_the_server_answered_before_its_providers() {
+    let h = mount_with(false, preferences());
+    let local = &h.tui.local;
+    assert!(local.current().is_none());
+    assert!(model::options(local, "").is_empty());
+    let reads = || h.log.lock().unwrap().iter().filter(|r| r.path == "/api/model").count();
+    let before = reads();
+    h.available.store(true, Ordering::SeqCst);
+    local.sync(&opencode_store::Changes::everything(&h.tui.data));
+    h.wait("the active model after reconnect", || local.current() == Some(Model::new("anthropic", "claude-sonnet")));
+    h.wait_for("Proteus · Claude Sonnet");
+    assert_eq!(reads(), before + 1);
+    assert_eq!(local.variant().as_deref(), Some("high"));
+    h.no_writes();
+}
+
+#[test]
+fn closing_the_model_and_reasoning_dialogs_frees_their_rows() {
+    let h = mount();
+    let marker = Rc::new(());
+    h.picker();
+    h.wait_for("Claude Haiku");
+    support::mark_at(&h.app, "Claude Haiku", 3, &marker);
+    h.app.type_text("astra");
+    h.wait_for("Astra");
+    h.app.press("return");
+    h.wait_for("По умолчанию");
+    support::mark_at(&h.app, "По умолчанию", 3, &marker);
+    h.app.press("escape");
+    h.wait("closed dialogs release their rows", || Rc::strong_count(&marker) == 1);
+    assert!(!h.tui.dialogs.is_open());
+    h.no_writes();
+}
+
+#[test]
+fn effort_aliases_open_the_same_picker_and_escape_keeps_the_profile_default() {
+    let h = mount();
+    for alias in ["/effort", "/variants", "/thinking"] {
+        h.app.type_text(alias);
+        h.wait_for("Глубина рассуждений");
+        h.app.press("return");
+        let screen = h.wait_for_all(&["По умолчанию", "low", "high"]);
+        assert_eq!(screen.matches("По умолчанию").count(), 1, "{screen}");
+        assert!(!screen.contains("persistent"), "{screen}");
+        h.app.press("escape");
+        h.wait_gone("По умолчанию");
+        assert_eq!(h.text(), "");
+        assert_eq!(h.tui.local.variant().as_deref(), Some("high"));
+    }
+    assert_eq!(h.model_json(), preferences());
+    h.no_writes();
+}
+
+#[test]
+fn choosing_an_effort_from_the_dialog_updates_the_preference_and_submission() {
+    let h = mount();
+    h.dispatch("variant.list");
+    h.wait_for("По умолчанию");
+    h.app.press("up");
+    h.app.press("return");
+    h.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "low");
+    assert_eq!(h.tui.local.variant().as_deref(), Some("low"));
+    h.submit(json!({"providerID": "anthropic", "id": "claude-sonnet", "variant": "low"}));
+}
+
+#[test]
+fn choosing_default_resets_the_saved_override_and_omits_the_wire_variant() {
+    let mut saved = preferences();
+    saved["variant"]["anthropic/claude-sonnet"] = json!("low");
+    let h = mount_with(true, saved);
+    assert_eq!(h.tui.local.variant().as_deref(), Some("low"));
+    h.dispatch("variant.list");
+    h.wait_for("По умолчанию");
+    h.app.press("up");
+    h.app.press("return");
+    h.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "default");
+    assert_eq!(h.tui.local.variant(), None);
+    h.submit(json!({"providerID": "anthropic", "id": "claude-sonnet"}));
+}
+
+#[test]
+fn core_effort_ids_survive_model_search_and_submission() {
+    let h = mount();
+    h.choose("astra persistent", "Astra");
+    assert!(!h.tui.dialogs.is_open());
+    assert_eq!(h.tui.local.variant().as_deref(), Some("persistent"));
+    h.wait_file(|file| file["variant"]["openai_codex/astra"] == "persistent");
+    h.submit(json!({"providerID": "openai_codex", "id": "astra", "variant": "persistent"}));
+}
+
+#[test]
+fn a_saved_effort_is_scoped_to_its_model_and_reused_without_prompting_again() {
+    let h = mount();
+    h.choose("astra medium", "Astra");
+    h.wait_file(|file| file["variant"]["openai_codex/astra"] == "medium");
+    h.choose("mini", "GPT-5 mini");
+    assert_eq!(h.tui.local.variant(), None);
+    assert!(h.tui.local.variants().is_empty());
+    h.choose("sonnet", "Claude Sonnet");
+    assert_eq!(h.tui.local.variant().as_deref(), Some("high"));
+    h.choose("astra", "Astra");
+    assert!(!h.tui.dialogs.is_open());
+    assert_eq!(h.tui.local.variant().as_deref(), Some("medium"));
+    h.no_writes();
+}
+
+#[test]
+fn an_unsupported_saved_level_is_never_offered_or_submitted() {
+    let mut saved = preferences();
+    saved["variant"]["anthropic/claude-sonnet"] = json!("retired");
+    let h = mount_with(true, saved);
+    assert_eq!(h.tui.local.variant(), None);
+    h.dispatch("variant.list");
+    let screen = h.wait_for_all(&["По умолчанию", "low", "high"]);
+    assert!(!screen.contains("retired"), "{screen}");
+    h.app.press("escape");
+    h.submit(json!({"providerID": "anthropic", "id": "claude-sonnet"}));
+}
+
+#[test]
+fn a_model_without_effort_options_does_not_offer_a_fake_choice() {
+    let h = mount();
+    h.choose("haiku", "Claude Haiku");
+    assert!(h.tui.local.variants().is_empty());
+    h.dispatch("variant.list");
+    h.wait_for("Глубина рассуждений недоступна");
+    assert!(!h.tui.dialogs.is_open());
+    h.app.press("ctrl+t");
+    assert_eq!(h.tui.local.variant(), None);
+    assert!(h.model_json()["variant"].get("anthropic/claude-haiku").is_none());
+    h.no_writes();
+}
+
+#[test]
+fn dialogs_only_read_the_current_project_catalog_without_account_or_usage_calls() {
+    let h = mount();
+    h.picker();
+    h.app.press("escape");
+    h.dispatch("variant.list");
+    h.wait_for("По умолчанию");
+    h.app.press("escape");
+    h.no_writes();
+    assert!(h.tui.local.usage().is_none());
+    assert!(h.tui.local.limit_label().is_none());
+    let log = h.log.lock().unwrap();
+    for path in ["/api/model", "/api/provider", "/api/agent", "/api/integration", "/api/config"] {
+        let requests = log.iter().filter(|r| r.path == path).collect::<Vec<_>>();
+        assert!(!requests.is_empty(), "missing catalog read for {path}");
+        for request in requests {
+            assert_eq!(request.param("location[directory]"), DIRECTORY, "{path}");
+        }
+    }
+    assert!(!log.iter().any(|r| r.path.contains("/account") || r.path.contains("/auth")));
+}
+
+/// Exercise the actual hit region and the underline independently of the command registry.
+fn click_label(h: &Harness, label: &str) {
+    let (x, y) = h.find(label);
+    h.app.hover(x, y);
+    let underlined =
+        || h.app.render().cell(u32::from(x), u32::from(y)).unwrap().attributes.contains(Attributes::UNDERLINE);
+    assert_eq!(h.app.app().mouse_pointer(), MousePointer::POINTER, "{label}");
+    assert!(underlined(), "{label}");
+    h.app.hover(0, 0);
+    assert!(!underlined(), "{label}");
+    h.app.click(x, y);
+}
+
+#[test]
+fn clicking_home_model_and_provider_opens_the_picker_without_changing_the_draft() {
+    let h = mount();
+    h.app.type_text("keep this draft");
+    h.app.press("left");
+    let cursor = h.textarea().cursor_offset();
+    h.wait_for("Claude Sonnet anthropic · high");
+    click_label(&h, "Claude Sonnet");
+    h.wait_for("Search models");
+    h.app.press("escape");
+    h.wait_gone("Search models");
+    assert_eq!(h.tui.local.current(), Some(Model::new("anthropic", "claude-sonnet")));
+    click_label(&h, "anthropic");
+    h.wait_for("Search models");
+    h.app.type_text("mini");
+    h.wait_for("GPT-5 mini");
+    h.app.press("return");
+    h.wait_gone("Search models");
+    h.wait_for("GPT-5 mini openai");
+    let (x, y) = h.find("GPT-5 mini openai");
+    let line = h.app.render().row(u32::from(y));
+    assert!(!line.contains(" · auto") && !line.contains("high"), "{line}");
+    h.app.hover(x + "GPT-5 mini openai".len() as u16 + 2, y);
+    assert_ne!(h.app.app().mouse_pointer(), MousePointer::POINTER);
+    assert_eq!(h.tui.local.current(), Some(Model::new("openai", "gpt-5-mini")));
+    assert_eq!(h.text(), "keep this draft");
+    assert_eq!(h.textarea().cursor_offset(), cursor);
+    assert!(h.textarea().is_focused());
+    h.no_writes();
+}
+
+#[test]
+fn clicking_an_effort_opens_the_picker_in_a_narrow_prompt_and_can_reset_it() {
+    let h = mount();
+    h.app.resize(36, 26);
+    h.wait_for("Claude Sonnet · high");
+    let (x, y) = h.find("Claude Sonnet");
+    let line = h.app.render().row(u32::from(y));
+    assert!(!line.contains("anthropic"), "{line}");
+    // A drag across the labels and a click on their separator open neither action.
+    h.app.drag((x, y), h.find("high"));
+    h.app.click(x + "Claude Sonnet ".len() as u16, y);
+    assert!(!h.tui.dialogs.is_open());
+    click_label(&h, "high");
+    h.wait_for_all(&["По умолчанию", "low", "high"]);
+    assert_eq!(h.tui.local.variant().as_deref(), Some("high"), "clicking must not cycle the level");
+    h.app.press("up");
+    h.app.press("up");
+    h.app.press("return");
+    h.wait_for("Claude Sonnet · auto");
+    h.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "default");
+    assert!(h.tui.local.variant().is_none());
+    h.app.resize(100, 34);
+    h.wait_for("Claude Sonnet anthropic · auto");
+    click_label(&h, "auto");
+    h.wait_for("По умолчанию");
+    h.app.press("escape");
+    assert!(h.tui.local.variant().is_none());
+    h.no_writes();
+}
+
+#[test]
+fn clicking_session_labels_keeps_the_draft_and_applies_the_effort_only_on_submit() {
+    let h = crate::prompt::Setup::new(crate::prompt::session_route());
+    h.ready();
+    h.app.type_text("message in progress");
+    h.wait_for("Model M p · auto");
+    click_label(&h, "Model M");
+    h.wait_for("Search models");
+    h.app.press("escape");
+    h.wait_gone("Search models");
+    click_label(&h, "auto");
+    h.wait_for_all(&["По умолчанию", "high"]);
+    assert_eq!(h.tui.local.variant(), None);
+    h.app.press("down");
+    h.app.press("return");
+    h.wait_for("Model M p · high");
+    assert_eq!(h.text(), "message in progress");
+    assert!(h.textarea().is_focused());
+    assert!(h.requests("POST", "/model").is_empty());
+    assert!(h.requests("POST", "/prompt").is_empty());
+    h.app.press("return");
+    let sent = h.wait_request("POST", "/api/session/ses_a/prompt", 1);
+    assert_eq!(sent[0]["text"], "message in progress");
+    let selected = h.requests("POST", "/api/session/ses_a/model");
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0]["model"], json!({"providerID": "p", "id": "m", "variant": "high"}));
+}
+
+#[test]
+fn clicking_the_model_dismisses_completion_without_running_or_erasing_the_pending_command() {
+    let h = mount();
+    h.app.type_text("/mo");
+    h.wait_for("Выбрать модель");
+    click_label(&h, "Claude Sonnet");
+    h.wait_for("Search models");
+    h.app.press("escape");
+    h.wait_gone("Search models");
+    assert_eq!(h.text(), "/mo");
+    assert!(h.textarea().is_focused());
+    assert!(!h.app.text().contains("Выбрать модель"));
+    h.no_writes();
 }
 
 #[test]
@@ -414,42 +478,33 @@ fn leader_m_picks_a_model_and_saves_it_as_recent() {
     assert_eq!(file["favorite"], json!([model_ref("openai", "gpt-5")]));
     assert!(!h.tui.dialogs.is_open(), "no variants, so the dialog closes");
     assert_eq!(local.current(), Some(Model::new("openai", "gpt-5-mini")));
-    assert_no_writes(&h.fixture);
+    h.no_writes();
 }
 
 #[test]
-fn the_model_picker_shows_no_usage_with_the_limits_loaded() {
-    let kit = kit(90, 60);
-    model::show(&kit.local, None);
-    kit.wait_for("favorite ctrl+f");
-    let screen = kit.app.text();
-    for text in ["usage ctrl+u", "left"] {
+fn the_model_picker_only_offers_supported_actions() {
+    let h = mount();
+    h.picker();
+    let screen = h.wait_for("favorite ctrl+f");
+    for text in ["usage ctrl+u", "connect integration", "view all integrations", "subscribe", "OpenCode Go"] {
         assert!(!screen.contains(text), "{text:?} showed:\n{screen}");
     }
-    kit.app.press("ctrl+u");
-    kit.app.wait_until(Duration::from_millis(100), || false);
-    assert!(kit.app.text().contains("Search models"), "ctrl+u left the picker:\n{}", kit.app.text());
+    for (id, key) in [("model.dialog.provider", "ctrl+a"), ("model.dialog.usage", "ctrl+u")] {
+        assert!(h.tui.keymap.shortcut_all(id).is_none(), "{id}");
+        h.app.press(key);
+        h.app.render();
+        assert!(h.app.text().contains("Search models"), "{key} left the picker:\n{}", h.app.text());
+    }
+    assert!(h.tui.keymap.shortcut_all("model.dialog.favorite").is_some());
+    h.no_writes();
 }
 
 #[test]
 fn the_prompt_shows_and_submits_the_model_picked_in_the_dialog() {
     let h = mount();
-    h.app.press("ctrl+x");
-    h.app.press("m");
-    h.wait_for("Search models");
-    h.app.type_text("mini");
-    h.wait_for("GPT-5 mini");
-    h.app.press("return");
-    h.wait_for("GPT-5 mini");
-    h.app.type_text("hello");
-    h.app.press("return");
-    let created =
-        h.app.wait_until(WAIT, || h.fixture.writes.lock().unwrap().iter().any(|(path, _)| path == "/api/session"));
-    let writes = h.fixture.writes.lock().unwrap().clone();
-    assert!(created, "no session was created: {writes:?}");
-    let (_, body) = writes.iter().find(|(path, _)| path == "/api/session").unwrap();
-    assert_eq!(body["model"], json!({ "providerID": "openai", "id": "gpt-5-mini" }), "{body}");
-    assert_eq!(body["agent"], "build", "{body}");
+    h.choose("mini", "GPT-5 mini");
+    h.wait_for("Proteus · GPT-5 mini");
+    h.submit(json!({ "providerID": "openai", "id": "gpt-5-mini" }));
 }
 
 #[test]
@@ -464,26 +519,24 @@ fn ctrl_f_favorites_the_selected_model() {
     h.wait_file(|file| file["favorite"][0] == model_ref("anthropic", "claude-haiku"));
     // The favorite shows in the list at once: the row's action turns into unfavorite.
     h.wait_for("unfavorite");
-    assert_no_writes(&h.fixture);
+    h.no_writes();
 }
 
 #[test]
-fn cycle_commands_move_through_recents_favorites_agents_and_variants() {
+fn cycle_commands_move_through_recents_and_favorites_without_changing_profile() {
     let h = mount();
-    let local = h.tui.local.clone();
+    let local = &h.tui.local;
     h.app.press("f2");
     assert_eq!(local.current(), Some(Model::new("anthropic", "claude-haiku")));
-    h.tui.keymap.dispatch("model.cycle_favorite", None);
+    h.dispatch("model.cycle_favorite");
     assert_eq!(local.current(), Some(Model::new("openai", "gpt-5")));
     h.wait_file(|file| file["recent"][0] == model_ref("openai", "gpt-5"));
-    h.tui.keymap.dispatch("variant.list", None);
-    h.wait_for("No variants available");
-    h.tui.keymap.dispatch("agent.cycle", None);
-    assert_eq!(local.agent().map(|agent| agent.id.0).as_deref(), Some("plan"));
-    h.tui.keymap.dispatch("agent.cycle.reverse", None);
-    assert_eq!(local.agent().map(|agent| agent.id.0).as_deref(), Some("build"));
+    h.dispatch("model.cycle_recent_reverse");
+    assert_eq!(local.current(), Some(Model::new("anthropic", "claude-haiku")));
+    h.dispatch("model.cycle_favorite_reverse");
     assert_eq!(local.current(), Some(Model::new("openai", "gpt-5")));
-    assert_no_writes(&h.fixture);
+    assert_eq!(local.agent().unwrap().id.as_str(), "proteus");
+    h.no_writes();
 }
 
 #[test]
@@ -574,33 +627,47 @@ fn a_session_switched_to_a_hidden_agent_reports_it_as_current_without_listing_it
 }
 
 #[test]
-fn leader_a_switches_the_agent() {
+fn the_profile_cannot_be_switched_by_local_agent_actions() {
     let h = mount();
-    h.app.press("ctrl+x");
-    h.app.press("a");
-    let screen = h.wait_for("Search agents");
-    assert!(!screen.contains("general"), "subagents are hidden:\n{screen}");
-    h.app.press("down");
-    h.app.press("return");
-    assert_eq!(h.tui.local.agent().map(|agent| agent.id.0).as_deref(), Some("plan"));
+    let before = h.tui.local.current();
+    for id in ["agent.list", "agent.cycle", "agent.cycle.reverse"] {
+        assert!(h.tui.keymap.commands().iter().all(|item| item.id != id));
+        assert!(h.tui.keymap.shortcut_all(id).is_none(), "{id}");
+        h.dispatch(id);
+        assert!(!h.tui.dialogs.is_open());
+        assert_eq!(h.tui.local.agent().unwrap().id.as_str(), "proteus");
+    }
+    h.leader("a");
+    h.app.render();
     assert!(!h.tui.dialogs.is_open());
+    assert_eq!(h.tui.local.current(), before);
+    h.no_writes();
 }
 
 #[test]
-fn usage_opens_from_its_command_and_a_row_opens_its_limits() {
+fn local_billing_and_provider_commands_are_not_registered() {
     let h = mount();
-    h.tui.keymap.dispatch("usage.show", None);
-    h.wait_for("$0.50 left");
-    h.app.press("return");
-    let screen = h.wait_for("Usage › Claude Sonnet");
-    assert!(screen.contains("$9.50 used of $10"), "{screen}");
-    assert!(screen.contains("Only you"), "{screen}");
-    assert_no_writes(&h.fixture);
+    for id in ["usage.show", "provider.connect"] {
+        assert!(h.tui.keymap.commands().iter().all(|item| item.id != id));
+        assert!(h.tui.keymap.shortcut_all(id).is_none());
+        h.dispatch(id);
+        assert!(!h.tui.dialogs.is_open());
+    }
+    h.picker();
+    let screen = h.wait_for_all(&["Claude Haiku", "GPT-5 mini", "Astra"]);
+    for text in ["$0", "per 1M tokens", "0 context", "Jan 1970", "Free", "subscribe"] {
+        assert!(!screen.contains(text), "invented {text:?} in\n{screen}");
+    }
+    for row in model::options(&h.tui.local, "") {
+        if let Some(detail) = row.detail {
+            assert!(matches!(detail, select::Detail::Text(text) if text.is_empty()), "{}", row.title);
+        }
+    }
+    h.no_writes();
 }
 
 #[test]
-fn model_json_is_shared_with_the_typescript_client() {
-    let Some(oracle) = support::oracle("E.16-model-json.ts") else { return };
+fn model_json_round_trips_an_independent_update_and_notifies_the_watcher() {
     let h = mount();
     h.app.press("ctrl+x");
     h.app.press("m");
@@ -612,7 +679,7 @@ fn model_json_is_shared_with_the_typescript_client() {
     h.app.press("escape");
     h.app.press("ctrl+t");
     h.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "default");
-    let read = run(&oracle, &["load", h.state.to_str().unwrap()]);
+    let read = h.model_json();
     assert_eq!(
         read,
         json!({
@@ -622,7 +689,13 @@ fn model_json_is_shared_with_the_typescript_client() {
         })
     );
     // An independent writer uses the same lock; the TUI should pick up its update through the watcher.
-    run(&oracle, &["recent", h.state.to_str().unwrap(), "openai", "gpt-5-mini"]);
+    let second = opencode_local::model_pref::ModelPreferences::new(&h.state);
+    second.add_recent(&Model::new("openai", "gpt-5-mini")).unwrap();
+    let updated = h.model_json();
+    assert_eq!(updated["recent"][0], model_ref("openai", "gpt-5-mini"));
+    assert_eq!(updated["recent"][1], read["recent"][0]);
+    assert_eq!(updated["favorite"], read["favorite"]);
+    assert_eq!(updated["variant"], read["variant"]);
     let local = h.tui.local.clone();
     let reloaded = h.app.wait_until(WAIT, || local.recent().first() == Some(&Model::new("openai", "gpt-5-mini")));
     assert!(reloaded, "the watcher never reloaded: {:?}", local.recent());
@@ -630,151 +703,54 @@ fn model_json_is_shared_with_the_typescript_client() {
 }
 
 #[test]
-fn go_upsell_is_offered_once_a_day_and_remembers_dont_show() {
+fn a_saved_default_survives_reopening_the_profile_even_with_a_configured_level() {
     let h = mount();
-    let local = h.tui.local.clone();
-    let storage = Storage::new(&h.state, "test").unwrap();
-    let offer = || Offer { reset: None, can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) };
-    let now = 1_800_000_000_000.0;
-    go_upsell::offer(&local, offer(), now);
-    h.wait_for("Free limit reached");
-    let stored = storage.load("go-upsell", &json!({})).unwrap();
-    assert_eq!(stored, json!({ "lastSeenAt": now as i64 }));
-    h.app.press("left");
-    h.app.press("return");
-    assert!(!h.tui.dialogs.is_open());
-    go_upsell::offer(&local, offer(), now + 1000.0);
-    h.app.wait_until(Duration::from_millis(200), || false);
-    assert!(!h.tui.dialogs.is_open());
-    go_upsell::offer(&local, offer(), now + 86_400_000.0);
-    h.wait_for("Free limit reached");
-    h.app.press("left");
-    h.app.press("left");
-    h.app.press("return");
-    let saved = h.app.wait_until(WAIT, || storage.load("go-upsell", &json!({})).unwrap()["dontShow"] == true);
-    assert!(saved, "{}", storage.load("go-upsell", &json!({})).unwrap());
-    assert_no_writes(&h.fixture);
+    h.app.press("ctrl+t");
+    let saved = h.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "default");
+    drop(h);
+    let reopened = mount_with(true, saved);
+    assert_eq!(reopened.tui.local.variant(), None);
+    assert_eq!(reopened.tui.local.variants(), ["low", "high"]);
+    reopened.app.press("ctrl+t");
+    assert_eq!(reopened.tui.local.variant().as_deref(), Some("low"));
+    reopened.wait_file(|file| file["variant"]["anthropic/claude-sonnet"] == "low");
+    reopened.no_writes();
 }
 
 #[test]
-fn lists_every_provider_of_the_integration_just_connected() {
-    let dir = "/tmp/opencode/app";
-    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("GET", "/api/location") => (200, support::location(dir)),
-        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
-        ("GET", "/api/integration") => (
-            200,
-            support::list(
-                dir,
-                json!([{
-                    "id": "opencode",
-                    "name": "OpenCode",
-                    "methods": [{ "type": "oauth", "id": "oauth", "label": "OpenCode account" }],
-                    "connections": [{ "type": "credential", "id": "cred_1", "label": "Personal", "method": "oauth" }],
-                }]),
-            ),
-        ),
-        ("GET", "/api/provider") => (
-            200,
-            support::list(
-                dir,
-                json!([
-                    {
-                        "id": "opencode", "name": "Personal / OpenCode", "integrationID": "opencode",
-                        "activation": "enabled", "package": "opencode",
-                    },
-                    {
-                        "id": "opencode-go", "name": "OpenCode Go", "integrationID": "opencode",
-                        "activation": "enabled", "package": "opencode",
-                    },
-                    { "id": "ollama", "name": "Ollama", "activation": "enabled", "package": "openai-compatible" },
-                ]),
-            ),
-        ),
-        ("GET", "/api/model") => (
-            200,
-            support::list(
-                dir,
-                json!([
-                    support::model("opencode", "zen", "Zen Model"),
-                    support::model("opencode-go", "go", "Go Model"),
-                    support::model("ollama", "local", "Local Model"),
-                ]),
-            ),
-        ),
-        _ => support::base(seen, dir),
-    });
-    let home = opencode_util::temp::tempdir().unwrap();
-    let deps = Deps {
-        directory: dir.into(),
-        roots: support::roots(support::home_paths(home.path()), "test"),
-        route: Route::Home,
-        ..support::deps(Arc::new(fake))
-    };
-    let h = support::mount(100, 34, deps);
-    let local = h.tui.local.clone();
-    assert!(h.app.wait_until(WAIT, || local.ready() && local.catalog_ready() && local.connected()));
-    model::show(&local, Some("opencode".into()));
-    let screen = h.wait_for("Search models");
-    assert!(screen.contains("Zen Model"), "{screen}");
-    assert!(screen.contains("Go Model"), "{screen}");
-    assert!(!screen.contains("Local Model"), "{screen}");
+fn the_same_model_id_from_different_providers_keeps_its_provider_and_efforts() {
+    let providers = json!([profile_provider("alpha"), profile_provider("beta")]);
+    let models = json!([
+        profile_model("alpha", "shared", "Shared", &["low"]),
+        profile_model("beta", "shared", "Shared", &["high"]),
+    ]);
+    let (h, _home) = serve(providers, models);
+    for (provider, level) in [("beta", "high"), ("alpha", "low")] {
+        h.leader("m");
+        h.wait_for("Search models");
+        h.app.type_text(&format!("{provider}/shared {level}"));
+        h.wait_for(&format!("Shared {provider}"));
+        h.app.press("return");
+        h.wait_gone("Search models");
+        assert_eq!(h.tui.local.current(), Some(Model::new(provider, "shared")));
+        assert_eq!(h.tui.local.variants(), [level]);
+        assert_eq!(h.tui.local.variant().as_deref(), Some(level));
+    }
 }
 
 #[test]
-fn lists_models_of_a_provider_declared_only_in_config() {
-    let dir = "/tmp/opencode/app";
-    let free = support::merge(
-        support::model("opencode", "free", "Free Model"),
-        json!({ "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }] }),
-    );
-    let local_model = support::model("ollama", "local", "Local Model");
-    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("GET", "/api/location") => (200, support::location(dir)),
-        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
-        ("GET", "/api/integration") => (
-            200,
-            support::list(
-                dir,
-                json!([{
-                    "id": "ollama",
-                    "name": "Ollama",
-                    "methods": [{ "type": "key" }],
-                    "connections": [],
-                }]),
-            ),
-        ),
-        ("GET", "/api/provider") => (
-            200,
-            support::list(
-                dir,
-                json!([
-                    { "id": "opencode", "name": "OpenCode", "activation": "auto", "package": "opencode" },
-                    { "id": "ollama", "name": "Ollama", "activation": "enabled", "package": "openai-compatible" },
-                ]),
-            ),
-        ),
-        ("GET", "/api/model") => (200, support::list(dir, json!([free.clone(), local_model.clone()]))),
-        _ => support::base(seen, dir),
-    });
-    let home = opencode_util::temp::tempdir().unwrap();
-    let deps = Deps {
-        directory: dir.into(),
-        roots: support::roots(support::home_paths(home.path()), "test"),
-        route: Route::Home,
-        ..support::deps(Arc::new(fake))
-    };
-    let h = support::mount(100, 34, deps);
-    let local = h.tui.local.clone();
-    assert!(h.app.wait_until(WAIT, || {
-        local.ready()
-            && local.catalog_ready()
-            && local.integrations().is_some()
-            && !local.providers(|providers| providers.is_empty())
-    }));
-    model::show(&local, None);
-    let screen = h.wait_for("Local Model");
-    assert!(!screen.contains("Free models"), "{screen}");
+fn a_profile_catalog_needs_no_separate_integration_or_sign_in() {
+    let h = mount();
+    let local = &h.tui.local;
+    assert!(local.integrations().unwrap().is_empty());
+    assert!(local.connected());
+    let rows = grouped(local);
+    let listed: Vec<_> = rows.into_iter().map(|row| row.value).collect();
+    let available =
+        local.models(|items| items.iter().map(|item| Model::new(&item.provider_id.0, &item.id)).collect::<Vec<_>>());
+    assert_eq!(listed.len(), 5);
+    assert!(available.iter().all(|model| listed.contains(model)), "{listed:?}");
+    h.no_writes();
 }
 
 #[test]
@@ -795,22 +771,23 @@ fn search_ties_keep_the_servers_newest_first_order() {
     let screen = h.wait_for("Luna OpenAI");
     let at = |name: &str| screen.find(name).unwrap_or_else(|| panic!("no {name}:\n{screen}"));
     assert!(at("GPT-6.2 Sol") < at("GPT-6.1 Terra") && at("GPT-6.1 Terra") < at("GPT-5.6 Luna"), "{screen}");
-    assert!(fixtures_dir().join("../deviations/E16-model-search-ties.md").exists());
+    h.app.press("return");
+    assert_eq!(h.tui.local.current(), Some(Model::new("openai", "gpt-6.2-sol")));
 }
 
 #[test]
-fn free_model_search_ties_keep_the_servers_order() {
-    let provider = json!({ "id": "opencode", "name": "OpenCode", "activation": "auto", "package": "opencode" });
-    let free = json!({ "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }] });
-    let models = ["Pickle 3", "Pickle 2", "Pickle 1", "Grok"]
-        .map(|name| support::merge(support::model("opencode", name, name), free.clone()));
+fn equal_title_matches_keep_the_profile_order() {
+    let provider = profile_provider("local");
+    let models = ["Pickle 3", "Pickle 2", "Pickle 1", "Grok"].map(|name| profile_model("local", name, name, &[]));
     let (h, _home) = picker(provider, json!(models));
-    h.wait_for("Free models");
+    h.wait_for("Grok");
     h.app.type_text("pickle");
     h.wait_gone("Grok");
     let screen = h.app.text();
     let at = |name: &str| screen.find(name).unwrap_or_else(|| panic!("no {name}:\n{screen}"));
     assert!(at("Pickle 3") < at("Pickle 2") && at("Pickle 2") < at("Pickle 1"), "{screen}");
+    h.app.press("return");
+    assert_eq!(h.tui.local.current(), Some(Model::new("local", "Pickle 3")));
 }
 
 /// The model picker's measure: each query a person types for a model lists that
@@ -834,10 +811,11 @@ fn model_picker_corpus() {
     let (providers, models) = corpus_catalog();
     let (h, _home) = serve(providers, models);
     for &(query, provider, id) in CORPUS {
-        let first = model::options(&h.tui.local, query).into_iter().next().map(|row| row.value);
-        assert_eq!(first, Some(Model::new(provider, id)), "{query}");
+        let results = model::options(&h.tui.local, query);
+        let wanted = Model::new(provider, id);
+        assert_eq!(results.first().map(|row| &row.value), Some(&wanted), "{query}");
+        assert_eq!(results.iter().filter(|row| row.value == wanted).count(), 1, "{query}");
     }
-    assert!(fixtures_dir().join("../deviations/E16-model-picker.md").exists());
 }
 
 #[test]
@@ -951,8 +929,7 @@ fn models_of(models: &Value) -> Vec<Model> {
     models.map(|m| Model::new(m["providerID"].as_str().unwrap(), m["id"].as_str().unwrap())).collect()
 }
 
-/// The corpus catalog, cut from models.dev (`packages/core/src/models-dev/snapshot.txt`) with its release dates: the
-/// providers, in the picker's provider order, and the models in server order (newest first). Each provider is one
+/// A sample of model families with release dates, in server order (newest first). Each provider is one
 /// family, so a model's versions are those whose titles differ only in their version numbers.
 fn corpus_catalog() -> (Value, Value) {
     const PROVIDERS: &[(&str, &str)] = &[
@@ -1016,7 +993,7 @@ fn picker(provider: Value, models: Value) -> (support::Harness, opencode_util::t
 
 /// Mounts the TUI on a server with `providers` and `models` in server order. The directory is the home.
 fn serve(providers: Value, models: Value) -> (support::Harness, opencode_util::temp::TempDir) {
-    let dir = "/tmp/opencode/app";
+    let dir = DIRECTORY;
     let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
         ("GET", "/api/location") => (200, support::location(dir)),
         ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
@@ -1034,72 +1011,48 @@ fn serve(providers: Value, models: Value) -> (support::Harness, opencode_util::t
     let h = support::mount(100, 34, deps);
     let local = h.tui.local.clone();
     assert!(h.app.wait_until(WAIT, || {
-        local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
+        local.ready()
+            && local.catalog_ready()
+            && !local.agents().is_empty()
+            && !local.providers(|providers| providers.is_empty())
     }));
     (h, home)
 }
 #[test]
-fn opens_the_free_models_list_without_a_connection_or_a_configured_provider() {
-    let dir = "/tmp/opencode/app";
-    let free = support::merge(
-        support::model("opencode", "free", "Free Model"),
-        json!({ "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }] }),
-    );
-    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("GET", "/api/location") => (200, support::location(dir)),
-        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
-        ("GET", "/api/provider") => (
-            200,
-            support::list(
-                dir,
-                json!([{ "id": "opencode", "name": "OpenCode", "activation": "auto", "package": "opencode" }]),
-            ),
-        ),
-        ("GET", "/api/model") => (200, support::list(dir, json!([free.clone()]))),
-        _ => support::base(seen, dir),
-    });
-    let home = opencode_util::temp::tempdir().unwrap();
-    let deps = Deps {
-        directory: dir.into(),
-        roots: support::roots(support::home_paths(home.path()), "test"),
-        route: Route::Home,
-        ..support::deps(Arc::new(fake))
-    };
-    let h = support::mount(100, 34, deps);
-    let local = h.tui.local.clone();
-    assert!(h.app.wait_until(WAIT, || {
-        local.ready()
-            && local.catalog_ready()
-            && local.integrations().is_some()
-            && !local.providers(|providers| providers.is_empty())
-    }));
-    model::show(&local, None);
-    h.wait_for("Free models");
+fn an_empty_profile_keeps_the_draft_and_never_opens_a_subscription() {
+    let h = mount_with(false, preferences());
+    assert!(h.tui.local.current().is_none());
+    assert!(model::options(&h.tui.local, "").is_empty());
+    let screen = h.picker();
+    assert!(!screen.contains("Free models") && !screen.contains("connect integration"), "{screen}");
+    h.app.press("escape");
+    h.wait_gone("Search models");
+    h.app.type_text("keep my draft");
+    h.app.press("return");
+    h.wait_for("Откройте /models");
+    assert_eq!(h.text(), "keep my draft");
+    assert!(!h.tui.dialogs.is_open());
+    h.no_writes();
 }
 
 #[test]
-fn a_closed_go_upsell_is_freed() {
-    let h = mount();
-    let offer = Offer { reset: None, can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) };
-    go_upsell::offer(&h.tui.local, offer, 1_800_000_000_000.0);
-    h.wait_for("Free limit reached");
-    let marker = Rc::new(());
-    assert!(support::mark(&h.app, h.tui.dialogs.host(), 2, &marker) > 0);
-    let (x, y) = h.find("dismiss");
-    h.app.hover(x, y);
-    h.app.click(x, y);
-    assert!(!h.tui.dialogs.is_open());
-    h.app.render();
-    assert_eq!(Rc::strong_count(&marker), 1);
-}
-
-fn assert_no_writes(fixture: &Server) {
-    let seen = fixture.seen();
-    assert!(seen.iter().all(|(method, _)| method == "GET"), "a dialog sent a mutating request: {seen:?}");
-    assert!(seen.iter().all(|(_, path)| !path.contains("session/stats")));
-}
-
-fn run(script: &Path, args: &[&str]) -> Value {
-    let cache = std::env::temp_dir().join("opencode-rs-e16-bun-cache");
-    support::bun_json(Command::new("bun").arg(script).args(args).env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", cache), None)
+fn stale_favorites_and_recents_are_not_selectable_or_overwritten() {
+    let mut saved = preferences();
+    let stale = model_ref("old", "retired");
+    for key in ["favorite", "recent"] {
+        saved[key].as_array_mut().unwrap().insert(0, stale.clone());
+    }
+    let h = mount_with(true, saved.clone());
+    let local = &h.tui.local;
+    let absent = Model::new("old", "retired");
+    assert!(model::options(local, "").iter().all(|row| row.value != absent));
+    assert!(model::options(local, "retired").is_empty());
+    local.set(&absent, true);
+    local.toggle_favorite(&absent);
+    assert_eq!(local.current(), Some(Model::new("anthropic", "claude-sonnet")));
+    assert_eq!(local.favorite().first(), Some(&absent));
+    h.app.press("f2");
+    assert_eq!(local.current(), Some(Model::new("anthropic", "claude-haiku")));
+    assert_eq!(h.model_json(), saved);
+    h.no_writes();
 }

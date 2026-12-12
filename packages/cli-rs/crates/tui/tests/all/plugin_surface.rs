@@ -984,8 +984,13 @@ fn a_failed_surface_gives_its_slot_back() {
     settle(&harness);
     let entry = harness.tui.plugins.entries().into_iter().find(|entry| entry.id == "test.replacing").unwrap();
     assert!(matches!(entry.status, opencode_plugin::Status::Failed(_)), "{:?}", entry.status);
-    let screen = harness.app.render().text();
-    assert!(!screen.contains("replaced version") && screen.contains("1 plugin failed"), "{screen}");
+    let screen = harness.wait_for_all(&["⊙ 1 plugin failed", "Plugin failed: test.replacing"]);
+    assert!(!screen.contains("replaced version") && !screen.contains("/plugins"), "{screen}");
+    let notice = harness.tui.toasts.current().expect("the failed surface reported itself");
+    assert!(notice.action.is_none() && notice.message.contains("недоступны"));
+    harness.tui.toasts.dismiss();
+    let restored = harness.app.text();
+    assert!(restored.contains("⊙ 1 plugin failed") && !restored.contains("replaced version"), "{restored}");
     assert_eq!(surface::ledger_of("test.replacing"), Ledger::default());
 }
 
@@ -1274,8 +1279,11 @@ fn a_failed_plugins_route_says_it_failed() {
     harness.tui.navigate(Route::Plugin { id: "test.doomed".into(), name: "page".into() });
     harness.wait_for("a doomed page");
     harness.tui.keymap.dispatch("doomed.panic", None);
-    let screen = harness.wait_for("Plugin test.doomed failed. Run /plugins for details.");
-    assert!(!screen.contains("Unknown"), "{screen}");
+    let screen = harness.wait_for_all(&["Plugin test.doomed failed.", "go home"]);
+    assert!(!screen.contains("Unknown") && !screen.contains("/plugins"), "{screen}");
+    let (x, y) = support::at(&screen, "go home").unwrap();
+    harness.app.click(x, y);
+    harness.wait_for("Введите задачу…");
     harness.tui.navigate(Route::Plugin { id: "test.none".into(), name: "page".into() });
     harness.wait_for("Unknown plugin route: test.none/page");
 }
@@ -1338,22 +1346,6 @@ fn a_kept_memo_that_holds_a_memo_keeps_a_library_active() {
 
 thread_local! {
     static DIALOG_SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The dialog probe's carriers: linked and Script.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum DialogCarrier {
-    Linked,
-    #[cfg(script)]
-    Script,
-}
-
-fn dialog_carriers() -> Vec<DialogCarrier> {
-    vec![
-        DialogCarrier::Linked,
-        #[cfg(script)]
-        DialogCarrier::Script,
-    ]
 }
 
 fn dialog_probe(setup: &mut abi::Setup) -> Result<(), String> {
@@ -1427,59 +1419,11 @@ fn dialog_probe(setup: &mut abi::Setup) -> Result<(), String> {
     Ok(())
 }
 
-/// [`dialog_probe`] in psychoscript, which records in its storage.
-#[cfg(script)]
-const DIALOG_SCRIPT: &str = r#"import { define } from "opencode:plugin"
-const text = (text) => ({ type: "text", spans: [{ text }] })
-function record(host, line) {
-  const seen = host.storageGet("seen") ?? []
-  seen.push(line)
-  host.storageSet("seen", seen)
-}
-export default define((setup) => {
-  setup.storageKey("seen")
-  setup.command({ name: "dlg.open" }, (host) => {
-    host.dialog({ type: "surface", surface: "ask", title: "Ask" })
-    host.focus("name")
-  })
-  setup.command({ name: "dlg.outside", scope: { route: "pg" } }, (host) => host.focus("outside"))
-  setup.command({ name: "dlg.blur" }, (host) => host.blur())
-  setup.surface({ name: "pg", place: { type: "route", name: "pg" } }, () => ({
-    type: "box",
-    children: [text("dialog page"), { type: "input", id: "outside" }],
-  }))
-  setup.surface(
-    { name: "ask", place: { type: "dialog", name: "ask" } },
-    () => ({
-      type: "box",
-      children: [text("dialog body"), { type: "input", id: "name" }],
-    }),
-    (host, event) => {
-      if (event.type === "change") record(host, "change " + event.text)
-      if (event.type === "closed") record(host, "closed " + event.surface)
-      return "pass"
-    },
-  )
-})
-"#;
-
-/// The TUI on the probe's route, on `carrier`.
-fn dialog_open(carrier: DialogCarrier) -> Harness {
+fn dialog_open() -> Harness {
     DIALOG_SEEN.with_borrow_mut(Vec::clear);
     let harness =
         support::mount_still(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
-    let definition = match carrier {
-        DialogCarrier::Linked => abi::Plugin { id: "test.dlg", setup: dialog_probe }.into(),
-        #[cfg(script)]
-        DialogCarrier::Script => {
-            let sources = opencode_plugin::script::Sources::from_files([
-                ("plugin.toml", "id = \"test.dlg\""),
-                ("init.js", DIALOG_SCRIPT),
-            ]);
-            opencode_plugin::script::define(&sources, None).unwrap().0
-        }
-    };
-    opencode_tui::plugins::host::add(&harness.tui, definition);
+    opencode_tui::plugins::host::add(&harness.tui, abi::Plugin { id: "test.dlg", setup: dialog_probe }.into());
     harness.tui.navigate(Route::Plugin { id: "test.dlg".into(), name: "pg".into() });
     harness.wait_for("dialog page");
     dialog_turns(&harness);
@@ -1494,16 +1438,8 @@ fn dialog_turns(harness: &Harness) {
 }
 
 /// What the probe's handler recorded.
-#[cfg_attr(not(script), allow(unused_variables))]
-fn dialog_seen(harness: &Harness, carrier: DialogCarrier) -> Vec<String> {
-    match carrier {
-        DialogCarrier::Linked => DIALOG_SEEN.with_borrow(Vec::clone),
-        #[cfg(script)]
-        DialogCarrier::Script => {
-            let stored = opencode_plugin::Host::storage_read(&*harness.tui, "plugin.test.dlg.seen");
-            stored.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
-        }
-    }
+fn dialog_seen() -> Vec<String> {
+    DIALOG_SEEN.with_borrow(Vec::clone)
 }
 
 /// The node of `surface`'s newest mount that has the focus, and how many mounts it has.
@@ -1515,49 +1451,47 @@ fn dialog_focus(harness: &Harness, surface: &str) -> (Option<String>, usize) {
 
 #[test]
 fn a_dialog_surface_takes_the_focus_inside_it_only_and_closes_on_ctrl_c() {
-    for carrier in dialog_carriers() {
-        let h = dialog_open(carrier);
-        _ = h.tui.keymap.dispatch("dlg.open", None);
-        h.wait_for("dialog body");
-        dialog_turns(&h);
-        assert_eq!(dialog_focus(&h, "ask"), (Some("name".to_owned()), 1), "{carrier:?}: the field took no focus");
-        h.app.type_text("abc");
-        dialog_turns(&h);
-        assert_eq!(dialog_seen(&h, carrier).last().map(String::as_str), Some("change abc"), "{carrier:?}");
+    let h = dialog_open();
+    _ = h.tui.keymap.dispatch("dlg.open", None);
+    h.wait_for("dialog body");
+    dialog_turns(&h);
+    assert_eq!(dialog_focus(&h, "ask"), (Some("name".to_owned()), 1), "the field took no focus");
+    h.app.type_text("abc");
+    dialog_turns(&h);
+    assert_eq!(dialog_seen().last().map(String::as_str), Some("change abc"));
 
-        _ = h.tui.keymap.dispatch("dlg.outside", None);
-        dialog_turns(&h);
-        assert_eq!(dialog_focus(&h, "pg").0, None, "{carrier:?}: a field under the dialog took the focus");
-        assert_eq!(dialog_focus(&h, "ask").0.as_deref(), Some("name"), "{carrier:?}: the dialog lost its focus");
+    _ = h.tui.keymap.dispatch("dlg.outside", None);
+    dialog_turns(&h);
+    assert_eq!(dialog_focus(&h, "pg").0, None, "a field under the dialog took the focus");
+    assert_eq!(dialog_focus(&h, "ask").0.as_deref(), Some("name"), "the dialog lost its focus");
 
-        h.app.press("ctrl+c");
-        dialog_turns(&h);
-        assert!(h.app.text().contains("dialog body"), "{carrier:?}: ctrl+c closed a dialog whose field had text");
-        assert_eq!(dialog_seen(&h, carrier).last().map(String::as_str), Some("change "), "{carrier:?}");
-        h.app.press("ctrl+c");
-        dialog_turns(&h);
-        assert!(!h.app.text().contains("dialog body"), "{carrier:?}: ctrl+c left the dialog open");
-        assert!(h.app.text().contains("dialog page"), "{carrier:?}: ctrl+c closed more than the dialog");
-        assert_eq!(dialog_focus(&h, "ask").1, 0, "{carrier:?}: the dialog's mount outlived it");
-        assert_eq!(dialog_seen(&h, carrier).last().map(String::as_str), Some("closed ask"), "{carrier:?}");
+    h.app.press("ctrl+c");
+    dialog_turns(&h);
+    assert!(h.app.text().contains("dialog body"), "ctrl+c closed a dialog whose field had text");
+    assert_eq!(dialog_seen().last().map(String::as_str), Some("change "));
+    h.app.press("ctrl+c");
+    dialog_turns(&h);
+    assert!(!h.app.text().contains("dialog body"), "ctrl+c left the dialog open");
+    assert!(h.app.text().contains("dialog page"), "ctrl+c closed more than the dialog");
+    assert_eq!(dialog_focus(&h, "ask").1, 0, "the dialog's mount outlived it");
+    assert_eq!(dialog_seen().last().map(String::as_str), Some("closed ask"));
 
-        _ = h.tui.keymap.dispatch("dlg.open", None);
-        h.wait_for("dialog body");
-        dialog_turns(&h);
-        assert_eq!(dialog_focus(&h, "ask"), (Some("name".to_owned()), 1), "{carrier:?}: reopened, no focus");
-        _ = h.tui.keymap.dispatch("dlg.blur", None);
-        dialog_turns(&h);
-        assert_eq!(dialog_focus(&h, "ask").0, None, "{carrier:?}: the blur kept the field's focus");
-        let host = h.tui.dialogs.host().id();
-        let focus = h.app.app().focused();
-        let in_dialog = std::iter::successors(focus, |widget| widget.parent()).any(|widget| widget.id() == host);
-        assert!(in_dialog, "{carrier:?}: the blur moved the focus out of the dialog");
-        h.app.press("escape");
-        dialog_turns(&h);
-        assert!(!h.app.text().contains("dialog body") && h.app.text().contains("dialog page"), "{carrier:?}");
-        let closes = dialog_seen(&h, carrier).iter().filter(|line| *line == "closed ask").count();
-        assert_eq!(closes, 2, "{carrier:?}: {:?}", dialog_seen(&h, carrier));
-    }
+    _ = h.tui.keymap.dispatch("dlg.open", None);
+    h.wait_for("dialog body");
+    dialog_turns(&h);
+    assert_eq!(dialog_focus(&h, "ask"), (Some("name".to_owned()), 1), "reopened, no focus");
+    _ = h.tui.keymap.dispatch("dlg.blur", None);
+    dialog_turns(&h);
+    assert_eq!(dialog_focus(&h, "ask").0, None, "the blur kept the field's focus");
+    let host = h.tui.dialogs.host().id();
+    let focus = h.app.app().focused();
+    let in_dialog = std::iter::successors(focus, |widget| widget.parent()).any(|widget| widget.id() == host);
+    assert!(in_dialog, "the blur moved the focus out of the dialog");
+    h.app.press("escape");
+    dialog_turns(&h);
+    assert!(!h.app.text().contains("dialog body") && h.app.text().contains("dialog page"));
+    let closes = dialog_seen().iter().filter(|line| *line == "closed ask").count();
+    assert_eq!(closes, 2, "{:?}", dialog_seen());
 }
 
 /// The probe's running activation, as the host names it.
@@ -1567,7 +1501,7 @@ fn dialog_generation(h: &Harness) -> u64 {
 
 #[test]
 fn a_dialog_surface_keeps_its_field_focused_in_a_new_theme() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     _ = h.tui.keymap.dispatch("dlg.open", None);
     h.wait_for("dialog body");
     dialog_turns(&h);
@@ -1577,36 +1511,36 @@ fn a_dialog_surface_keeps_its_field_focused_in_a_new_theme() {
     assert_eq!(dialog_focus(&h, "ask").0.as_deref(), Some("name"), "the theme took the focus");
     h.app.type_text("q");
     dialog_turns(&h);
-    assert_eq!(dialog_seen(&h, DialogCarrier::Linked).last().map(String::as_str), Some("change q"));
+    assert_eq!(dialog_seen().last().map(String::as_str), Some("change q"));
 }
 
 #[test]
 fn escape_closes_a_dialog_surface_whose_bind_would_take_it() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     _ = h.tui.keymap.dispatch("dlg.open", None);
     h.wait_for("dialog body");
     dialog_turns(&h);
     h.app.press("escape");
     dialog_turns(&h);
     assert!(!h.app.text().contains("dialog body"), "escape left the dialog open");
-    assert!(!dialog_seen(&h, DialogCarrier::Linked).contains(&"esc".to_owned()), "the bind took escape");
+    assert!(!dialog_seen().contains(&"esc".to_owned()), "the bind took escape");
 }
 
 #[test]
 fn a_dialog_shown_and_focused_takes_the_focus_from_a_field_with_its_id_under_it() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     _ = h.tui.keymap.dispatch("dlg.same", None);
     h.wait_for("same body");
     dialog_turns(&h);
     assert_eq!(dialog_focus(&h, "same").0.as_deref(), Some("outside"), "no focus in the dialog");
     h.app.type_text("k");
     dialog_turns(&h);
-    assert_eq!(dialog_seen(&h, DialogCarrier::Linked).last().map(String::as_str), Some("change outside k"));
+    assert_eq!(dialog_seen().last().map(String::as_str), Some("change outside k"));
 }
 
 #[test]
 fn a_focused_field_of_a_dialog_below_a_scroll_shows() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     _ = h.tui.keymap.dispatch("dlg.tall", None);
     h.wait_for("tall body");
     dialog_turns(&h);
@@ -1619,7 +1553,7 @@ fn a_focused_field_of_a_dialog_below_a_scroll_shows() {
 
 #[test]
 fn a_focused_field_of_a_dialog_taller_than_the_screen_shows() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     _ = h.tui.keymap.dispatch("dlg.long", None);
     h.wait_for("row 0");
     dialog_turns(&h);
@@ -1641,7 +1575,7 @@ fn dialog_changed_in_place(h: &Harness, change: impl FnOnce(abi::Dialog) -> abi:
 
 #[test]
 fn a_dialog_changed_in_place_by_a_waiting_request_tells_it_closed() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     dialog_changed_in_place(&h, |shown| abi::Dialog::Dismissable {
         dialog: Box::new(shown),
         dismissed: abi::Action::Command { name: "dlg.dismissed".into(), input: None },
@@ -1649,16 +1583,12 @@ fn a_dialog_changed_in_place_by_a_waiting_request_tells_it_closed() {
     h.app.press("escape");
     dialog_turns(&h);
     assert!(!h.app.text().contains("same body"), "escape left the dialog open");
-    assert!(
-        dialog_seen(&h, DialogCarrier::Linked).contains(&"dismissed".to_owned()),
-        "{:?}",
-        dialog_seen(&h, DialogCarrier::Linked)
-    );
+    assert!(dialog_seen().contains(&"dismissed".to_owned()), "{:?}", dialog_seen());
 }
 
 #[test]
 fn a_dialog_changed_in_place_by_a_later_activation_leaves_no_owner() {
-    let h = dialog_open(DialogCarrier::Linked);
+    let h = dialog_open();
     let generation = dialog_changed_in_place(&h, |shown| shown);
     h.app.press("escape");
     dialog_turns(&h);

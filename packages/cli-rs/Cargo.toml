@@ -45,6 +45,9 @@ opentui = { version = "=0.9.15", features = ["static", "tokio", "tree-sitter"] }
 # Expected third-party crates, declared once so steps rarely edit manifests. A crate takes one with
 # `name.workspace = true` and adds features with `features = [...]`.
 base64 = "0.23"
+miniz_oxide = "0.8.9"
+freetype-rs = "0.38.0"
+zeno = "0.3.3"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # The IDNA stub: `url` rejects non-ASCII hosts instead of pulling ICU4X (deviation A10-ascii-hosts). Pinned so a

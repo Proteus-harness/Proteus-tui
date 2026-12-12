@@ -31,73 +31,30 @@ fn ticking(setup: &mut abi::Setup) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(script)]
-const SCRIPT_TICKING: &str = r#"import { define, every } from "opencode:plugin"
-export default define((setup) => {
-  every(1000, () => {})
-  setup.surface({ name: "tick", place: { type: "route", name: "tick" } }, (view) => {
-    if (view.input.full) {
-      return { type: "text", id: "root", spans: [{ text: "ticking" }] }
-    }
-    return { type: "keep", key: "root" }
-  })
-})
-"#;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Carrier {
-    InProcess,
-    #[cfg(script)]
-    Script,
-}
-
 #[test]
 fn a_ticking_plugin_that_changes_nothing_makes_no_frame() {
-    #[cfg_attr(not(script), allow(unused_mut))]
-    let mut carriers = vec![Carrier::InProcess];
-    #[cfg(script)]
-    carriers.push(Carrier::Script);
-    for carrier in carriers {
-        ticks_without_frames(carrier);
-    }
-}
-
-fn ticks_without_frames(carrier: Carrier) {
     TICKS.set(0);
     let h = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
     let host = opencode_tui::plugins::host::host(&h.tui);
-    let definition = match carrier {
-        #[cfg(script)]
-        Carrier::Script => {
-            let sources = opencode_plugin::script::Sources::from_files([
-                ("plugin.toml", "id = \"test.tick\""),
-                ("init.js", SCRIPT_TICKING),
-            ]);
-            opencode_plugin::script::define(&sources, None).unwrap().0
-        }
-        Carrier::InProcess => abi::Plugin { id: "test.tick", setup: ticking }.into(),
-    };
-    opencode_tui::plugins::host::add(&h.tui, definition);
+    opencode_tui::plugins::host::add(&h.tui, abi::Plugin { id: "test.tick", setup: ticking }.into());
     h.tui.navigate(Route::Plugin { id: "test.tick".into(), name: "tick".into() });
     h.wait_for("ticking");
     // The startup polls end, and the route's first frames are painted.
     h.app.idle(Duration::from_secs(3));
     let ticks = TICKS.get();
     let ticking = h.app.idle(Duration::from_secs(5));
-    assert_eq!(ticking.frames, 0, "{carrier:?}: the ticks painted frames: {ticking:?}");
-    if carrier == Carrier::InProcess {
-        assert_eq!(TICKS.get() - ticks, 5, "{carrier:?}: it did not tick once a second");
-    }
+    assert_eq!(ticking.frames, 0, "the ticks painted frames: {ticking:?}");
+    assert_eq!(TICKS.get() - ticks, 5, "it did not tick once a second");
     let long = h.app.idle(Duration::from_secs(400));
-    assert_eq!(long.frames, 0, "{carrier:?}: 400 s of ticks painted frames: {long:?}");
+    assert_eq!(long.frames, 0, "400 s of ticks painted frames: {long:?}");
     assert!(h.tui.plugins.set_active(&host, "test.tick", false));
     h.app.idle(Duration::from_millis(100));
     let before = TICKS.get();
     let disabled = h.app.idle(Duration::from_secs(5));
-    assert_eq!(TICKS.get(), before, "{carrier:?}: a disabled plugin ticked");
+    assert_eq!(TICKS.get(), before, "a disabled plugin ticked");
     assert!(
         ticking.wakeups >= disabled.wakeups + 4,
-        "{carrier:?}: the ticks did not wake the app, or the disabled plugin's still do: {ticking:?}, {disabled:?}"
+        "the ticks did not wake the app, or the disabled plugin's still do: {ticking:?}, {disabled:?}"
     );
 }
 
@@ -128,75 +85,31 @@ fn every_of_a_mount(setup: &mut abi::Setup) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(script)]
-const SCRIPT_EVERY_OF_A_MOUNT: &str = r#"import { define, every } from "opencode:plugin"
-export default define((setup) => {
-  setup.storageKey("ticks")
-  const layer = { scope: "global", keys: [{ key: "x", name: "tick" }] }
-  setup.surface({ name: "tick", place: { type: "route", name: "tick" }, layers: [layer] },
-    () => ({ type: "text", spans: [{ text: "ticking" }] }),
-    (host, event) => {
-      if (event.type === "key" && event.bind === "tick") {
-        every(50, async (host) => {
-          const ticks = host.storageGet("ticks") || { n: 0 }
-          host.storageSet("ticks", { n: ticks.n + 1 })
-          try { await host.fetch({ method: "GET", path: "/api/tick" }) } catch {}
-          return true
-        })
-        return "consume"
-      }
-      return "pass"
-    })
-})
-"#;
-
 #[test]
 fn an_every_a_mount_started_ends_with_that_mount() {
-    #[cfg_attr(not(script), allow(unused_mut))]
-    let mut carriers = vec![Carrier::InProcess];
-    #[cfg(script)]
-    carriers.push(Carrier::Script);
-    for carrier in carriers {
-        MOUNT_TICKS.set(0);
-        let h = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
-        let definition = match carrier {
-            #[cfg(script)]
-            Carrier::Script => {
-                let files = [("plugin.toml", "id = \"test.tick\""), ("init.js", SCRIPT_EVERY_OF_A_MOUNT)];
-                opencode_plugin::script::define(&opencode_plugin::script::Sources::from_files(files), None).unwrap().0
-            }
-            Carrier::InProcess => abi::Plugin { id: "test.tick", setup: every_of_a_mount }.into(),
-        };
-        opencode_tui::plugins::host::add(&h.tui, definition);
-        let ticks = || match carrier {
-            #[cfg(script)]
-            Carrier::Script => opencode_plugin::Host::storage_read(&*h.tui, "plugin.test.tick.ticks")
-                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                .and_then(|ticks| ticks["n"].as_u64())
-                .map_or(0, |ticks| ticks as u32),
-            _ => MOUNT_TICKS.get(),
-        };
-        h.tui.navigate(Route::Plugin { id: "test.tick".into(), name: "tick".into() });
-        h.wait_for("ticking");
-        for _ in 0..3 {
-            h.app.advance(Duration::from_millis(1));
-            h.app.render();
-        }
-        h.app.press("x");
-        let open = h.app.wait_until(support::WAIT, || {
-            h.app.advance(Duration::from_millis(5));
-            ticks() >= 3
-        });
-        assert!(open, "{carrier:?}: it did not tick while the route showed: {}", ticks());
-        h.tui.navigate(Route::Home);
-        h.app.advance(Duration::from_millis(10));
-        let closed = ticks();
-        h.app.wait_until(Duration::from_millis(300), || {
-            h.app.advance(Duration::from_millis(10));
-            false
-        });
-        assert_eq!(ticks(), closed, "{carrier:?}: the mount's every ticked on after the mount closed");
+    MOUNT_TICKS.set(0);
+    let h = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
+    opencode_tui::plugins::host::add(&h.tui, abi::Plugin { id: "test.tick", setup: every_of_a_mount }.into());
+    h.tui.navigate(Route::Plugin { id: "test.tick".into(), name: "tick".into() });
+    h.wait_for("ticking");
+    for _ in 0..3 {
+        h.app.advance(Duration::from_millis(1));
+        h.app.render();
     }
+    h.app.press("x");
+    let open = h.app.wait_until(support::WAIT, || {
+        h.app.advance(Duration::from_millis(5));
+        MOUNT_TICKS.get() >= 3
+    });
+    assert!(open, "it did not tick while the route showed: {}", MOUNT_TICKS.get());
+    h.tui.navigate(Route::Home);
+    h.app.advance(Duration::from_millis(10));
+    let closed = MOUNT_TICKS.get();
+    h.app.wait_until(Duration::from_millis(300), || {
+        h.app.advance(Duration::from_millis(10));
+        false
+    });
+    assert_eq!(MOUNT_TICKS.get(), closed, "the mount's every ticked on after the mount closed");
 }
 
 thread_local! {

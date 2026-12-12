@@ -113,7 +113,16 @@ impl Tool {
             return;
         }
         // `toolDisplay`: every tool without a view of its own shares the generic one.
-        let display = match ToolKind::of(&part.name) {
+        let props = Props::new(cx, message, part);
+        let kind = match part.name.as_str() {
+            "git_diff" => ToolKind::Patch,
+            "exec_command" => ToolKind::Shell,
+            "read_file" => ToolKind::Read,
+            "web_fetch" => ToolKind::WebFetch,
+            "web_search" => ToolKind::WebSearch,
+            _ => ToolKind::of(&part.name),
+        };
+        let display = match kind {
             ToolKind::Invalid | ToolKind::Batch | ToolKind::List | ToolKind::Lsp => ToolKind::Other,
             ToolKind::Context | ToolKind::ExternalDirectory | ToolKind::DoomLoop => ToolKind::Other,
             kind => kind,
@@ -141,7 +150,7 @@ impl Tool {
             self.body.add(body.root());
             *view = Some((display, body));
         }
-        view.as_ref().expect("tool view").1.update(cx, &Props::new(cx, message, part));
+        view.as_ref().expect("tool view").1.update(cx, &props);
         drop(view);
         self.update_images(cx, message, part);
     }
@@ -265,7 +274,7 @@ impl<'a> Props<'a> {
     }
 }
 
-fn texts(content: &[ToolContent]) -> impl Iterator<Item = &str> {
+pub(super) fn texts(content: &[ToolContent]) -> impl Iterator<Item = &str> {
     content.iter().filter_map(|content| match content {
         ToolContent::Text(text) => Some(text.text.as_str()),
         ToolContent::File(file) => Some(file.name.as_ref().and_then(Option::as_deref).unwrap_or(&file.uri)),
@@ -332,6 +341,8 @@ pub struct Inline {
     pub clickable: bool,
     /// The `status` prop: a [`status_badge`] after the text.
     pub badge: Option<String>,
+    /// File additions and deletions on the same line as the tool name.
+    pub counts: Option<(usize, usize)>,
     /// `onErrorClick`: a click on a failed call runs the click handler instead of expanding the error.
     pub error_click: bool,
 }
@@ -350,6 +361,7 @@ impl Inline {
             error: props.error().map(strip_ansi_sequences),
             clickable: false,
             badge: None,
+            counts: None,
             error_click: false,
         }
     }
@@ -449,7 +461,7 @@ impl InlineTool {
     pub fn restyle(&self) {
         let inner = &self.0;
         let Some(state) = inner.state.borrow().clone() else { return };
-        if matches!(*inner.painted.borrow(), Painted::Row(..)) {
+        if matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() {
             inner.state.take();
             self.set(state);
             return;
@@ -487,10 +499,31 @@ impl InlineTool {
                 .child(&text.shrink(0.0).grow(0.0).max_width(Length::Percent(100.0)))
                 .child(&badge)
         };
+        let counts = |row: &View, text: &Text| {
+            if let Some((added, removed)) = inline.counts {
+                text.min_width(0).shrink(1.0).grow(0.).wrap(WrapMode::None).truncate(true);
+                for (count, sign, color) in
+                    [(added, "+", theme.diff.text.added), (removed, "−", theme.diff.text.removed)]
+                {
+                    if count != 0 {
+                        row.add(
+                            &Text::new(&inner.app, format!(" {sign}{count}")).fg(color).shrink(0.).selectable(false),
+                        );
+                    }
+                }
+            }
+        };
         let painted = if inline.spinner || !(inline.complete || inline.failed()) {
             let text = if inline.spinner { inline.text.clone() } else { inline.pending.clone() };
             let spinner = Spinner::new(&inner.app).color(fg);
             match badge(&inner.app).filter(|_| inline.spinner) {
+                _ if inline.counts.is_some() => {
+                    let text = Text::new(&inner.app, text).fg(fg).selectable(false);
+                    let row = View::new(&inner.app).row().child(&spinner).child(&text.margin_edge(Edge::Left, 1));
+                    counts(&row, &text);
+                    inner.root.add(&row);
+                    Painted::Labeled(spinner, text)
+                }
                 Some(badge) => {
                     let text = Text::new(&inner.app, text).fg(fg);
                     inner.root.add(&View::new(&inner.app).row().gap(1).child(&spinner).child(&label(&text, badge)));
@@ -504,12 +537,16 @@ impl InlineTool {
             }
         } else {
             let failed = inline.failed();
-            let icon = Text::new(&inner.app, inline.icon).width(ICON_WIDTH).shrink(0.0).fg(if failed {
-                error_color
-            } else {
-                fg
-            });
-            let text = Text::new(&inner.app, inline.text.clone()).grow(1.0).fg(if failed { error_color } else { fg });
+            let icon = Text::new(&inner.app, inline.icon)
+                .width(ICON_WIDTH)
+                .shrink(0.0)
+                .selectable(false)
+                .fg(inner.icon_color(&inline, fg));
+            let text = Text::new(&inner.app, inline.text.clone())
+                .grow(1.0)
+                .selectable(!inline.clickable && !failed)
+                .fg(if failed { error_color } else { fg });
+            inner.paint_name(&text, &inline);
             if inline.denied() {
                 icon.strikethrough();
                 text.strikethrough();
@@ -519,6 +556,7 @@ impl InlineTool {
                 Some(badge) => row.add(&label(&text, badge)),
                 None => row.add(&text),
             };
+            counts(&row, &text);
             inner.root.add(&row);
             Painted::Row(icon, text)
         };
@@ -543,7 +581,50 @@ impl InlineInner {
         if self.hover.get() && state.clickable {
             return self.theme.get().text.base;
         }
-        self.theme.get().text.muted
+        let theme = self.theme.get();
+        if state.spinner {
+            return theme.text.feedback.info.base;
+        }
+        if state.icon == "✓" {
+            return opencode_ui::theme::tint(theme.text.base, theme.text.muted, 0.52);
+        }
+        theme.text.muted
+    }
+
+    fn paint_name(&self, text: &Text, state: &Inline) {
+        if state.icon != "✓" || state.color.is_some() || state.permission || state.failed() || state.denied() {
+            return;
+        }
+        let theme = self.theme.get();
+        let name = if state.text.starts_with("Code Mode") {
+            "Code Mode"
+        } else {
+            state.text.split_whitespace().next().unwrap_or_default()
+        };
+        let color = if self.hover.get() && state.clickable {
+            theme.text.base
+        } else {
+            match name {
+                "exec_command" | "write_stdin" | "Code Mode" | "execute" => theme.syntax.keyword,
+                "apply_patch" | "git_diff" => theme.syntax.r#type,
+                "web_search" | "web_fetch" => theme.markdown.link_text,
+                _ => theme.syntax.function,
+            }
+        };
+        text.set_text(vec![
+            Span::styled(name.to_owned(), Style::new().fg(color)),
+            Span::raw(state.text[name.len()..].to_owned()),
+        ]);
+    }
+
+    fn icon_color(&self, state: &Inline, fg: Color) -> Color {
+        if state.failed() {
+            self.theme.get().text.feedback.error.base
+        } else if state.icon == "✓" && !state.permission {
+            self.theme.get().text.feedback.success.base
+        } else {
+            fg
+        }
     }
 
     /// Hover only recolors: rebuilding would drop the widget a click is pressing.
@@ -558,8 +639,9 @@ impl InlineInner {
                 text.fg(fg);
             }
             Painted::Row(icon, text) if !state.failed() => {
-                icon.fg(fg);
+                icon.fg(self.icon_color(state, fg));
                 text.fg(fg);
+                self.paint_name(text, state);
             }
             _ => {}
         }

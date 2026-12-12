@@ -1,4 +1,4 @@
-//! Rich media: the media model against TypeScript's over generated inputs, the strip's fit, the seek bar's columns,
+//! Rich media over generated inputs, including gallery identity, the strip's fit, the seek bar's columns,
 //! the seek throttle, the poster cap under random scrolling, and the wiring from a tile to the viewer.
 
 use crate::support::model::{self, Failure, Model, Rng};
@@ -22,15 +22,8 @@ use serde_json::{Value, json};
 const ID: &str = "ses_media";
 
 fn fixture(name: &str) -> String {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tui/test/fixture/media").join(name);
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/all/fixtures/media").join(name);
     base64::engine::general_purpose::STANDARD.encode(std::fs::read(file).unwrap())
-}
-
-/// Runs `RM-media.ts` over `cases` of `kind`.
-fn typescript(kind: &str, cases: &[Value]) -> Option<Vec<Value>> {
-    let root = support::ts_root()?;
-    let value = support::solid_oracle("RM-media.ts", &root, &[], &json!({ "kind": kind, "cases": cases }));
-    Some(value.as_array().unwrap().clone())
 }
 
 const MIMES: &[&str] = &[
@@ -77,14 +70,45 @@ fn kind(rng: &mut Rng) -> MediaKind {
     *rng.pick(&[MediaKind::Image, MediaKind::Video, MediaKind::Other])
 }
 
-fn kind_name(kind: MediaKind) -> &'static str {
-    kind.label()
+// The table covers the finite MIME and filename vocabularies above. A known
+// type takes precedence over even a conflicting extension.
+fn expected_kind(mime: &str, name: Option<&str>) -> MediaKind {
+    match mime {
+        "image/png" | "IMAGE/JPEG" => MediaKind::Image,
+        "video/mp4" | "Video/QuickTime" | "video/x-m4v" | "video/webm" => MediaKind::Video,
+        "application/octet-stream" | "" => match name {
+            Some("a.png" | "photo.JPEG") => MediaKind::Image,
+            Some("clip.MOV" | "dir/b.m4v" | "C:\\clips\\c.mp4" | "dir\\d.mp4") => MediaKind::Video,
+            _ => MediaKind::Other,
+        },
+        "text/plain" | "application/pdf" => MediaKind::Other,
+        _ => panic!("unexpected test MIME {mime}"),
+    }
 }
 
-/// A generated item, as Rust holds it and as TypeScript reads it.
-fn item(rng: &mut Rng, id: usize) -> (MediaItem, Value) {
+fn expected_path(uri: &str) -> Option<&'static str> {
+    Some(match uri {
+        "file:///tmp/a%20b.mp4" | "file:///tmp/a b.mp4" => "/tmp/a b.mp4",
+        "file:///c:/clips/x.png" => "c:\\clips\\x.png",
+        "file:///C:/clips/x.png" => "C:\\clips\\x.png",
+        "file://server/share/y.mov" => "\\\\server\\share\\y.mov",
+        "file://localhost/tmp/z.mp4" => "/tmp/z.mp4",
+        "file:///tmp/bad%ZZ.mp4" => "/tmp/bad%ZZ.mp4",
+        "file:///tmp/%E2%9C%93.png" => "/tmp/✓.png",
+        other => {
+            assert!(!other.starts_with("file:"), "missing expected path for {other}");
+            return None;
+        }
+    })
+}
+
+fn key(path: &str) -> &str {
+    if path == "c:\\clips\\x.png" { "C:\\clips\\x.png" } else { path }
+}
+
+fn item(rng: &mut Rng, id: usize) -> MediaItem {
     let pick = |rng: &mut Rng, pool: &[&str]| (rng.below(4) > 0).then(|| (*rng.pick(pool)).to_owned());
-    let item = MediaItem {
+    MediaItem {
         id: format!("i{id}"),
         kind: kind(rng),
         mime: (*rng.pick(MIMES)).to_owned(),
@@ -93,72 +117,73 @@ fn item(rng: &mut Rng, id: usize) -> (MediaItem, Value) {
         path: (rng.below(4) == 0).then(|| (*rng.pick(&["/home/me/v.mp4", "C:\\v\\w.MOV", "/tmp/x.png"])).to_owned()),
         source: (rng.below(3) == 0).then(|| (*rng.pick(URIS)).to_owned()),
         location: None,
-    };
-    let value = json!({
-        "id": item.id, "kind": kind_name(item.kind), "mime": item.mime, "uri": &*item.uri,
-        "name": item.name, "path": item.path, "source": item.source,
-    });
-    let value = Value::Object(value.as_object().unwrap().clone().into_iter().filter(|(_, v)| !v.is_null()).collect());
-    (item, value)
+    }
 }
 
-/// The model agrees with TypeScript's on kinds, playability, names, paths and the viewer's list of each file once.
 #[test]
-fn the_media_model_matches_typescript() {
+fn media_kind_paths_and_unique_gallery_selection() {
+    for mime in MIMES {
+        for name in NAMES {
+            let name = (!name.is_empty()).then_some(*name);
+            assert_eq!(media::media_kind(mime, name), expected_kind(mime, name), "{mime} {name:?}");
+        }
+    }
     let mut rng = Rng::new(7);
-    let pairs: Vec<(String, Option<String>)> = MIMES
-        .iter()
-        .flat_map(|mime| {
-            NAMES.iter().map(move |name| ((*mime).to_owned(), (!name.is_empty()).then(|| (*name).to_owned())))
-        })
-        .collect();
-    let cases: Vec<Value> = pairs.iter().map(|(mime, name)| json!({ "mime": mime, "name": name })).collect();
-    let Some(expected) = typescript("kind", &cases) else { return };
-    for ((mime, name), expected) in pairs.iter().zip(expected) {
-        assert_eq!(kind_name(media::media_kind(mime, name.as_deref())), expected, "{mime} {name:?}");
+    let items: Vec<_> = (0..400).map(|id| item(&mut rng, id)).collect();
+    let mut sources = Vec::new();
+    for item in &items {
+        let named = item.path.as_deref().or(item.name.as_deref());
+        let playable = item.kind == MediaKind::Video
+            && (matches!(item.mime.as_str(), "video/mp4" | "video/x-m4v" | "Video/QuickTime")
+                || matches!(
+                    named,
+                    Some(
+                        "clip.MOV"
+                            | "dir/b.m4v"
+                            | "C:\\clips\\c.mp4"
+                            | "dir\\d.mp4"
+                            | "/home/me/v.mp4"
+                            | "C:\\v\\w.MOV"
+                    )
+                ));
+        assert_eq!(media::is_playable_video(item), playable, "{item:?}");
+        let name = match item.name.as_deref() {
+            Some("C:\\clips\\c.mp4") => "c.mp4",
+            Some("dir/b.m4v") => "b.m4v",
+            None | Some("") => match item.kind {
+                MediaKind::Image => "Image",
+                MediaKind::Video => "Video",
+                MediaKind::Other => "File",
+            },
+            Some(other) => other,
+        };
+        assert_eq!(media::media_name(item), name, "{item:?}");
+        let file = expected_path(&item.uri).or_else(|| item.source.as_deref().and_then(expected_path));
+        let local = item.path.as_deref().or(file);
+        assert_eq!(media::media_path(item).as_deref(), local, "{item:?}");
+        assert_eq!(media::media_file_key(item).as_deref(), local.map(key), "{item:?}");
+        // In this corpus each non-file URI identifies different bytes. Local
+        // draft paths must not split a gallery entry for the same source.
+        sources.push(file.map_or_else(|| item.uri.to_string(), |path| key(path).to_owned()));
     }
-    let items: Vec<(MediaItem, Value)> = (0..400).map(|id| item(&mut rng, id)).collect();
-    let values: Vec<Value> = items.iter().map(|(_, value)| value.clone()).collect();
-    for (kind, check) in [
-        ("playable", &(|item: &MediaItem| json!(media::is_playable_video(item))) as &dyn Fn(&MediaItem) -> Value),
-        ("name", &|item: &MediaItem| json!(media::media_name(item))),
-        ("path", &|item: &MediaItem| json!(media::media_path(item))),
-        ("key", &|item: &MediaItem| json!(media::media_file_key(item))),
-    ] {
-        let expected = typescript(kind, &values).unwrap();
-        for ((item, value), expected) in items.iter().zip(expected) {
-            assert_eq!(check(item), expected, "{kind} of {value}");
-        }
-    }
-    let galleries: Vec<(Vec<usize>, Option<usize>)> = (0..200)
-        .map(|_| {
-            let picked: Vec<usize> = (0..rng.below(8)).map(|_| rng.below(items.len())).collect();
-            let at = (!picked.is_empty() && rng.below(3) > 0).then(|| picked[rng.below(picked.len())]);
-            (picked, at)
-        })
-        .collect();
-    let cases: Vec<Value> = galleries
-        .iter()
-        .map(|(picked, at)| {
-            json!({ "items": picked.iter().map(|index| &items[*index].1).collect::<Vec<_>>(), "item": at.map(|index| &items[index].1) })
-        })
-        .collect();
-    let expected = typescript("viewer", &cases).unwrap();
-    for ((picked, at), expected) in galleries.iter().zip(expected) {
-        let gallery: Vec<MediaItem> = picked.iter().map(|index| items[*index].0.clone()).collect();
-        let (unique, index) = media::viewer_media(&gallery, at.map(|index| &items[index].0));
-        let ids: Vec<&str> = unique.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(json!(ids), expected["ids"], "{picked:?} at {at:?}");
-        // An empty gallery has no index; the viewer never opens over one.
-        if !ids.is_empty() {
-            assert_eq!(json!(index), expected["index"], "{picked:?} at {at:?}");
-        }
+    for _ in 0..200 {
+        let picked: Vec<usize> = (0..rng.below(8)).map(|_| rng.below(items.len())).collect();
+        let at = (!picked.is_empty() && rng.below(3) > 0).then(|| picked[rng.below(picked.len())]);
+        let gallery: Vec<MediaItem> = picked.iter().map(|index| items[*index].clone()).collect();
+        let (unique, index) = media::viewer_media(&gallery, at.map(|index| &items[index]));
+        let mut seen = std::collections::HashSet::new();
+        let firsts: Vec<_> = picked.iter().copied().filter(|i| seen.insert(sources[*i].as_str())).collect();
+        let ids: Vec<_> = unique.iter().map(|i| &i.id).collect();
+        assert_eq!(ids, firsts.iter().map(|i| &items[*i].id).collect::<Vec<_>>());
+        let wanted = at
+            .map_or(firsts.len().saturating_sub(1), |i| firsts.iter().position(|j| sources[*j] == sources[i]).unwrap());
+        assert_eq!(index, wanted, "{picked:?} at {at:?}");
     }
 }
 
-/// A session's media, collected message by message, is TypeScript's for user files, tool files and generated images.
+/// Check IDs and source ordering against the raw wire fields, before decoding.
 #[test]
-fn collected_media_matches_typescript() {
+fn collected_media_preserves_sources_and_filters_inaccessible_files() {
     let mut rng = Rng::new(11);
     let file = |rng: &mut Rng| {
         let mime = *rng.pick(MIMES);
@@ -210,23 +235,74 @@ fn collected_media_matches_typescript() {
             }
         })
         .collect();
-    let location = json!({ "directory": "/work" });
-    let cases: Vec<Value> = messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| json!({ "messages": [message], "location": location, "local": index % 2 == 0 }))
-        .collect();
-    let Some(expected) = typescript("collect", &cases) else { return };
-    let location: LocationRef = serde_json::from_value(location).unwrap();
-    for (index, (message, expected)) in messages.iter().zip(expected).enumerate() {
+    let location: LocationRef = serde_json::from_value(json!({ "directory": "/work" })).unwrap();
+    for (index, message) in messages.iter().enumerate() {
         let info: SessionMessageInfo = serde_json::from_value(message.clone()).unwrap();
-        let actual: Vec<Value> = media::message_media(&info, Some(&location), index % 2 == 0)
+        let local = index % 2 == 0;
+        let actual: Vec<Value> = media::message_media(&info, Some(&location), local)
             .iter()
-            .map(|item| {
-                json!({ "id": item.id, "kind": kind_name(item.kind), "mime": item.mime, "uri": &*item.uri, "name": item.name, "source": item.source })
-            })
+            .map(|item| json!([item.id, item.kind.label(), item.mime, &*item.uri, item.name, item.source]))
             .collect();
-        assert_eq!(Value::Array(actual), expected, "{message}");
+        let mut expected = Vec::new();
+        let attachment = |file: &Value, id: String, uri: &str, source: Option<&str>| {
+            let mime = file["mime"].as_str().unwrap();
+            let kind = match expected_kind(mime, file["name"].as_str()) {
+                MediaKind::Image => "image",
+                MediaKind::Video => "video",
+                MediaKind::Other => return None,
+            };
+            Some(json!([id, kind, mime, uri, file["name"], source]))
+        };
+        match message["type"].as_str().unwrap() {
+            "user" => {
+                let mut seen = std::collections::HashSet::new();
+                for (i, file) in message["files"].as_array().unwrap().iter().enumerate() {
+                    if file["source"]["type"] == "inline"
+                        && file["mime"] == "image/png"
+                        && file["mention"]["text"] == "@a"
+                        && !seen.insert(file["name"].as_str())
+                    {
+                        continue;
+                    }
+                    let uri = format!("data:{};base64,QUJD", file["mime"].as_str().unwrap());
+                    let source = file["source"]["uri"].as_str().filter(|uri| uri.starts_with("file:"));
+                    expected.extend(attachment(file, format!("msg_{index}:file:{i}"), &uri, source));
+                }
+            }
+            "assistant" => {
+                for (part, tool) in message["content"].as_array().unwrap().iter().enumerate() {
+                    for (i, file) in tool["state"]["content"].as_array().unwrap().iter().enumerate() {
+                        let uri = file["uri"].as_str().unwrap();
+                        if uri.starts_with("media:") || (uri.starts_with("data:") && !uri.ends_with(',')) {
+                            expected.extend(attachment(file, format!("msg_{index}:tool:call_{part}:{i}"), uri, None));
+                        }
+                    }
+                }
+            }
+            "synthetic" if message["metadata"]["state"] == "completed" => {
+                let saved = message["text"]
+                    .as_str()
+                    .unwrap()
+                    .split_once("Saved image: ")
+                    .unwrap()
+                    .1
+                    .split_once(" (")
+                    .unwrap()
+                    .0;
+                let file = match saved {
+                    "/work/out/a.png" => Some(("image/png", "file:///work/out/a.png", "a.png")),
+                    "C:\\work\\b.webp" if local => Some(("image/webp", "file:///C:/work/b.webp", "b.webp")),
+                    "/tmp/c" if local => Some(("image/png", "file:///tmp/c", "c")),
+                    "/elsewhere/e.gif" if local => Some(("image/gif", "file:///elsewhere/e.gif", "e.gif")),
+                    _ => None,
+                };
+                if let Some((mime, uri, name)) = file {
+                    expected.push(json!([format!("msg_{index}:generated"), "image", mime, uri, name, null]));
+                }
+            }
+            _ => {}
+        }
+        assert_eq!(actual, expected, "{message}");
     }
 }
 
@@ -286,9 +362,31 @@ fn reply_line(rng: &mut Rng) -> String {
     words.join(*rng.pick(&[" ", "  ", "\t", ", "]))
 }
 
-/// The videos a reply names are exactly TypeScript's, in its order, for POSIX, Windows and UNC sessions.
+/// Known examples pin URL decoding, path flavors and first-occurrence order.
 #[test]
-fn reply_mentions_match_typescript() {
+fn reply_mentions_use_local_paths_and_preserve_order_across_lines() {
+    let text = "out.mp4 [clip](./clips/a.MOV) ~/c.mp4\nout.mp4 file:///tmp/e%20f.mp4 /abs/b.m4v";
+    assert_eq!(
+        media::mentioned_videos(text, "/work", Some("/home/me")),
+        [
+            ("/work/out.mp4".to_owned(), "video/mp4"),
+            ("/work/clips/a.MOV".to_owned(), "video/quicktime"),
+            ("/home/me/c.mp4".to_owned(), "video/mp4"),
+            ("/tmp/e f.mp4".to_owned(), "video/mp4"),
+            ("/abs/b.m4v".to_owned(), "video/x-m4v"),
+        ]
+    );
+    assert_eq!(
+        media::mentioned_videos(r"out.mp4 C:\v\d.mp4", r"C:\work", None),
+        [(r"C:\work\out.mp4".to_owned(), "video/mp4"), (r"C:\v\d.mp4".to_owned(), "video/mp4"),]
+    );
+    for (text, dir) in [
+        (r"out.mp4", r"\\wsl.localhost\Ubuntu\home"),
+        (r"*.mp4 a?.mp4 ~/home.mp4 file://host/g.mp4 https://example.com/h.mp4 media:n.mp4 n.webm", "/work"),
+        (r"\\server\share\m.mp4 //host/m.mp4", r"C:\work"),
+    ] {
+        assert!(media::mentioned_videos(text, dir, None).is_empty(), "{text}");
+    }
     let mut rng = Rng::new(13);
     let cases: Vec<(String, &str, Option<&str>)> = (0..600)
         .map(|_| {
@@ -297,27 +395,36 @@ fn reply_mentions_match_typescript() {
             (text, directory, (rng.below(2) == 0).then_some("/home/me"))
         })
         .collect();
-    let values: Vec<Value> = cases
-        .iter()
-        .map(|(text, directory, home)| json!({ "text": text, "directory": directory, "home": home }))
-        .collect();
-    let Some(expected) = typescript("mentions", &values) else { return };
-    // The generator must reach the parser's branches: most replies name some video, and many name several.
-    let named = expected.iter().filter(|videos| videos.as_array().unwrap().len() > 1).count();
-    assert!(named > cases.len() / 3, "only {named} generated replies name several videos");
-    for ((text, directory, home), expected) in cases.iter().zip(expected) {
-        let actual: Vec<Value> = media::mentioned_videos(text, directory, *home)
-            .into_iter()
-            .map(|(file, mime)| json!([file, mime]))
+    let mut named = 0;
+    for (text, directory, home) in &cases {
+        let actual = media::mentioned_videos(text, directory, *home);
+        named += usize::from(actual.len() > 1);
+        let mut seen = std::collections::HashSet::new();
+        let expected: Vec<_> = text
+            .lines()
+            .flat_map(|line| media::mentioned_videos(line, directory, *home))
+            .filter(|(path, _)| seen.insert(path.clone()))
             .collect();
-        assert_eq!(Value::Array(actual), expected, "{text:?} in {directory}");
+        assert_eq!(actual, expected, "{text:?} in {directory}");
+        for (file, mime) in &actual {
+            assert!(!file.starts_with("\\\\") && !file.contains(['*', '?']), "{file} from {text}");
+            assert_eq!(
+                *mime,
+                match file.rsplit('.').next().unwrap().to_ascii_lowercase().as_str() {
+                    "mp4" => "video/mp4",
+                    "mov" => "video/quicktime",
+                    "m4v" => "video/x-m4v",
+                    _ => panic!("invalid video path {file}"),
+                }
+            );
+        }
     }
+    assert!(named > cases.len() / 3, "only {named} replies name several videos");
 }
 
-/// A finished reply shows the existing videos its text parts name, each file once, numbered as TypeScript numbers
-/// them; a reply still running shows none.
+/// A finished reply includes existing files once at their first part and mention index.
 #[test]
-fn reply_media_matches_typescript() {
+fn reply_media_requires_completion_and_existing_videos() {
     let mut rng = Rng::new(17);
     let location = json!({ "directory": "/work" });
     let existing =
@@ -339,70 +446,117 @@ fn reply_media_matches_typescript() {
             json!({ "messages": [message], "location": location, "home": "/home/me", "existing": existing })
         })
         .collect();
-    let Some(expected) = typescript("replies", &cases) else { return };
-    let shown = expected.iter().filter(|items| !items.as_array().unwrap().is_empty()).count();
-    assert!(shown > cases.len() / 4, "only {shown} generated replies show a video");
     let location: LocationRef = serde_json::from_value(location).unwrap();
     let exists = |file: &str, _: &LocationRef| existing.contains(&file);
     let mentioned = media::Mentioned { home: Some("/home/me"), exists: &exists };
-    for (case, expected) in cases.iter().zip(expected) {
-        let SessionMessageInfo::Assistant(message) = serde_json::from_value(case["messages"][0].clone()).unwrap()
-        else {
+    let mut shown = 0;
+    for (index, case) in cases.iter().enumerate() {
+        let raw = &case["messages"][0];
+        let SessionMessageInfo::Assistant(message) = serde_json::from_value(raw.clone()).unwrap() else {
             unreachable!()
         };
-        let actual: Vec<Value> = media::reply_media(&message, &location, &mentioned)
-            .iter()
-            .map(|item| json!({ "id": item.id, "mime": item.mime, "uri": &*item.uri, "name": item.name }))
-            .collect();
-        assert_eq!(Value::Array(actual), expected, "{}", case["messages"][0]);
-    }
-}
-
-/// Durations and poster times are TypeScript's, from zero to past an hour.
-#[test]
-fn durations_and_posters_match_typescript() {
-    let seconds: Vec<f64> = (0..400).map(|step| f64::from(step) * 9.7 + f64::from(step % 7) * 0.31).collect();
-    let cases: Vec<Value> = seconds.iter().map(|seconds| json!(seconds)).collect();
-    let Some(expected) = typescript("duration", &cases) else { return };
-    for (seconds, expected) in seconds.iter().zip(expected) {
-        assert_eq!(json!(opencode_tui::media::tile::format_duration(*seconds)), expected[0], "{seconds}");
-        // serde_json reads floats to within an ulp.
-        let poster = opencode_tui::media::tile::poster_time(*seconds);
-        assert!((poster - expected[1].as_f64().unwrap()).abs() < 1e-9, "{seconds}: {poster} {}", expected[1]);
-    }
-}
-
-/// Pruning a media directory keeps the same files as TypeScript's, whatever the files' ages and sizes.
-#[test]
-fn pruning_matches_typescript() {
-    if support::ts_root().is_none() {
-        return;
-    }
-    let mut rng = Rng::new(5);
-    for _ in 0..20 {
-        let (rust, ts) = (opencode_util::temp::tempdir().unwrap(), opencode_util::temp::tempdir().unwrap());
-        let now = std::time::SystemTime::now();
-        // Ages well away from the one- and seven-day limits, so the two runs' clocks do not matter.
-        let ages = [
-            Duration::from_secs(60),
-            Duration::from_secs(3 * 3600),
-            Duration::from_secs(2 * 86400),
-            Duration::from_secs(9 * 86400),
-        ];
-        for index in 0..rng.below(12) {
-            let name = if rng.below(5) == 0 { format!("f{index}.mp4.x.tmp") } else { format!("f{index}.mp4") };
-            let (size, age) = (rng.below(40), *rng.pick(&ages) + Duration::from_secs(index as u64));
-            for dir in [&rust, &ts] {
-                let file = dir.path().join(&name);
-                std::fs::write(&file, vec![0; size]).unwrap();
-                std::fs::File::options().write(true).open(&file).unwrap().set_modified(now - age).unwrap();
+        let actual = media::reply_media(&message, &location, &mentioned);
+        let mut expected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if raw["time"]["completed"].is_number() {
+            for (part, item) in raw["content"].as_array().unwrap().iter().enumerate() {
+                let paths = media::mentioned_videos(item["text"].as_str().unwrap(), "/work", Some("/home/me"));
+                for (position, (file, mime)) in paths.into_iter().enumerate() {
+                    if existing.contains(&file.as_str()) && seen.insert(file.clone()) {
+                        let uri = format!("file://{}", file.replace(' ', "%20"));
+                        let name = file.rsplit('/').next().unwrap().to_owned();
+                        expected.push((format!("msg_{index}:text:{part}:{position}"), mime, uri, name));
+                    }
+                }
             }
         }
-        let bytes = rng.below(120) as u64;
-        let limits = opencode_tui::media::files::Limits { bytes, ..opencode_tui::media::files::LIMITS };
-        opencode_tui::media::files::prune(rust.path(), limits, now);
-        typescript("prune", &[json!({ "directory": ts.path(), "bytes": bytes })]).unwrap();
-        assert_eq!(listing(&rust), listing(&ts), "budget {bytes}");
+        assert_eq!(actual.len(), expected.len(), "{raw}");
+        shown += usize::from(!actual.is_empty());
+        for (item, (id, mime, uri, name)) in actual.iter().zip(expected) {
+            assert_eq!(item.id, id);
+            assert_eq!(item.mime, mime);
+            assert_eq!(item.kind, MediaKind::Video);
+            assert_eq!(&*item.uri, uri);
+            assert_eq!(item.name.as_deref(), Some(name.as_str()));
+            assert_eq!(item.location.as_ref(), Some(&location));
+        }
+    }
+    assert!(shown > cases.len() / 4, "only {shown} replies show a video");
+}
+
+#[test]
+fn duration_rollover_and_capped_posters() {
+    use opencode_tui::media::tile::{format_duration, poster_time};
+    for (seconds, clock, poster) in [
+        (0.0, "0:00", 0.),
+        (2.99, "0:03", 0.),
+        (3.0, "0:03", 0.3),
+        (59.5, "1:00", 5.95),
+        (300., "5:00", 30.),
+        (3599.5, "1:00:00", 30.),
+        (3661.0, "1:01:01", 30.),
+    ] {
+        assert_eq!(format_duration(seconds), clock);
+        assert!((poster_time(seconds) - poster).abs() < 1e-9);
+    }
+    for step in 0..400 {
+        let seconds = f64::from(step) * 9.7 + f64::from(step % 7) * 0.31;
+        let clock = format_duration(seconds);
+        let total = seconds.round() as u64;
+        let parts: Vec<_> = clock.split(':').collect();
+        assert_eq!(parts.len(), 2 + usize::from(total >= 3600));
+        assert!(parts[1..].iter().all(|s| s.len() == 2 && s.parse::<u64>().unwrap() < 60), "{clock}");
+        assert_eq!(parts.iter().fold(0, |total, s| total * 60 + s.parse::<u64>().unwrap()), total);
+        let poster = poster_time(seconds);
+        let expected = if seconds < 3. { 0. } else { seconds.min(300.) / 10. };
+        assert!((poster - expected).abs() < 1e-9, "{seconds}: {poster}");
+    }
+}
+
+/// The byte budget retains the newest prefix. Temporary writes have their own grace period.
+#[test]
+fn pruning_keeps_recent_files_within_budget_and_young_temporary_files() {
+    let mut rng = Rng::new(5);
+    for _ in 0..20 {
+        let dir = opencode_util::temp::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let mut files = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..rng.below(12) {
+            let temporary = rng.below(5) == 0;
+            let name = if temporary { format!("f{index}.mp4.x.tmp") } else { format!("f{index}.mp4") };
+            let size = rng.below(40);
+            let age = *rng.pick(&[60, 3 * 3600, 2 * 86400, 9 * 86400]) + index as u64;
+            let path = dir.path().join(&name);
+            std::fs::write(&path, vec![0; size]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+            if temporary {
+                if age <= 86_400 {
+                    expected.push(name);
+                }
+            } else if age <= 7 * 86_400 {
+                files.push((age, name, size));
+            }
+        }
+        let bytes = rng.below(120);
+        files.sort();
+        let mut remaining = bytes;
+        for (_, name, size) in files {
+            if size > remaining {
+                break;
+            }
+            expected.push(name);
+            remaining -= size;
+        }
+        expected.sort();
+        let limits = opencode_tui::media::files::Limits { bytes: bytes as u64, ..opencode_tui::media::files::LIMITS };
+        opencode_tui::media::files::prune(dir.path(), limits, now);
+        assert_eq!(listing(&dir), expected, "budget {bytes}");
     }
 }
 
@@ -413,43 +567,39 @@ fn listing(dir: &TempDir) -> Vec<String> {
     names
 }
 
-/// A strip shows TypeScript's tiles at TypeScript's widths: all of them when they fit, else as many as fit beside
-/// "+N more", and at least one.
+/// Try every possible prefix independently. A "+N more" tile takes ten cells
+/// including its gap and padding, for the single-digit counts in this corpus.
 #[test]
-fn strip_tiles_match_typescript() {
+fn strip_fits_the_longest_prefix_beside_the_count() {
     let mut rng = Rng::new(3);
-    // Items as Rust and TypeScript hold them, a width and a height.
-    type Case = (Vec<(MediaItem, Value)>, u16, u16);
-    let cases: Vec<Case> = (0..2000)
-        .map(|_| {
-            let items = (0..1 + rng.below(9))
-                .map(|id| {
-                    let (mut item, mut value) = item(&mut rng, id);
-                    item.kind = if rng.below(2) == 0 { MediaKind::Video } else { MediaKind::Image };
-                    value["kind"] = json!(kind_name(item.kind));
-                    (item, value)
-                })
-                .collect();
-            (items, rng.below(160) as u16, 4 + rng.below(5) as u16)
-        })
-        .collect();
-    let values: Vec<Value> = cases
-        .iter()
-        .map(|(items, width, height)| {
-            json!({ "items": items.iter().map(|(_, value)| value).collect::<Vec<_>>(), "width": width, "height": height })
-        })
-        .collect();
-    let Some(expected) = typescript("strip", &values) else { return };
-    for ((items, width, height), expected) in cases.iter().zip(expected) {
-        let items: Vec<MediaItem> = items.iter().map(|(item, _)| item.clone()).collect();
-        assert_eq!(json!(strip_tiles(&items, *width, *height)), expected, "{width}x{height}");
+    for _ in 0..2000 {
+        let items: Vec<_> = (0..1 + rng.below(9))
+            .map(|id| {
+                let mut tile = item(&mut rng, id);
+                tile.kind = if rng.below(2) == 0 { MediaKind::Video } else { MediaKind::Image };
+                tile
+            })
+            .collect();
+        let width = rng.below(160) as u16;
+        let height = 4 + rng.below(5) as u16;
+        let sizes: Vec<_> = items
+            .iter()
+            .map(|item| if item.kind == MediaKind::Video { (height * 32 + 4) / 9 } else { height * 2 })
+            .collect();
+        let count = (1..=items.len())
+            .rev()
+            .find(|&n| sizes[..n].iter().sum::<u16>() + (n - 1) as u16 + if n < items.len() { 10 } else { 0 } <= width)
+            .unwrap_or(1);
+        let limit = width.saturating_sub(if count < items.len() { 10 } else { 0 }).max(4);
+        let expected: Vec<_> = sizes[..count].iter().map(|&n| n.min(limit)).collect();
+        assert_eq!(strip_tiles(&items, width, height), expected, "{width}x{height} {sizes:?}");
     }
 }
 
-/// Zoom and pan land where TypeScript's `zoom.ts` lands, step after step, over generated sources, stages and steps:
-/// the same view, crop and cells, with steps that multiply back to 1 landing on the fit.
+/// Simulate multiple pan and zoom operations and check the projection in
+/// source pixels, including clipping, integer rounding and the cursor anchor.
 #[test]
-fn zoom_matches_typescript() {
+fn zoom_and_pan_preserve_the_anchor_and_bound_the_crop() {
     use opencode_tui::media::zoom::{self, Geometry, Point, Size, View};
     let mut rng = Rng::new(43);
     let uniform =
@@ -479,85 +629,81 @@ fn zoom_matches_typescript() {
             (Geometry { source, stage, cell_aspect }, view, *rng.pick(&[2.0, 8.0, 9.6, 10.0, 12.5]), steps)
         })
         .collect();
-    let values: Vec<Value> = cases
-        .iter()
-        .map(|(geometry, view, pixels, steps)| {
-            json!({
-                "geometry": {
-                    "source": { "width": geometry.source.width, "height": geometry.source.height },
-                    "stage": { "width": geometry.stage.width, "height": geometry.stage.height },
-                    "cellAspect": geometry.cell_aspect,
-                },
-                "view": { "zoom": view.zoom, "x": view.x, "y": view.y },
-                "cellPixels": pixels,
-                "steps": steps,
-            })
-        })
-        .collect();
-    let Some(expected) = typescript("zoom", &values) else { return };
-    // Floats compare within rounding of their JSON text; crops and cells are whole numbers and compare exactly.
-    let close =
-        |actual: f64, expected: &Value| (actual - expected.as_f64().unwrap()).abs() <= 1e-9 * actual.abs().max(1.0);
-    for ((geometry, view, pixels, steps), expected) in cases.iter().zip(expected) {
-        assert!(close(zoom::fill_zoom(*geometry), &expected["fill"]), "fill of {geometry:?}");
-        assert!(close(zoom::actual_zoom(*geometry, *pixels), &expected["actual"]), "actual of {geometry:?}");
-        let mut current = *view;
-        for (step, expected) in steps.iter().zip(expected["layouts"].as_array().unwrap()) {
-            current = match step["factor"].as_f64() {
-                Some(factor) => {
-                    let point = step["point"]
-                        .as_object()
-                        .map(|point| Point { x: point["x"].as_f64().unwrap(), y: point["y"].as_f64().unwrap() });
-                    zoom::zoom_at(*geometry, current, factor, point)
-                }
-                None => zoom::pan_by(*geometry, current, step["dx"].as_f64().unwrap(), step["dy"].as_f64().unwrap()),
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-8 * b.abs().max(1.), "{a} != {b}");
+    for (geometry, view, pixels, steps) in cases {
+        let Geometry { source, stage, cell_aspect } = geometry;
+        let fit_x = stage.width / source.width;
+        let fit_y = stage.height * cell_aspect / source.height;
+        let fit = fit_x.min(fit_y);
+        close(zoom::fill_zoom(geometry), (fit_x.max(fit_y) / fit).min(32.));
+        close(zoom::actual_zoom(geometry, pixels), (1. / (pixels * fit)).clamp(1., 32.));
+        let mut current = view;
+        for step in steps {
+            let old = zoom::layout_view(geometry, current);
+            let (level, x, y) = if let Some(factor) = step["factor"].as_f64() {
+                let at = step["point"]
+                    .as_object()
+                    .map(|point| Point { x: point["x"].as_f64().unwrap(), y: point["y"].as_f64().unwrap() });
+                let pivot = at.unwrap_or(Point { x: stage.width / 2., y: stage.height / 2. });
+                let level = (old.view.zoom * factor).clamp(1., 32.);
+                let anchor = zoom::source_point(&old, pivot, source);
+                current = zoom::zoom_at(geometry, current, factor, at);
+                (
+                    level,
+                    anchor.x + (stage.width / 2. - pivot.x - 0.5) / (level * fit),
+                    anchor.y + (stage.height / 2. - pivot.y - 0.5) * cell_aspect / (level * fit),
+                )
+            } else {
+                let dx = step["dx"].as_f64().unwrap();
+                let dy = step["dy"].as_f64().unwrap();
+                current = zoom::pan_by(geometry, current, dx, dy);
+                (old.view.zoom, old.view.x - dx / old.scale, old.view.y - dy * cell_aspect / old.scale)
             };
-            let layout = zoom::layout_view(*geometry, current);
-            let context = format!("{geometry:?} from {view:?} after {step}");
-            for (actual, key) in [(layout.view.zoom, "zoom"), (layout.view.x, "x"), (layout.view.y, "y")] {
-                assert!(
-                    close(actual, &expected["view"][key]),
-                    "view {key} {actual} != {} for {context}",
-                    expected["view"][key]
-                );
-            }
-            assert!(close(layout.scale, &expected["scale"]), "scale for {context}");
-            for (region, name) in [(layout.crop, "crop"), (layout.rect, "rect")] {
-                let actual = [region.left, region.top, region.width, region.height];
-                let expected = ["left", "top", "width", "height"].map(|key| expected[name][key].as_f64().unwrap());
-                assert_eq!(actual, expected, "{name} for {context}");
+            let next = zoom::layout_view(geometry, current);
+            close(next.view.zoom, level);
+            close(next.scale, level * fit);
+            let crop = next.crop;
+            let rect = next.rect;
+            let fitted = (stage.width / crop.width).min(stage.height * cell_aspect / crop.height);
+            for (source, stage, aspect, target, center, start, len, pos, cells) in [
+                (source.width, stage.width, 1., x, next.view.x, crop.left, crop.width, rect.left, rect.width),
+                (
+                    source.height,
+                    stage.height,
+                    cell_aspect,
+                    y,
+                    next.view.y,
+                    crop.top,
+                    crop.height,
+                    rect.top,
+                    rect.height,
+                ),
+            ] {
+                let extent = (stage * aspect / next.scale).min(source);
+                close(center, target.max(extent / 2.).min(source - extent / 2.));
+                assert!(start >= 0. && len >= 1. && start + len <= source, "{geometry:?} {next:?}");
+                assert!(pos >= 0. && cells >= 1. && pos + cells <= stage, "{geometry:?} {next:?}");
+                assert!([start, len, pos, cells].iter().all(|n| n.fract() == 0.));
+                assert!((len - extent.max(1.)).abs() <= 0.50000001);
+                assert!((start + len / 2. - center).abs() <= 0.50000001);
+                assert!((cells - (len * fitted / aspect).max(1.)).abs() <= 0.50000001);
+                assert_eq!(pos, ((stage - cells) / 2.).floor());
             }
         }
     }
 }
 
-/// Images draw with the protocol TypeScript picks for every environment: a forced one, Kitty or Sixel as the terminal
-/// supports them, blocks in tmux, and Sixel only with a known pixel size.
 #[test]
-fn image_protocols_match_typescript() {
+fn image_protocols_respect_forced_modes_tmux_and_pixel_size() {
     use opencode_tui::media::resolve_protocol;
-    use opentui::native::ImageProtocol;
-    let protocols = [ImageProtocol::Auto, ImageProtocol::Kitty, ImageProtocol::Sixel, ImageProtocol::Blocks];
-    let name = |protocol: ImageProtocol| match protocol {
-        ImageProtocol::Auto => "auto",
-        ImageProtocol::Kitty => "kitty",
-        ImageProtocol::Sixel => "sixel",
-        _ => "blocks",
-    };
-    let cases: Vec<(ImageProtocol, [bool; 4])> = protocols
-        .iter()
-        .flat_map(|protocol| (0..16).map(move |bits| (*protocol, [0, 1, 2, 3].map(|bit| bits & (1 << bit) != 0))))
-        .collect();
-    let values: Vec<Value> = cases
-        .iter()
-        .map(|(protocol, [tmux, kitty, sixel, resolution])| {
-            json!({ "configured": name(*protocol), "tmux": tmux, "kitty": kitty, "sixel": sixel, "resolution": resolution })
-        })
-        .collect();
-    let Some(expected) = typescript("protocol", &values) else { return };
-    for ((protocol, [tmux, kitty, sixel, resolution]), expected) in cases.iter().zip(expected) {
-        let actual = resolve_protocol(*protocol, *tmux, *kitty, *sixel, *resolution);
-        assert_eq!(json!(name(actual)), expected, "{:?}", values[0]);
+    use opentui::native::ImageProtocol::{Auto, Blocks as B, Kitty as K, Sixel as S};
+    // In ascending bit order: tmux, Kitty, Sixel, pixel dimensions.
+    let auto = [B, B, K, B, B, B, K, B, B, B, K, B, S, B, K, B];
+    for (bits, wanted) in auto.into_iter().enumerate() {
+        let [tmux, kitty, sixel, resolution] = [0, 1, 2, 3].map(|bit| bits & (1 << bit) != 0);
+        for (mode, expected) in [(Auto, wanted), (B, B), (K, K), (S, if resolution { S } else { B })] {
+            assert_eq!(resolve_protocol(mode, tmux, kitty, sixel, resolution), expected, "{bits:04b} {mode:?}");
+        }
     }
 }
 
@@ -862,7 +1008,7 @@ fn a_reply_shows_the_videos_it_names_and_the_viewer_lists_them() {
     let screen = h.wait_for("1 of 1");
     assert!(screen.contains("clip.mp4"), "{screen}");
     h.app.press("escape");
-    h.app.paste(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tui/test/fixture/media/image.png"));
+    h.app.paste(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/all/fixtures/media/image.png"));
     h.wait("no attachment", || h.text().contains("[Image 1]"));
     h.leader("i");
     let screen = h.wait_for("1 of 1");
@@ -956,19 +1102,10 @@ fn a_video_keeps_its_settings_through_the_pip() {
     }
 }
 
-/// Replaces `dir` in every string of `value` with `<state>`, so two runs in their own directories compare.
-fn normalized(value: &Value, dir: &std::path::Path) -> Value {
-    let text = value.to_string().replace(&dir.to_string_lossy().into_owned(), "<state>");
-    serde_json::from_str(&text).unwrap()
-}
-
-/// History and the stash keep a prompt's videos as files under the state directory, named for their content, and a
-/// server's file with its origin, as TypeScript does.
+/// Local paths and server origins survive persistence. Inline bytes get a
+/// content-addressed file, deduplicated across attachments and restarts.
 #[test]
-fn kept_prompts_match_typescript() {
-    if support::ts_root().is_none() {
-        return;
-    }
+fn prompt_media_keeps_origins_and_stores_bytes_by_content() {
     let mut rng = Rng::new(29);
     let videos = ["AAAA", "AAEC", "ZGF0YQ=="];
     for _ in 0..40 {
@@ -1002,38 +1139,74 @@ fn kept_prompts_match_typescript() {
             })
             .collect();
         let prompt = json!({ "text": "x", "pasted": [], "files": files });
-        let (rust, ts) = (opencode_util::temp::tempdir().unwrap(), opencode_util::temp::tempdir().unwrap());
+        let state = opencode_util::temp::tempdir().unwrap();
+        let dir = state.path().join("prompt-media");
         let server = "http://127.0.0.1:4096";
-        let actual = opencode_tui::prompt::media::persistable(&prompt, rust.path(), server);
-        let expected =
-            &typescript("persist", &[json!({ "prompt": prompt, "state": ts.path(), "server": server })]).unwrap()[0];
-        assert_eq!(normalized(&actual, rust.path()), normalized(&expected["prompt"], ts.path()), "{prompt}");
-        let names = |dir: &TempDir| -> Value {
-            let mut names: Vec<String> = std::fs::read_dir(dir.path().join("prompt-media"))
-                .map(|entries| entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect())
-                .unwrap_or_default();
-            names.sort();
-            json!(names)
+        let actual = opencode_tui::prompt::media::persistable(&prompt, state.path(), server);
+        let mut expected = prompt.clone();
+        let mut names = std::collections::BTreeSet::new();
+        for f in expected["files"].as_array_mut().unwrap() {
+            let uri = f["uri"].as_str().unwrap().to_owned();
+            if uri == "file:///srv/a.mp4" && f["server"].is_null() {
+                f["server"] = json!(server);
+            }
+            let Some((tag, data)) = uri.split_once(";base64,") else { continue };
+            let extension = match tag {
+                "data:video/mp4" => "mp4",
+                "data:video/quicktime" => "mov",
+                "data:video/x-odd+1" => "x-odd+1",
+                "data:image/png" => "png",
+                "data:VIDEO/MP4" => continue,
+                _ => panic!("unexpected data URI {tag}"),
+            };
+            let path = match f["path"].as_str() {
+                Some("") => continue,
+                Some(path) => std::path::PathBuf::from(path),
+                None => {
+                    let hash = match data {
+                        "AAAA" => "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c",
+                        "AAEC" => "ae4b3280e56e2faf83f414a6e3dabe9d5fbe18976544c05fed121accb85b53fc",
+                        "ZGF0YQ==" => "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+                        "iVBO" => "449ba17f2a44989a58050282f82fec8663b84f57a6a443d3750033a0c02f8be9",
+                        _ => panic!("unexpected payload"),
+                    };
+                    let name = format!("{hash}.{extension}");
+                    let path = dir.join(&name);
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        base64::engine::general_purpose::STANDARD.decode(data).unwrap()
+                    );
+                    names.insert(name);
+                    path
+                }
+            };
+            if let Ok(url) = url::Url::from_file_path(&path) {
+                f["uri"] = json!(url.as_str());
+                f["path"] = json!(path);
+            }
+        }
+        assert_eq!(actual, expected, "{prompt}");
+        assert_eq!(opencode_tui::prompt::media::persistable(&actual, state.path(), server), expected);
+        let written = if dir.exists() {
+            std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+        } else {
+            std::collections::BTreeSet::new()
         };
-        assert_eq!(names(&rust), expected["files"], "{prompt}");
+        assert_eq!(written, names, "{prompt}");
     }
 }
 
-/// Pruning kept videos leaves exactly what TypeScript's leaves: the ones history or the stash names, and the young.
 #[test]
-fn prompt_media_pruning_matches_typescript() {
-    if support::ts_root().is_none() {
-        return;
-    }
+fn prompt_media_pruning_keeps_referenced_young_and_unverifiable_files() {
     let mut rng = Rng::new(31);
     for _ in 0..20 {
-        let (rust, ts) = (opencode_util::temp::tempdir().unwrap(), opencode_util::temp::tempdir().unwrap());
+        let dir = opencode_util::temp::tempdir().unwrap();
         let now = std::time::SystemTime::now();
         let names: Vec<String> = (0..rng.below(6)).map(|index| format!("{index:064}.mp4")).collect();
         let named: Vec<&String> = names.iter().filter(|_| rng.below(2) == 0).collect();
         let history = named.iter().map(|name| format!("{{\"text\":\"{name}\",\"pasted\":[]}}\n")).collect::<String>();
         let stash_file = rng.below(3);
-        for dir in [&rust, &ts] {
+        {
             let media = dir.path().join("prompt-media");
             std::fs::create_dir_all(&media).unwrap();
             for (index, name) in names.iter().enumerate() {
@@ -1049,20 +1222,24 @@ fn prompt_media_pruning_matches_typescript() {
                 _ => {}
             }
         }
-        opencode_tui::prompt::media::prune_prompt_media(rust.path(), now);
-        let expected = typescript("prompts", &[json!({ "state": ts.path() })]).unwrap();
-        let mut left: Vec<String> = std::fs::read_dir(rust.path().join("prompt-media"))
+        opencode_tui::prompt::media::prune_prompt_media(dir.path(), now);
+        let expected: Vec<_> = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| (stash_file == 1 || i % 2 != 0 || named.contains(&name)).then_some(name.clone()))
+            .collect();
+        let mut left: Vec<String> = std::fs::read_dir(dir.path().join("prompt-media"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(json!(left), expected[0], "names {names:?}, history names {named:?}, stash {stash_file}");
+        assert_eq!(left, expected, "names {names:?}, history names {named:?}, stash {stash_file}");
     }
 }
 
-/// A submit leaves out exactly the files TypeScript reads again from a local path, or drops as another server's.
+/// Inline data can be sent directly. A local file needs rereading; a remote file must have the right origin.
 #[test]
-fn kept_attachments_match_typescript() {
+fn submission_drops_unread_local_files_and_foreign_remote_files() {
     let mut rng = Rng::new(37);
     let server = "http://127.0.0.1:4096";
     let files: Vec<Value> = (0..300)
@@ -1084,24 +1261,22 @@ fn kept_attachments_match_typescript() {
         .collect();
     // Without rich media there is no server to compare with, and a recalled server file goes as it is.
     for (local, server) in [(true, Some(server)), (false, Some(server)), (true, None), (false, None)] {
-        let case = json!({ "files": files, "local": local, "server": server });
-        let Some(expected) = typescript("keep", &[case]) else { return };
-        for (file, kept) in files.iter().zip(expected[0].as_array().unwrap()) {
-            let (_, dropped) = opencode_tui::prompt::media::sendable(&json!({ "files": [file] }), local, server);
-            assert_eq!(json!(!dropped.is_empty()), *kept, "{file} local {local} server {server:?}");
+        for file in &files {
+            let foreign =
+                matches!((local,server,file["server"].as_str()),(false,Some(current),Some(origin)) if current!=origin);
+            let reject = file["uri"] != "data:video/mp4;base64,AA" && (file["path"] == "/p/a.mp4" || foreign);
+            let (actual, dropped) = opencode_tui::prompt::media::sendable(&json!({"files":[file]}), local, server);
+            assert_eq!(dropped.len(), usize::from(reject), "{file} local {local} server {server:?}");
+            assert_eq!(actual["files"], if reject { json!([]) } else { json!([file]) });
         }
     }
 }
 
-/// A paste attaches what TypeScript's attaches, and stays text where TypeScript's does, naming the same video as the
-/// one over the shared attachment limit. The files probe that limit: a video near it, two videos near half of it, and a
-/// video beside a few bytes.
+/// Quoted paths and file URLs are accepted together. The first item that takes
+/// the whole paste over budget determines whether to report an oversized video.
 #[test]
-fn pastes_match_typescript() {
+fn pasted_files_share_one_size_limit() {
     use opencode_ui::prompt_input::attach::{self, MAX_LOCAL_ATTACHMENT_BYTES as LIMIT, Resolved};
-    if support::ts_root().is_none() {
-        return;
-    }
     let dir = opencode_util::temp::tempdir().unwrap();
     let files = [
         ("near.mp4", LIMIT - 1),
@@ -1123,55 +1298,61 @@ fn pastes_match_typescript() {
     let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).chain(["missing.mp4"]).collect();
     let mut rng = Rng::new(41);
-    let pastes: Vec<(String, bool)> = (0..60)
-        .map(|_| {
-            let text = (0..1 + rng.below(3))
-                .map(|_| {
-                    let file = path(rng.pick(&names));
-                    match rng.below(3) {
-                        0 => format!("'{file}'"),
-                        1 => format!("file://{file}"),
-                        _ => file,
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            (text, rng.below(3) > 0)
-        })
-        .collect();
-    let cases: Vec<Value> = pastes.iter().map(|(text, video)| json!({ "text": text, "video": video })).collect();
-    let attached = typescript("paste", &cases).unwrap();
-    let oversized = typescript("oversized", &cases).unwrap();
     let mut seen = [0; 3];
-    for (((text, video), attached), oversized) in pastes.iter().zip(attached).zip(oversized) {
-        let actual = attach::resolve(text, cfg!(windows), *video).map(|items| {
-            let items = items.iter().map(|item| match item {
-                Resolved::Text { filename, .. } => {
-                    json!({ "type": "text", "filename": filename, "path": null, "video": false, "bytes": null })
+    for _ in 0..60 {
+        let mut picks = Vec::new();
+        let text = (0..1 + rng.below(3))
+            .map(|_| {
+                let name = *rng.pick(&names);
+                picks.push(name);
+                let file = path(name);
+                match rng.below(3) {
+                    0 => format!("'{file}'"),
+                    1 => url::Url::from_file_path(&file).unwrap().to_string(),
+                    _ if file.contains(char::is_whitespace) => format!("'{file}'"),
+                    _ => file,
                 }
-                Resolved::File { uri, filename, path } => {
-                    let bytes = attach::data_uri(uri).unwrap().len() as u64;
-                    let video = uri.starts_with("data:video/");
-                    // A pasted video is read at once, all of it (RM-prompt-video), where TypeScript keeps its path.
-                    if video {
-                        assert_eq!(bytes, std::fs::metadata(path).unwrap().len(), "{text}");
-                    }
-                    let bytes = (!video).then_some(bytes);
-                    json!({ "type": "file", "filename": filename, "path": path, "video": video, "bytes": bytes })
-                }
-            });
-            items.collect::<Vec<_>>()
-        });
-        assert_eq!(json!(actual), attached, "{text} with video {video}");
-        let named = attach::oversized_video(text, cfg!(windows));
-        assert_eq!(json!(named), oversized, "{text}");
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let video = rng.below(3) > 0;
+        let is_video = |name: &str| matches!(name.rsplit('.').next().unwrap(), "mp4" | "MOV" | "mov" | "m4v");
+        let valid = picks.iter().all(|name| !matches!(*name, "missing.mp4" | "notes.txt"));
+        let sizes: Vec<_> =
+            picks.iter().map(|name| files.iter().find(|(n, _)| n == name).map_or(0, |(_, n)| *n)).collect();
+        let over = (0..picks.len()).find(|&i| sizes[..=i].iter().sum::<u64>() > LIMIT);
+        let expected_over = over.filter(|&i| valid && is_video(picks[i])).map(|i| path(picks[i]));
+        let named = attach::oversized_video(&text, cfg!(windows));
+        assert_eq!(named, expected_over, "{picks:?}");
+        let allowed = valid && over.is_none() && (video || !picks.iter().any(|name| is_video(name)));
+        let actual = attach::resolve(&text, cfg!(windows), video);
+        assert_eq!(actual.is_some(), allowed, "{picks:?} with video {video}");
         seen[if named.is_some() {
             2
-        } else if actual.is_some() {
+        } else if allowed {
             1
         } else {
             0
         }] += 1;
+        if let Some(attached) = actual {
+            assert_eq!(attached.len(), picks.len());
+            for ((item, name), size) in attached.into_iter().zip(picks).zip(sizes) {
+                match item {
+                    Resolved::Text { filename, content } => {
+                        assert_eq!(name, "few.svg");
+                        assert_eq!(filename, name);
+                        assert_eq!(content.len() as u64, size);
+                    }
+                    Resolved::File { filename, uri, path: local } => {
+                        assert_ne!(name, "few.svg");
+                        assert_eq!(filename, name);
+                        assert_eq!(local, path(name));
+                        assert_eq!(uri.starts_with("data:video/"), is_video(name));
+                        assert_eq!(attach::data_uri(&uri).unwrap().len() as u64, size);
+                    }
+                }
+            }
+        }
     }
     // The pastes reach every outcome: text, attached, and text naming a video over the limit.
     assert!(seen.iter().all(|count| *count > 0), "{seen:?}");

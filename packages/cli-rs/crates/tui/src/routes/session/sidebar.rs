@@ -17,6 +17,7 @@ struct Inner {
     session: SessionID,
     panel: View,
     title: Text,
+    title_hovered: Cell<bool>,
     docked: View,
     overlay: View,
     content: View,
@@ -52,7 +53,16 @@ enum Place {
 
 pub fn mount(tui: &Tui, row: &View, session: &SessionID) -> Sidebar {
     let app = &tui.app;
-    let title = Text::new(app, "").bold();
+    let title = Text::new(app, "").bold().mouse_pointer(MousePointer::POINTER);
+    title.on_click(bind!(tui, |tui, cx, event| {
+        if event.modifiers.without_locks() != Modifiers::NONE
+            || cx.app().selected_text().is_some()
+            || tui.dialogs.is_open()
+        {
+            return;
+        }
+        tui.keymap.dispatch("session.list", None);
+    }));
     let content = View::new(app).column().shrink(0.0).gap(1).padding_edge(Edge::Right, 1);
     let scroll = ScrollBox::new(app).axes(false, true).scrollbars(false).grow(1.0).min_height(0);
     opencode_ui::scroll::apply(&scroll, crate::dialogs::scroll_config(&tui.settings.info()));
@@ -66,7 +76,14 @@ pub fn mount(tui: &Tui, row: &View, session: &SessionID) -> Sidebar {
         .shrink(0.0)
         .padding_y(1)
         .padding_x(2)
-        .child(&View::new(app).shrink(0.0).padding_edge(Edge::Right, 2).padding_edge(Edge::Bottom, 1).child(&title))
+        .child(
+            &View::new(app)
+                .align_items(Align::Start)
+                .shrink(0.0)
+                .padding_edge(Edge::Right, 2)
+                .padding_edge(Edge::Bottom, 1)
+                .child(&title),
+        )
         .child(&scroll)
         .child(&footer);
     let docked = View::new(app).column().shrink(0.0).width(width).min_width(0).min_height(0).visible(false);
@@ -87,6 +104,7 @@ pub fn mount(tui: &Tui, row: &View, session: &SessionID) -> Sidebar {
         session: session.clone(),
         panel,
         title,
+        title_hovered: Cell::new(false),
         docked,
         overlay,
         content,
@@ -104,6 +122,12 @@ pub fn mount(tui: &Tui, row: &View, session: &SessionID) -> Sidebar {
         toggle: RefCell::default(),
         this: this.clone(),
     });
+    let theme = tui.live_theme();
+    inner.title.on_hover(bind!(inner, |inner, cx, hovered| {
+        inner.title_hovered.set(hovered);
+        inner.paint_title(&theme.get());
+        cx.app().request_redraw();
+    }));
     // A click on the scrim, outside the panel, closes any sidebar shown over the transcript, as its bar or key would.
     let weak = Rc::downgrade(&inner);
     let owner = tui.weak();
@@ -198,8 +222,12 @@ impl Drop for Sidebar {
 }
 
 impl Inner {
+    fn paint_title(&self, theme: &Theme) {
+        self.title.fg(if self.title_hovered.get() { theme.accent().step(200) } else { theme.text.base });
+    }
+
     fn paint(&self, theme: &Theme) {
-        self.title.fg(theme.text.base);
+        self.paint_title(theme);
         self.panel.bg(theme.background.raised.base);
     }
 

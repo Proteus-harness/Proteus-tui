@@ -1,31 +1,27 @@
 //! Assistant footer, token usage, and throughput.
 
 use opencode_api::generated::{
-    ModelRef, SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantFinish,
+    ModelRef, SessionInfoOutcome, SessionMessageAssistant, SessionMessageAssistantContentItem,
+    SessionMessageAssistantFinish,
 };
 use opencode_store::MessageKey;
 use opencode_ui::locale::{duration, titlecase};
 
-use super::errors::StepError;
-use super::list::{Context, Switch};
+use super::list::{Context, Switch, settled};
 
 use crate::prelude::*;
 
 pub struct Footer {
     root: View,
-    error: StepError,
-    line_box: View,
     line: Text,
     rendered: RefCell<String>,
 }
 
 impl Footer {
     pub fn new(cx: &Context<'_>) -> Self {
-        let error = StepError::new(cx);
         let line = Text::new(cx.app, "").wrap(WrapMode::Word);
-        let line_box = View::new(cx.app).padding_edge(Edge::Left, 3).child(&line);
-        let root = View::new(cx.app).column().shrink(0.0).child(error.root()).child(&line_box);
-        Self { root, error, line_box, line, rendered: RefCell::default() }
+        let root = View::new(cx.app).shrink(0.0).padding_edge(Edge::Left, 3).child(&line);
+        Self { root, line, rendered: RefCell::default() }
     }
 
     pub fn root(&self) -> &View {
@@ -33,17 +29,21 @@ impl Footer {
     }
 
     pub fn restyle(&self, cx: &Context<'_>) {
-        self.error.restyle(cx);
         self.line.fg(cx.theme.text.base);
         self.rendered.take();
+    }
+
+    /// The execution was stopped before the first assistant step arrived.
+    pub(super) fn interrupted(&self, cx: &Context<'_>) {
+        self.line.set_text(vec![Span::styled("interrupted", Style::new().fg(cx.theme.text.muted))]);
     }
 
     pub fn update(&self, cx: &Context<'_>, message: &SessionMessageAssistant) {
         let theme = cx.theme;
         let muted = Style::new().fg(theme.text.muted);
-        let interrupted = message.error.as_ref().is_some_and(|error| error.message == "Step interrupted");
-        self.error.update(cx, message);
         let index = cx.lookup.key(message.id.as_str()).and_then(|key| cx.lookup.position(key));
+        let interrupted = message.error.as_ref().is_some_and(|error| error.message == "Step interrupted")
+            || index.is_some_and(|at| interrupted_after(&cx.lookup.visible[at + 1..]));
         let duration = turn_duration(cx.lookup.visible, message, index, cx.legacy);
         let width = cx.width;
         let agent = if message.error.is_some() { theme.text.muted } else { cx.agent_color(message.agent.as_str()) };
@@ -66,9 +66,20 @@ impl Footer {
         if self.rendered.replace(rendered.clone()) != rendered {
             self.line.set_text(spans);
         }
-        let spaced = message.retry.is_some() || (message.error.is_some() && !interrupted);
-        self.line_box.margin_edge(Edge::Top, if spaced { 1 } else { 0 });
     }
+}
+
+/// An execution can be interrupted after a successful step, e.g. while a
+/// tool is running. That outcome lives on the idle marker alone.
+fn interrupted_after(messages: &[SessionMessageInfo]) -> bool {
+    for message in messages {
+        match message {
+            SessionMessageInfo::Idle(idle) => return idle.outcome == SessionInfoOutcome::Interrupted,
+            SessionMessageInfo::Assistant(_) | SessionMessageInfo::User(_) => break,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub struct TurnUsage(Rc<UsageInner>);
@@ -399,6 +410,18 @@ pub fn turn_duration(
 /// them, across the turn's steps up to `message`, or none until every step has streamed. Each step
 /// counts from its first streamed token; steps recorded without one count from request dispatch.
 pub fn tokens_per_second(messages: &[SessionMessageInfo], index: Option<usize>, legacy: bool) -> Option<f64> {
+    // Proteus history attaches the whole turn's output and provider time to
+    // the last fragment. Intermediate fragments have no independent timings.
+    if let Some(SessionMessageInfo::Assistant(step)) = index.and_then(|at| messages.get(at)).or_else(|| messages.last())
+        && let Some(metadata) = &step.metadata
+        && let Some(elapsed) =
+            metadata.get("proteus").and_then(|data| data.get("modelElapsedMs")).and_then(|ms| ms.as_f64())
+        && elapsed > 0.0
+        && let Some(tokens) = &step.tokens
+        && tokens.output > 0.0
+    {
+        return Some(tokens.output * 1000.0 / elapsed);
+    }
     let steps = turn_steps(messages, index, legacy);
     let durations: Vec<f64> = steps
         .iter()
@@ -432,12 +455,13 @@ fn turn_steps(messages: &[SessionMessageInfo], index: Option<usize>, legacy: boo
 }
 
 /// The turn's prompt before `end`: the nearest input in legacy sessions, else the first input
-/// after the previous idle marker.
+/// after the previous idle marker. A page can contain older turns without markers, too.
 fn input_index(messages: &[SessionMessageInfo], end: usize, legacy: bool) -> Option<usize> {
     let mut input = None;
     for index in (0..end.min(messages.len())).rev() {
         match &messages[index] {
             SessionMessageInfo::Idle(_) => return input,
+            SessionMessageInfo::Assistant(step) if input.is_some() && settled(step) => return input,
             SessionMessageInfo::User(_) | SessionMessageInfo::Synthetic(_) => {
                 if legacy {
                     return Some(index);

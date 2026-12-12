@@ -1,4 +1,4 @@
-//! Explain unavailable plugin routes and direct the user to the plugin manager after a failure.
+//! Explain unavailable plugin routes and keep a working way back home.
 
 use crate::prelude::*;
 
@@ -11,7 +11,7 @@ pub fn mount(tui: &Tui, id: &str, name: &str) -> View {
         .into_iter()
         .any(|entry| entry.id == id && matches!(entry.status, opencode_plugin::Status::Failed(_)));
     let message = match failed {
-        true => format!("Plugin {id} failed. Run /plugins for details."),
+        true => format!("Plugin {id} failed."),
         false => format!("Unknown plugin route: {id}/{name}"),
     };
     let text = Text::new(app, message).fg(theme.text.feedback.warning.base);

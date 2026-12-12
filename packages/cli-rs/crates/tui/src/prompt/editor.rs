@@ -279,8 +279,6 @@ pub struct Inner {
     edge: View,
     bottom: View,
     metadata: Row,
-    /// The metadata row's box, which [`Row::measure`] measures.
-    meta: View,
     /// The page theme the prompt last painted in, which its marks' styles came from.
     theme: RefCell<Theme>,
     footer: Text,
@@ -346,7 +344,6 @@ impl Prompt {
         let inner = &self.inner;
         let theme = tui.page();
         paint(&theme, &inner.textarea, &inner.body, &inner.edge);
-        inner.metadata.root().fg(theme.text.base);
         let old = inner.theme.replace(theme.clone());
         parts::restyle(inner, &old, &theme);
         inner.previews.restyle(&theme);
@@ -392,7 +389,9 @@ impl Prompt {
 
     /// `props.disabled`: while set, a click does not focus the prompt.
     pub fn set_disabled(&self, disabled: bool) {
-        self.inner.disabled.set(disabled);
+        if self.inner.disabled.replace(disabled) != disabled {
+            self.inner.metadata.set_enabled(!disabled);
+        }
     }
 
     pub fn on_submit(&self, run: impl Fn(&Tui) + 'static) {
@@ -447,7 +446,6 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         .basis(Length::Auto);
     let previews = super::attach::Previews::new(app);
     let metadata = Row::new(app);
-    let meta = View::new(app).row().shrink(0.0).padding_edge(Edge::Top, 1).child(metadata.root());
     let body = View::new(app)
         .column()
         .grow(1.0)
@@ -458,7 +456,7 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         .padding_edge(Edge::Top, 1)
         .child(previews.root())
         .child(&textarea)
-        .child(&meta);
+        .child(metadata.root());
     let frame = View::new(app)
         .column()
         .shrink(0.0)
@@ -507,7 +505,6 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         edge,
         bottom,
         metadata,
-        meta,
         theme: RefCell::new(theme),
         footer,
         editor_file,
@@ -554,6 +551,7 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         }
     }));
     connect(&inner);
+    connect_metadata(&inner);
     connect_location(&inner);
     install_layers(tui, &inner);
     // Register completion last so its clear action wins while the popup is open.
@@ -858,7 +856,7 @@ impl Inner {
                     auto: tui.config().permissions == Permissions::Autoaccept,
                     model,
                     provider,
-                    variant: selection.model.as_ref().and_then(|model| model.variant.clone()),
+                    variant: selection.model.as_ref().and_then(|model| catalog.effort(model)),
                     limit: tui.local.limit_label(),
                 }
             }
@@ -1055,15 +1053,37 @@ fn connect(inner: &Rc<Inner>) {
     }));
 }
 
-/// Show and open the working directory from the footer.
-fn connect_location(inner: &Rc<Inner>) {
-    inner.meta.on_resize(bind!(inner, |prompt, _, rect| {
+/// A click opens the same chooser as the keyboard, leaving the draft and its cursor in place.
+fn connect_metadata(inner: &Rc<Inner>) {
+    for field in metadata::Field::ALL {
+        let label = inner.metadata.label(field);
+        label.on_hover(bind!(inner, |prompt, _, hovered| {
+            prompt.metadata.hover(field, hovered && !prompt.disabled.get());
+        }));
+        label.on_click(bind!(inner, |prompt, cx, _| {
+            cx.stop_propagation();
+            let Some(tui) = prompt.tui.upgrade() else { return };
+            if prompt.mode.get() != Mode::Normal || !prompt.submittable(&tui) || tui.dialogs.is_open() {
+                return;
+            }
+            if prompt.autocomplete.get().is_some_and(|popup| popup.visible().is_some()) {
+                tui.keymap.dispatch("prompt.autocomplete.hide", None);
+            }
+            tui.keymap.dispatch(field.command(), None);
+            tui.dialogs.refocus(&prompt.textarea);
+        }));
+    }
+    inner.metadata.root().on_resize(bind!(inner, |prompt, _, rect| {
         if prompt.metadata.measure(rect.width.max(0.0) as u16)
             && let Some(tui) = prompt.tui.upgrade()
         {
             prompt.refresh(&tui);
         }
     }));
+}
+
+/// Show and open the working directory from the footer.
+fn connect_location(inner: &Rc<Inner>) {
     inner.location_box.on_resize(bind!(inner, |prompt, _, rect| {
         let width = rect.width.max(0.0) as u16;
         if prompt.location_width.replace(width) != width

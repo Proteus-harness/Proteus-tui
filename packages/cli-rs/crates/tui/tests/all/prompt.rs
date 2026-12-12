@@ -424,7 +424,7 @@ fn queue_and_empty_submit_and_exit_words() {
 }
 
 #[test]
-fn history_steps_through_submitted_prompts_and_is_written_as_typescript_writes_it() {
+fn submitted_prompts_keep_the_jsonl_format_and_navigation_order() {
     let setup = Setup::new(session_route());
     setup.ready();
     for text in ["first", "second"] {
@@ -794,7 +794,7 @@ fn an_early_enter_is_dropped_when_the_text_changes_before_the_catalog_loads() {
     assert_eq!(setup.textarea().text(), "Reply with ok");
 }
 
-/// Exercise the wire format even in the standalone fork, where the TS workspace is optional.
+/// Another writer can append a prompt without converting a literal bang into a shell command.
 #[test]
 fn history_file_round_trips_literal_bang_prompts_and_foreign_entries() {
     let setup = Setup::new(session_route());
@@ -808,30 +808,15 @@ fn history_file_round_trips_literal_bang_prompts_and_foreign_entries() {
     let rust = setup.wait_history(3);
     let state = setup._home.path().join("state");
 
+    let second = opencode_local::jsonl::History::load(&state);
+    let entries = second.entries().iter().rev().map(|entry| entry["text"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(entries, ["second \"quoted\" ünïcode", "!ls -la", "first"]);
     let entry =
-        json!({ "text": "from typescript", "files": [], "agents": [], "skills": [], "pasted": [], "mode": "normal" });
-    let expected = format!("{rust}{entry}\n");
-    let persisted = if let Some(root) = support::ts_root() {
-        let moves = support::solid_oracle(
-            "E.2-history.ts",
-            &root,
-            &[&state],
-            &json!([
-                { "move": [-1, ""] },
-                { "move": [-1, "second \"quoted\" ünïcode"] },
-                { "move": [-1, "!ls -la"] },
-                { "move": [-1, "first"] },
-                { "append": entry },
-            ]),
-        );
-        assert_eq!(moves, json!(["second \"quoted\" ünïcode", "!ls -la", "first", null]));
-        let typescript = std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap();
-        assert_eq!(typescript, expected);
-        typescript
-    } else {
-        // The standalone native suite uses a synthetic entry in the same JSONL format.
-        expected
-    };
+        json!({ "text": "second window", "files": [], "agents": [], "skills": [], "pasted": [], "mode": "normal" });
+    opencode_local::jsonl::save_history(&state, &entry).unwrap();
+    opencode_local::jsonl::save_history(&state, &entry).unwrap();
+    let persisted = std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap();
+    assert_eq!(persisted, format!("{rust}{entry}\n"));
 
     let home = opencode_util::temp::TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join("state")).unwrap();
@@ -840,7 +825,7 @@ fn history_file_round_trips_literal_bang_prompts_and_foreign_entries() {
     again.ready();
     let loaded = again.app.wait_until(WAIT, || {
         again.app.press("up");
-        let found = again.textarea().text() == "from typescript";
+        let found = again.textarea().text() == "second window";
         // Until the history loads, Up does nothing; Ctrl+C on an empty prompt would exit.
         if !found && !again.textarea().text().is_empty() {
             again.app.press("ctrl+c");
@@ -853,6 +838,10 @@ fn history_file_round_trips_literal_bang_prompts_and_foreign_entries() {
     again.app.press("up");
     assert_eq!(again.textarea().text(), "!ls -la");
     assert!(!again.app.text().contains("Shell"));
+    again.app.press("up");
+    assert_eq!(again.textarea().text(), "first");
+    again.app.press("up");
+    assert_eq!(again.textarea().text(), "first");
 }
 
 fn interrupt_undo_harness(

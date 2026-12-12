@@ -1,47 +1,37 @@
-//! Render patch metadata by file, falling back to the applied resource list.
+//! Compact patch and git-diff rows. Script changes still use the shared file blocks below.
 
-use opencode_local::cli_config::{DiffView as ConfigDiffView, DiffWrap};
+mod proteus;
+
+use opencode_local::cli_config::DiffWrap;
 use opentui::widget::DiffView;
 
 use super::dispatch::{
-    Block, BlockColors, BlockTool, Header, Props, Status, content_width, fingerprint, format_path, number,
+    Block, BlockTool, Header, ICON_WIDTH, Inline, InlineTool, Props, Status, content_width, fingerprint, format_path,
+    number,
 };
-use crate::dialogs::open::truncate_file_path;
+use super::output::Panel;
 use crate::prelude::*;
-use crate::routes::session::messages::list::Context;
+use crate::routes::session::messages::list::{Context, RowEvent};
 
 pub struct Patch {
     root: View,
-    blocks: RefCell<Vec<BlockTool>>,
+    inline: InlineTool,
+    details: View,
+    fallback: Panel,
     shown: RefCell<Option<Shown>>,
     paints: Paints,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Shown {
-    /// The files by [`fingerprint`]: a patch row keeps no copy of the patches its diffs show.
-    Files {
-        files: u64,
-        view: DiffView,
-        wrap: WrapMode,
-        common: Common,
-    },
-    Applied {
-        applied: Vec<(String, String)>,
-        common: Common,
-    },
-    Pending {
-        targets: Vec<String>,
-        status: Status,
-        error: Option<String>,
-        common: Common,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Common {
+/// A closed row retains only its header and a key for the current store data.
+#[derive(PartialEq)]
+struct Shown {
+    id: String,
+    data: u64,
+    status: Status,
     permission: bool,
-    width: i64,
+    width: usize,
+    wrap: WrapMode,
+    open: bool,
 }
 
 /// A changed file, borrowed from the call's metadata.
@@ -66,12 +56,11 @@ pub fn files_fingerprint(files: &[File<'_>]) -> u64 {
 
 impl Patch {
     pub fn new(cx: &Context<'_>) -> Self {
-        Self {
-            root: View::new(cx.app).column().shrink(0.0).gap(1),
-            blocks: RefCell::default(),
-            shown: RefCell::default(),
-            paints: Paints::default(),
-        }
+        let inline = InlineTool::new(cx);
+        let details = View::new(cx.app).column().shrink(0.0).padding_edge(Edge::Left, 3 + ICON_WIDTH).visible(false);
+        let fallback = Panel::new(cx);
+        let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(fallback.root()).child(&details);
+        Self { root, inline, details, fallback, shown: RefCell::default(), paints: Paints::default() }
     }
 
     pub fn root(&self) -> &View {
@@ -79,68 +68,77 @@ impl Patch {
     }
 
     pub fn restyle(&self, cx: &Context<'_>) {
-        if let Some(Shown::Pending { status, .. }) = &*self.shown.borrow() {
-            for block in self.blocks.borrow().iter() {
-                block.recolor(pending_colors(cx.theme, *status == Status::Error));
-            }
-        }
-        for block in self.blocks.borrow().iter() {
-            block.restyle();
-        }
+        self.inline.restyle();
+        self.fallback.restyle();
         self.paints.restyle(cx.theme);
     }
 
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
-        let files = parse_files(props.metadata.get("files"));
-        let shown = shown(cx, props, &files);
+        let id = format!("patch {} {}", props.message, props.part.id);
+        let toggle = cx.toggles.switch();
+        toggle.key(id.clone());
+        let source = proteus::Source::read(props);
+        let shown = Shown {
+            id,
+            data: source.fingerprint(props),
+            status: props.status(),
+            permission: props.permission,
+            width: cx.content_width(),
+            wrap: diff_layout(cx, content_width(cx)).1,
+            open: toggle.get(),
+        };
         if self.shown.borrow().as_ref() == Some(&shown) {
             return;
         }
-        self.root.clear();
-        self.paints.clear();
-        let blocks = match &shown {
-            Shown::Files { view, wrap, common, .. } => {
-                file_blocks(cx, &files, *view, *wrap, common.permission, common.width, &self.paints)
-            }
-            Shown::Applied { applied, common } => applied
-                .iter()
-                .map(|(kind, resource)| {
-                    let block = path_block(cx, common.permission, common.width, label(kind), resource);
-                    let text = Text::new(cx.app, truncate_file_path(resource, (common.width - 5).max(2)))
-                        .wrap(WrapMode::None)
-                        .truncate(true);
-                    block.children().add(&text);
-                    let deleted = kind == "delete";
-                    self.paints.add(cx.theme, move |theme| {
-                        text.fg(if deleted { theme.diff.text.removed } else { theme.text.muted });
-                    });
-                    block.show_children(true);
-                    block
-                })
-                .collect(),
-            Shown::Pending { targets, status, error, common } => {
-                let block = BlockTool::new(cx);
-                let failed = *status == Status::Error;
-                let title = if failed { "# Patch failed" } else { "Patching" };
-                block.colors(pending_colors(cx.theme, failed));
-                block.set(Block {
-                    header: match targets.as_slice() {
-                        [target] => Header::Path { label: title.to_owned(), value: format_path(cx, Some(target)) },
-                        _ => Header::Title(title.to_owned()),
-                    },
-                    spinner: matches!(status, Status::Streaming | Status::Running),
-                    permission: common.permission,
-                    error: error.clone(),
-                    clickable: false,
-                    width: common.width,
-                });
-                vec![block]
-            }
+        let preview = source.preview(cx, props, shown.open);
+        let icon = match shown.status {
+            Status::Error => "✗",
+            Status::Unknown => "·",
+            _ => "✓",
         };
-        for block in &blocks {
-            self.root.add(block.root());
+        let mut inline = Inline::new(props, icon, &props.part.name, true);
+        inline.spinner = matches!(shown.status, Status::Streaming | Status::Running);
+        inline.text = preview.title;
+        inline.counts = Some(preview.counts);
+        inline.clickable = preview.clickable;
+        inline.error_click = true;
+        if shown.status == Status::Error && inline.error.as_deref().is_none_or(str::is_empty) {
+            inline.error = Some("Инструмент завершился с ошибкой".to_owned());
         }
-        *self.blocks.borrow_mut() = blocks;
+        let key = cx.lookup.key(props.message).filter(|_| inline.clickable);
+        let events = cx.events.clone();
+        self.inline.on_click(move || {
+            let Some(key) = key else { return };
+            events.hold_for_disclosure();
+            toggle.flip();
+            // Read the current call again. Never capture a second copy of the
+            // patch or a stale result in a folded header's click handler.
+            events.send(RowEvent::Switched(key));
+        });
+
+        self.paints.clear();
+        self.details.clear();
+        self.details.visible(false);
+        if !shown.open && self.shown.borrow().as_ref().is_some_and(|last| last.open) {
+            self.fallback.close();
+        } else {
+            self.fallback.clear();
+        }
+        if shown.open && inline.clickable {
+            if preview.files.is_empty() {
+                self.fallback.show(
+                    &shown.id,
+                    shown.width,
+                    source.fallback(),
+                    inline.error.as_deref(),
+                    shown.status == Status::Error,
+                );
+            } else {
+                self.details.visible(true);
+                source.render(cx, &shown, preview.files, inline.error.as_deref(), &self.details, &self.paints);
+            }
+        }
+        self.inline.set(inline);
         *self.shown.borrow_mut() = Some(shown);
     }
 }
@@ -161,7 +159,7 @@ pub fn file_blocks(
         .iter()
         .map(|file| {
             let block = path_block(cx, permission, width, label(file.kind), file.relative_path);
-            let child = if file.kind != "delete" && file.patch.contains("@@") {
+            let child = if file.patch.contains("@@") {
                 let diff = opencode_ui::diff::view_painted(
                     cx.app,
                     cx.theme,
@@ -230,16 +228,11 @@ pub fn change_counts(additions: Option<f64>, deletions: Option<f64>) -> Option<C
     })
 }
 
-/// The diff view and wrap `ctx.config.diffs` asks for, or the one `width` suits.
-pub fn diff_layout(cx: &Context<'_>, width: i64) -> (DiffView, WrapMode) {
-    let diffs = cx.tui.config().info.diffs.clone();
-    let diffs = diffs.as_ref();
-    let view = match diffs.and_then(|diffs| diffs.view) {
-        Some(ConfigDiffView::Unified) => DiffView::Unified,
-        Some(ConfigDiffView::Split) => DiffView::Split,
-        _ if width > 120 => DiffView::Split,
-        _ => DiffView::Unified,
-    };
+/// Keep a single numbered column at every width, including old profiles with a split view.
+pub fn diff_layout(cx: &Context<'_>, _width: i64) -> (DiffView, WrapMode) {
+    let config = cx.tui.config();
+    let diffs = config.info.diffs.as_ref();
+    let view = DiffView::Unified;
     let wrap = match diffs.and_then(|diffs| diffs.wrap) {
         Some(DiffWrap::None) => WrapMode::None,
         _ => WrapMode::Word,
@@ -258,28 +251,6 @@ fn path_block(cx: &Context<'_>, permission: bool, width: i64, label: &str, path:
         width,
     });
     block
-}
-
-fn pending_colors(theme: &Theme, failed: bool) -> BlockColors {
-    BlockColors { header: failed.then_some(theme.text.feedback.error.base), error: failed.then_some(theme.text.muted) }
-}
-
-fn shown(cx: &Context<'_>, props: &Props<'_>, files: &[File<'_>]) -> Shown {
-    let common = Common { permission: props.permission, width: content_width(cx) };
-    if !files.is_empty() {
-        let (view, wrap) = diff_layout(cx, common.width);
-        return Shown::Files { files: files_fingerprint(files), view, wrap, common };
-    }
-    let applied = applied(props.metadata.get("applied"));
-    if !applied.is_empty() {
-        return Shown::Applied { applied, common };
-    }
-    Shown::Pending {
-        targets: targets(opencode_ui::tool_info::PatchInput(props.input).patch_text().text()),
-        status: props.status(),
-        error: props.error().map(str::to_owned),
-        common,
-    }
 }
 
 fn label(kind: &str) -> &'static str {

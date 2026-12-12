@@ -4,12 +4,11 @@ use opencode_api::generated::{SessionID, SessionMessageAssistantContentItem, Ses
 use opencode_ui::tool_info::{ExecuteCall, ExecuteStatus, execute_call_summary, execute_calls};
 
 use super::dispatch::{BlockTool, ICON_WIDTH, Inline, InlineTool, Props, Status, content_width};
+use super::output::Panel;
 use super::patch;
 use crate::dialogs::execute::{self, Live};
 use crate::prelude::*;
 use crate::routes::session::messages::list::{Context, Switch};
-use crate::routes::session::messages::shell::collapse_tool_output;
-use opentui::input::strip_ansi_sequences;
 
 pub struct Execute(Rc<Inner>);
 
@@ -20,8 +19,7 @@ struct Inner {
     inline: InlineTool,
     calls: View,
     rows: RefCell<Vec<Call>>,
-    output: View,
-    shown_output: RefCell<Option<String>>,
+    output: Panel,
     /// The files the script changed, one block per change, in order.
     files: View,
     file_blocks: RefCell<Vec<BlockTool>>,
@@ -37,10 +35,15 @@ impl Execute {
     pub fn new(cx: &Context<'_>) -> Self {
         let inline = InlineTool::new(cx);
         let calls = View::new(cx.app).column();
-        let output = View::new(cx.app).column().padding_edge(Edge::Left, 3).visible(false);
+        let output = Panel::new(cx);
         let files = View::new(cx.app).column().gap(1).margin_edge(Edge::Top, 1).visible(false);
-        let root =
-            View::new(cx.app).column().shrink(0.0).child(inline.root()).child(&calls).child(&output).child(&files);
+        let root = View::new(cx.app)
+            .column()
+            .shrink(0.0)
+            .child(inline.root())
+            .child(&calls)
+            .child(output.root())
+            .child(&files);
         let inner = Rc::new(Inner {
             app: cx.app.clone(),
             theme: cx.tui.live_theme(),
@@ -49,7 +52,6 @@ impl Execute {
             calls,
             rows: RefCell::default(),
             output,
-            shown_output: RefCell::default(),
             files,
             file_blocks: RefCell::default(),
             shown_files: RefCell::default(),
@@ -94,7 +96,7 @@ impl Execute {
             row.0.paint_border();
             row.0.paint();
         }
-        inner.shown_output.take();
+        inner.output.restyle();
     }
 
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
@@ -137,7 +139,7 @@ impl Execute {
                 None => {
                     let expanded = cx.toggles.switch();
                     expanded.key(format!("execute {} {index}", props.part.id));
-                    let row = Call::new(&inner.app, &inner.theme, call, expanded);
+                    let row = Call::new(&inner.app, &inner.theme, call, expanded, cx.events.clone());
                     inner.calls.add(row.root());
                     rows.push(row);
                 }
@@ -145,28 +147,10 @@ impl Execute {
         }
         drop(rows);
 
-        let output = props.output().filter(|_| failed).map(|output| strip_ansi_sequences(output.trim()));
-        let preview = output.filter(|output| !output.is_empty()).map(|output| {
-            let width = (content_width(cx) - 6).max(20) as usize;
-            collapse_tool_output(&output, 4, 4 * width).0
-        });
-        if *inner.shown_output.borrow() != preview {
-            inner.output.clear();
-            inner.output.visible(preview.is_some());
-            for (index, line) in preview.iter().flat_map(|text| text.split('\n')).enumerate() {
-                // The reference renderer ignores text padding here; pad only its container.
-                inner.output.add(
-                    &Text::new(&inner.app, format!("{}{line}", if index == 0 { "↳ " } else { "  " })).fg(inner
-                        .theme
-                        .get()
-                        .text
-                        .feedback
-                        .error
-                        .base),
-                );
-            }
-            *inner.shown_output.borrow_mut() = preview;
-        }
+        // Keep the code dialog and nested calls. A result is useful independently
+        // of the dialog, including successful calls and failed calls with stdout.
+        let result = props.output().unwrap_or_default();
+        inner.output.show(&props.part.id, cx.content_width(), &result, props.error(), failed);
 
         // One block per change a script made, in order, also while it runs. A change past the size cap or to a binary
         // file has no patch. Its error and permission request stay on its own row, so its changes take no part.
@@ -218,7 +202,13 @@ struct CallInner {
 }
 
 impl Call {
-    fn new(app: &App, theme: &opencode_ui::theme::Live, call: ExecuteCall, expanded: Switch) -> Self {
+    fn new(
+        app: &App,
+        theme: &opencode_ui::theme::Live,
+        call: ExecuteCall,
+        expanded: Switch,
+        events: crate::routes::session::messages::list::Events,
+    ) -> Self {
         let icon = Text::new(app, "").width(ICON_WIDTH).shrink(0.0);
         let text = Text::new(app, "").grow(1.0).wrap(WrapMode::None).truncate(true);
         let details = View::new(app)
@@ -252,6 +242,7 @@ impl Call {
             if !inner.expandable() || cx.app().selected_text().is_some_and(|text| !text.is_empty()) {
                 return;
             }
+            events.hold_for_disclosure();
             inner.expanded.flip();
             inner.paint();
         }));

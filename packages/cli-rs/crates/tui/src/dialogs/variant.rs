@@ -6,7 +6,7 @@ use crate::prelude::*;
 pub fn show(local: &Rc<Local>) {
     local.dialogs.replace(
         bind!(local, |local, cx| {
-            let options = std::iter::once(SelectOption::new("Default", "default".to_owned()))
+            let options = std::iter::once(SelectOption::new("По умолчанию", "default".to_owned()))
                 .chain(
                     local
                         .variants()
@@ -15,7 +15,7 @@ pub fn show(local: &Rc<Local>) {
                         .map(|variant| SelectOption::new(variant.clone(), variant)),
                 )
                 .collect();
-            let mut props = SelectProps::new("Select variant", options);
+            let mut props = SelectProps::new("Глубина рассуждений", options);
             props.render_filter = false;
             props.flat = true;
             props.current = Some(local.variant().unwrap_or_else(|| "default".to_owned()));

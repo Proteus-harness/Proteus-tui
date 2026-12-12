@@ -174,11 +174,9 @@ fn shell_skill_notice_and_switch_messages_render_as_one_line_each() {
     // A long completion summary is cut to the row.
     let finished = screen.lines().find(|line| line.contains("Shell finished")).unwrap_or_default();
     assert!(finished.trim_end().ends_with('…') && !screen.contains("slowly"), "{screen}");
-    assert!(screen.contains("┃  $ seq 15"), "{screen}");
-    assert!(screen.contains("┃  (8 earlier lines)"), "{screen}");
-    assert!(screen.contains("┃  out 15"), "{screen}");
-    assert!(!screen.contains("out 8\n"), "{screen}");
-    assert!(screen.contains("┃  Command exited with code 1"), "{screen}");
+    assert!(screen.contains("✓ $ seq 15"), "{screen}");
+    assert!(screen.contains("✗ $ false"), "{screen}");
+    assert!(!screen.contains("out 1\n"), "{screen}");
     assert!(screen.contains("   → Skill rust"), "{screen}");
     assert!(screen.contains("   Switched agent from Build to Plan"), "{screen}");
     assert!(screen.contains("   Switched model to openai/gpt-5"), "{screen}");
@@ -187,9 +185,17 @@ fn shell_skill_notice_and_switch_messages_render_as_one_line_each() {
     assert!(screen.contains("   ↳ Explore finished · Review   the"), "{screen}");
 
     h.app.click(10, h.row("$ seq 15"));
-    let open = h.wait_for("out 1\n");
-    assert!(open.contains("out 6"), "{open}");
-    assert!(!open.contains("earlier lines"), "{open}");
+    let open = h.wait_for_all(&["out 1\n", "out 12\n", "Показать ещё 3 строки"]);
+    assert!(!open.contains("out 15\n"), "{open}");
+    let (x, y) = h.find("Показать ещё");
+    h.app.click(x, y);
+    h.wait_for_all(&["out 15\n", "Свернуть"]);
+    let (x, y) = h.find("Свернуть");
+    h.app.click(x, y);
+    h.wait_gone("out 15\n");
+    let (x, y) = h.find("$ false");
+    h.app.click(x, y);
+    h.wait_for("Command exited with code 1");
 
     h.app.click(8, h.row("Explore finished"));
     assert!(h.app.wait_until(WAIT, || matches!(
@@ -206,7 +212,7 @@ fn errors_notices_and_retries_follow_the_footer_rules() {
         message["time"]["completed"] = json!(created + 100);
         message
     };
-    let mut retrying = assistant("msg_6", 6000, json!([]));
+    let mut retrying = assistant("msg_8", 8000, json!([]));
     retrying["retry"] = json!({
         "attempt": 2, "at": 1000,
         "error": { "type": "provider", "message": "overloaded" },
@@ -231,22 +237,37 @@ fn errors_notices_and_retries_follow_the_footer_rules() {
                 "response": { "body": r#"{"error":{"resetsAt" : "2026-01-15T12:00:00Z","limitName":"weekly"}}"# },
             }),
         ),
+        failed(
+            "msg_6",
+            6000,
+            json!({
+                "type": "provider.go-limit", "message": "allowance exhausted",
+                "response": { "body": r#"{"error":{"workspace":"wrk_fixture","limitName":"weekly"}}"# },
+            }),
+        ),
+        failed("msg_7", 7000, json!({ "type": "provider.go-access", "message": "access denied" })),
         retrying,
     ];
     let h = open(50, session(json!({})), messages, Vec::new(), Info::default());
     let screen = h.wait_for("Retry due");
     assert!(screen.contains("   Error: bad request"), "{screen}");
     assert!(screen.contains("   Error: the runner crashed"), "{screen}");
-    // The free messages reset after the delay the server sent; a usage limit at the time the console's refusal names.
+    // Free-limit delays and budget refusal timestamps must both remain visible.
     let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains("You've used today's free messages. They reset at"), "{screen}");
-    assert!(screen.contains("   Upgrade to OpenCode Go → /connect · Switch model → /models"), "{screen}");
-    // A usage limit is a bordered notice with the model-list key.
-    assert!(screen.contains("  ┃ Usage limit reached"), "{screen}");
-    assert!(screen.contains("  ┃ Resets "), "{screen}");
-    assert!(words.contains("Paid models are paused. Switch to a free model"), "{screen}");
+    assert!(words.contains("Лимит бесплатных запросов исчерпан. Сброс в"), "{screen}");
+    assert!(screen.contains("   Сменить модель → /models"), "{screen}");
+    assert_eq!(screen.matches("  ┃ Лимит запросов исчерпан").count(), 2, "{screen}");
+    assert!(screen.contains("  ┃ Сброс в "), "{screen}");
+    assert!(screen.contains("  ┃ Нет доступа к этой модели"), "{screen}");
+    assert_eq!(words.matches("Сменить модель → ctrl+x m").count(), 3, "{screen}");
+    for unavailable in ["OpenCode Go", "/connect", "opencode.ai/console", "Extra Usage"] {
+        assert!(!screen.contains(unavailable), "{screen}");
+    }
     assert!(screen.contains("   ⚠ Retry due · attempt 2 · overloaded"), "{screen}");
-    in_order(&screen, &["bad request", "runner crashed", "free messages", "Usage limit", "Retry due"]);
+    in_order(
+        &screen,
+        &["bad request", "runner crashed", "Лимит бесплатных", "Лимит запросов", "Нет доступа", "Retry due"],
+    );
 }
 
 #[test]
@@ -365,10 +386,15 @@ fn a_theme_switch_restyles_these_rows_in_place() {
     support::assert_restyles_in_place(
         || open(160, session(revert.clone()), messages.clone(), inbox.clone(), on.clone()),
         |h| {
-            h.wait_for_all(&["$ seq 15", "Compaction queued", "1 message reverted", "+1 more", "to the background"]);
+            h.wait_for_all(&["$ seq 15", "Compaction queued", "1 message reverted", "+1 more", "Running command…"]);
             h.app.click(10, h.row("$ seq 15"));
         },
-        |screen| screen.contains("out 1\n") && screen.contains("Usage limit reached"),
+        |screen| {
+            screen.contains("out 1\n")
+                && screen.contains("Лимит запросов исчерпан")
+                && screen.contains("Running command…")
+                && !screen.contains("to the background")
+        },
     );
 }
 
@@ -393,7 +419,7 @@ fn a_theme_switch_before_the_sync_restyles_against_the_messages_the_store_holds(
 }
 
 #[test]
-fn a_long_running_shell_call_shows_the_background_hint() {
+fn a_long_running_shell_call_tracks_completion_without_offering_background() {
     let messages = vec![
         user("msg_1", 1000, "Build it"),
         assistant(
@@ -407,8 +433,12 @@ fn a_long_running_shell_call_shows_the_background_hint() {
         ),
     ];
     let h = open(20, session(json!({})), messages, Vec::new(), Info::default());
-    let screen = h.wait_for("to move running work to the background");
-    assert!(screen.contains("   Press ctrl+b to move running work to the background"), "{screen}");
+    // The call's age exceeds the upstream three-second hint delay. Proteus
+    // has no session.background operation, so only the live status belongs here.
+    let screen = h.wait_for("Running command…");
+    assert!(h.tui.keymap.shortcut("session.background").is_none());
+    assert!(!screen.contains("ctrl+b") && !screen.contains("to the background"), "{screen}");
+    assert!(!screen.contains("✓ Инструменты · 1"), "{screen}");
     h.apply(
         "session.tool.success",
         1,
@@ -417,7 +447,13 @@ fn a_long_running_shell_call_shows_the_background_hint() {
             "executed": true, "content": [{ "type": "text", "text": "done" }],
         }),
     );
-    assert!(h.app.wait_until(WAIT, || { !h.app.text().contains("background") }));
+    let screen = h.wait_for("✓ Инструменты · 1");
+    assert!(!screen.contains("Running command…") && !screen.contains("to the background"), "{screen}");
+    h.app.click(8, h.row("✓ Инструменты · 1"));
+    let screen = h.wait_for("$ make");
+    assert!(!screen.contains("done"), "{screen}");
+    h.app.click(10, h.row("$ make"));
+    h.wait_for("done");
 }
 
 #[test]
@@ -472,7 +508,7 @@ fn tool_result_images_are_dropped_while_previews_are_off_and_restored_when_turne
 }
 
 #[test]
-fn a_live_free_limit_stop_restores_the_prompt_and_offers_go() {
+fn a_live_free_limit_stop_restores_the_prompt_without_opening_a_dialog() {
     let messages = vec![user("msg_1", 1000, "Write the tests"), assistant("msg_2", 2000, json!([]))];
     let h = open(30, session(json!({})), messages, Vec::new(), Info::default());
     h.wait_for("Write the tests");
@@ -484,8 +520,10 @@ fn a_live_free_limit_stop_restores_the_prompt_and_offers_go() {
             "error": { "type": "provider.free-limit", "message": "free limit", "retryAfterMs": 3_600_000 },
         }),
     );
-    let screen = h.wait_for("Free limit reached");
-    assert!(screen.contains("You've used today's free messages."), "{screen}");
+    let screen = h.wait_for("Сменить модель → /models");
+    assert!(screen.contains("Лимит бесплатных запросов исчерпан."), "{screen}");
+    assert!(!h.tui.dialogs.is_open(), "{screen}");
+    assert!(!screen.contains("OpenCode Go") && !screen.contains("/connect"), "{screen}");
     let prompt = h.tui.textarea.borrow().clone().expect("the prompt is focused");
     assert_eq!(prompt.text(), "Write the tests");
 }

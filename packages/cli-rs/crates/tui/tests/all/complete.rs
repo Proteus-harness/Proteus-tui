@@ -152,8 +152,7 @@ fn slash_lists_commands_and_enter_runs_one_without_arguments() {
     assert!(setup.requests("POST", "/prompt").is_empty());
 }
 
-/// The standalone fork bundles no TypeScript source tree. Check the complete
-/// reachable local registry, including aliases, before adding Core commands.
+/// Check the complete local registry, including aliases, before adding Core commands.
 #[test]
 fn slash_names_and_aliases_match_the_proteus_session() {
     let setup = Setup::new();
@@ -169,7 +168,7 @@ fn slash_names_and_aliases_match_the_proteus_session() {
         ("session.new", "new", vec![]),
         ("session.timeline", "timeline", vec![]),
         ("theme.switch", "themes", vec![]),
-        ("variant.list", "variants", vec!["effort", "thinking"]),
+        ("variant.list", "effort", vec!["thinking", "variants"]),
     ];
     if ["VISUAL", "EDITOR"].iter().any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty())) {
         expected.push(("prompt.editor", "editor", vec![]));
@@ -623,7 +622,7 @@ fn escape_hides_and_ctrl_c_dismisses_the_command() {
     setup.wait_for("/clear");
     setup.app.press("up");
     setup.wait_gone("/clear");
-    assert!(setup.app.text().contains("/variants"), "{}", setup.app.text());
+    assert!(setup.app.text().contains("/timeline"), "{}", setup.app.text());
     setup.app.press("down");
     setup.wait_for("/clear");
 }
@@ -748,8 +747,7 @@ fn mention_main(setup: &Setup) {
 }
 
 #[test]
-fn frecency_file_is_shared_with_typescript() {
-    let Some(root) = support::ts_root() else { return };
+fn frecency_tracks_visits_from_another_window_and_after_restart() {
     let setup = Setup::new();
     mention_main(&setup);
     mention_main(&setup);
@@ -757,17 +755,20 @@ fn frecency_file_is_shared_with_typescript() {
     assert_eq!(rust.lines().count(), 2, "{rust}");
     let state = setup.home.path().join("state");
 
-    // The last frequency line for a path wins.
-    let frequencies = support::solid_oracle(
-        "E.3-frecency.ts",
-        &root,
-        &[&state, Path::new("/project")],
-        &json!(["src/main.rs", "README.md"]),
-    );
-    assert_eq!(frequencies, json!({ "/project/src/main.rs": 3, "/project/README.md": 1 }));
-    let typescript = std::fs::read_to_string(state.join("frecency.jsonl")).unwrap();
-    assert_eq!(typescript.lines().next(), rust.lines().nth(1));
-    assert_eq!(typescript.lines().count(), 3, "{typescript}");
+    // Reopening compacts the file by path before appending two independent visits.
+    let main = Flavor::NATIVE.resolve(&[DIRECTORY, "src/main.rs"]);
+    let readme = Flavor::NATIVE.resolve(&[DIRECTORY, "README.md"]);
+    let mut second = opencode_local::jsonl::Frecency::load(&state, Path::new(DIRECTORY));
+    let last = second.data().get(main.as_str()).unwrap();
+    assert_eq!(last.frequency, 2.0);
+    let now = last.last_open as i64 + 1;
+    second.update("src/main.rs", now);
+    second.update("README.md", now + 1);
+    assert_eq!(second.data()[main.as_str()].frequency, 3.0);
+    assert_eq!(second.data()[readme.as_str()].frequency, 1.0);
+    let persisted = std::fs::read_to_string(state.join("frecency.jsonl")).unwrap();
+    assert_eq!(persisted.lines().next(), rust.lines().nth(1));
+    assert_eq!(persisted.lines().count(), 3, "{persisted}");
 
     let home = opencode_util::temp::TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join("state")).unwrap();
@@ -776,6 +777,6 @@ fn frecency_file_is_shared_with_typescript() {
     mention_main(&again);
     let written = again.wait_file("frecency.jsonl", "\"frequency\":4");
     let last: Value = serde_json::from_str(written.lines().last().unwrap()).unwrap();
-    assert_eq!((last["path"].clone(), last["frequency"].clone()), (json!("/project/src/main.rs"), json!(4)));
+    assert_eq!((last["path"].clone(), last["frequency"].clone()), (json!(main), json!(4)));
     assert_eq!(written.lines().count(), 3, "{written}");
 }

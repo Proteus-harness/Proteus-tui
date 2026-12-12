@@ -1,5 +1,8 @@
 //! Fold transcript entries into expandable exploration, reasoning, instruction, and activity groups.
 
+mod branches;
+pub(crate) use branches::parent;
+
 use std::collections::HashSet;
 
 use opencode_api::generated::{
@@ -131,6 +134,7 @@ pub struct Settings {
     pub grouping: Cell<bool>,
     pub verbosity: Cell<Verbosity>,
     pub expanded: RefCell<HashMap<String, bool>>,
+    depths: RefCell<HashMap<(MessageKey, Part), u16>>,
 }
 
 impl Settings {
@@ -139,6 +143,7 @@ impl Settings {
             grouping: Cell::new(true),
             verbosity: Cell::new(DEFAULT_VERBOSITY),
             expanded: RefCell::default(),
+            depths: RefCell::default(),
         });
         settings.read(info);
         settings
@@ -332,7 +337,7 @@ fn path(spec: &Spec, index: Messages<'_>, verbosity: Verbosity) -> (&'static [Ki
             );
             let path: &[Kind] = match part {
                 Part::Text(_) => &[],
-                Part::Tool(_) if kind == Some(ToolKind::Question) => &[],
+                Part::Tool(_) if matches!(kind, Some(ToolKind::Question | ToolKind::Subagent)) => &[],
                 Part::Reasoning(_) if low => &[Kind::Activity, Kind::Reasoning],
                 Part::Reasoning(_) => &[Kind::Reasoning],
                 Part::Tool(_) if exploration && low => &[Kind::Activity, Kind::Exploration],
@@ -422,6 +427,23 @@ impl Activity<'_> {
             ),
         }
     }
+}
+
+/// Show a single result for a completed block of tools. Mixed groups and
+/// running calls keep their own summary, including any text about pending work.
+fn finished_tools(items: &[Activity<'_>]) -> Option<bool> {
+    let mut failed = false;
+    for item in items {
+        let Activity::Tool(tool) = item else { return None };
+        match &tool.state {
+            SessionMessageAssistantToolState::Completed(result) => {
+                failed |= result.metadata.as_ref().and_then(|m| m.get("error")).and_then(|v| v.as_bool()) == Some(true);
+            }
+            SessionMessageAssistantToolState::Error(_) => failed = true,
+            _ => return None,
+        }
+    }
+    (!items.is_empty()).then_some(failed)
 }
 
 /// `summarizeActivity`: Low's summary, e.g. `3 commands, 1 edit, 2 thoughts, 4 reads`. Until something
@@ -557,6 +579,7 @@ struct Header {
 #[derive(Clone, Copy, PartialEq)]
 enum HeaderColor {
     Muted,
+    Tools,
     Base,
     /// Finished reasoning: warning, dimmed unless hovered or open.
     Warning {
@@ -565,7 +588,7 @@ enum HeaderColor {
 }
 
 enum Painted {
-    Done(Vec<Text>),
+    Done { icon: Text, label: Text },
     Spinner(Spinner),
 }
 
@@ -622,7 +645,7 @@ impl GroupView {
             let (Some((group, id)), Some(kind)) = (inner.id.borrow().clone(), inner.kind.get()) else { return };
             let open = inner.settings.expanded(&id, kind);
             inner.settings.expanded.borrow_mut().insert(id, !open);
-            // Only the Low summary keeps its line, as in TS (`toggle(event.currentTarget)`).
+            // Keep a compact activity header anchored when its body opens or closes.
             let held = (kind == Kind::Activity).then_some(group);
             inner.events.send(RowEvent::Toggled { held, closed: inner.body_rows() });
         }));
@@ -701,8 +724,24 @@ impl GroupView {
         let children = mode.map_or(&[][..], |_| &group.children[..]);
         inner.body.margin_edge(Edge::Top, if group.kind == Kind::Activity && mode.is_some() { 1 } else { 0 });
         inner.body.gap(if group.kind == Kind::Activity { 1 } else { 0 });
-        inner.body.padding_edge(Edge::Left, if mode == Some(Mode::Thought) { 3 } else { 0 });
-        inner.children(&inner.body, &inner.children, cx, children, mode.unwrap_or(Mode::Normal), completed, pending);
+        let indent = if mode == Some(Mode::Thought) {
+            3
+        } else if inner.open.get() && cx.content >= 40 {
+            2
+        } else {
+            0
+        };
+        inner.body.padding_edge(Edge::Left, indent);
+        let body_cx = cx.indented(indent);
+        inner.children(
+            &inner.body,
+            &inner.children,
+            &body_cx,
+            children,
+            mode.unwrap_or(Mode::Normal),
+            completed,
+            pending,
+        );
         let waiting: Vec<Node> =
             if outside { pending.iter().map(|spec| Node::Entry(spec.clone())).collect() } else { Vec::new() };
         inner.children(&inner.outside, &inner.outside_children, cx, &waiting, Mode::Normal, completed, &[]);
@@ -833,7 +872,23 @@ impl GroupView {
                 }
             })
             .collect();
-        let (label, active) = activity_summary(&items, instruction_files(cx, &entries), completed);
+        let files = instruction_files(cx, &entries);
+        if files == 0
+            && pending.is_empty()
+            && let Some(failed) = finished_tools(&items)
+        {
+            let roots =
+                items.iter().filter(|item| matches!(item, Activity::Tool(call) if parent(call).is_none())).count();
+            let count = if roots == 0 { items.len() } else { roots };
+            let header = Header {
+                icon: if failed { "✗" } else { "✓" },
+                label: format!("Инструменты · {count}  {}", if expanded { "⌄" } else { "›" }),
+                spinner: false,
+                color: HeaderColor::Tools,
+            };
+            return (Some(header), expanded.then_some(Mode::Normal));
+        }
+        let (label, active) = activity_summary(&items, files, completed);
         if label.is_empty() {
             return (None, None);
         }
@@ -1013,10 +1068,11 @@ fn paint_header(
         view.add(&View::new(app).row().child(&spinner));
         Painted::Spinner(spinner)
     } else {
-        let icon = Text::new(app, header.icon).width(2).shrink(0.0).fg(fg);
-        let label = Text::new(app, header.label.clone()).grow(if fill { 1.0 } else { 0.0 }).fg(fg);
+        let icon =
+            Text::new(app, header.icon).selectable(false).width(2).shrink(0.0).fg(header_icon(look.0, &header, fg));
+        let label = Text::new(app, header.label.clone()).selectable(false).grow(if fill { 1.0 } else { 0.0 }).fg(fg);
         view.add(&View::new(app).row().child(&icon).child(&label));
-        Painted::Done(vec![icon, label])
+        Painted::Done { icon, label }
     };
     *painted.borrow_mut() = Some((header, shown));
 }
@@ -1027,15 +1083,26 @@ fn recolor(painted: &RefCell<Option<(Header, Painted)>>, theme: &Theme, hover: b
     let Some((header, painted)) = painted.as_ref() else { return };
     let fg = header_color(theme, header.color, hover);
     match painted {
-        Painted::Done(texts) => texts.iter().for_each(|text| {
-            text.fg(fg);
-        }),
+        Painted::Done { icon, label } => {
+            icon.fg(header_icon(theme, header, fg));
+            label.fg(fg);
+        }
         Painted::Spinner(spinner) => spinner.set_color(fg),
+    }
+}
+
+fn header_icon(theme: &Theme, header: &Header, fg: Color) -> Color {
+    match header.icon {
+        "✓" => theme.text.feedback.success.base,
+        "✗" => theme.text.feedback.error.base,
+        _ => fg,
     }
 }
 
 fn header_color(theme: &Theme, color: HeaderColor, hover: bool) -> Color {
     match color {
+        HeaderColor::Tools if !hover => theme.text.feedback.info.base,
+        HeaderColor::Tools => theme.text.base,
         HeaderColor::Muted if hover => theme.text.base,
         HeaderColor::Muted => theme.text.muted,
         HeaderColor::Base => theme.text.base,
@@ -1316,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_count_like_typescript() {
+    fn mixed_activity_labels_count_nested_calls() {
         let tools: Vec<SessionMessageAssistantTool> = ["read", "read", "grep", "glob", "webfetch"]
             .iter()
             .enumerate()

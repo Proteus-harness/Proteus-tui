@@ -7,6 +7,8 @@ pub mod errors;
 pub mod footer;
 pub mod images;
 pub mod list;
+mod middle_scroll;
+pub(super) mod pixel_scroll;
 pub mod reasoning;
 pub mod revert;
 pub mod shell;

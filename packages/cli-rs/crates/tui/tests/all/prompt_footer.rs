@@ -142,12 +142,24 @@ fn a_session_footer_has_no_directory_to_click() {
     let started = support::event("ses_a", "session.execution.started", 1, json!({ "sessionID": "ses_a" }));
     for running in [false, true] {
         h.tui.data.apply(running.then(|| started.clone()));
-        let (_, (_, y)) = (h.wait_for("commands"), h.find("commands"));
+        let hint = "ctrl+p commands";
+        h.wait_for(hint);
+        let (start, y) = h.find(hint);
+        let commands = start..start + hint.len() as u16;
         for x in 2..78 {
             h.app.click(0, 10); // Parts the clicks on neighbours, or they are a double click.
+            h.app.hover(x, y);
+            let pointer = h.app.mouse_pointer();
             h.app.click(x, y);
-            assert!(!h.tui.dialogs.is_open(), "column {x}");
-            assert_eq!(h.app.mouse_pointer(), MousePointer::DEFAULT, "column {x}");
+            if commands.contains(&x) {
+                assert_eq!(pointer, MousePointer::POINTER, "column {x}");
+                h.wait_for("Search commands");
+                h.app.press("escape");
+                h.wait_gone("Search commands");
+            } else {
+                assert!(!h.tui.dialogs.is_open(), "column {x}");
+                assert_eq!(pointer, MousePointer::DEFAULT, "column {x}");
+            }
         }
     }
 }

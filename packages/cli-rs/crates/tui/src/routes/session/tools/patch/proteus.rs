@@ -1,0 +1,493 @@
+//! Proteus sends apply_patch text as an argument and git_diff as plain output.
+//! Use only data recorded with the call. The checkout may have changed since.
+use std::borrow::Cow;
+use std::fmt::Write;
+
+use opencode_api::generated::SessionMessageAssistantToolState;
+
+use super::{
+    Context, DiffView, File, Props, Shown, Status, applied, files_fingerprint, fingerprint, format_path, parse_files,
+    targets,
+};
+use crate::dialogs::open::truncate_file_path;
+use crate::prelude::*;
+use crate::routes::session::tools::output::{clean, one_line};
+
+pub(super) fn input<'a>(props: &Props<'a>) -> Option<&'a str> {
+    if let SessionMessageAssistantToolState::Streaming(state) = &props.part.state {
+        // A streaming input can be an unfinished JSON object. Only raw
+        // patch text already has meaningful file headers at this point.
+        return state.input.trim_start().starts_with("*** ").then_some(&state.input);
+    }
+    ["patch", "input", "patchText", "value"]
+        .into_iter()
+        .find_map(|key| props.input.get(key).str().filter(|s| !s.trim().is_empty()))
+}
+
+pub(super) fn header(line: &str) -> Option<(&'static str, &str)> {
+    [("*** Add File: ", "+"), ("*** Delete File: ", "−"), ("*** Update File: ", "")].into_iter().find_map(
+        |(prefix, kind)| {
+            let path = line.strip_prefix(prefix)?.trim();
+            (!path.is_empty()).then_some((kind, path))
+        },
+    )
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Change {
+    path: String,
+    operation: &'static str,
+    text: String,
+    added: usize,
+    removed: usize,
+    relative: bool,
+    has_diff: bool,
+}
+
+impl Change {
+    fn line(&mut self, line: &str, open: bool) {
+        if line.starts_with('+') {
+            self.added += 1
+        }
+        if line.starts_with('-') {
+            self.removed += 1
+        }
+        self.has_diff |= line.starts_with(['+', '-', ' ']);
+        if open {
+            self.text.push_str(line);
+            self.text.push('\n');
+        }
+    }
+}
+
+fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
+    let mut files: Vec<Change> = vec![];
+    for line in raw.lines() {
+        if line == "*** End Patch" {
+            break;
+        }
+        if let Some((op, path)) = header(line) {
+            files.push(Change { path: path.to_owned(), operation: op, ..Change::default() });
+        } else if let Some(file) = files.last_mut() {
+            if let Some(to) = line.strip_prefix("*** Move to: ") {
+                file.path.push_str(" → ");
+                file.path.push_str(to.trim());
+            } else if !matches!(line, "*** End of File" | "*** Begin Patch") {
+                file.line(line, open);
+            }
+        }
+    }
+    for file in &mut files {
+        if file.text.is_empty() || file.text.starts_with("@@ -") {
+            continue;
+        }
+        // The Codex patch grammar anchors updates by context and includes no
+        // absolute line positions. Label the numbers as local to each fragment.
+        file.relative = file.operation != "+";
+        let body = std::mem::take(&mut file.text);
+        let mut lines = body.lines().peekable();
+        while lines.peek().is_some() {
+            let mut label = "";
+            while let Some(l) = lines.next_if(|s| s.starts_with("@@")) {
+                if l.len() > 2 {
+                    label = &l[2..];
+                }
+            }
+            let mut part = String::new();
+            let (mut old, mut new) = (0, 0);
+            while let Some(l) = lines.next_if(|s| !s.starts_with("@@")) {
+                old += usize::from(!l.starts_with('+'));
+                new += usize::from(!l.starts_with('-'));
+                if !l.starts_with(['+', '-', ' ']) {
+                    part.push(' ');
+                }
+                let _ = writeln!(part, "{l}");
+            }
+            if !part.is_empty() {
+                let _ =
+                    writeln!(file.text, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
+                file.text.push_str(&part);
+            }
+        }
+    }
+    files
+}
+
+fn parse_git(raw: &str, open: bool) -> Vec<Change> {
+    let mut files: Vec<Change> = Vec::new();
+    let mut hunk = false;
+    for line in raw.lines() {
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            let path = names.split_once(" b/").map_or(names, |(_, to)| to);
+            files.push(Change { path: path.to_string(), ..Change::default() });
+            hunk = false;
+            continue;
+        }
+        let Some(f) = files.last_mut() else { continue };
+        if line.starts_with("@@ -") {
+            hunk = true;
+        }
+        if hunk {
+            f.line(line, open);
+        } else if let Some(path) = line.strip_prefix("+++ b/") {
+            f.path = path.trim_end_matches('\t').to_string();
+        } else if line.starts_with("new file mode") {
+            f.operation = "+";
+        } else if line.starts_with("deleted file mode") {
+            f.operation = "−";
+        } else if let Some(old) = line.strip_prefix("rename from ") {
+            f.path = old.to_owned();
+        } else if let Some(new) = line.strip_prefix("rename to ") {
+            f.path.push_str(" → ");
+            f.path.push_str(new);
+        }
+    }
+    files
+}
+
+/// A stat-only call has no hunks. The histogram scales to the terminal
+/// width, so only the summary's explicit (+) / (-) values are exact.
+#[derive(Debug, PartialEq)]
+struct Stat<'a> {
+    files: usize,
+    path: Option<&'a str>,
+    counts: (usize, usize),
+}
+
+fn git_stat(text: &str) -> Option<Stat<'_>> {
+    let number =
+        |field: &str| field.split(|ch: char| !ch.is_ascii_digit()).find(|part| !part.is_empty())?.parse::<usize>().ok();
+    let mut lines = text.trim_end().lines().rev();
+    let (files, summary) = lines.next()?.split_once(',')?;
+    let files = number(files)?;
+    let (last, _) = lines.next()?.rsplit_once('|')?;
+    let path = (files == 1).then(|| last.trim());
+    let mut counts = (0, 0);
+    for field in summary.split(',') {
+        let field = field.trim_end();
+        if field.ends_with("(+)") {
+            counts.0 = number(field)?;
+        } else if field.ends_with("(-)") {
+            counts.1 = number(field)?;
+        } else {
+            return None;
+        }
+    }
+    (files > 0).then_some(Stat { files, path, counts })
+}
+
+/// Borrow the call while rendering. Fingerprinting it before parsing keeps a
+/// streaming sibling from rebuilding unchanged diffs on every text delta.
+pub(super) struct Source<'a> {
+    git: bool,
+    raw: Cow<'a, str>,
+    files: Vec<File<'a>>,
+    applied: Vec<(String, String)>,
+    path: Option<&'a str>,
+}
+
+pub(super) struct Preview {
+    pub title: String,
+    pub counts: (usize, usize),
+    pub clickable: bool,
+    pub files: Vec<Change>,
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn read(props: &'a Props<'_>) -> Self {
+        let git = props.part.name == "git_diff";
+        let files = parse_files(props.metadata.get("files"));
+        let raw = if git { props.output() } else { input(props).map(Cow::Borrowed).or_else(|| props.output()) }
+            .unwrap_or_default();
+        Self {
+            git,
+            raw,
+            files,
+            applied: applied(props.metadata.get("applied")),
+            path: props.input.path().str().filter(|path| !path.is_empty()),
+        }
+    }
+
+    pub(super) fn fingerprint(&self, props: &Props<'_>) -> u64 {
+        fingerprint(&(
+            self.git,
+            &self.raw,
+            self.path,
+            props.input.get("stat").truthy(),
+            files_fingerprint(&self.files),
+            &self.applied,
+            props.error(),
+        ))
+    }
+
+    pub(super) fn fallback(&self) -> &str {
+        if self.git && self.raw.trim() == "(no diff)" { "" } else { &self.raw }
+    }
+
+    pub(super) fn preview(&self, cx: &Context<'_>, props: &Props<'_>, open: bool) -> Preview {
+        let mut files = if !self.files.is_empty() {
+            self.files
+                .iter()
+                .map(|file| {
+                    let has_diff = file.patch.lines().any(|line| line.starts_with("@@ -"));
+                    Change {
+                        operation: operation(file.kind),
+                        path: file.relative_path.to_owned(),
+                        added: file.additions.unwrap_or_default() as usize,
+                        removed: file.deletions.unwrap_or_default() as usize,
+                        has_diff,
+                        text: if open && has_diff { file.patch.to_owned() } else { String::new() },
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        } else if self.git {
+            parse_git(&self.raw, open)
+        } else {
+            parse_patch(&self.raw, open)
+        };
+        if files.is_empty() {
+            files.extend(self.applied.iter().map(|(kind, path)| Change {
+                operation: operation(kind),
+                path: path.clone(),
+                ..Default::default()
+            }));
+        }
+        if files.is_empty() && !self.git {
+            files.extend(targets(&self.raw).into_iter().map(|path| Change { path, ..Default::default() }));
+        }
+
+        let stat =
+            if self.git && files.is_empty() && props.input.get("stat").truthy() { git_stat(&self.raw) } else { None };
+        let count = stat.as_ref().map_or(files.len(), |entry| entry.files);
+        let counts = match &stat {
+            Some(entry) => entry.counts,
+            None => files.iter().fold((0usize, 0usize), |(added, removed), file| {
+                (added.saturating_add(file.added), removed.saturating_add(file.removed))
+            }),
+        };
+        let mut title = if self.git { "git_diff" } else { "apply_patch" }.to_owned();
+        let count_width = |value: usize| if value == 0 { 0 } else { value.to_string().len() + 2 };
+        let width = cx.content_width().saturating_sub(6 + count_width(counts.0) + count_width(counts.1));
+        let path = match files.as_slice() {
+            [] if stat.is_some() => stat.and_then(|entry| entry.path),
+            [] => self.path,
+            [file] => Some(file.path.as_str()),
+            _ => None,
+        };
+        if let Some(path) = path {
+            let path = format_path(cx, Some(&clean(path)));
+            let budget = width.saturating_sub(title.len() + 1);
+            if budget > 0 {
+                title.push(' ');
+                title.push_str(&truncate_file_path(&path, budget as i64));
+            }
+        } else if count > 1 {
+            let _ = write!(title, " · Файлов: {count}");
+        }
+        if self.git && props.status() == Status::Completed && files.is_empty() && self.fallback().trim().is_empty() {
+            title.push_str(" · Изменений нет");
+        }
+        let clickable = props.status() == Status::Error
+            || match files.as_slice() {
+                [] => !self.fallback().trim().is_empty(),
+                [file] => file.has_diff || self.copy_source().is_some(),
+                _ => true,
+            };
+        Preview { title: one_line(&title, width), counts, clickable, files }
+    }
+
+    /// An input with only a preamble is not a patch. Some older calls
+    /// contain just that preamble and supply the real data in metadata.
+    fn copy_source(&self) -> Option<&str> {
+        if self.git {
+            return self.raw.contains("diff --git ").then_some(self.raw.as_ref());
+        }
+        if self.files.iter().any(|file| file.patch.contains("@@ -")) {
+            return None;
+        }
+        self.raw.lines().any(|line| header(line).is_some()).then_some(self.raw.as_ref())
+    }
+
+    pub(super) fn render(
+        &self,
+        cx: &Context<'_>,
+        shown: &Shown,
+        files: Vec<Change>,
+        error: Option<&str>,
+        body: &View,
+        paints: &Paints,
+    ) {
+        if let Some(error) = error {
+            let text = Text::new(cx.app, error.to_owned()).wrap(WrapMode::Word);
+            body.add(&text);
+            paints.add(cx.theme, move |theme| {
+                text.fg(theme.text.feedback.error.base);
+            });
+        }
+        let copy = self.copy_source().map(str::to_owned).unwrap_or_else(|| {
+            self.files.iter().map(|file| file.patch).filter(|patch| !patch.is_empty()).collect::<Vec<_>>().join("\n")
+        });
+        let single = files.len() == 1;
+        for (index, file) in files.into_iter().enumerate() {
+            if single {
+                add_diff(cx.app, cx.theme, body, &file, shown.wrap, paints);
+            } else {
+                add_file(cx, body, shown, index, file, paints);
+            }
+        }
+        if !copy.is_empty() {
+            let button =
+                Text::new(cx.app, "Копировать").shrink(0.0).mouse_pointer(MousePointer::POINTER).selectable(false);
+            let weak = cx.tui.weak();
+            button.on_click(move |event, _| {
+                event.stop_propagation();
+                if let Some(tui) = weak.upgrade() {
+                    crate::features::selection::copy(&tui, &copy, "Дифф скопирован");
+                }
+            });
+            body.add(&View::new(cx.app).row().justify(Justify::End).child(&button));
+            paints.add(cx.theme, move |theme| {
+                button.fg(theme.text.muted);
+            });
+        }
+    }
+}
+
+fn operation(kind: &str) -> &'static str {
+    match kind {
+        "add" => "+",
+        "delete" => "−",
+        _ => "",
+    }
+}
+
+fn add_diff(app: &App, theme: &Theme, body: &View, file: &Change, wrap: WrapMode, paints: &Paints) {
+    if file.text.is_empty() {
+        return;
+    }
+    if file.relative {
+        let hint = Text::new(app, "Номера строк внутри фрагмента").selectable(false);
+        body.add(&hint);
+        paints.add(theme, move |theme| {
+            hint.fg(theme.text.muted);
+        });
+    }
+    body.add(&opencode_ui::diff::view_painted(
+        app,
+        theme,
+        &opencode_ui::code::syntax_theme(theme),
+        &file.text,
+        DiffView::Unified,
+        opentui::syntax::filetype_for_path(&file.path),
+        wrap,
+        0,
+        paints,
+    ));
+}
+
+fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: Change, paints: &Paints) {
+    let toggle = cx.toggles.switch();
+    toggle.key(format!("{} {index} {}", shown.id, file.path));
+    let arrow = Text::new(cx.app, "").width(1).selectable(false);
+    let path = format_path(cx, Some(&clean(&file.path)));
+    let label = if file.operation.is_empty() { path } else { format!("{} {path}", file.operation) };
+    let name = Text::new(cx.app, label).min_width(0).grow(1.).wrap(WrapMode::None).selectable(false).truncate(true);
+    let count =
+        |n: usize, prefix: &str| Text::new(cx.app, format!("{prefix}{n}")).selectable(false).shrink(0.).visible(n > 0);
+    let added = count(file.added, "+");
+    let removed = count(file.removed, "−");
+    let row = View::new(cx.app).row().gap(1).height(1).child(&arrow).child(&name).child(&added).child(&removed);
+    parent.add(&row);
+    let colored_arrow = arrow.clone();
+    let colors = Paints::default();
+    let child_colors = colors.clone();
+    paints.add(cx.theme, move |theme| {
+        name.fg(theme.text.base);
+        colored_arrow.fg(theme.text.muted);
+        added.fg(theme.diff.text.added);
+        removed.fg(theme.diff.text.removed);
+        child_colors.restyle(theme);
+    });
+    if file.text.is_empty() {
+        return;
+    }
+    let body = View::new(cx.app).column().shrink(0.);
+    parent.add(&body);
+    let app = cx.app.clone();
+    let theme = cx.tui.live_theme();
+    let wrap = shown.wrap;
+    // Closing one file releases its diff and retains every sibling's state.
+    let show = move |open: bool| {
+        colors.clear();
+        body.clear();
+        body.visible(open);
+        arrow.set_text(if open { "⌄" } else { "›" });
+        if open {
+            add_diff(&app, &theme.get(), &body, &file, wrap, &colors);
+        }
+    };
+    show(toggle.get());
+    let events = cx.events.clone();
+    row.mouse_pointer(MousePointer::POINTER).on_click(move |event, _| {
+        event.stop_propagation();
+        if event.app().selected_text().is_some_and(|t| !t.is_empty()) {
+            return;
+        }
+        events.hold_for_disclosure();
+        show(toggle.flip());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn raw_patch_fragments_keep_context_and_counts() {
+        let items = parse_patch(
+            "*** Begin Patch\n*** Update File: src/один.rs\n*** Move to: b.rs\n@@ fn one\n keep\n-old\n+new\n@@\n+added\n*** End of File\n*** Delete File: x\n*** Add File: z\n+line\n*** End Patch",
+            true,
+        );
+        assert_eq!(items.len(), 3);
+        let f = &items[0];
+        assert_eq!(f.path, "src/один.rs → b.rs");
+        assert_eq!((f.added, f.removed, f.relative), (2, 1, true));
+        assert_eq!(f.text, "@@ -1,2 +1,2 @@ fn one\n keep\n-old\n+new\n@@ -0,0 +1,1 @@\n+added\n");
+        assert!(items[1].text.is_empty());
+        assert!(!items[2].relative);
+        assert_eq!(items[2].text, "@@ -0,0 +1,1 @@\n+line\n");
+    }
+    #[test]
+    fn git_numbers_and_content_that_looks_like_a_header_are_preserved() {
+        let items = parse_git(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -42 +42 @@\n---old\n+++new\ndiff --git a/b b/b\ndeleted file mode 100644\n--- a/b\n+++ /dev/null\n@@ -7 +6,0 @@\n-one\n",
+            true,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "@@ -42 +42 @@\n---old\n+++new\n");
+        assert_eq!((items[0].added, items[0].removed), (1, 1));
+        assert_eq!(items[1].operation, "−");
+        assert!(items[1].text.starts_with("@@ -7"));
+    }
+
+    #[test]
+    fn a_git_stat_uses_the_reported_counts_instead_of_its_scaled_bars() {
+        let one = " src/a.rs | 4098 +++-\n 1 file changed, 4096 insertions(+), 2 deletions(-)\n";
+        let many = " src/a.rs | 3 +++\n src/b.rs | 1 -\n 2 files changed, 3 insertions(+), 1 deletion(-)\n";
+        assert_eq!(git_stat(one), Some(Stat { files: 1, path: Some("src/a.rs"), counts: (4096, 2) }));
+        assert_eq!(git_stat(many), Some(Stat { files: 2, path: None, counts: (3, 1) }));
+        assert_eq!(git_stat(" src/a.rs | 500 +++++\n[truncated]"), None);
+    }
+
+    #[test]
+    fn closed_previews_count_changes_without_building_diff_bodies() {
+        let patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+new\n+more\n*** End Patch";
+        let git = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -7 +7,2 @@\n-old\n+new\n+more\n";
+        for files in [parse_patch(patch, false), parse_git(git, false)] {
+            assert_eq!(files.len(), 1);
+            let file = &files[0];
+            assert_eq!((file.added, file.removed), (2, 1));
+            assert!(file.has_diff && file.text.is_empty());
+        }
+    }
+}

@@ -14,14 +14,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use opencode_api::generated::{
-    AgentInfo, ModelInfo, ModelRef, SessionInboxInfo, SessionInfo, SessionMessageAssistant,
-    SessionMessageAssistantContentItem, SessionMessageAssistantFinish, SessionMessageCompaction,
-    SessionStructuredError,
+    AgentInfo, ModelInfo, ModelRef, SessionInboxInfo, SessionInfo, SessionInfoOutcome, SessionMessageAssistant,
+    SessionMessageAssistantContentItem, SessionMessageAssistantFinish, SessionMessageAssistantToolState,
+    SessionMessageCompaction, SessionStructuredError,
 };
 use opencode_local::cli_config::{Markdown as MarkdownMode, Resolved, TurnTokens, Visibility};
 use opencode_plugin::claim::ToolClaims;
 use opencode_store::location::{Catalog, Location};
-use opencode_store::{Keep, LoadMore, MessageKey, Parts, State, Window};
+use opencode_store::{Keep, LoadMore, MessageKey, Parts, SessionStatus, State, Window};
 use opencode_ui::markdown::CodeBlockRenderers;
 use opencode_ui::theme::ThemeMode;
 use opencode_ui::tool_info::ToolKind;
@@ -252,6 +252,14 @@ pub enum RowEvent {
 pub struct Events(Weak<Inner>);
 
 impl Events {
+    /// Keep the reader's position while an explicit disclosure changes a row's height.
+    pub fn hold_for_disclosure(&self) {
+        let Some(inner) = self.0.upgrade() else { return };
+        if let Some(tui) = inner.tui.upgrade() {
+            inner.stop_following(&tui);
+        }
+    }
+
     pub fn send(&self, event: RowEvent) {
         if let Some(inner) = self.0.upgrade() {
             inner.receive(event);
@@ -265,6 +273,12 @@ impl Events {
 pub struct Toggles(Rc<RefCell<HashSet<String>>>);
 
 impl Toggles {
+    pub(crate) fn details(&self, message: &str, tool: &str) -> Switch {
+        let state = self.switch();
+        state.key(format!("details {message} {tool}"));
+        state
+    }
+
     /// A closed switch, until it has a key the reader opened.
     pub fn switch(&self) -> Switch {
         Switch { toggles: self.clone(), key: RefCell::default() }
@@ -489,8 +503,11 @@ impl Transcript {
             && tui
                 .data
                 .read(|state| state.family(session).iter().any(|id| id != session && changes.has(id, Touched::STATUS)));
-        let force =
-            changes.has(session, Touched::SHAPE | Touched::INFO) || catalogs || pending || permissions || children;
+        let force = changes.has(session, Touched::SHAPE | Touched::INFO | Touched::STATUS)
+            || catalogs
+            || pending
+            || permissions
+            || children;
         if !force && !changes.has(session, Touched::SHAPE | Touched::CONTENT) {
             return;
         }
@@ -539,6 +556,10 @@ impl Transcript {
 
     pub fn scroll(&self) -> &ScrollBox {
         &self.0.scroll
+    }
+
+    pub(in crate::routes::session) fn fixed_header(&self) -> &View {
+        self.0.stuck.root()
     }
 
     /// The row under the transcript that holds the history hint.
@@ -1033,20 +1054,28 @@ impl Model {
 
     /// The rows of the visible messages, and the window over them. `layout` is the content's height and the frame
     /// number, for the pin rows mounting above the window set.
-    fn plan(&self, state: &State, visible: &Visible<'_>, groups: &grouping::Settings, layout: (f32, u64)) -> Plan {
+    fn plan(
+        &self,
+        state: &State,
+        visible: &Visible<'_>,
+        groups: &grouping::Settings,
+        toggles: &Toggles,
+        layout: (f32, u64),
+    ) -> Plan {
         let lookup = visible.lookup;
         // Queued prompts belong to the dock rather than the transcript.
         let queued: HashSet<MessageKey> =
             crate::routes::session::queued::ids(state, visible.session).filter_map(|id| lookup.key(id)).collect();
-        let mut rows = reduce(lookup, self.settings.turn_tokens.is_some());
-        rows.retain(|spec| !matches!(spec, Spec::Message(key) if queued.contains(key)));
-        let mut specs = grouping::project(rows, lookup, groups.verbosity.get());
+        let complete_tail = !self.detached && state.status(visible.session) == SessionStatus::Idle;
+        let mut rows = reduce_window(lookup, self.settings.turn_tokens.is_some(), complete_tail, &queued);
         let blocked: HashSet<&str> = state
             .permissions(visible.session)
             .into_iter()
             .filter_map(|request| request.source.as_ref().filter(|source| source.r#type == "tool"))
             .map(|source| source.id.as_str())
             .collect();
+        groups.nest(&mut rows, lookup, toggles, &blocked);
+        let mut specs = grouping::project(rows, lookup, groups.verbosity.get());
         grouping::partition_pending(&mut specs, &blocked, lookup);
         // Compactions waiting in the inbox go last (`createSessionRows`).
         specs.extend(state.pending(visible.session).iter().filter_map(|item| match item {
@@ -1617,7 +1646,7 @@ impl Inner {
         let stops = tui.data.read(|state| {
             let visible = Visible::of(state, &session);
             self.model.borrow_mut().detached = state.has_newer_messages(&session);
-            let plan = self.model.borrow().plan(state, &visible, &self.groups, layout);
+            let plan = self.model.borrow().plan(state, &visible, &self.groups, &self.toggles, layout);
             let mut mounted = std::mem::take(&mut self.model.borrow_mut().mounted);
             let cx = self.context(tui, state, &visible, (&paint, &keys), plan.legacy, find.as_ref());
             self.apply(&cx, &plan, changed, &mut mounted);
@@ -2377,13 +2406,18 @@ fn shape(message: &SessionMessageInfo) -> u64 {
                             (1u8, reasonings, done).hash(&mut hasher);
                         }
                     }
-                    SessionMessageAssistantContentItem::Tool(tool) => (2u8, &tool.id, &tool.name).hash(&mut hasher),
+                    SessionMessageAssistantContentItem::Tool(tool) => {
+                        (2u8, &tool.id, &tool.name, grouping::parent(tool)).hash(&mut hasher)
+                    }
                     SessionMessageAssistantContentItem::Unknown(_) => {}
                 }
             }
-            (terminal(assistant), assistant.retry.is_some(), assistant.error.as_ref().map(error)).hash(&mut hasher);
+            (terminal(assistant), settled(assistant), assistant.retry.is_some(), assistant.error.as_ref().map(error))
+                .hash(&mut hasher);
         }
-        SessionMessageInfo::Idle(idle) => idle.error.as_ref().map(error).hash(&mut hasher),
+        SessionMessageInfo::Idle(idle) => {
+            (idle.error.as_ref().map(error), idle.outcome == SessionInfoOutcome::Interrupted).hash(&mut hasher);
+        }
         SessionMessageInfo::Synthetic(synthetic) => {
             synthetic.description.as_deref().is_none_or(|text| text.trim().is_empty()).hash(&mut hasher);
             grouping::instruction_paths(Some(message)).hash(&mut hasher);
@@ -2405,7 +2439,26 @@ fn terminal(assistant: &SessionMessageAssistant) -> bool {
     }) || assistant.error.is_some()
 }
 
+/// A saved fragment can already say `stop` while a tool is awaiting approval
+/// and the session's running status has not arrived yet.
+pub(super) fn settled(assistant: &SessionMessageAssistant) -> bool {
+    if assistant.retry.is_some() || !terminal(assistant) {
+        return false;
+    }
+    if assistant.error.is_some() {
+        return true;
+    }
+    !assistant.content.iter().any(|part| {
+        let SessionMessageAssistantContentItem::Tool(tool) = part else { return false };
+        matches!(
+            tool.state,
+            SessionMessageAssistantToolState::Streaming(_) | SessionMessageAssistantToolState::Running(_)
+        )
+    })
+}
+
 /// What rows read while they render.
+#[derive(Clone)]
 pub struct Context<'a> {
     /// Rows render under `tui.data.read`; a nested read reuses its guard, and a store write from a row panics.
     pub tui: &'a Tui,
@@ -2452,6 +2505,10 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
+    pub(crate) fn indented(&self, cells: u16) -> Self {
+        Self { content: self.content.saturating_sub(cells), width: self.width.saturating_sub(cells), ..self.clone() }
+    }
+
     pub fn content_width(&self) -> usize {
         usize::from(self.content)
     }
@@ -2603,16 +2660,29 @@ impl Spec {
 /// The key of no message, for a row that has none.
 pub const NO_MESSAGE: MessageKey = MessageKey(u32::MAX);
 
-/// `reduceSessionRows` without grouping and pending inputs.
+/// Rows for a complete, settled transcript without grouping or pending inputs.
 pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
-    let legacy = legacy(messages.visible);
+    reduce_window(messages, turn_tokens, true, &HashSet::new())
+}
+
+/// Proteus history can mark every saved fragment (including a tool) as `stop`.
+/// Render its content immediately, but defer the metadata until the turn ends.
+fn reduce_window(
+    messages: Messages<'_>,
+    turn_tokens: bool,
+    complete_tail: bool,
+    queued: &HashSet<MessageKey>,
+) -> Vec<Spec> {
     let mut rows = Vec::new();
     let mut steps: Vec<(&SessionMessageAssistant, MessageKey)> = Vec::new();
     let mut previous_turn: Option<footer::CacheUsage> = None;
     let flush = |rows: &mut Vec<Spec>,
                  steps: &mut Vec<(&SessionMessageAssistant, MessageKey)>,
                  previous_turn: &mut Option<footer::CacheUsage>| {
+        let Some(&(_, key)) = steps.last() else { return };
+        rows.push(Spec::Footer(key));
         if !turn_tokens {
+            steps.clear();
             return;
         }
         let used: Vec<_> = steps.drain(..).filter(|(step, _)| footer::total(step) > 0.0).collect();
@@ -2623,11 +2693,17 @@ pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
         });
         *previous_turn = Some(footer::CacheUsage::of(last));
     };
+    let finished = |steps: &[(&SessionMessageAssistant, MessageKey)]| {
+        steps.last().is_some_and(|(assistant, _)| settled(assistant))
+    };
     // An execution failure that repeats the error of the turn's last step or compaction is
     // already on screen.
     let mut shown_error: Option<(String, String)> = None;
     for (position, message) in compaction::running_last(messages.visible) {
         let key = messages.key_at(position);
+        if queued.contains(&key) {
+            continue;
+        }
         let assistant = match message {
             SessionMessageInfo::Assistant(assistant) => assistant,
             SessionMessageInfo::Idle(idle) => {
@@ -2637,6 +2713,9 @@ pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
                     rows.push(Spec::Message(key));
                 }
                 shown_error = None;
+                if steps.is_empty() && idle.outcome == SessionInfoOutcome::Interrupted {
+                    rows.push(Spec::Footer(key));
+                }
                 flush(&mut rows, &mut steps, &mut previous_turn);
                 continue;
             }
@@ -2661,6 +2740,13 @@ pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
             }
             SessionMessageInfo::Unknown(_) => continue,
             _ => {
+                // Legacy transcripts lack idle markers. An input after a terminal
+                // answer closes it, whereas steering an unfinished step does not.
+                if matches!(message, SessionMessageInfo::User(_) | SessionMessageInfo::Synthetic(_)) && finished(&steps)
+                {
+                    flush(&mut rows, &mut steps, &mut previous_turn);
+                    shown_error = None;
+                }
                 rows.push(Spec::Message(key));
                 continue;
             }
@@ -2689,13 +2775,18 @@ pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
             };
             rows.push(Spec::Part { message: key, part });
         }
-        let terminal = terminal(assistant);
-        if terminal || assistant.retry.is_some() {
-            rows.push(Spec::Footer(key));
+        // Keep failures and retry controls next to their step, including steps
+        // that will be followed by a successful response.
+        if assistant.retry.is_some()
+            || assistant.error.as_ref().is_some_and(|error| error.message != "Step interrupted")
+        {
+            rows.push(Spec::Message(key));
         }
-        if terminal && legacy {
-            flush(&mut rows, &mut steps, &mut previous_turn);
-        }
+    }
+    // An older detached page can end in the middle of a turn. The store
+    // reprojects it once we load the following page.
+    if complete_tail && finished(&steps) {
+        flush(&mut rows, &mut steps, &mut previous_turn);
     }
     rows
 }
@@ -2717,6 +2808,7 @@ enum Body {
     Text(assistant::TextPart),
     Reasoning(reasoning::Reasoning),
     Tool(tools::dispatch::Tool),
+    StepError(errors::StepError),
     Footer(footer::Footer),
     Usage(footer::TurnUsage),
     Notice(skill::Notice),
@@ -2747,6 +2839,7 @@ impl Row {
             Body::Text(view) => view.restyle(cx),
             Body::Reasoning(view) => view.restyle(cx),
             Body::Tool(view) => view.restyle(cx),
+            Body::StepError(view) => view.restyle(cx),
             Body::Footer(view) => view.restyle(cx),
             Body::Usage(view) => view.restyle(),
             Body::Notice(view) => view.restyle(),
@@ -2804,14 +2897,21 @@ impl Row {
                 if let Some(assistant) = cx.assistant(*message)
                     && let Some(SessionMessageAssistantContentItem::Tool(tool)) = part.resolve(assistant)
                 {
-                    view.update(cx, assistant, tool);
+                    let indent = cx.groups.depth(*message, *part) * if cx.content >= 40 { 2 } else { 1 };
+                    self.wrapper.padding_edge(Edge::Left, indent);
+                    view.update(&cx.indented(indent), assistant, tool);
                 }
             }
-            (Body::Footer(view), Spec::Footer(id)) => {
+            (Body::StepError(view), Spec::Message(id)) => {
                 if let Some(assistant) = cx.assistant(*id) {
                     view.update(cx, assistant);
                 }
             }
+            (Body::Footer(view), Spec::Footer(id)) => match cx.message(*id) {
+                Some(SessionMessageInfo::Assistant(assistant)) => view.update(cx, assistant),
+                Some(SessionMessageInfo::Idle(_)) => view.interrupted(cx),
+                _ => {}
+            },
             (Body::Usage(view), Spec::TurnUsage { messages, previous }) => {
                 view.update(cx, messages, previous.as_ref());
             }
@@ -2852,6 +2952,7 @@ impl Body {
                 Some(SessionMessageInfo::Shell(_)) => Body::Shell(shell::Shell::new(cx)),
                 Some(SessionMessageInfo::Compaction(_)) => Body::Compaction(compaction::Compaction::new(cx)),
                 Some(SessionMessageInfo::Idle(_)) => Body::Error(errors::ExecutionError::new(cx)),
+                Some(SessionMessageInfo::Assistant(_)) => Body::StepError(errors::StepError::new(cx)),
                 _ => Body::Notice(skill::Notice::new(cx)),
             },
             Spec::CompactionQueued(_) => Body::Queued(compaction::Queued::new(cx)),
@@ -2873,6 +2974,7 @@ impl Body {
             Body::Text(view) => view.root(),
             Body::Reasoning(view) => view.root(),
             Body::Tool(view) => view.root(),
+            Body::StepError(view) => view.root(),
             Body::Footer(view) => view.root(),
             Body::Usage(view) => view.root(),
             Body::Notice(view) => view.root(),
@@ -2957,6 +3059,82 @@ mod tests {
         assert_eq!(
             usage.last(),
             Some(&Spec::TurnUsage { messages: vec![MessageKey(1), MessageKey(2)], previous: None })
+        );
+    }
+
+    #[test]
+    fn turn_footer_waits_for_a_real_boundary_and_aggregates_the_visible_steps() {
+        let list = messages(json!([
+            { "id": "msg_0", "type": "user", "text": "read", "time": { "created": 1 } },
+            assistant("msg_1", json!([]), Some("stop")),
+            assistant("msg_2", json!([]), Some("stop")),
+            { "id": "msg_3", "type": "user", "text": "next", "time": { "created": 2 } },
+            assistant("msg_4", json!([]), Some("stop")),
+        ]));
+        let previous_page = Messages::of(&list[..3]);
+        assert_eq!(
+            reduce_window(previous_page, true, false, &HashSet::new()),
+            vec![Spec::Message(MessageKey(0))],
+            "a detached page or a busy tail must not close the turn",
+        );
+        let window = Messages::of(&list);
+        let incomplete = reduce_window(window, true, false, &HashSet::new());
+        assert_eq!(
+            incomplete,
+            vec![
+                Spec::Message(MessageKey(0)),
+                Spec::Footer(MessageKey(2)),
+                Spec::TurnUsage { messages: vec![MessageKey(1), MessageKey(2)], previous: None },
+                Spec::Message(MessageKey(3)),
+            ]
+        );
+        assert_eq!(
+            reduce(window, false),
+            vec![
+                Spec::Message(MessageKey(0)),
+                Spec::Footer(MessageKey(2)),
+                Spec::Message(MessageKey(3)),
+                Spec::Footer(MessageKey(4)),
+            ]
+        );
+        // A queued prompt in the dock is not an input boundary.
+        assert_eq!(
+            reduce_window(window, false, true, &HashSet::from([MessageKey(3)])),
+            vec![Spec::Message(MessageKey(0)), Spec::Footer(MessageKey(4))],
+        );
+    }
+
+    #[test]
+    fn turn_footer_waits_for_a_running_tool_even_on_a_saved_stop_fragment() {
+        let mut step = assistant(
+            "msg_0",
+            json!([{
+                "type": "tool", "id": "call_1", "name": "read", "time": { "created": 1 },
+                "state": { "status": "running", "input": {}, "metadata": {} },
+            }]),
+            Some("stop"),
+        );
+        let live = messages(json!([step.clone()]));
+        let tool = Spec::Part { message: MessageKey(0), part: Part::Tool(0) };
+        assert_eq!(reduce(Messages::of(&live), false), vec![tool.clone()]);
+        step["content"][0]["state"] = json!({ "status": "completed", "input": {}, "content": [] });
+        let done = messages(json!([step]));
+        assert_ne!(shape(&live[0]), shape(&done[0]));
+        assert_eq!(reduce(Messages::of(&done), false), vec![tool, Spec::Footer(MessageKey(0))]);
+    }
+
+    #[test]
+    fn turn_footer_handles_tool_only_and_interruption_before_the_first_step() {
+        let list = messages(json!([
+            assistant("msg_0", json!([]), Some("tool-calls")),
+            { "id": "msg_1", "type": "idle", "outcome": "succeeded", "time": { "created": 2 } },
+            { "id": "msg_2", "type": "user", "text": "next", "time": { "created": 3 } },
+            { "id": "msg_3", "type": "idle", "outcome": "interrupted", "time": { "created": 4 } },
+        ]));
+        assert!(reduce(Messages::of(&list[..1]), false).is_empty());
+        assert_eq!(
+            reduce(Messages::of(&list), false),
+            vec![Spec::Footer(MessageKey(0)), Spec::Message(MessageKey(2)), Spec::Footer(MessageKey(3))],
         );
     }
 

@@ -1,132 +1,155 @@
-//! Fallback view for unrecognized tools.
-
-use opencode_ui::tool_info::call_summary;
-
-use super::dispatch::{ICON_WIDTH, Inline, InlineTool, Props, Status};
+//! Keep inputs on the tool line. Only materialize a result when that call is open.
+use super::dispatch::{Inline, InlineTool, Props, Status};
+use super::output::{Panel, clean, one_line};
 use crate::prelude::*;
-use crate::routes::session::messages::list::{Context, Switch};
-use opentui::input::strip_ansi_sequences;
+use crate::routes::session::messages::list::{Context, RowEvent};
+use opencode_ui::tool_info::ToolInput;
+use serde_json::Value;
 
-pub struct Generic(Rc<Inner>);
-
-struct Inner {
-    app: App,
-    root: View,
-    inline: InlineTool,
-    details: View,
-    theme: Live,
-    expanded: Switch,
-    entries: RefCell<Option<Details>>,
+/// Avoid formatting huge arrays or nested JSON in a collapsed transcript.
+fn compact(value: &Value) -> String {
+    let mut bytes = [0; 768];
+    let mut out = std::io::Cursor::new(bytes.as_mut_slice());
+    if serde_json::to_writer(&mut out, value).is_err() {
+        return "…".to_string();
+    }
+    let len = out.position() as usize;
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
-/// The inputs as shown, and the output as the call returned it, stripped only to show it.
-struct Details {
-    inputs: Vec<(String, String)>,
-    output: String,
-    /// Whether anything is left of the output to show.
-    shows_output: bool,
+/// Session IDs come first so the user can tell otherwise identical polls
+/// apart even in a narrow pane. Keep 0, false and non-empty control input.
+pub(super) fn summary<'a>(name: &str, input: impl Iterator<Item = (&'a String, &'a Value)>) -> String {
+    let mut args = Vec::new();
+    for (key, value) in input {
+        if value.is_null() || value.as_str() == Some("") {
+            continue;
+        }
+        if args.len() >= 16 {
+            args.push("…".to_owned());
+            break;
+        }
+        let value = match value {
+            Value::String(text) if !text.chars().take(192).any(char::is_control) => one_line(text, 180),
+            _ => compact(value),
+        };
+        let field = format!("{}={}", one_line(key, 80), value);
+        if key == "session_id" {
+            args.insert(0, field);
+        } else {
+            args.push(field);
+        }
+    }
+    if args.is_empty() { name.into() } else { format!("{name} [{}]", args.join(", ")) }
 }
+
+pub struct Generic(Disclosure);
 
 impl Generic {
     pub fn new(cx: &Context<'_>) -> Self {
-        let inline = InlineTool::new(cx);
-        let details = View::new(cx.app).column().padding_edge(Edge::Left, 3 + ICON_WIDTH).visible(false);
-        let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(&details);
-        let inner = Rc::new(Inner {
-            app: cx.app.clone(),
-            root,
-            inline,
-            details,
-            theme: cx.tui.live_theme(),
-            expanded: cx.toggles.switch(),
-            entries: RefCell::default(),
-        });
-        inner.inline.on_click(bind!(inner, |inner| {
-            inner.expanded.flip();
-            inner.paint();
-        }));
-        Self(inner)
+        Self(Disclosure::new(cx))
     }
 
     pub fn root(&self) -> &View {
-        &self.0.root
+        self.0.root()
     }
 
     pub fn restyle(&self, _cx: &Context<'_>) {
-        self.0.inline.restyle();
-        self.0.paint();
+        self.0.restyle();
     }
 
-    pub fn update(&self, _cx: &Context<'_>, props: &Props<'_>) {
-        let inner = &self.0;
-        inner.expanded.key(format!("details {}", props.part.id));
-        let inputs: Vec<(String, String)> = props
-            .input
-            .iter()
-            .map(|(key, value)| {
-                let value = match value {
-                    Value::String(text) => text.clone(),
-                    value => serde_json::to_string_pretty(value).unwrap_or_default(),
-                };
-                (key.clone(), value)
-            })
-            .collect();
-        // A change to another part of the message updates this row too: an output that stayed is compared, not
-        // copied and stripped again. No output yet shows as empty.
-        let same = inner.entries.borrow().as_ref().is_some_and(|shown| {
-            shown.inputs == inputs
-                && (props.output_is(Some(&shown.output)) || shown.output.is_empty() && props.output_is(None))
-        });
-        if !same {
-            let output = props.output().unwrap_or_default().into_owned();
-            let shows_output = !shown_output(&output).is_empty();
-            *inner.entries.borrow_mut() = Some(Details { inputs, output, shows_output });
-            inner.paint();
-        }
+    pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
         let status = props.status();
         let tool = props.part.name.as_str();
-        let details = inner.entries.borrow();
-        let details = details.as_ref().expect("the details");
-        inner.inline.set(Inline {
-            spinner: matches!(status, Status::Streaming | Status::Running),
-            text: call_summary(tool, props.input.iter()),
-            clickable: !details.inputs.is_empty() || details.shows_output,
-            ..Inline::new(props, if status == Status::Error { "✗" } else { "✓" }, tool, status == Status::Completed)
+        let icon = match status {
+            Status::Error => "✗",
+            Status::Unknown => "·",
+            _ => "✓",
+        };
+        let text = if tool == "code_mode" {
+            summary("Code Mode", props.input.iter().filter(|(key, _)| key.as_str() != "code"))
+        } else {
+            summary(tool, props.input.iter())
+        };
+        self.0.set(
+            cx,
+            props,
+            Inline {
+                spinner: matches!(status, Status::Streaming | Status::Running),
+                text,
+                ..Inline::new(props, icon, tool, true)
+            },
+        );
+    }
+}
+
+pub(super) struct Disclosure {
+    root: View,
+    inline: InlineTool,
+    panel: Panel,
+    opened: Cell<bool>,
+}
+
+impl Disclosure {
+    pub(super) fn new(cx: &Context<'_>) -> Self {
+        let inline = InlineTool::new(cx);
+        let panel = Panel::new(cx);
+        let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(panel.root());
+        Self { root, inline, panel, opened: Cell::new(false) }
+    }
+
+    pub(super) fn root(&self) -> &View {
+        &self.root
+    }
+
+    pub(super) fn restyle(&self) {
+        self.inline.restyle();
+        self.panel.restyle();
+    }
+
+    pub(super) fn set(&self, cx: &Context<'_>, props: &Props<'_>, mut inline: Inline) {
+        let width = cx.content_width();
+        let id = &props.part.id;
+        let code_mode = props.part.name == "code_mode";
+        let expanded = cx.toggles.details(props.message, id);
+        let open = expanded.get();
+        if self.opened.replace(open) && !open {
+            self.panel.close();
+        }
+        let limit = width.saturating_sub(6).max(1);
+        let heading = clean(&inline.text);
+        let short = one_line(&heading, limit);
+        let long = short.as_str() != heading.as_ref();
+        inline.text =
+            if open && long { super::super::messages::shell::collapse_command(&heading, 4, limit).0 } else { short };
+        if code_mode {
+            inline.text.push_str(if open { "  ⌄" } else { "  ›" });
+        }
+        inline.clickable =
+            code_mode || long || props.error().is_some() || (!props.output_is(None) && !props.output_is(Some("")));
+        inline.error_click = true;
+        if let Some(error) = &mut inline.error {
+            error.truncate(error.floor_char_boundary(512));
+        }
+        let key = cx.lookup.key(props.message).filter(|_| inline.clickable);
+        let events = cx.events.clone();
+        self.inline.on_click(move || {
+            let Some(key) = key else { return };
+            events.hold_for_disclosure();
+            expanded.flip();
+            if code_mode {
+                events.send(RowEvent::Toggled { held: None, closed: 0. });
+            } else {
+                events.send(RowEvent::Switched(key));
+            }
         });
-    }
-}
-
-impl Inner {
-    fn paint(&self) {
-        self.details.clear();
-        self.details.visible(self.expanded.get());
-        if !self.expanded.get() {
-            return;
-        }
-        let entries = self.entries.borrow();
-        let Some(Details { inputs, output, .. }) = entries.as_ref() else { return };
-        let output = shown_output(output);
-        let theme = self.theme.get();
-        let rows = inputs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .chain((!output.is_empty()).then_some(("output", &*output)));
-        for (key, value) in rows {
-            self.details.add(
-                &View::new(&self.app)
-                    .row()
-                    .child(&Text::new(&self.app, format!("{key}: ")).shrink(0.0).fg(theme.text.muted))
-                    .child(&Text::new(&self.app, value).grow(1.0).fg(theme.text.base)),
-            );
+        self.inline.set(inline);
+        if open {
+            let code = code_mode.then(|| ToolInput::of(&props.part.state).get("code").str()).flatten();
+            let output = props.output().unwrap_or_default();
+            self.panel.show_code(id, width, &output, props.error(), props.error().is_some(), code);
+        } else {
+            self.panel.clear();
         }
     }
-}
-
-/// The output as the row shows it: [`strip_ansi_sequences`] copies only an output with escape sequences in it.
-fn shown_output(output: &str) -> std::borrow::Cow<'_, str> {
-    let output = output.trim();
-    if output.contains(['\x1b', '\u{9b}', '\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u{9f}']) {
-        return strip_ansi_sequences(output).into();
-    }
-    output.into()
 }

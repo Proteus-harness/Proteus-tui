@@ -19,6 +19,9 @@ opencode-plugin.workspace = true
 opencode-drive.workspace = true
 opencode-util = { workspace = true, features = ["ring"] }
 base64.workspace = true
+miniz_oxide.workspace = true
+freetype-rs.workspace = true
+zeno.workspace = true
 futures-util.workspace = true
 indexmap.workspace = true
 log.workspace = true

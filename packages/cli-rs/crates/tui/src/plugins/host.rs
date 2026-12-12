@@ -155,8 +155,8 @@ impl Host for Tui {
 
     fn failed(&self, id: &str) {
         // Show the failure report after the failing call's effects so an earlier toast cannot hide it.
-        let title = format!("Plugin failed: {id}");
-        self.app.defer(bind!(self, |tui, _| failed_toast(&tui, title.clone(), String::new())));
+        let id = id.to_owned();
+        self.app.defer(bind!(self, |tui, _| failed_toast(&tui, std::slice::from_ref(&id))));
         self.reads.changed(self);
     }
 
@@ -165,14 +165,12 @@ impl Host for Tui {
         let entries = self.plugins.entries();
         let Some(entry) = entries.iter().find(|entry| entry.id == id && entry.status == Status::Active) else { return };
         tell_plugins(self);
-        // A slow built-in is ours to fix, and a stalled machine can cause it: the log and `/plugins` say so.
+        // The host records slow built-ins. Only added plugins can offer a local disable action.
         if entry.source == opencode_plugin::Source::Builtin {
             return;
         }
-        let options = ToastOptions::new(Variant::Warning, format!("{cost}. Run /plugins for details."))
-            .title(format!("Plugin is slow: {id}"))
-            .keep();
-        // Keep the manager available to reopen `/plugins`, also one that replaces ours.
+        let options = ToastOptions::new(Variant::Warning, cost).title(format!("Plugin is slow: {id}")).keep();
+        // The registry manager cannot disable itself.
         if id == super::manager::ID {
             return self.toasts.show(options);
         }
@@ -208,18 +206,11 @@ impl Host for Tui {
     }
 
     fn pending(&self, target: &str) {
-        #[cfg(script)]
-        if held(self, target)
-            .and_then(|(artifact, _)| artifact.ok())
-            .as_ref()
-            .is_some_and(opencode_plugin::script::approves)
-        {
-            let message =
-                "This project wants to run a script plugin inside opencode. Run /plugins to approve or decline it.";
-            return pending_toast(self, target, message);
-        }
-        let message = "Внешние плагины отключены в Proteus.";
-        pending_toast(self, target, message);
+        self.toasts.show(
+            ToastOptions::new(Variant::Warning, EXTERNAL_DISABLED)
+                .title(format!("Plugin not loaded: {}", notice_name(target)))
+                .keep(),
+        );
     }
 
     fn attention(&self, attention: &abi::Attention) {
@@ -714,16 +705,28 @@ fn reload_cache(tui: &Tui) -> bool {
     changed
 }
 
-fn failed_toast(tui: &Tui, title: String, names: String) {
-    let mut options = ToastOptions::new(Variant::Error, format!("{names}Run /plugins to view details.")).keep();
-    options.title = Some(title);
-    let options = options.action(
-        "Open plugins",
-        bind!(tui, |tui| {
-            tui.keymap.dispatch("plugins.list", None);
-        }),
-    );
-    tui.toasts.show(options);
+const EXTERNAL_DISABLED: &str = "Внешние плагины в Proteus отключены.";
+
+/// A configured target may be a local library. Keep its basename in the
+/// notice, and keep scoped package names and versions intact.
+fn notice_name(name: &str) -> &str {
+    let path = std::path::Path::new(name);
+    if path.is_absolute() {
+        return path.file_name().and_then(|file| file.to_str()).unwrap_or(name);
+    }
+    name
+}
+
+fn failed_toast(tui: &Tui, names: &[String]) {
+    let (title, message) = match names {
+        [] => return,
+        [id] => (format!("Plugin failed: {}", notice_name(id)), "Функции плагина недоступны.".to_owned()),
+        names => {
+            let list = names.iter().map(|name| notice_name(name)).collect::<Vec<_>>().join(", ");
+            (format!("{} plugins failed", names.len()), format!("{list}\nФункции этих плагинов недоступны."))
+        }
+    };
+    tui.toasts.show(ToastOptions::new(Variant::Error, message).title(title).keep());
 }
 
 type Push = dyn Fn(&abi::Changed);
@@ -1318,13 +1321,7 @@ fn sync_server_plugins(tui: &Tui) {
             if server_failed(&before) != server_failed(&output.data) {
                 tui.reads.changed(&tui);
             }
-            match failed.as_slice() {
-                [] => {}
-                [name] => failed_toast(&tui, format!("Plugin failed: {name}"), String::new()),
-                names => {
-                    failed_toast(&tui, format!("{} plugins failed", names.len()), format!("{}\n", names.join(", ")))
-                }
-            }
+            failed_toast(&tui, &failed);
         }),
     );
 }
@@ -1390,21 +1387,27 @@ fn tell_skipped(tui: &Tui) {
     if count == 0 {
         return;
     }
-    let lines: Vec<String> = reasons.iter().map(|(reason, names)| format!("{}: {reason}.", names.join(", "))).collect();
+    let lines: Vec<String> = reasons
+        .iter()
+        .map(|(reason, names)| {
+            let names = names.iter().map(|name| notice_name(name)).collect::<Vec<_>>().join(", ");
+            let message = match reason.as_str() {
+                opencode_plugin::SKIPPED_NATIVE => "Proteus не загружает внешние библиотеки плагинов.",
+                opencode_plugin::SKIPPED_OFF
+                | opencode_plugin::SKIPPED_NO_PLUGINS
+                | opencode_plugin::SKIPPED_NO_SCRIPT
+                | opencode_plugin::SKIPPED_SCRIPT_OFF
+                | opencode_plugin::SKIPPED_NO_LUAU => EXTERNAL_DISABLED,
+                other => other,
+            };
+            format!("{names}\n{message}")
+        })
+        .collect();
     let title = match count {
         1 => "1 plugin not loaded".to_owned(),
         count => format!("{count} plugins not loaded"),
     };
-    let options = ToastOptions::new(Variant::Warning, format!("{}\nRun /plugins to view details.", lines.join("\n")))
-        .title(title)
-        .keep()
-        .action(
-            "Open plugins",
-            bind!(tui, |tui| {
-                tui.keymap.dispatch("plugins.list", None);
-            }),
-        );
-    tui.toasts.show(options);
+    tui.toasts.show(ToastOptions::new(Variant::Warning, lines.join("\n")).title(title).keep());
 }
 
 /// Trust server filesystem paths only for a local server.
@@ -1431,16 +1434,6 @@ fn server_name(plugin: &PluginInfo) -> String {
         PluginSource::Local(local) => local.path.clone(),
         source => source.tag().to_owned(),
     }
-}
-
-/// The toast that a project's plugin `target` waits for approval, saying `message`.
-fn pending_toast(tui: &Tui, target: &str, message: &str) {
-    let mut options = ToastOptions::new(Variant::Warning, message).keep();
-    options.title = Some(format!("Plugin needs approval: {target}"));
-    let open = bind!(tui, |tui| {
-        tui.keymap.dispatch("plugins.list", None);
-    });
-    tui.toasts.show(options.action("Open plugins", open));
 }
 
 pub struct External {

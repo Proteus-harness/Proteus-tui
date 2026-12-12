@@ -10,19 +10,34 @@ use crate::routes::session::messages::list::Context;
 
 pub struct Subagent {
     inline: InlineTool,
-    session: Rc<RefCell<Option<String>>>,
+    session: Rc<RefCell<Option<SessionID>>>,
+}
+
+/// Only the bridge can map a child thread to a routable session. A tool's
+/// input may name a continuation, but is not proof the child was created.
+fn child_session(id: &str, parent: &str) -> Option<SessionID> {
+    (id != parent
+        && (5..=80).contains(&id.len())
+        && id.starts_with("ses_")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then(|| SessionID(id.to_owned()))
 }
 
 impl Subagent {
     pub fn new(cx: &Context<'_>) -> Self {
         let inline = InlineTool::new(cx);
-        let session: Rc<RefCell<Option<String>>> = Rc::default();
+        let session: Rc<RefCell<Option<SessionID>>> = Rc::default();
         let tui: Weak<Tui> = cx.tui.weak();
         let target = session.clone();
         inline.on_click(move || {
             let Some(id) = target.borrow().clone() else { return };
             let Some(tui) = tui.upgrade() else { return };
-            tui.app.defer(bind!(tui, |tui, _| tui.navigate(Route::Session { id: SessionID(id) })));
+            tui.app.defer(bind!(tui, |tui, _| {
+                // Opening a tab is idempotent and does nothing with tabs
+                // disabled. Activate the session in both cases.
+                crate::tabs::open(&tui, id.as_str());
+                tui.show_session(id);
+            }));
         });
         Self { inline, session }
     }
@@ -39,39 +54,36 @@ impl Subagent {
         let status = props.status();
         let text = |key: &str| props.metadata.get(key).and_then(Value::as_str);
         let input = SubagentInput(props.input);
-        let continued = input.session_id().str();
-        let session = text("sessionID")
-            .or(text("sessionId"))
-            .or(continued.filter(|_| status != Status::Error))
-            .map(str::to_owned);
-        let continuation = continued.is_some_and(|id| !id.is_empty());
+        let session =
+            text("sessionID").or_else(|| text("sessionId")).and_then(|id| child_session(id, cx.session.as_str()));
+        let continuation = input.session_id().non_empty().is_some();
         let running = status == Status::Running
-            || session.as_deref().is_some_and(|id| {
-                !id.is_empty() && cx.state.status(&SessionID(id.to_owned())) == SessionStatus::Running
-            });
-        let description = input.description().str();
-        let agent = input.agent().str().or(input.subagent_type().str()).unwrap_or("General");
+            || status == Status::Completed
+                && session.as_ref().is_some_and(|id| cx.state.status(id) == SessionStatus::Running);
+        let description = input.description().non_empty();
+        let agent = input.legacy_agent().non_empty().unwrap_or("General");
         let title =
             if continuation { "Continue subagent".to_owned() } else { format!("{} Subagent", titlecase(agent)) };
         let find = |provider: &str, model: &str| cx.tui.local.find_model(cx.models, provider, model);
         let model = model_label(input.model().str(), find).map(|model| format!(" · {model}")).unwrap_or_default();
         let icon = match (running, continuation, status) {
+            (_, _, Status::Error) => "✗",
             (true, _, _) => "│",
             (_, true, _) => "↳",
             (_, _, Status::Completed) => "✓",
-            _ => "│",
+            _ => "·",
         };
-        let inline =
-            Inline::new(props, icon, "Delegating…", description.is_some_and(|description| !description.is_empty()));
+        let inline = Inline::new(props, icon, "Delegating…", status != Status::Streaming);
+        let description = description.map_or_else(String::new, |value| format!(" — {value}"));
         self.inline.set(Inline {
             spinner: running,
-            text: format!("{title} — {}{model}", description.unwrap_or("Subagent")),
-            // `running` hides the error while the child still works.
-            error: inline.error.clone().filter(|_| !running),
-            clickable: true,
+            text: format!("{title}{description}{model}"),
+            // A failed call without an address keeps InlineTool's error disclosure.
+            clickable: session.is_some(),
+            error_click: session.is_some(),
             ..inline
         });
-        *self.session.borrow_mut() = session.filter(|id| !id.is_empty());
+        *self.session.borrow_mut() = session;
     }
 }
 
@@ -92,7 +104,19 @@ pub fn model_label<'m>(value: Option<&str>, find: impl FnOnce(&str, &str) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::model_label;
+    use super::{child_session, model_label};
+
+    #[test]
+    fn child_links_only_accept_bridge_session_ids() {
+        let valid = |id: &str| child_session(id, "ses_parent").is_some();
+        for id in ["", "ses_", "ses_parent", "thread_123", "ses_a-b", "ses_и", "ses_a/b", "ses_123?x", " ses_a"] {
+            assert!(!valid(id), "{id}");
+        }
+        assert!(valid("ses_0"));
+        assert!(valid("ses_sub_123"));
+        assert!(valid(&format!("ses_{}", "x".repeat(76))));
+        assert!(!valid(&format!("ses_{}", "x".repeat(77))));
+    }
 
     #[test]
     fn model_labels_match_subagent_model_label() {

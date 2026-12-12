@@ -6,45 +6,35 @@ use opencode_api::generated::{
     ShellOutputInput,
 };
 use opencode_store::Data;
-use opencode_ui::motion::Spinner;
 use opencode_util::text_boundary;
 use opentui::input::strip_ansi_sequences;
 use unicode_width::UnicodeWidthChar;
 
-use super::list::{Context, Switch};
+use super::list::Context;
+use crate::routes::session::tools::output::{Command, CommandRow};
 
 use crate::prelude::*;
 
 /// Output retention and request limit, in UTF-16 code units.
 const LIMIT: usize = 1024 * 1024;
-const MAX_LINES: usize = 10;
 
 pub struct Shell(Rc<Inner>);
 
 struct Inner {
     app: App,
-    theme: Live,
     data: Data,
-    root: View,
-    header: View,
-    command: Text,
-    output: Text,
-    error: Text,
+    row: CommandRow,
     props: RefCell<Option<Props>>,
     /// The message's output once the shell ended: kept apart from [`Props`], so an update that changes nothing
     /// compares it instead of copying it.
     printed: RefCell<Option<String>>,
-    spinning: Cell<Option<bool>>,
-    spinner: RefCell<Option<Spinner>>,
-    expanded: Switch,
-    hover: Cell<bool>,
-    expandable: Cell<bool>,
     read: RefCell<Read>,
     this: Weak<Inner>,
 }
 
 #[derive(Clone, PartialEq)]
 struct Props {
+    id: String,
     shell: ShellID,
     command: String,
     running: bool,
@@ -164,56 +154,18 @@ impl Output {
 
 impl Shell {
     pub fn new(cx: &Context<'_>) -> Self {
-        let theme = cx.theme;
-        let raised = theme.background.raised.base;
-        let command = Text::new(cx.app, "").fg(theme.text.base);
-        let header = View::new(cx.app).column();
-        let output = Text::new(cx.app, "").fg(theme.text.muted).visible(false);
-        let body = View::new(cx.app).column().gap(1).child(&header).child(&output);
-        let error = Text::new(cx.app, "").fg(theme.text.feedback.error.base).visible(false);
-        let root = View::new(cx.app)
-            .column()
-            .shrink(0.0)
-            .gap(1)
-            .padding_edge(Edge::Top, 1)
-            .padding_edge(Edge::Bottom, 1)
-            .padding_edge(Edge::Left, 2)
-            .padding_edge(Edge::Right, 2)
-            .border(BorderStyle::Heavy)
-            .border_sides(Sides::LEFT)
-            .border_color(theme.background.base)
-            .bg(raised)
-            .child(&body)
-            .child(&error);
         let inner = Rc::new_cyclic(|this| Inner {
             app: cx.app.clone(),
-            theme: cx.tui.live_theme(),
             data: cx.tui.data.clone(),
-            root,
-            header,
-            command,
-            output,
-            error,
+            row: CommandRow::new(cx),
             props: RefCell::default(),
             printed: RefCell::default(),
-            spinning: Cell::new(None),
-            spinner: RefCell::default(),
-            expanded: cx.toggles.switch(),
-            hover: Cell::new(false),
-            expandable: Cell::new(false),
             read: RefCell::default(),
             this: this.clone(),
         });
-        inner.root.on_hover(bind!(inner, |inner, _, hovered| {
-            inner.root.mouse_pointer(opencode_ui::click_pointer(inner.expandable.get()));
-            inner.hover.set(hovered);
-            inner.paint_background();
-        }));
-        inner.root.on_click(bind!(inner, |inner, _, _| {
-            if !inner.expandable.get() {
-                return;
-            }
-            if inner.expanded.flip() {
+        inner.row.header.on_click(bind!(inner, |inner| {
+            let Some(expanded) = inner.row.toggle() else { return };
+            if expanded {
                 let background = inner.props.borrow().as_ref().is_some_and(|props| props.background);
                 inner.load(!background);
             }
@@ -223,20 +175,11 @@ impl Shell {
     }
 
     pub fn root(&self) -> &View {
-        &self.0.root
+        self.0.row.root()
     }
 
     pub fn restyle(&self) {
-        let inner = &self.0;
-        let theme = inner.theme.get();
-        inner.command.fg(theme.text.base);
-        inner.output.fg(theme.text.muted);
-        inner.error.fg(theme.text.feedback.error.base);
-        inner.root.border_color(theme.background.base);
-        if let Some(spinner) = &*inner.spinner.borrow() {
-            spinner.set_color(theme.text.base);
-        }
-        inner.paint_background();
+        self.0.row.restyle();
     }
 
     pub fn update(&self, cx: &Context<'_>, message: &SessionMessageShell) {
@@ -253,6 +196,7 @@ impl Shell {
         };
         let shell = cx.state.shell(&message.shell_id);
         let props = Props {
+            id: message.id.0.clone(),
             shell: message.shell_id.clone(),
             command: message.command.clone(),
             running: message.status == SessionMessageShellStatus::Running,
@@ -270,9 +214,9 @@ impl Shell {
         }
         let background = props.background;
         let first = self.0.props.replace(Some(props)).is_none();
-        self.0.expanded.key(format!("shell {}", message.id));
+        self.0.row.expanded.key(format!("shell {}", message.id));
         // A row built again for a shell the reader opened reads its output, as the click that opened it did.
-        if first && self.0.expanded.get() {
+        if first && self.0.row.expanded.get() {
             self.0.load(!background);
         }
         self.0.poll(background);
@@ -336,68 +280,36 @@ impl Inner {
     }
 
     fn render(&self) {
-        let Some(props) = self.props.borrow().clone() else { return };
-        let theme = &self.theme.get();
+        let props = self.props.borrow();
+        let Some(props) = props.as_ref() else { return };
         let running = props.running || props.background;
-        let expanded = self.expanded.get();
-        let output = {
-            let read = &self.read.borrow().output;
-            match (&*self.printed.borrow(), props.running) {
-                (Some(output), false) => strip_ansi_sequences(output.trim()),
-                (output, _) => {
-                    let current =
-                        if read.text.is_empty() { output.as_deref().unwrap_or_default() } else { read.text.as_str() };
-                    let text = strip_ansi_sequences(current.trim());
-                    if read.truncated { format!("[earlier output omitted]\n{text}") } else { text }
-                }
-            }
+        let printed = self.printed.borrow();
+        let read = self.read.borrow();
+        let pages = &read.output;
+        let use_page = props.running || printed.is_none();
+        let output = if use_page && !pages.text.is_empty() {
+            pages.text.as_str()
+        } else {
+            printed.as_deref().unwrap_or_default()
         };
-        let width = props.width;
-        let max_chars = MAX_LINES * 20.max(width.saturating_sub(8 + if running { 2 } else { 0 }));
-        let input = format!("{}{}", if running { "" } else { "$ " }, props.command);
-        let collapsed = collapse_shell_output(&input, &output, MAX_LINES, max_chars);
-        let (input, output) = if expanded { (input, output) } else { (collapsed.input, collapsed.output) };
-        // A shell message always has an ID, so its output can always open.
-        self.expandable.set(true);
-        self.paint_background();
-
-        if self.spinning.replace(Some(running)) != Some(running) {
-            self.header.clear();
-            self.spinner.take();
-            if running {
-                let spinner = Spinner::new(&self.app).color(theme.text.base);
-                let row = View::new(&self.app)
-                    .row()
-                    .gap(1)
-                    .child(&spinner)
-                    .child(&self.command.clone().grow(1.0).min_width(0));
-                self.header.add(&row);
-                *self.spinner.borrow_mut() = Some(spinner);
-            } else {
-                self.header.add(&self.command);
-            }
-        }
-        self.command.wrap(if expanded { WrapMode::Word } else { WrapMode::Char });
-        if expanded {
-            self.command.max_height(Length::Undefined);
+        let truncated;
+        let output = if use_page && pages.truncated && self.row.expanded.get() {
+            truncated = format!("[Начало вывода пропущено]\n{output}");
+            &truncated
         } else {
-            self.command.max_height(2);
-        }
-        self.command.set_text(input);
-        self.output.visible(!output.is_empty());
-        self.output.set_text(output);
-        self.error.visible(props.error.is_some());
-        if let Some(error) = &props.error {
-            self.error.set_text(strip_ansi_sequences(error));
-        }
-    }
-
-    fn paint_background(&self) {
-        let raised = self.theme.get().background.raised.base;
-        self.root.bg(if self.hover.get() && self.expandable.get() {
-            self.theme.get().decrease(&raised, 1)
-        } else {
-            raised
+            output
+        };
+        let command = format!("{}{}", if running { "" } else { "$ " }, props.command);
+        self.row.paint(Command {
+            id: &props.id,
+            text: &command,
+            width: props.width,
+            running,
+            background: props.background,
+            permission: false,
+            has_pages: printed.is_none(),
+            output,
+            error: props.error.as_deref(),
         });
     }
 }
