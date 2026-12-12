@@ -6,11 +6,48 @@ use super::RouteView;
 
 use crate::prelude::*;
 
-pub(crate) const LOGO_LEFT: [&str; 4] =
-    ["                   ", "█▀▀█ █▀▀█ █▀▀█ █▀▀▄", "█__█ █__█ █^^^ █__█", "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀"];
+// Colored pixels in the 12x10 painted region of Desktop assets/proteus-logo.svg.
+// Two square pixels per terminal cell, with unpainted cells left transparent.
+const PIXELS: [&[u8; 12]; 10] = [
+    b"aabbcccdddee",
+    b"aaabbcccddde",
+    b"..ab....df..",
+    b"..ab....ff..",
+    b"..bb....ff..",
+    b"..gg....ff..",
+    b"..gg....hf..",
+    b"..gi....hf..",
+    b"..gi....hh..",
+    b"..ii....hh..",
+];
+const PALETTE: [Color; 9] = [
+    Color::rgb(237, 28, 36),
+    Color::rgb(255, 163, 177),
+    Color::rgb(111, 49, 152),
+    Color::rgb(255, 126, 0),
+    Color::rgb(47, 54, 153),
+    Color::rgb(153, 217, 234),
+    Color::rgb(34, 177, 76),
+    Color::rgb(255, 194, 14),
+    Color::rgb(153, 0, 48),
+];
+
+pub(crate) const LOGO_LEFT: [&str; 4] = ["              ", "█▀▀█ █▀▀█ █▀▀█", "█▄▄█ █▄▄▀ █__█", "█    █  █ ▀▀▀▀"];
 pub(crate) const LOGO_RIGHT: [&str; 4] =
-    ["             ▄     ", "█▀▀▀ █▀▀█ █▀▀█ █▀▀█", "█___ █__█ █__█ █^^^", "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"];
-pub(crate) const GO_RIGHT: [&str; 4] = ["    ", "█▀▀█", "█__█", "▀▀▀▀"];
+    ["                    ", "▀▀█▀▀ █▀▀▀ █  █ █▀▀▀", "  █   █^^~ █__█ ▀▀▀█", "  ▀   ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"];
+pub(crate) const GO_RIGHT: [&str; 4] = ["    ", "█▀▀█", "█  █", "▀  ▀"];
+
+pub(crate) fn mark(row: usize) -> impl Iterator<Item = (char, Option<Color>, Option<Color>)> {
+    let color = |pixel: u8| PALETTE.get(pixel.wrapping_sub(b'a') as usize).copied();
+    PIXELS[row * 2].iter().zip(PIXELS[row * 2 + 1].iter()).map(move |(&top, &bottom)| {
+        match (color(top), color(bottom)) {
+            (Some(a), Some(b)) if a == b => ('█', Some(a), None),
+            (Some(a), b) => ('▀', Some(a), b),
+            (None, Some(b)) => ('▄', Some(b), None),
+            _ => (' ', None, None),
+        }
+    })
+}
 
 pub struct Home {
     root: View,
@@ -127,31 +164,47 @@ fn padding(width: u16) -> u16 {
 
 pub(crate) fn paint_logo(app: &App, logo: &View, theme: &Theme, width: u16, height: u16) {
     logo.clear();
-    let muted = theme.text.muted;
-    let base = theme.text.base;
-    let line = |left: Option<&str>, right: Option<&str>| {
-        let row = View::new(app).row().gap(1);
-        if let Some(left) = left {
-            row.add(&Text::new(app, spans(theme, left, muted, false)).selectable(false));
+    if height < 13 || width < 14 {
+        return;
+    }
+    for row in 0..5 {
+        let mut line: Vec<_> = mark(row)
+            .map(|(ch, fg, bg)| {
+                let mut style = Style::new();
+                if let Some(color) = fg {
+                    style = style.fg(color);
+                }
+                if let Some(color) = bg {
+                    style = style.bg(color);
+                }
+                Span::styled(ch.to_string(), style)
+            })
+            .collect();
+        if width >= 54 {
+            line.push(Span::styled("   ", Style::new()));
+            if row < 4 {
+                line.extend(spans(theme, LOGO_LEFT[row], theme.text.base, true));
+                line.push(Span::styled(" ", Style::new()));
+                line.extend(spans(theme, LOGO_RIGHT[row], theme.text.base, true));
+            }
         }
-        if let Some(right) = right {
-            row.add(&Text::new(app, spans(theme, right, base, true)).selectable(false));
-        }
-        logo.add(&row);
-    };
-    if height < 12 {
-        return;
+        logo.add(&Text::new(app, line).selectable(false));
     }
-    if width < 22 {
-        GO_RIGHT[1..].iter().for_each(|right| line(None, Some(right)));
-        return;
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::*;
+    #[test]
+    fn mark_preserves_the_desktop_colors_and_transparent_counters() {
+        let cells: Vec<_> = (0..5).flat_map(mark).collect();
+        assert_eq!(cells.len(), 60);
+        assert_eq!(cells.iter().filter(|v| v.0 == ' ').count(), 32);
+        assert!(PALETTE.iter().all(|c| cells.iter().any(|(_, a, b)| a.as_ref() == Some(c) || b.as_ref() == Some(c))));
+        assert_eq!(cells[2], ('▀', Some(PALETTE[1]), Some(PALETTE[0])));
+        assert!(LOGO_LEFT.iter().all(|s| s.chars().count() == 14));
+        assert!(LOGO_RIGHT.iter().all(|s| s.chars().count() == 20));
     }
-    if width < 44 {
-        LOGO_LEFT[1..].iter().for_each(|left| line(Some(left), None));
-        LOGO_RIGHT.iter().for_each(|right| line(None, Some(right)));
-        return;
-    }
-    LOGO_LEFT.iter().zip(LOGO_RIGHT).for_each(|(left, right)| line(Some(left), Some(right)));
 }
 
 /// `renderLine`: one span per cell, so each shadow cell gets its own colors.

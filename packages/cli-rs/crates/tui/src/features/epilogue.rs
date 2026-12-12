@@ -6,10 +6,7 @@ const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[90m";
 
-const LOGO_LEFT: [&str; 4] =
-    ["                   ", "█▀▀█ █▀▀█ █▀▀█ █▀▀▄", "█__█ █__█ █^^^ █__█", "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀"];
-const LOGO_RIGHT: [&str; 4] =
-    ["             ▄     ", "█▀▀▀ █▀▀█ █▀▀█ █▀▀█", "█___ █__█ █__█ █^^^", "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"];
+use crate::routes::home::{LOGO_LEFT, LOGO_RIGHT, mark};
 
 #[derive(Default)]
 pub struct Epilogue {
@@ -46,7 +43,7 @@ pub fn text(tui: &Tui) -> Option<String> {
 
 /// This client's executable name, so a command made with it reopens this client.
 pub(super) fn cli_name() -> String {
-    std::env::var("OPENCODE_CLI_NAME").unwrap_or_else(|_| "opencode-native".to_owned())
+    std::env::var("OPENCODE_CLI_NAME").unwrap_or_else(|_| "proteus tui".to_owned())
 }
 
 /// Print the exit text after terminal restoration. Windows console output needs escape processing enabled until the
@@ -126,13 +123,29 @@ fn wordmark(pad: &str) -> Vec<String> {
             })
             .collect()
     };
-    LOGO_LEFT
-        .iter()
-        .zip(LOGO_RIGHT)
-        .map(|(left, right)| {
-            let left = draw(left, DIM, "\x1b[38;5;235m", "\x1b[48;5;235m");
-            let right = draw(right, RESET, "\x1b[38;5;238m", "\x1b[48;5;238m");
-            format!("{pad}{left} {right}")
+    let colored = std::env::var_os("NO_COLOR").is_none();
+    (0..5)
+        .map(|row| {
+            use std::fmt::Write;
+            let mut line = pad.to_owned();
+            for (ch, fg, bg) in mark(row) {
+                if colored && let Some(c) = fg {
+                    let _ = write!(line, "\x1b[38;2;{};{};{}m", c.r, c.g, c.b);
+                    if let Some(c) = bg {
+                        let _ = write!(line, "\x1b[48;2;{};{};{}m", c.r, c.g, c.b);
+                    }
+                    line.push(ch);
+                    line.push_str(RESET);
+                } else {
+                    line.push(if ch == ' ' { ' ' } else { '█' });
+                }
+            }
+            if row > 0 && row < 4 {
+                let left = draw(LOGO_LEFT[row], BOLD, "\x1b[38;5;238m", "\x1b[48;5;238m");
+                let right = draw(LOGO_RIGHT[row], BOLD, "\x1b[38;5;238m", "\x1b[48;5;238m");
+                line.push_str(&format!("   {left} {right}"));
+            }
+            line
         })
         .collect()
 }
