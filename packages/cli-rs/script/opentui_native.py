@@ -39,18 +39,29 @@ def header_hash(header):
     return value
 
 
-def prepare(target, archive, dest):
+def prepare(target, archive, dest, *, cache_dir=None, offline=False):
     platform_name, expected = RELEASES[target]
     filename = f"opentui-native-v{VERSION}-{platform_name}.zip"
     static = "opentui-static.lib" if platform_name.startswith("windows") else "libopentui.a"
-    if archive:
-        raw = archive.read_bytes()
+    cached = cache_dir / filename if cache_dir else None
+    source = archive or (cached if cached and cached.exists() else None)
+    if source:
+        raw = source.read_bytes()
+    elif offline:
+        raise SystemExit(f"Missing OpenTUI archive in offline mode: {cached or filename}")
     else:
         url = f"https://github.com/anomalyco/opentui/releases/download/v{VERSION}/{filename}"
         with urlopen(url, timeout=120) as response:
             raw = response.read()
     if sha256(raw).hexdigest() != expected:
         raise SystemExit(f"SHA-256 mismatch for {filename}")
+    if cached and not source:
+        # Publish only complete, verified bytes. Cache hits are always rehashed.
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cached.parent) as temp:
+            staged = Path(temp) / filename
+            staged.write_bytes(raw)
+            staged.replace(cached)
     with ZipFile(BytesIO(raw)) as files:
         if header_hash(files.read("opentui.h")) != HEADER_FNV:
             raise SystemExit("OpenTUI header mismatch")
@@ -80,11 +91,14 @@ def prepare(target, archive, dest):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=sorted(RELEASES), help="Rust target triple, defaults to host")
-    parser.add_argument("--archive", type=Path, help="use an already downloaded, pinned archive")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--archive", type=Path, help="use an already downloaded, pinned archive")
+    source.add_argument("--cache-dir", type=Path, help="cache and recheck pinned archives here")
+    parser.add_argument("--offline", action="store_true", help="never fetch the archive")
     parser.add_argument("--dest", type=Path, help="destination for OPENTUI_LIB_DIR")
     args = parser.parse_args()
     target = args.target or rust_host()
     if target not in RELEASES:
         raise SystemExit(f"No pinned OpenTUI library for {target}")
     destination = args.dest or ROOT / ".opentui" / ("v" + VERSION) / (args.target or "host")
-    print(prepare(target, args.archive, destination.resolve()))
+    print(prepare(target, args.archive, destination.resolve(), cache_dir=args.cache_dir, offline=args.offline))
