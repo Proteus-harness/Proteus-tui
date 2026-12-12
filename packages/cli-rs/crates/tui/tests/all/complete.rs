@@ -246,6 +246,34 @@ fn proteus_catalog_duplicates_have_one_slash_and_palette_entry() {
 }
 
 #[test]
+fn proteus_exact_mode_command_beats_model_picker_on_enter_and_tab() {
+    for key in ["return", "tab"] {
+        let setup = core_catalog(json!([
+            { "name": "mode", "description": "Показать или выбрать режим разрешений" },
+            { "name": "model", "description": "Select by name" },
+        ]));
+        setup.app.type_text("/mode");
+        let screen = setup.wait_for_all(&["Показать или выбрать режим", "Выбрать модель"]);
+        assert!(screen.find("Показать или выбрать режим") < screen.find("Выбрать модель"), "{key}: {screen}");
+        setup.app.press(key);
+        assert_eq!(setup.text(), "/mode ", "{key}: {}", setup.app.text());
+        assert!(!setup.tui.dialogs.is_open());
+        assert!(setup.requests("POST", "/command").is_empty());
+        setup.app.press("return");
+        let sent = setup.wait_request("POST", "/api/session/ses_a/command", 1);
+        assert_eq!(sent[0]["name"], "mode");
+        assert_eq!(sent[0]["text"], "");
+        assert!(setup.requests("POST", "/prompt").is_empty());
+
+        setup.app.type_text("/model");
+        setup.wait_for("Выбрать модель");
+        setup.app.press("return");
+        setup.wait_for("Search models");
+        assert_eq!(setup.requests("POST", "/command").len(), 1);
+    }
+}
+
+#[test]
 fn proteus_model_arguments_need_a_catalog_entry_and_preserve_the_argument_text() {
     let setup = core_catalog(json!([{ "name": "models" }]));
     setup.app.type_text("/model blue");

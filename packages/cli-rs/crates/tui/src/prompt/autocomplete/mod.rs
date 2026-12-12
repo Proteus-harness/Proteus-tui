@@ -746,7 +746,13 @@ impl State {
                 (shown, item.description.as_deref(), item.aliases.as_slice())
             })
             .collect();
-        rank(mode, search, &targets, |index| others[index].path.as_deref().map_or(0.0, |path| complete.score(path)))
+        let mut ranked = rank(mode, search, &targets, |index| {
+            others[index].path.as_deref().map_or(0.0, |path| complete.score(path))
+        });
+        if mode == Mode::Command {
+            exact_command_first(search, &targets, &mut ranked);
+        }
+        ranked
             .into_iter()
             .map(|index| {
                 let mut item = others[index].clone();
@@ -1041,6 +1047,23 @@ impl State {
 
 /// An option as [`rank`] reads it: its value or display, its description, and its aliases.
 type Target<'a> = (&'a str, Option<&'a str>, &'a [String]);
+
+/// A complete command such as /mode wins over a fuzzy prefix such as
+/// /models. Look at the full catalog in case scoring dropped the exact
+/// match from the visible rows. Preserve the order of all other results.
+fn exact_command_first(search: &str, targets: &[Target], ranked: &mut Vec<usize>) {
+    let Some(exact) = targets.iter().position(|(display, _, aliases)| {
+        display.trim_end().strip_prefix('/') == Some(search) || aliases.iter().any(|alias| alias == search)
+    }) else {
+        return;
+    };
+    if ranked.first() == Some(&exact) {
+        return;
+    }
+    ranked.retain(|index| *index != exact);
+    ranked.truncate(ROWS - 1);
+    ranked.insert(0, exact);
+}
 
 /// The fuzzy order of the options `targets` for `search`, at most ten (`fuzzysort.go` in the `options` memo).
 /// Prefix matches score double, and frecency raises a path's score.
@@ -1364,6 +1387,25 @@ fn home() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_command_and_alias_precede_fuzzy_prefixes_without_reordering_the_rest() {
+        let aliases = ["model".to_owned()];
+        let targets: &[Target] = &[("/models    ", None, &aliases), ("/mode      ", None, &[]), ("/modem", None, &[])];
+        let mut ranked = vec![0, 2, 1];
+        exact_command_first("mod", targets, &mut ranked);
+        assert_eq!(ranked, [0, 2, 1]);
+        exact_command_first("mode", targets, &mut ranked);
+        assert_eq!(ranked, [1, 0, 2]);
+        exact_command_first("model", targets, &mut ranked);
+        assert_eq!(ranked, [0, 1, 2]);
+        let mut targets: Vec<Target<'_>> = vec![("/model-prefix", None, &[]); ROWS];
+        targets.push(("/mode", None, &[]));
+        let mut ranked: Vec<_> = (0..ROWS).collect();
+        exact_command_first("mode", &targets, &mut ranked);
+        assert_eq!(ranked[0], ROWS);
+        assert!(ranked[1..].iter().copied().eq(0..ROWS - 1));
+    }
 
     /// Compare the ranked options, including ties and truncation, against the reference ordering.
     #[test]
