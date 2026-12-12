@@ -30,9 +30,14 @@ fn assert_dialog(app: &TestApp, name: &str, title: &str) {
     }
 }
 
-// Visible fixtures cover only a subset of settings; compare the entire settings table with the reference.
+// Check the supported native settings even in the standalone workspace.
+// Where the upstream oracle is present it also covers the unchanged rows.
 #[test]
-fn settings_table_matches_the_typescript_table() {
+fn settings_table_omits_service_highlights_and_advertises_only_command_hints() {
+    let hints = settings::SETTINGS.iter().find(|setting| setting.path == ["prompt", "hints"]).unwrap();
+    assert_eq!(hints.description, "Whether command shortcuts are shown under the prompt");
+    assert!(!hints.keywords.contains(&"tab agents"));
+    assert!(settings::SETTINGS.iter().all(|setting| setting.path != ["highlights"]));
     if support::ts_root().is_none() {
         return;
     }
@@ -40,7 +45,13 @@ fn settings_table_matches_the_typescript_table() {
     let output =
         std::process::Command::new("bun").arg("oracle/E.18a-settings.ts").current_dir(&parity).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let expected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The upstream table includes release news and an agent-switch shortcut.
+    expected.as_array_mut().unwrap().retain(|item| item["path"] != json!(["highlights"]));
+    let reference =
+        expected.as_array_mut().unwrap().iter_mut().find(|item| item["path"] == json!(["prompt", "hints"])).unwrap();
+    reference["description"] = json!("Whether command shortcuts are shown under the prompt");
+    reference["keywords"].as_array_mut().unwrap().retain(|item| item != "tab agents");
     // Rust's own rows, recorded in parity/deviations/Q01-quiet-chrome.md, have no TypeScript counterpart.
     let rust_only: &[&[&str]] = &[&["session", "footer_cost"]];
     let actual: Vec<serde_json::Value> = settings::SETTINGS
@@ -225,6 +236,7 @@ fn the_palette_lists_settings_while_filtering_and_opens_the_one_chosen() {
     let tui = support::mount_empty(&app, support::component_info(json!({})), None);
     app.press("ctrl+p");
     let palette = wait_for(&app, "Open settings");
+    assert_eq!(palette.matches("Open settings").count(), 1, "{palette}");
     assert!(!palette.contains("Settings · "), "{palette}");
     app.type_text("reasoning");
     let filtered = wait_for(&app, "Settings · Session");
@@ -318,10 +330,35 @@ fn debug_names_the_model_and_plugin_copies_drop_nul() {
 }
 
 #[test]
-fn slash_and_palette_commands_open_settings_and_debug() {
+fn slash_and_palette_offer_settings_and_leave_developer_commands_unregistered() {
     let app = TestApp::new(100, 30);
     let tui = support::mount_empty(&app, support::component_info(json!({})), None);
-    tui.keymap.dispatch("opencode.debug", None);
+    for id in ["opencode.debug", "app.debug", "app.console"] {
+        assert!(!tui.keymap.commands().iter().any(|item| item.id == id), "{id}");
+        assert!(tui.keymap.shortcut_all(id).is_none(), "{id}");
+        tui.keymap.dispatch(id, None);
+        assert!(!tui.dialogs.is_open(), "{id}");
+    }
+    assert!(!app.app().console().is_visible());
+    assert!(app.app().debug_overlay().is_none());
+    app.type_text("/settings");
+    wait_for(&app, "Настройки");
+    app.press("return");
+    wait_for(&app, "Search settings");
+    app.press("escape");
+    app.press("ctrl+p");
+    wait_for(&app, "Search commands");
+    app.type_text("Open settings");
+    wait_for(&app, "Open settings");
+    app.press("return");
+    wait_for(&app, "Search settings");
+}
+
+#[test]
+fn internal_debug_dialog_still_reports_session_details_and_copy_failures() {
+    let app = TestApp::new(100, 30);
+    let tui = support::mount_empty(&app, support::component_info(json!({})), None);
+    debug::show(&tui);
     let screen = wait_for(&app, "Share this when reporting an issue");
     for label in ["Version", "Date", "OS", "Terminal", "Session ID", "Model"] {
         assert!(screen.contains(label), "{label}: {screen}");
@@ -332,8 +369,6 @@ fn slash_and_palette_commands_open_settings_and_debug() {
     app.press("c");
     wait_for(&app, "Failed to copy to clipboard");
     assert!(app.text().contains("copy c"));
-    tui.keymap.dispatch("opencode.settings", None);
-    wait_for(&app, "Search settings");
 }
 
 /// The terminal row names the program, its version and the multiplexer from the environment, so it runs in a child.
@@ -355,7 +390,7 @@ fn the_debug_dialog_names_the_terminal_from_the_environment() {
     }
     let app = TestApp::new(100, 30);
     let tui = support::mount_empty(&app, support::component_info(json!({})), None);
-    tui.keymap.dispatch("opencode.debug", None);
+    debug::show(&tui);
     wait_for(&app, "ghostty 1.2 in tmux");
 }
 

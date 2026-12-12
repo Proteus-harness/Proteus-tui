@@ -130,9 +130,12 @@ impl Setup {
 fn slash_lists_commands_and_enter_runs_one_without_arguments() {
     let setup = Setup::new();
     setup.app.type_text("/");
-    let screen = setup.wait_for("/agents");
-    for row in ["/btw", "/cd", "/compact", "Change working directory"] {
-        assert!(screen.contains(row), "{row:?} missing:\n{screen}");
+    let screen = setup.wait_for("/clear");
+    for option in ["/copy", "/exit", "/help", "/models"] {
+        assert!(screen.contains(option), "{option:?} missing:\n{screen}");
+    }
+    for unavailable in ["/agents", "/btw", "/cd", "/compact", "/connect", "/debug"] {
+        assert!(!screen.contains(unavailable), "unexpected {unavailable:?}:\n{screen}");
     }
     setup.app.type_text("re");
     setup.wait_for("Review changes");
@@ -142,93 +145,149 @@ fn slash_lists_commands_and_enter_runs_one_without_arguments() {
     // One row per command, under the alias the search names.
     setup.app.type_text("resu");
     let screen = setup.wait_for("/resume");
-    assert_eq!((screen.matches("Switch session").count(), screen.contains("/sessions")), (1, false), "{screen}");
+    assert_eq!((screen.matches("Выбрать чат").count(), screen.contains("/sessions")), (1, false), "{screen}");
     setup.app.press("return");
     setup.wait_for("Fix the parser");
     assert_eq!(setup.text(), "");
     assert!(setup.requests("POST", "/prompt").is_empty());
 }
 
-/// Commands absent from this fixture's session route. `/find` needs the `session-find`
-/// experiment (`find::session_find_is_gated_by_experiment_and_opens_via_keybinds_and_slash`).
-const SLASH_ELSEWHERE: &[&str] = &["restart", "update", "highlights", "redo", "terminal", "find"];
-
-// Compare registered slash names and aliases with their declarations in the reference client.
+/// The standalone fork bundles no TypeScript source tree. Check the complete
+/// reachable local registry, including aliases, before adding Core commands.
 #[test]
-fn slash_names_and_aliases_match_the_typescript_sources() {
-    let tui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tui/src");
-    let mut expected: Vec<String> = typescript_slashes(&tui);
-    expected.sort();
+fn slash_names_and_aliases_match_the_proteus_session() {
     let setup = Setup::new();
-    let mut actual: Vec<String> = setup
+    let mut expected = vec![
+        ("app.exit", "exit", vec!["q", "quit"]),
+        ("help.show", "help", vec![]),
+        ("messages.copy", "copy", vec![]),
+        ("model.list", "models", vec!["model"]),
+        ("opencode.settings", "settings", vec![]),
+        ("session.clear", "clear", vec![]),
+        ("session.export", "export", vec![]),
+        ("session.list", "sessions", vec!["continue", "resume"]),
+        ("session.new", "new", vec![]),
+        ("session.timeline", "timeline", vec![]),
+        ("theme.switch", "themes", vec![]),
+        ("variant.list", "variants", vec!["effort", "thinking"]),
+    ];
+    if ["VISUAL", "EDITOR"].iter().any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty())) {
+        expected.push(("prompt.editor", "editor", vec![]));
+    }
+    let mut expected: Vec<_> =
+        expected.into_iter().map(|(id, name, aliases)| format!("{id} /{name} {aliases:?}")).collect();
+    expected.sort();
+    let mut actual: Vec<_> = setup
         .tui
-        .data
-        .read(|_| setup.tui.keymap.commands())
+        .keymap
+        .commands()
         .into_iter()
         .filter_map(|command| {
             let slash = command.slash?;
-            let mut aliases = slash.aliases.clone();
+            let mut aliases = slash.aliases;
             aliases.sort();
             Some(format!("{} /{} {aliases:?}", command.id, slash.name))
         })
         .collect();
     actual.sort();
-    actual.dedup();
-    let missing: Vec<_> = expected
-        .iter()
-        .filter(|entry| !actual.contains(entry))
-        .filter(|entry| !SLASH_ELSEWHERE.iter().any(|name| entry.contains(&format!(" /{name} "))))
-        .collect();
-    // Rust's own (X03-automations-dialog).
-    let own = "automations.list /automations []";
-    let extra: Vec<_> = actual.iter().filter(|entry| !expected.contains(entry) && *entry != own).collect();
-    assert!(missing.is_empty() && extra.is_empty(), "TypeScript only: {missing:#?}\nRust only: {extra:#?}");
+    assert_eq!(actual, expected);
 }
 
-/// Find command IDs and aliases in slash declarations, ignoring lines outside each declaration.
-fn typescript_slashes(dir: &Path) -> Vec<String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
-    entries.sort();
-    entries
-        .into_iter()
-        .flat_map(|path| {
-            if path.is_dir() {
-                return typescript_slashes(&path);
-            }
-            if !path.extension().is_some_and(|extension| extension == "ts" || extension == "tsx") {
-                return Vec::new();
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            text.match_indices("slash: {")
-                .map(|(at, _)| {
-                    let block = &text[at..at + text[at..].find('}').unwrap()];
-                    let name = quoted_after(block, "name: ").unwrap();
-                    let mut aliases: Vec<String> = block
-                        .find("aliases: [")
-                        .map(|start| {
-                            let list = &block[start + "aliases: [".len()..];
-                            list[..list.find(']').unwrap()].split('"').skip(1).step_by(2).map(str::to_owned).collect()
-                        })
-                        .unwrap_or_default();
-                    aliases.sort();
-                    let before = &text[..at];
-                    let id = ["id: \"", "name: \""]
-                        .iter()
-                        .filter_map(|key| before.rfind(key).map(|start| start + key.len() - 1))
-                        .max()
-                        .and_then(|start| quoted_after(&before[start..], ""))
-                        .unwrap();
-                    format!("{id} /{name} {aliases:?}")
-                })
-                .collect()
-        })
-        .collect()
+fn core_catalog(commands: Value) -> crate::prompt::Setup {
+    let setup = crate::prompt::Setup::serving(
+        crate::prompt::session_route(),
+        vec![("/api/command", list(DIRECTORY, commands))],
+        100,
+    );
+    setup.ready();
+    setup.wait("Core command catalog", || {
+        setup.tui.data.read(|state| state.location(None).is_some_and(|location| location.command.is_some()))
+    });
+    setup
 }
 
-fn quoted_after(text: &str, key: &str) -> Option<String> {
-    let rest = &text[text.find(key)? + key.len()..];
-    let rest = &rest[rest.find('"')? + 1..];
-    Some(rest[..rest.find('"')?].to_owned())
+#[test]
+fn proteus_catalog_duplicates_have_one_slash_and_palette_entry() {
+    let setup = core_catalog(json!([
+        { "name": "review", "description": "First review" },
+        { "name": "review", "description": "Repeated review" },
+        { "name": "model", "description": "Duplicate alias" },
+        { "name": "models", "description": "Duplicate picker" },
+    ]));
+    setup.app.type_text("/rev");
+    let screen = setup.wait_for("First review");
+    assert_eq!(screen.matches("/review").count(), 1, "{screen}");
+    assert!(!screen.contains("Repeated review"), "{screen}");
+    setup.app.press("ctrl+c");
+    setup.app.type_text("/model");
+    let screen = setup.wait_for("Выбрать модель");
+    assert_eq!(screen.matches("Выбрать модель").count(), 1, "{screen}");
+    assert!(!screen.contains("Duplicate"), "{screen}");
+    setup.app.press("return");
+    setup.wait_for("Search models");
+    setup.app.press("escape");
+    setup.wait_gone("Search models");
+
+    setup.app.press("ctrl+p");
+    setup.wait_for("Search commands");
+    setup.app.type_text("review");
+    let screen = setup.wait_for("/review");
+    assert_eq!(screen.matches("/review").count(), 1, "{screen}");
+    assert!(!screen.contains("Repeated review"), "{screen}");
+    setup.app.press("escape");
+    setup.wait_gone("Search commands");
+    setup.app.press("ctrl+p");
+    setup.wait_for("Search commands");
+    setup.app.type_text("model");
+    let screen = setup.wait_for("Switch model");
+    assert!(!screen.contains("/model") && !screen.contains("Duplicate"), "{screen}");
+    assert!(setup.requests("POST", "/command").is_empty());
+    assert!(setup.requests("POST", "/prompt").is_empty());
+}
+
+#[test]
+fn proteus_model_arguments_need_a_catalog_entry_and_preserve_the_argument_text() {
+    let setup = core_catalog(json!([{ "name": "models" }]));
+    setup.app.type_text("/model blue");
+    setup.app.press("return");
+    setup.wait_for("Неизвестная команда");
+    assert_eq!(setup.textarea().text(), "/model blue");
+    assert!(setup.requests("POST", "/command").is_empty());
+    assert!(setup.requests("POST", "/prompt").is_empty());
+
+    let setup = core_catalog(json!([{ "name": "model" }]));
+    setup.app.type_text("/model  family/opaque");
+    setup.app.press("return");
+    let sent = setup.wait_request("POST", "/api/session/ses_a/command", 1);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["name"], "model");
+    assert_eq!(sent[0]["text"], " family/opaque");
+    assert!(setup.requests("POST", "/prompt").is_empty());
+}
+
+#[test]
+fn proteus_reserved_commands_do_not_reach_the_server_even_when_advertised() {
+    for name in ["help", "clear", "exit", "quit", "q"] {
+        let setup = core_catalog(json!([{ "name": name, "description": "Remote collision" }]));
+        setup.app.type_text(&format!("/{name} extra"));
+        setup.app.press("return");
+        setup.wait_for("Неизвестная команда");
+        assert_eq!(setup.text(), format!("/{name} extra"));
+        assert!(!setup.app.app().is_quitting());
+        assert!(setup.requests("POST", "/command").is_empty());
+        assert!(setup.requests("POST", "/prompt").is_empty());
+        setup.app.press("ctrl+c");
+        setup.app.type_text(&format!("/{name}"));
+        assert!(!setup.app.text().contains("Remote collision"));
+        setup.app.press("return");
+        match name {
+            "help" => setup.wait("local help", || setup.tui.dialogs.is_open()),
+            "clear" => setup.wait("local new session", || *setup.tui.route() == opencode_tui::Route::Home),
+            _ => assert!(setup.app.app().is_quitting(), "/{name} did not exit"),
+        }
+        assert!(setup.requests("POST", "/command").is_empty());
+        assert!(setup.requests("POST", "/prompt").is_empty());
+    }
 }
 
 #[test]
@@ -443,41 +502,29 @@ fn skills_and_references_are_listed_and_sent() {
 }
 
 #[test]
-fn cd_completes_directories_moves_the_session_and_keeps_recents() {
+fn cd_uses_only_an_advertised_command_and_never_moves_the_native_session() {
     let setup = Setup::new();
-    setup.app.type_text("/cd ");
-    let screen = setup.wait_for("packages/");
-    assert!(!screen.contains(".git") && !screen.contains("README"), "{screen}");
-    let lists = setup.wait_request("GET", "/api/fs/list", 1);
-    assert!(lists[0].0.contains("path=%2Fproject"), "{lists:?}");
-    // Tab opens the directory; Enter takes the first row (the typed directory itself).
-    setup.app.press("tab");
-    assert_eq!(setup.text(), "/cd packages/");
-    setup.wait_for("packages/tui/");
-    setup.app.press("down");
+    setup.app.type_text("/cd packages/tui/");
     setup.app.press("return");
+    setup.wait_for("Неизвестная команда");
     assert_eq!(setup.text(), "/cd packages/tui/");
-    setup.wait_gone("packages/cli/");
-    setup.app.press("return");
-    let moves = setup.wait_request("POST", "/api/session/ses_a/move", 1);
-    assert_eq!(moves[0].1["directory"], "packages/tui/");
-    let tui = Flavor::NATIVE.resolve(&[DIRECTORY, "packages/tui/"]);
-    let recents = setup.wait_file("latest/tui/directory-recents.json", &serde_json::to_string(&tui).unwrap());
-    let recents: Value = serde_json::from_str(&recents).unwrap();
-    assert_eq!(recents["projects"]["project"][0]["directory"], tui);
+    assert!(setup.requests("GET", "/api/fs/list").is_empty());
+    assert!(setup.requests("POST", "/move").is_empty());
+    assert!(setup.requests("POST", "/prompt").is_empty());
+    assert!(setup.requests("POST", "/command").is_empty());
 
-    // An empty argument lists recents first; Ctrl+D twice forgets one.
-    setup.app.type_text("/cd ");
-    setup.wait_for("recent");
-    setup.app.press("ctrl+d");
-    setup.wait_for("Press ctrl+d to confirm");
-    setup.app.press("ctrl+d");
-    setup.wait_gone("recent");
-    setup.wait_file("latest/tui/directory-recents.json", "\"project\":[]");
+    let setup = core_catalog(json!([{ "name": "cd" }]));
+    setup.app.type_text("/cd packages/tui/");
+    setup.app.press("return");
+    let sent = setup.wait_request("POST", "/api/session/ses_a/command", 1);
+    assert_eq!(sent[0]["name"], "cd");
+    assert_eq!(sent[0]["text"], "packages/tui/");
+    assert!(setup.requests("GET", "/api/fs/list").is_empty());
+    assert!(setup.requests("POST", "/move").is_empty());
 }
 
 #[test]
-fn an_open_cd_picker_shows_the_recents_a_write_merges_back() {
+fn directory_recents_merge_without_exposing_the_filtered_cd_picker() {
     use opencode_local::lock;
 
     let home = opencode_util::temp::tempdir().unwrap();
@@ -496,31 +543,36 @@ fn an_open_cd_picker_shows_the_recents_a_write_merges_back() {
     let recents = acquire(&state.join("latest/locks"), &state.join("latest/tui/directory-recents.json"));
     setup.tui.prompt.complete.touch(&setup.tui, "project", "/new-dir");
     frecency.release().unwrap();
-    setup.app.type_text("/cd ");
-    setup.wait_for("packages/");
-    let screen = setup.wait_for("/new-dir");
-    assert!(!screen.contains("/legacy-dir"), "{screen}");
+    assert_eq!(setup.tui.prompt.complete.recents("project"), ["/new-dir"]);
     recents.release().unwrap();
-    setup.wait("the merged recents show", || setup.tui.prompt.complete.recents("project").len() == 2);
-    setup.wait_for("/legacy-dir");
+    setup.wait("merged recents", || setup.tui.prompt.complete.recents("project").len() == 2);
+    assert_eq!(setup.tui.prompt.complete.recents("project"), ["/new-dir", "/legacy-dir"]);
+    let recents = setup.wait_file("latest/tui/directory-recents.json", "/new-dir");
+    let recents: Value = serde_json::from_str(&recents).unwrap();
+    assert_eq!(recents["projects"]["project"][0]["directory"], "/new-dir");
+    setup.app.type_text("/cd ");
+    setup.app.press("return");
+    let screen = setup.wait_for("Неизвестная команда");
+    assert!(!screen.contains("/legacy-dir") && !screen.contains("/new-dir"), "{screen}");
+    assert!(setup.requests("GET", "/api/fs/list").is_empty());
 }
 
 #[test]
 fn the_hidden_autocomplete_popup_mounts_no_option_rows() {
     let setup = Setup::new();
     setup.app.type_text("/theme");
-    setup.wait_for("Switch theme");
+    setup.wait_for("Выбрать тему");
     let marker = std::rc::Rc::new(());
-    support::mark_at(&setup.app, "Switch theme", 1, &marker);
+    support::mark_at(&setup.app, "Выбрать тему", 1, &marker);
     assert!(std::rc::Rc::strong_count(&marker) > 1, "expected option rows to mount while visible");
 
     setup.app.press("escape");
-    setup.wait_gone("Switch theme");
+    setup.wait_gone("Выбрать тему");
     setup.app.render();
     assert_eq!(std::rc::Rc::strong_count(&marker), 1, "hidden autocomplete popup still has mounted option rows");
 
     setup.app.press("backspace");
-    setup.wait_for("Switch theme");
+    setup.wait_for("Выбрать тему");
     setup.app.press("return");
     setup.wait_for("Search themes");
 }
@@ -529,23 +581,23 @@ fn the_hidden_autocomplete_popup_mounts_no_option_rows() {
 fn escape_hides_and_ctrl_c_dismisses_the_command() {
     let setup = Setup::new();
     setup.app.type_text("/xyz");
-    setup.wait_for("No matching commands");
+    setup.wait_for("Команда не найдена");
     setup.app.press("escape");
-    setup.wait_gone("No matching commands");
+    setup.wait_gone("Команда не найдена");
     assert_eq!(setup.text(), "/xyz");
     setup.app.press("backspace");
-    setup.wait_for("No matching commands");
+    setup.wait_for("Команда не найдена");
     setup.app.press("ctrl+c");
-    setup.wait_gone("No matching commands");
+    setup.wait_gone("Команда не найдена");
     assert_eq!(setup.text(), "");
     // Up wraps to the last command and scrolls to it; Down wraps back to the first.
     setup.app.type_text("/");
-    setup.wait_for("/agents");
+    setup.wait_for("/clear");
     setup.app.press("up");
-    setup.wait_gone("/agents");
+    setup.wait_gone("/clear");
     assert!(setup.app.text().contains("/variants"), "{}", setup.app.text());
     setup.app.press("down");
-    setup.wait_for("/agents");
+    setup.wait_for("/clear");
 }
 
 #[test]
@@ -573,7 +625,7 @@ fn a_list_typed_before_a_remounted_composer_lays_out_shows_every_row() {
             opencode_plugin::Host::remount(&*opencode_tui::plugins::host::host(&setup.tui));
         }
         setup.app.type_text("/se");
-        setup.wait_for("Open settings");
+        setup.wait_for("Настройки");
         setup.app.render();
         setup.app.advance(Duration::from_millis(50));
         setup.app.render().text()
@@ -592,7 +644,7 @@ fn the_replay_settles_a_list_typed_before_its_composer_laid_out() {
             opencode_plugin::Host::remount(&*opencode_tui::plugins::host::host(&setup.tui));
         }
         setup.app.type_text("/se");
-        setup.wait_for("Open settings");
+        setup.wait_for("Настройки");
         let settled = crate::app::settle(&setup.app, &|| 0, None, |_| true);
         (settled, setup.app.render().text())
     };
@@ -622,8 +674,8 @@ fn a_dialog_over_an_open_list_keeps_its_keys_across_a_remount() {
     setup.app.type_text("/se");
     setup.wait_for("/sessions");
     for close in ["escape", "ctrl+c"] {
-        setup.dispatch("plugins.list");
-        setup.wait_for("show internal");
+        setup.dispatch("opencode.settings");
+        setup.wait_for("Search settings");
         remount();
         assert_eq!(setup.tui.keymap.mode(), "modal", "{close}");
         setup.app.press(close);

@@ -261,7 +261,7 @@ fn proteus_local_commands_and_model_alias_use_the_filtered_registry() {
     setup.tui.keymap.dispatch("provider.connect", None);
     assert!(!setup.tui.dialogs.is_open());
     setup.app.type_text("/model");
-    setup.wait_for("Switch model");
+    setup.wait_for("Выбрать модель");
     setup.app.press("return");
     setup.wait_for("Search models");
     assert!(setup.tui.keymap.shortcut_all("model.dialog.provider").is_none());
