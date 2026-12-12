@@ -1,315 +1,240 @@
-//! Concurrent writers use the same state files; a reader checks that intermediate contents remain valid.
+//! A legacy writer races the client over the same isolated files. A third
+//! reader validates each observed intermediate state, including during trim.
 
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use opencode_local::{jsonl, pins};
 use serde_json::{Value, json};
-use support::available;
 
-use crate::support;
+use crate::support::{Job, Peer};
 
 const WRITES: usize = 20;
+const PINS: &str = "session.json";
+const HISTORY: &str = "prompt-history.jsonl";
+const STASH: &str = "prompt-stash.jsonl";
+const FREQUENCY: &str = "frecency.jsonl";
 
-/// A running oracle and its output.
-struct Oracle(Child, BufReader<ChildStdout>);
-
-/// Starts the oracle; a writing command waits for [`Oracle::go`].
-fn typescript(args: &[&str]) -> Oracle {
-    let mut child = support::bun("MS1-files.ts", args).spawn().unwrap();
-    let stdout = BufReader::new(child.stdout.take().unwrap());
-    Oracle(child, stdout)
+fn document(file: &Path) -> Value {
+    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
 }
 
-impl Oracle {
-    /// Waits until the oracle is ready to write, then lets it.
-    fn go(&mut self) {
-        let mut line = String::new();
-        self.1.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "ready", "{}", self.stderr());
-        self.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    }
-
-    fn finish(mut self) -> Value {
-        let mut stdout = String::new();
-        self.1.read_to_string(&mut stdout).unwrap();
-        let status = self.0.wait().unwrap();
-        assert!(status.success(), "{}", self.stderr());
-        serde_json::from_str(stdout.lines().last().unwrap()).unwrap()
-    }
-
-    fn stderr(&mut self) -> String {
-        let mut text = String::new();
-        if let Some(mut stderr) = self.0.stderr.take() {
-            let _ = stderr.read_to_string(&mut text);
+/// The peer replaces its startup pin list without locking and appends one
+/// record at a time to journals. It does not use the client's file APIs.
+pub(super) fn write_peer(dir: &Path, name: &str, prefix: &str, count: usize) {
+    let file = dir.join(name);
+    let mut pins: Vec<String> = if name == PINS && file.exists() {
+        serde_json::from_value(document(&file)["pinned"].clone()).unwrap()
+    } else {
+        Vec::new()
+    };
+    for n in 0..count {
+        let label = format!("{prefix}-{n}");
+        let now = opencode_util::time::now_ms();
+        if name == PINS {
+            pins.push(label);
+            let staged = dir.join("peer.session.tmp");
+            fs::write(&staged, json!({"pinned": pins}).to_string()).unwrap();
+            opencode_util::busy::rename(&staged, &file).unwrap();
+        } else {
+            let prompt = json!({"text": label, "pasted": []});
+            let record = match name {
+                HISTORY => prompt,
+                STASH => json!({"prompt": prompt, "timestamp": now}),
+                FREQUENCY => json!({"path": format!("/w/{label}"), "frequency": 1, "lastOpen": now}),
+                _ => panic!("unexpected state file"),
+            };
+            let line = format!("{record}\n");
+            fs::OpenOptions::new().create(true).append(true).open(&file).unwrap().write_all(line.as_bytes()).unwrap();
         }
-        text
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
-fn read(state: &Path) -> Value {
-    typescript(&["read", state.to_str().unwrap()]).finish()
+fn writer(dir: &Path, file: &str, prefix: &str, count: usize) -> Peer {
+    let mut peer = Peer::start(dir, Job::Shared { file: file.into(), prefix: prefix.into(), count });
+    peer.go();
+    peer
 }
 
-/// Reads `file` until `stop`, failing on any state `valid` rejects. Returns how many reads it made.
-fn watch(
-    file: PathBuf,
-    stop: Arc<AtomicBool>,
-    valid: impl Fn(&str) -> Result<(), String> + Send + 'static,
-) -> thread::JoinHandle<usize> {
-    thread::spawn(move || {
-        let mut reads = 0;
-        while !stop.load(Ordering::SeqCst) {
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                if let Err(error) = valid(&text) {
-                    panic!("a reader saw {error}: {text:?}");
+fn records(text: &str) -> Vec<Value> {
+    assert!(text.is_empty() || text.ends_with('\n'), "partial line");
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn rows(dir: &Path, file: &str) -> Vec<Value> {
+    records(&fs::read_to_string(dir.join(file)).unwrap())
+}
+
+/// Close the channel even on a panic so the reader never outlives the race.
+fn watch(dir: &Path, file: &str, minimum: usize, write: impl FnOnce()) {
+    let path = dir.join(file);
+    if !path.exists() {
+        fs::write(&path, if file == PINS { r#"{"pinned":[]}"# } else { "" }).unwrap();
+    }
+    thread::scope(|scope| {
+        let (done, stop) = mpsc::channel::<()>();
+        let reader = scope.spawn(move || {
+            let mut reads = 0;
+            loop {
+                match fs::read_to_string(&path) {
+                    Ok(text) => {
+                        if file == PINS {
+                            let value: Value = serde_json::from_str(&text).unwrap();
+                            assert!(value["pinned"].as_array().unwrap().iter().all(Value::is_string));
+                        } else {
+                            assert!(records(&text).len() >= minimum);
+                        }
+                        reads += 1;
+                    }
+                    Err(error) => panic!("reading {file}: {error}"),
                 }
-                reads += 1;
+                if !matches!(stop.recv_timeout(Duration::from_micros(200)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    return reads;
+                }
             }
-            thread::sleep(Duration::from_micros(200));
-        }
-        reads
-    })
+        });
+        write();
+        drop(done);
+        assert!(reader.join().unwrap() > 0);
+    });
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().ends_with(".tmp"), "leftover {name:?}");
+    }
 }
 
-fn leftovers(state: &Path) -> Vec<String> {
-    std::fs::read_dir(state)
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".tmp"))
-        .collect()
-}
-
-/// `session.json`: the TypeScript TUI saves its whole list while Rust pins. Every state a reader sees is
-/// whole, no temporary file is left, every Rust pin is written, and a Rust pin after TypeScript's last
-/// save keeps every pin TypeScript wrote.
-///
-/// TypeScript saves without the lock, so neither side can keep everything while both write: a
-/// TypeScript save between a Rust read and rename is lost, and TypeScript saves the list it read at
-/// startup, so it drops Rust's pins. A racing Rust write can drop only
-/// TypeScript's newest pins, so TypeScript's pins in the file stay a prefix of its own list.
+/// A stale whole-list save can supersede a racing edit. Once the peer stops,
+/// the next pin must preserve its whole list, including the newest entry.
 #[test]
 fn session_json_under_contention() {
-    if !available() {
-        return;
-    }
-    let state = opencode_util::temp::tempdir().unwrap();
-    let dir = state.path().to_owned();
-    let stop = Arc::new(AtomicBool::new(false));
-    let reader = watch(pins::file(&dir), stop.clone(), |text| {
-        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-        value["pinned"]
-            .as_array()
-            .filter(|pins| pins.iter().all(Value::is_string))
-            .map(|_| ())
-            .ok_or_else(|| "no pinned list".to_owned())
+    let root = opencode_util::temp::tempdir().unwrap();
+    let dir = root.path();
+    watch(dir, PINS, 0, || {
+        let peer = writer(dir, PINS, "peer", WRITES);
+        for i in 0..WRITES {
+            let pin = format!("local-{i}");
+            assert_eq!(pins::set(dir, &pin, true).unwrap().last(), Some(&pin));
+            thread::sleep(Duration::from_millis(1));
+        }
+        peer.finish();
     });
-    let mut ts = typescript(&["pins", dir.to_str().unwrap(), "ts", &WRITES.to_string()]);
-    ts.go();
-    for i in 0..WRITES {
-        let pin = format!("rs-{i}");
-        let written = pins::set(&dir, &pin, true).unwrap();
-        assert_eq!(written.last(), Some(&pin), "{written:?}");
-        thread::sleep(Duration::from_millis(1));
+    let mut kept = pins::load(dir);
+    for (i, pin) in kept.iter().filter(|pin| pin.starts_with("peer-")).enumerate() {
+        assert_eq!(pin, &format!("peer-{i}"));
     }
-    let typescript_saw = ts.finish();
-    stop.store(true, Ordering::SeqCst);
-    let reads = reader.join().unwrap();
-    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
-    let raced = pins::load(&dir);
-    let kept: Vec<&String> = raced.iter().filter(|pin| pin.starts_with("ts-")).collect();
-    let prefix: Vec<String> = (0..kept.len()).map(|i| format!("ts-{i}")).collect();
-    assert_eq!(kept, prefix.iter().collect::<Vec<_>>(), "{raced:?}");
-
-    // TypeScript saves once more with nothing racing it; the next Rust pin keeps all of it.
-    let mut ts = typescript(&["pins", dir.to_str().unwrap(), "late", "1"]);
-    ts.go();
-    let saved: Vec<String> = serde_json::from_value(ts.finish()["pinned"].clone()).unwrap();
-    assert_eq!(saved, [raced.clone(), vec!["late-0".into()]].concat());
-    let written = pins::set(&dir, "rs-last", true).unwrap();
-    assert_eq!(written, [saved, vec!["rs-last".into()]].concat());
-    // TypeScript reads what Rust wrote, byte for byte as it would write it.
-    let read_back = read(&dir);
-    assert_eq!(read_back["pinned"], json!(written));
-    assert_eq!(std::fs::read_to_string(pins::file(&dir)).unwrap(), json!({ "pinned": written }).to_string());
-    eprintln!(
-        "session.json: {reads} reads, all whole; TS ended with {} pins, {} of its {WRITES} survived the race",
-        typescript_saw["pinned"].as_array().map_or(0, Vec::len),
-        prefix.len()
-    );
+    writer(dir, PINS, "late", 1).finish();
+    kept.push("late-0".into());
+    assert_eq!(document(&dir.join(PINS))["pinned"], json!(kept));
+    let written = pins::set(dir, "local-last", true).unwrap();
+    kept.push("local-last".into());
+    assert_eq!(written, kept);
+    assert_eq!(fs::read_to_string(dir.join(PINS)).unwrap(), json!({ "pinned": kept }).to_string());
 }
 
-/// `prompt-history.jsonl`: the TypeScript TUI appends while Rust saves, first below the limit and then
-/// past it. Every state a reader sees is whole and, past the limit, never shorter than the limit; no line
-/// either side wrote is lost; TypeScript reads the result; and a Rust load trims it to the newest 50.
 #[test]
 fn prompt_history_under_contention() {
-    if !available() {
-        return;
+    let root = opencode_util::temp::tempdir().unwrap();
+    let dir = root.path();
+    for (round, minimum) in [("a", 0), ("b", 50)] {
+        let file = dir.join(HISTORY);
+        if minimum != 0 {
+            let full: String = (0..minimum).map(|n| format!("{{\"text\":\"old-{n}\",\"pasted\":[]}}\n")).collect();
+            fs::write(&file, full).unwrap();
+        }
+        watch(dir, HISTORY, minimum, || {
+            let peer = writer(dir, HISTORY, &format!("{round}-peer"), WRITES);
+            for n in 0..WRITES {
+                let entry = json!({ "text": format!("{round}-local-{n}"), "pasted": [] });
+                jsonl::save_history(dir, &entry).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            peer.finish();
+        });
+        let all = rows(dir, HISTORY);
+        assert_eq!(all.len(), minimum + 2 * WRITES);
+        let newest = &all[all.len().saturating_sub(50)..];
+        let seen: HashSet<_> = newest.iter().map(|entry| entry["text"].as_str().unwrap()).collect();
+        for side in ["local", "peer"] {
+            for n in 0..WRITES {
+                assert!(seen.contains(format!("{round}-{side}-{n}").as_str()));
+            }
+        }
+        assert_eq!(jsonl::History::load(dir).entries(), newest);
+        assert_eq!(rows(dir, HISTORY).as_slice(), newest);
     }
-    let state = opencode_util::temp::tempdir().unwrap();
-    let dir = state.path().to_owned();
-    let file = dir.join("prompt-history.jsonl");
-
-    let below = race(&dir, "a", 0);
-    let history = read(&dir)["history"].clone();
-    assert_eq!(history.as_array().unwrap().len(), 2 * WRITES, "{history}");
-    assert_all(&history, "a");
-
-    // Fill to the limit, so every Rust save rewrites.
-    let full: String =
-        (0..jsonl::MAX_HISTORY_ENTRIES).map(|n| format!("{{\"text\":\"old-{n}\",\"pasted\":[]}}\n")).collect();
-    std::fs::write(&file, full).unwrap();
-    let at = race(&dir, "b", jsonl::MAX_HISTORY_ENTRIES);
-    let text = std::fs::read_to_string(&file).unwrap();
-    let history = read(&dir)["history"].clone();
-    assert_eq!(history.as_array().unwrap().len(), jsonl::MAX_HISTORY_ENTRIES);
-    assert_all(&history, "b");
-    let loaded = jsonl::History::load(&dir);
-    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), jsonl::MAX_HISTORY_ENTRIES);
-    assert_eq!(json!(loaded.entries().iter().map(|entry| &entry["text"]).collect::<Vec<_>>()), history);
-    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
-    eprintln!(
-        "prompt-history.jsonl: {below} reads below the limit, {at} past it, all whole; {} lines before the load trimmed it",
-        text.lines().count()
-    );
 }
 
-/// `frecency.jsonl` at the limit: the TypeScript TUI opens new files while Rust does. Every state a reader
-/// sees is whole lines, no visit either side wrote is lost, and the newest 1000 paths both TUIs read are
-/// the same.
 #[test]
 fn frecency_at_the_limit_under_contention() {
-    if !available() {
-        return;
+    let root = opencode_util::temp::tempdir().unwrap();
+    let dir = root.path();
+    let full: String =
+        (0..1000).map(|n| format!("{{\"path\":\"/w/old-{n}\",\"frequency\":1,\"lastOpen\":{n}}}\n")).collect();
+    fs::write(dir.join(FREQUENCY), full).unwrap();
+    let mut local = jsonl::Frecency::load(dir, Path::new("/w"));
+    watch(dir, FREQUENCY, 1000, || {
+        let peer = writer(dir, FREQUENCY, "peer", WRITES);
+        for n in 0..WRITES {
+            local.update(&format!("local-{n}"), opencode_util::time::now_ms());
+            thread::sleep(Duration::from_millis(1));
+        }
+        peer.finish();
+        local.update("peer-0", opencode_util::time::now_ms());
+    });
+    // Keep the last line per path, then the newest thousand distinct paths.
+    let all = rows(dir, FREQUENCY);
+    assert_eq!(all.len(), 1000 + 2 * WRITES + 1);
+    let mut latest = BTreeMap::new();
+    for row in all {
+        let path = row["path"].as_str().unwrap().to_owned();
+        latest.insert(path, (row["lastOpen"].as_f64().unwrap(), row["frequency"].as_f64().unwrap() as i64));
     }
-    let state = opencode_util::temp::tempdir().unwrap();
-    let dir = state.path().to_owned();
-    let file = dir.join("frecency.jsonl");
-    let full: String = (0..jsonl::MAX_FRECENCY_ENTRIES)
-        .map(|n| format!("{{\"path\":\"/w/old-{n}\",\"frequency\":1,\"lastOpen\":{n}}}\n"))
-        .collect();
-    std::fs::write(&file, full).unwrap();
-    let mut frecency = jsonl::Frecency::load(&dir, Path::new("/w"));
-    let stop = Arc::new(AtomicBool::new(false));
-    let reader = watch(file.clone(), stop.clone(), whole_lines);
-    let mut ts = typescript(&["frecency", dir.to_str().unwrap(), "ts", &WRITES.to_string()]);
-    ts.go();
-    for i in 0..WRITES {
-        frecency.update(&format!("rs-{i}"), opencode_util::time::now_ms());
-        thread::sleep(Duration::from_millis(1));
-    }
-    ts.finish();
-    // Rust reopens one of TypeScript's files: it counts from TypeScript's line.
-    frecency.update("ts-0", opencode_util::time::now_ms());
-    stop.store(true, Ordering::SeqCst);
-    let reads = reader.join().unwrap();
-
-    let typescript_read = read(&dir)["frecency"].clone();
-    for side in ["ts", "rs"] {
-        for i in 0..WRITES {
-            let path = format!("/w/{side}-{i}");
-            assert!(typescript_read.get(&path).is_some(), "{path} was lost");
+    let mut latest: Vec<_> = latest.into_iter().collect();
+    latest.sort_by(|(_, (a, _)), (_, (b, _))| b.total_cmp(a));
+    let expected: BTreeMap<_, _> = latest.into_iter().take(1000).map(|(path, (_, n))| (path, n)).collect();
+    for side in ["peer", "local"] {
+        for n in 0..WRITES {
+            assert!(expected.contains_key(&format!("/w/{side}-{n}")));
         }
     }
-    assert_eq!(typescript_read["/w/ts-0"], 2);
-    let lines = std::fs::read_to_string(&file).unwrap().lines().count();
-    let loaded = jsonl::Frecency::load(&dir, Path::new("/w"));
-    assert_eq!(loaded.data().len(), jsonl::MAX_FRECENCY_ENTRIES);
-    let rust_read: serde_json::Map<String, Value> =
-        loaded.data().iter().map(|(path, visit)| (path.clone(), json!(visit.frequency as i64))).collect();
-    assert_eq!(Value::Object(rust_read), typescript_read);
-    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
-    eprintln!("frecency.jsonl: {reads} reads, all whole; {lines} lines before the load trimmed it to 1000");
+    assert_eq!(expected["/w/peer-0"], 2);
+    let loaded = jsonl::Frecency::load(dir, Path::new("/w"));
+    let actual: BTreeMap<_, _> =
+        loaded.data().iter().map(|(path, visit)| (path.clone(), visit.frequency as i64)).collect();
+    assert_eq!(actual, expected);
+    assert_eq!(rows(dir, FREQUENCY).len(), 1000);
 }
 
-/// Pop only after the other writer stops. An unlocked append can open the old inode before an atomic rename and write
-/// to it afterward.
 #[test]
 fn prompt_stash_under_contention() {
-    if !available() {
-        return;
-    }
-    let state = opencode_util::temp::tempdir().unwrap();
-    let dir = state.path().to_owned();
-    let stop = Arc::new(AtomicBool::new(false));
-    let reader = watch(dir.join("prompt-stash.jsonl"), stop.clone(), whole_lines);
-    let mut stash = jsonl::Stash::load(&dir);
-    let mut ts = typescript(&["stash", dir.to_str().unwrap(), "ts", &WRITES.to_string()]);
-    ts.go();
-    for i in 0..WRITES {
-        let prompt = json!({ "text": format!("rs-{i}"), "pasted": [] });
-        stash.push(prompt, opencode_util::time::now_ms());
-        thread::sleep(Duration::from_millis(1));
-    }
-    ts.finish();
-    for _ in 0..WRITES / 2 {
-        stash.pop();
-    }
-    stop.store(true, Ordering::SeqCst);
-    let reads = reader.join().unwrap();
-
-    let texts: HashSet<String> =
-        read(&dir)["stash"].as_array().unwrap().iter().filter_map(|text| text.as_str().map(str::to_owned)).collect();
-    for i in 0..WRITES {
-        assert!(texts.contains(&format!("ts-{i}")), "ts-{i} was lost: {texts:?}");
-        assert_eq!(texts.contains(&format!("rs-{i}")), i < WRITES / 2, "rs-{i}: {texts:?}");
-    }
-    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
-    eprintln!("prompt-stash.jsonl: {reads} reads, all whole; {} entries", texts.len());
-}
-
-fn whole_lines(text: &str) -> Result<(), String> {
-    if !text.is_empty() && !text.ends_with('\n') {
-        return Err("a partial line".into());
-    }
-    match text.lines().find(|line| serde_json::from_str::<Value>(line).is_err()) {
-        Some(line) => Err(format!("a broken line {line:?}")),
-        None => Ok(()),
-    }
-}
-
-/// TypeScript and Rust each write [`WRITES`] entries `<round>-ts-<i>` and `<round>-rs-<i>` at once.
-fn race(dir: &Path, round: &str, minimum: usize) -> usize {
-    let stop = Arc::new(AtomicBool::new(false));
-    let reader = watch(dir.join("prompt-history.jsonl"), stop.clone(), move |text| {
-        if !text.is_empty() && !text.ends_with('\n') {
-            return Err("a partial line".into());
+    let root = opencode_util::temp::tempdir().unwrap();
+    let dir = root.path();
+    let mut stash = jsonl::Stash::load(dir);
+    watch(dir, STASH, 0, || {
+        let peer = writer(dir, STASH, "peer", WRITES);
+        for n in 0..WRITES {
+            let prompt = json!({ "text": format!("local-{n}"), "pasted": [] });
+            stash.push(prompt, opencode_util::time::now_ms());
+            thread::sleep(Duration::from_millis(1));
         }
-        if let Some(line) = text.lines().find(|line| serde_json::from_str::<Value>(line).is_err()) {
-            return Err(format!("a broken line {line:?}"));
+        peer.finish();
+        // Only pop once the unlocked appender has closed its last file.
+        for _ in 0..WRITES / 2 {
+            stash.pop();
         }
-        let count = text.lines().count();
-        if count < minimum {
-            return Err(format!("{count} lines"));
-        }
-        Ok(())
     });
-    let mut ts = typescript(&["history", dir.to_str().unwrap(), &format!("{round}-ts"), &WRITES.to_string()]);
-    ts.go();
+    let kept = rows(dir, STASH);
+    let texts: HashSet<_> = kept.iter().map(|row| row["prompt"]["text"].as_str().unwrap()).collect();
+    assert_eq!(texts.len(), WRITES + WRITES / 2);
     for i in 0..WRITES {
-        let entry = json!({ "text": format!("{round}-rs-{i}"), "pasted": [] });
-        jsonl::save_history(dir, &entry).unwrap();
-        thread::sleep(Duration::from_millis(1));
+        assert!(texts.contains(format!("peer-{i}").as_str()));
+        assert_eq!(texts.contains(format!("local-{i}").as_str()), i < WRITES / 2);
     }
-    ts.finish();
-    stop.store(true, Ordering::SeqCst);
-    reader.join().unwrap()
-}
-
-fn assert_all(history: &Value, round: &str) {
-    let texts: HashSet<&str> = history.as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    for side in ["ts", "rs"] {
-        for i in 0..WRITES {
-            let text = format!("{round}-{side}-{i}");
-            assert!(texts.contains(text.as_str()), "{text} was lost: {texts:?}");
-        }
-    }
+    assert_eq!(jsonl::Stash::load(dir).list(), kept.as_slice());
 }

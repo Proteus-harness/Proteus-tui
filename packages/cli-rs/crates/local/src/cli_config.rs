@@ -201,7 +201,7 @@ literals!(CursorStyle { Block = "block", Underline = "underline", Line = "line",
 
 section!(Theme { name: String, mode: ThemeMode });
 section!(Leader { timeout: PositiveInt });
-section!(Scroll { speed: ScrollSpeed, acceleration: bool });
+section!(Scroll { speed: ScrollSpeed, acceleration: bool, kitty_smooth: bool, middle_button: bool });
 section!(AttentionSounds {
     default: String,
     question: String,
@@ -271,6 +271,16 @@ section!(
 );
 
 impl Info {
+    /// The user's preference. The renderer also checks Kitty support and animations.
+    pub fn kitty_smooth_scroll(&self) -> bool {
+        self.scroll.as_ref().and_then(|scroll| scroll.kitty_smooth).unwrap_or(true)
+    }
+
+    /// Scroll relative to the middle-button press while mouse input is enabled.
+    pub fn middle_button_scroll(&self) -> bool {
+        self.scroll.as_ref().and_then(|scroll| scroll.middle_button).unwrap_or(true)
+    }
+
     /// Whether an `experimental` flag is on (`useNewDesigns`, `useClientMcpExperiment`).
     pub fn experiment(&self, name: &str) -> bool {
         self.experimental.as_ref().and_then(|flags| flags.get(name)).copied().unwrap_or(false)

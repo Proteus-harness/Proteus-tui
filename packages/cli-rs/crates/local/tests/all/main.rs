@@ -1,7 +1,7 @@
-//! The client-local files' integration tests, one module per area, linked into one binary. Select an area with
-//! `cargo test -p opencode-local --test all <module>::`.
+//! Profile and journal compatibility contracts. Run all cases with
+//! cargo test -p opencode-local --test all. The worker runs in this executable.
 
-// `config_interop`'s `json!` literals nest deeper than the default limit.
+// The profile assertions build nested section values with the JSON macro.
 #![recursion_limit = "512"]
 
 mod support;

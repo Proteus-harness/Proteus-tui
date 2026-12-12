@@ -1,0 +1,8 @@
+# Preserve byte-exact assets and generated replay data.
+*.rs text eol=lf
+*.toml text eol=lf
+*.png binary
+*.mp3 binary
+*.mp4 binary
+packages/cli-rs/parity/fixtures/** -text linguist-generated=true
+packages/cli-rs/crates/api-types/src/types.rs linguist-generated=true

@@ -1,0 +1,15 @@
+[
+  {"legacy":{},"kv":{},"expected":{}},
+  {"legacy":{"theme":"tokyonight","mouse":false,"cursor":{"blinking":false}},"kv":{"theme":"ignored","theme_mode_lock":"dark"},"expected":{"theme":{"name":"tokyonight","mode":"dark"},"mouse":false,"cursor":{"blinking":false}}},
+  {"legacy":{"keybinds":{"session_new":"ctrl+n","app_exit":"ctrl+q","dialog.select.prev":"up","bogus":"x"}},"kv":{},"expected":{"keybinds":{"app.exit":"ctrl+q","session.new":"ctrl+n","dialog.select.prev":"up"}}},
+  {"legacy":{"keybinds":{"session_new":null}},"kv":{"theme":"kv"},"expected":{"theme":{"name":"kv"}}},
+  {"legacy":{"plugin":["a",["b",{"x":1}]],"plugin_enabled":{"c":false,"d":true}},"kv":{},"expected":{"plugins":["a",{"package":"b","options":{"x":1}},"-c","d"]}},
+  {"legacy":{"leader_timeout":500,"scroll_speed":2,"scroll_acceleration":{"enabled":true}},"kv":{},"expected":{"leader":{"timeout":500},"scroll":{"speed":2,"acceleration":true}}},
+  {"legacy":{"scroll_acceleration":{}},"kv":{"sidebar":"hide"},"expected":{"session":{"sidebar":"hide"}}},
+  {"legacy":{"attention":{"enabled":true,"sound":false,"sounds":{"done":"d"}}},"kv":{"attention_sound_pack":"p"},"expected":{"attention":{"enabled":true,"sound":false,"sounds":{"done":"d"},"sound_pack":"p"}}},
+  {"legacy":{"diff_style":"stacked"},"kv":{"diff_wrap_mode":"word","diff_viewer_show_file_tree":false},"expected":{"diffs":{"wrap":"word","tree":false,"view":"unified"}}},
+  {"legacy":{"diff_style":"auto"},"kv":{"diff_viewer_view":"split"},"expected":{"diffs":{"view":"split"}}},
+  {"legacy":{"prompt":{"max_width":"auto","max_height":3}},"kv":{"terminal_title_enabled":false,"file_context_enabled":true,"paste_summary_enabled":0},"expected":{"terminal":{"title":false},"prompt":{"editor":true,"paste":"full"}}},
+  {"legacy":{"prompt":{"max_width":"wide"}},"kv":{"thinking_mode":null,"thinking_visibility":1,"exploration_grouping":"","scrollbar_visible":true},"expected":{"session":{"scrollbar":true,"thinking":"show","grouping":"none"}}},
+  {"legacy":null,"kv":{"theme":null,"animations_enabled":true,"thinking_mode":"hide"},"expected":{"theme":{"name":null},"session":{"thinking":"hide"},"animations":true}}
+]

@@ -1,0 +1,15 @@
+[
+  {"channel":"latest","filename":"service.json","legacy":null,"port":49374,"windows":28894},
+  {"channel":"dev","filename":"service.json","legacy":"service-34c6fceca75e456f25e7e99531e2425c6c1de443.json","port":49374,"windows":28894},
+  {"channel":"beta","filename":"service.json","legacy":"service-a295e0bdde1938d1fbfd343e5a3e569e868e1465.json","port":49374,"windows":28894},
+  {"channel":"next","filename":"service.json","legacy":"service-edee9402d198b04ac77dcf5dc9cc3dac44573782.json","port":49374,"windows":28894},
+  {"channel":"local","filename":"service-local.json","legacy":null,"port":49375,"windows":28895},
+  {"channel":"oc-opentui-next","filename":"service-oc-opentui-next.json","legacy":"service-b365caa62032f5f88f5e375986c30a097aaab076.json","port":52678,"windows":32198},
+  {"channel":"feat/a b","filename":"service-feat-a-b.json","legacy":"service-fbae73de55435e8c42bf09b2db2ac41425460f02.json","port":24142,"windows":24142},
+  {"channel":"x","filename":"service-x.json","legacy":"service-11f6ad8ec52a2984abaafd7c3b516503785c2072.json","port":38958,"windows":30766},
+  {"channel":"ünï","filename":"service--n-.json","legacy":"service-146f11febcba34ed0d0f8824d4d8a1b23c8480c7.json","port":33422,"windows":29326},
+  {"channel":"oc-x","filename":"service-oc-x.json","legacy":"service-7bf083570a3101483839dcdc2b580809221154da.json","port":19831,"windows":19831},
+  {"channel":"a b/ü😀","filename":"service-a-b----.json","legacy":"service-75586b2476fedf5e093a947020047f18da42deb3.json","port":38868,"windows":30676},
+  {"channel":"Win.64_Linux-2","filename":"service-Win.64_Linux-2.json","legacy":"service-047502438d9ef899ef16b89630f177e9ff94c069.json","port":37155,"windows":28963},
+  {"channel":"","filename":"service-.json","legacy":"service-da39a3ee5e6b4b0d3255bfef95601890afd80709.json","port":20606,"windows":20606}
+]

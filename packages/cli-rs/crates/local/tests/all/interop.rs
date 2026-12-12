@@ -1,117 +1,59 @@
-//! Checks locks, registrations and service configs across both clients.
+//! Compatibility contracts for process locks, channels, registrations and service profiles.
 
-use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use opencode_local::channel;
 use opencode_local::lock::{self, Options};
-use opencode_local::paths::Paths;
 use opencode_local::registration::Registration;
 use opencode_local::service_config::{Edit, ServiceConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-fn ts_root() -> PathBuf {
-    std::env::var_os("OPENCODE_TS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").canonicalize().unwrap())
-}
+use crate::support::{Job, Peer, paths, quick};
 
-fn script() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/oracle/F.4-local.ts")
-}
-
-fn bun(args: &[&str]) -> Option<Command> {
-    if Command::new("bun").arg("--version").output().is_err() {
-        assert!(
-            std::env::var_os("OPENCODE_RS_REQUIRE_TS").is_none(),
-            "OPENCODE_RS_REQUIRE_TS is set, but skipped: bun is not on PATH"
-        );
-        eprintln!("skipped: bun is not on PATH");
-        return None;
-    }
-    let mut command = Command::new("bun");
-    command.arg(script()).arg(ts_root()).args(args);
-    Some(command)
-}
-
-fn with_modules() -> bool {
-    let present = ts_root().join("node_modules").is_dir();
-    if !present {
-        assert!(
-            std::env::var_os("OPENCODE_RS_REQUIRE_TS").is_none(),
-            "OPENCODE_RS_REQUIRE_TS is set, but skipped: {} has no node_modules; set OPENCODE_TS_ROOT",
-            ts_root().display()
-        );
-        eprintln!("skipped: {} has no node_modules; set OPENCODE_TS_ROOT", ts_root().display());
-    }
-    present
-}
-
-fn quick(stale_ms: u64) -> Options {
-    Options {
-        stale: Duration::from_millis(stale_ms),
-        timeout: Duration::from_millis(300),
-        base_delay: Duration::from_millis(10),
-        max_delay: Duration::from_millis(50),
-    }
-}
-
-fn lock_try(dir: &Path, key: &str, stale_ms: u64) -> Option<String> {
-    let output = bun(&["lock-try", dir.to_str().unwrap(), key, "300", &stale_ms.to_string()])?.output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    Some(String::from_utf8(output.stdout).unwrap().trim().to_string())
+fn lock_try(dir: &Path, key: &str, stale_ms: u64, busy: bool) {
+    let mut peer = Peer::start(dir, Job::Try { key: key.into(), stale_ms, busy });
+    peer.go();
+    peer.finish();
 }
 
 #[test]
-fn typescript_holds_rust_waits() {
+fn another_process_holds_the_lock_while_the_client_waits() {
     let dir = opencode_util::temp::tempdir().unwrap();
-    let Some(mut command) = bun(&["lock-hold", dir.path().to_str().unwrap(), "shared-key", "60000"]) else { return };
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "acquired");
-
+    let mut peer = Peer::start(dir.path(), Job::Hold { key: "shared-key".into(), stale_ms: 60_000 });
+    // A different implementation must find this directory and see the same ownership metadata.
+    let held = dir.path().join("65529d0adfb59add10894e14277d36c2f3e7d6ec.lock");
+    assert!(held.join("heartbeat").is_file());
+    let meta: Value = serde_json::from_slice(&fs::read(held.join("meta.json")).unwrap()).unwrap();
+    assert!(meta["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert!(meta["token"].as_str().is_some_and(|token| !token.is_empty()));
+    assert!(meta["createdAt"].is_string() && meta["hostname"].is_string());
     let err = lock::acquire(dir.path(), "shared-key", &quick(60_000)).unwrap_err();
     assert!(matches!(err, lock::Error::Timeout(_)), "{err}");
-
-    child.stdin.take().unwrap().write_all(b"\n").unwrap();
-    line.clear();
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "released");
-    assert!(child.wait().unwrap().success());
+    peer.go();
+    peer.finish();
+    assert!(!held.exists());
     lock::acquire(dir.path(), "shared-key", &quick(60_000)).unwrap().release().unwrap();
 }
 
 #[test]
-fn rust_holds_typescript_waits() {
+fn a_second_process_waits_for_the_client_to_release() {
     let dir = opencode_util::temp::tempdir().unwrap();
     let held = lock::acquire(dir.path(), "shared-key", &quick(60_000)).unwrap();
-    let Some(result) = lock_try(dir.path(), "shared-key", 60_000) else { return };
-    assert_eq!(result, "timeout");
+    lock_try(dir.path(), "shared-key", 60_000, true);
     held.release().unwrap();
-    assert_eq!(lock_try(dir.path(), "shared-key", 60_000).unwrap(), "acquired");
+    lock_try(dir.path(), "shared-key", 60_000, false);
 }
 
 #[test]
 fn stale_locks_are_broken_across_clients() {
-    // A TypeScript owner killed while holding the lock.
     let dir = opencode_util::temp::tempdir().unwrap();
-    let Some(mut command) = bun(&["lock-hold", dir.path().to_str().unwrap(), "k", "300"]) else { return };
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "acquired");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    Peer::start(dir.path(), Job::Hold { key: "k".into(), stale_ms: 300 }).crash();
     let options = Options { timeout: Duration::from_secs(3), ..quick(300) };
     lock::acquire(dir.path(), "k", &options).unwrap().release().unwrap();
 
-    // A Rust owner that left its directory behind with an old heartbeat.
+    // The inverse case: a client left an old heartbeat, and the next process recovers.
     let lock_dir = dir.path().join(format!("{}.lock", lock::hash("k")));
     fs::create_dir(&lock_dir).unwrap();
     fs::write(lock_dir.join("heartbeat"), "").unwrap();
@@ -120,215 +62,204 @@ fn stale_locks_are_broken_across_clients() {
     for file in ["heartbeat", "meta.json"] {
         fs::File::options().write(true).open(lock_dir.join(file)).unwrap().set_modified(old).unwrap();
     }
-    assert_eq!(lock_try(dir.path(), "k", 200).unwrap(), "acquired");
+    lock_try(dir.path(), "k", 200, false);
+    assert!(!lock_dir.exists());
+    assert!(!dir.path().join(format!("{}.lock.breaker", lock::hash("k"))).exists());
 }
 
 #[test]
-fn channel_and_registration_match_typescript() {
-    if !with_modules() {
-        return;
-    }
-    let Some(mut command) = bun(&["oracle"]) else { return };
-    let output = command.output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let oracle: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for case in oracle["channels"].as_array().unwrap() {
+fn channel_and_registration_contracts() {
+    // SHA-1 filenames and ports are literal compatibility values, including the
+    // preview channels, Windows' reserved range and non-BMP filename replacement.
+    let channels: Vec<Value> = serde_json::from_str(include_str!("fixtures/channels.json")).unwrap();
+    assert_eq!(channels.len(), 13);
+    for case in channels {
         let name = case["channel"].as_str().unwrap();
         assert_eq!(channel::filename(name), case["filename"], "{name}");
-        assert_eq!(channel::legacy_filename(name).map(Value::from).unwrap_or(Value::Null), case["legacy"], "{name}");
-        assert_eq!(channel::default_port(name, false), case["port"].as_u64().unwrap() as u16, "{name}");
-        assert_eq!(channel::default_port(name, true), case["windows"].as_u64().unwrap() as u16, "{name}");
+        assert_eq!(json!(channel::legacy_filename(name)), case["legacy"], "{name}");
+        assert_eq!(json!(channel::default_port(name, false)), case["port"], "{name}");
+        assert_eq!(json!(channel::default_port(name, true)), case["windows"], "{name}");
     }
-    for case in oracle["versions"].as_array().unwrap() {
-        let version = case["version"].as_str().unwrap();
-        assert_eq!(channel::version_belongs_to_channel(Some(version), "oc-x", "1.2.3"), case["belongs"], "{version}");
+    for (version, belongs) in [
+        ("1.2.3", true),
+        ("1.2.4", false),
+        ("0.0.0-oc-x-123", true),
+        ("0.0.0-oc-x-123.9", true),
+        ("0.0.0-oc-x-123.", false),
+        ("0.0.0-oc-x-1.2.3", false),
+        ("0.0.0-oc-x-", false),
+        ("0.0.0-oc-y-123", false),
+        ("0.0.0-oc-x-1a", false),
+        ("0.0.0-oc-x-١", false),
+        ("", false),
+    ] {
+        assert_eq!(channel::version_belongs_to_channel(Some(version), "oc-x", "1.2.3"), belongs, "{version}");
     }
-    for case in oracle["registrations"].as_array().unwrap() {
-        let text = case["text"].as_str().unwrap();
-        let rust = Registration::parse(text).map(|info| serde_json::to_value(info).unwrap()).unwrap_or(Value::Null);
-        assert_eq!(rust, case["decoded"], "{text}");
+    assert!(!channel::version_belongs_to_channel(None, "oc-x", "1.2.3"));
+    let registration = json!({ "id":"srv_1", "version":"1.2.3", "url":"http://127.0.0.1:4096", "pid":17 });
+    let mut extra = registration.clone();
+    extra["unknown"] = json!("extension");
+    for (raw, decoded) in [
+        (extra.to_string(), registration),
+        (r#"{"url":"local","pid":3.0}"#.into(), json!({"url":"local","pid":3})),
+        (r#"{"url":"local","pid":1,"password":"sample"}"#.into(), json!({"url":"local","pid":1,"password":"sample"})),
+    ] {
+        assert_eq!(json!(Registration::parse(&raw)), decoded);
     }
-}
-
-// A temporary home whose XDG roots both clients use. TypeScript run from source is channel `local`.
-struct Home {
-    dir: opencode_util::temp::TempDir,
-}
-
-impl Home {
-    fn new() -> Self {
-        Self { dir: opencode_util::temp::tempdir().unwrap() }
-    }
-
-    fn var(&self, name: &str) -> Option<OsString> {
-        let root = self.dir.path();
-        Some(match name {
-            "HOME" => root.into(),
-            "XDG_CONFIG_HOME" => root.join("config").into(),
-            "XDG_STATE_HOME" => root.join("state").into(),
-            "XDG_DATA_HOME" => root.join("data").into(),
-            "XDG_CACHE_HOME" => root.join("cache").into(),
-            _ => return None,
-        })
-    }
-
-    fn config(&self) -> ServiceConfig {
-        ServiceConfig::new(&Paths::from_vars(|name| self.var(name)).unwrap(), "local")
-    }
-
-    fn text(&self) -> String {
-        fs::read_to_string(&self.config().file).unwrap()
-    }
-
-    // Runs `config <args>` in TypeScript: `Ok` with the result, `Err` with the error message.
-    fn ts(&self, args: &[&str]) -> Result<Value, String> {
-        let mut command = bun(&[&["config"], args].concat()).unwrap();
-        command.env_remove("OPENCODE_CONFIG_DIR").env_remove("OPENCODE_PASSWORD");
-        for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
-            command.env(name, self.var(name).unwrap());
-        }
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        match result.get("error") {
-            Some(error) => Err(error.as_str().unwrap().to_string()),
-            None => Ok(result["ok"].clone()),
-        }
+    for invalid in [
+        "not-json",
+        "null",
+        "[]",
+        "{}",
+        "",
+        "{",
+        r#"{"pid":1}"#,
+        r#"{"url":"http://x","pid":1,"password":null}"#,
+        r#"{"url":12,"pid":1}"#,
+        r#"{"url":"local"}"#,
+        r#"{"url":"local","pid":0}"#,
+        r#"{"url":"local","pid":-1}"#,
+        r#"{"url":"local","pid":1.1}"#,
+        r#"{"url":"local","pid":"1"}"#,
+        r#"{"url":"local","pid":1,"id":null}"#,
+        r#"{"url":"local","pid":1,"password":false}"#,
+        r#"{"url":"local","pid":1,"version":[]}"#,
+    ] {
+        assert!(Registration::parse(invalid).is_none(), "{invalid}");
     }
 }
 
-fn ts_get(home: &Home, args: &[&str]) -> String {
-    home.ts(&[&["get"], args].concat()).unwrap().as_str().unwrap().to_string()
+fn config(root: &Path) -> ServiceConfig {
+    ServiceConfig::new(&paths(root), "local")
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap()
 }
 
 #[test]
 fn service_config_interop() {
-    if !with_modules() || bun(&[]).is_none() {
-        return;
-    }
-    // Rust writes, TypeScript reads.
-    let home = Home::new();
-    let config = home.config();
-    for edit in [Edit::Password("p".into()), Edit::Port(5000), Edit::Env("B".into(), "1".into())] {
+    let home = opencode_util::temp::tempdir().unwrap();
+    let config = config(home.path());
+    assert_eq!(config.file, home.path().join("config/opencode/service-local.json"));
+    let text = || fs::read_to_string(&config.file).unwrap();
+    for edit in [Edit::Password("sample".into()), Edit::Port(5000), Edit::Env("B".into(), "1".into())] {
         config.apply(&edit).unwrap();
     }
-    assert_eq!(ts_get(&home, &[]), config.get(None, None).unwrap());
-    assert_eq!(ts_get(&home, &["env", "B"]), "1");
-    assert_eq!(ts_get(&home, &["password"]), "p");
+    assert_eq!(config.get(None, None).unwrap(), pretty(&json!({"port":5000,"env":{"B":"1"}})));
+    assert_eq!(config.get(Some("env"), Some("B")).unwrap(), "1");
+    assert_eq!(config.get(Some("password"), None).unwrap(), "sample");
+    assert_eq!(text(), pretty(&json!({"port":5000,"password":"sample","env":{"B":"1"}})) + "\n");
 
-    // TypeScript writes; Rust reads, and the same edits from Rust give the same bytes.
-    let steps: [&[&str]; 4] =
-        [&["set", "env", "A", "2"], &["set", "hostname", "h"], &["unset", "env", "B"], &["set", "disabled", "true"]];
-    let twin = Home::new();
-    for edit in [Edit::Password("p".into()), Edit::Port(5000), Edit::Env("B".into(), "1".into())] {
-        twin.config().apply(&edit).unwrap();
+    // Check the bytes and field order after each edit, including a read of compact legacy JSON.
+    fs::write(&config.file, r#"{"env":{"B":"1"},"password":"sample","port":5000}"#).unwrap();
+    for (edit, expected) in [
+        (Edit::set("env", "A", Some("2")), json!({"port":5000,"password":"sample","env":{"B":"1","A":"2"}})),
+        (
+            Edit::set("hostname", "h", None),
+            json!({"port":5000,"password":"sample","env":{"B":"1","A":"2"},"hostname":"h"}),
+        ),
+        (Edit::unset("env", Some("B")), json!({"hostname":"h","port":5000,"password":"sample","env":{"A":"2"}})),
+        (
+            Edit::set("disabled", "true", None),
+            json!({"hostname":"h","port":5000,"password":"sample","env":{"A":"2"},"disabled":true}),
+        ),
+    ] {
+        config.apply(&edit.unwrap()).unwrap();
+        assert_eq!(text(), pretty(&expected) + "\n");
     }
-    for step in steps {
-        home.ts(step).unwrap();
-        let edit = match step[0] {
-            "set" => Edit::set(step[1], step[2], step.get(3).copied()),
-            _ => Edit::unset(step[1], step.get(2).copied()),
-        };
-        twin.config().apply(&edit.unwrap()).unwrap();
-        assert_eq!(home.text(), twin.text(), "after {step:?}");
-    }
-    assert_eq!(config.get(None, None).unwrap(), ts_get(&home, &[]));
-    assert_eq!(config.get(Some("env"), None).unwrap(), ts_get(&home, &["env"]));
+    assert_eq!(
+        config.get(None, None).unwrap(),
+        pretty(&json!({"disabled":true,"hostname":"h","port":5000,"env":{"A":"2"}}))
+    );
+    assert_eq!(config.get(Some("env"), None).unwrap(), pretty(&json!({"A":"2"})));
 
-    // The legacy boolean `remote` is repaired the same way.
-    for home in [&home, &twin] {
-        fs::write(home.config().file, r#"{"remote":true,"port":5}"#).unwrap();
-    }
-    assert_eq!(ts_get(&home, &["remote"]), "true");
-    twin.config().read().unwrap();
-    assert_eq!(mask_route(&home.text()), mask_route(&twin.text()));
-}
-
-// Replaces the 16-hex-digit route, which is random on each side.
-fn mask_route(text: &str) -> String {
-    let value: Value = serde_json::from_str(text).unwrap();
+    fs::write(&config.file, r#"{"remote":true,"port":5}"#).unwrap();
+    assert_eq!(config.get(Some("remote"), None).unwrap(), "true");
+    let migrated = text();
+    let value: Value = serde_json::from_str(&migrated).unwrap();
     let route = value["remote"]["route"].as_str().unwrap();
     assert_eq!(route.len(), 16);
-    text.replace(route, "<route>")
+    assert!(route.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(migrated.replace(route, "<route>"), pretty(&json!({"port":5,"remote":{"route":"<route>"}})) + "\n");
+    assert_eq!(config.get(None, None).unwrap(), pretty(&json!({"remote":{},"port":5})));
+    assert!(text() == migrated, "a second read changed the generated route");
 }
 
 #[test]
-fn service_config_validation_matches_typescript() {
-    if !with_modules() || bun(&[]).is_none() {
-        return;
+fn service_config_validation_and_saved_values() {
+    let port = "Port must be between 1 and 65535";
+    let origin = "CORS must be a comma-separated list of HTTP(S) origins without paths or trailing slashes";
+    for (edit, expected) in [
+        (Edit::set("nope", "1", None), "Unknown service config key: nope"),
+        (Edit::set("port", "1.5", None), port),
+        (Edit::set("port", "abc", None), port),
+        (Edit::set("port", "", None), port),
+        (Edit::set("port", "0", None), port),
+        (Edit::set("port", "65536", None), port),
+        (Edit::set("port", "1", Some("x")), "Usage: opencode service set port <value>"),
+        (Edit::set("disabled", "yes", None), "Disabled must be true or false"),
+        (Edit::set("env", "A", None), "Usage: opencode service set env <key> <value>"),
+        (Edit::set("cors", "http://a.test/", None), origin),
+        (Edit::set("cors", "http://A.test", None), origin),
+        (Edit::set("cors", "http://a.test:80", None), origin),
+        (Edit::set("cors", "a,,b", None), origin),
+        (Edit::unset("env", None), "Usage: opencode service unset env <key>"),
+        (Edit::unset("port", Some("x")), "Usage: opencode service unset port"),
+        (Edit::unset("nope", None), "Unknown service config key: nope"),
+    ] {
+        assert_eq!(edit.unwrap_err().to_string(), expected);
     }
-    let cases: [&[&str]; 18] = [
-        &["set", "nope", "1"],
-        &["set", "port", "0x50"],
-        &["set", "port", " 80 "],
-        &["set", "port", "8e1"],
-        &["set", "port", "1.5"],
-        &["set", "port", "abc"],
-        &["set", "port", ""],
-        &["set", "port", "1", "x"],
-        &["set", "disabled", "yes"],
-        &["set", "env", "A"],
-        &["set", "cors", "http://a.test, https://b.test:8443"],
-        &["set", "cors", "http://a.test/"],
-        &["set", "cors", "http://A.test"],
-        &["set", "cors", "http://a.test:80"],
-        &["set", "cors", "a,,b"],
-        &["unset", "env"],
-        &["unset", "port", "x"],
-        &["unset", "nope"],
-    ];
-    for case in cases {
-        let home = Home::new();
-        let rust = match case[0] {
-            "set" => Edit::set(case[1], case[2], case.get(3).copied()),
-            _ => Edit::unset(case[1], case.get(2).copied()),
-        };
-        let ts = home.ts(case);
-        match rust {
-            Ok(edit) => {
-                assert!(ts.is_ok(), "{case:?}: TypeScript failed with {ts:?}");
-                // Both accepted it; the stored value must agree too.
-                let twin = Home::new();
-                twin.config().apply(&edit).unwrap();
-                if let Edit::Port(_) | Edit::Cors(_) = edit {
-                    assert_eq!(home.text(), twin.text(), "{case:?}");
-                }
-            }
-            Err(err) => assert_eq!(Err(err.to_string()), ts.map(drop), "{case:?}"),
-        }
+    for (key, input, expected) in [
+        ("port", "0x50", json!({"port":80})),
+        ("port", " 80 ", json!({"port":80})),
+        ("port", "8e1", json!({"port":80})),
+        ("cors", "http://a.test, https://b.test:8443", json!({"cors":["http://a.test","https://b.test:8443"]})),
+    ] {
+        let root = opencode_util::temp::tempdir().unwrap();
+        let config = config(root.path());
+        config.apply(&Edit::set(key, input, None).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&config.file).unwrap(), pretty(&expected) + "\n", "{input}");
     }
 }
 
 #[test]
-fn invalid_service_config_errors_match_typescript() {
-    if !with_modules() || bun(&[]).is_none() {
-        return;
-    }
+fn invalid_service_configs_preserve_bytes_and_report_all_issues() {
+    let port = "Expected number | undefined\n  at [\"port\"]";
+    let integer = "Expected an integer\n  at [\"port\"]";
+    let low = "Expected a value greater than or equal to 1\n  at [\"port\"]";
+    let high = "Expected a value less than or equal to 65535\n  at [\"port\"]";
+    let remote = format!("Expected object | undefined\n  at [\"remote\"]\n{port}");
+    let fractional = format!("{integer}\n{low}");
+    let several =
+        format!("Expected boolean | undefined\n  at [\"disabled\"]\n{port}\nExpected string\n  at [\"env\"][\"A\"]");
     let samples = [
-        "{\"hostname\":\"0.0.0.0\",\"port\":\"4096\",\"password\":\"keep-me\",\"env\":{\"KEEP\":\"1\"}}\n",
-        r#"{"port": 4096,"#,
-        r#"{"remote":true,"port":"4096","password":"keep-me"}"#,
-        r#"{"port":0}"#,
-        r#"{"port":65536}"#,
-        r#"{"port":1.5}"#,
-        r#"{"port":0.5}"#,
-        r#"{"remote":{"route":1}}"#,
-        r#"{"remote":{}}"#,
-        r#"{"remoteAccepted":false}"#,
-        r#"{"cors":[1,"ok",true]}"#,
-        r#"{"env":{"A":1,"B":null}}"#,
-        r#"{"hostname":null}"#,
-        r#"{"port":"x","env":{"A":1},"disabled":1}"#,
-        "[]",
+        ("{\"hostname\":\"0.0.0.0\",\"port\":\"4096\",\"password\":\"sample\",\"env\":{\"KEEP\":\"1\"}}\n", port),
+        (r#"{"port": 4096,"#, "Expected a valid JSON string"),
+        (r#"{"remote":true,"port":"4096","password":"sample"}"#, remote.as_str()),
+        (r#"{"port":0}"#, low),
+        (r#"{"port":65536}"#, high),
+        (r#"{"port":1.5}"#, integer),
+        (r#"{"port":0.5}"#, fractional.as_str()),
+        (r#"{"remote":{"route":1}}"#, "Expected string\n  at [\"remote\"][\"route\"]"),
+        (r#"{"remote":{}}"#, "Missing key\n  at [\"remote\"][\"route\"]"),
+        (r#"{"remoteAccepted":false}"#, "Expected true | undefined\n  at [\"remoteAccepted\"]"),
+        (r#"{"cors":[1,"ok",true]}"#, "Expected string\n  at [\"cors\"][0]\nExpected string\n  at [\"cors\"][2]"),
+        (
+            r#"{"env":{"A":1,"B":null}}"#,
+            "Expected string\n  at [\"env\"][\"A\"]\nExpected string\n  at [\"env\"][\"B\"]",
+        ),
+        (r#"{"hostname":null}"#, "Expected string | undefined\n  at [\"hostname\"]"),
+        (r#"{"port":"x","env":{"A":1},"disabled":1}"#, several.as_str()),
+        ("[]", "Expected object"),
     ];
-    for raw in samples {
-        let home = Home::new();
-        let file = home.config().file;
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, raw).unwrap();
-        let ts = home.ts(&["get"]).unwrap_err();
-        let rust = home.config().get(None, None).unwrap_err().to_string();
-        assert_eq!(rust, ts, "{raw}");
-        assert_eq!(fs::read_to_string(&file).unwrap(), raw, "{raw}");
+    let root = opencode_util::temp::tempdir().unwrap();
+    let config = config(root.path());
+    fs::create_dir_all(config.file.parent().unwrap()).unwrap();
+    for (raw, issue) in samples {
+        fs::write(&config.file, raw).unwrap();
+        let err = config.get(None, None).unwrap_err().to_string();
+        assert_eq!(err, format!("Invalid service config at {}: {issue}", config.file.display()));
+        assert_eq!(fs::read_to_string(&config.file).unwrap(), raw);
     }
 }
