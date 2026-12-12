@@ -16,7 +16,6 @@ mod live_rest;
 mod location;
 mod model;
 mod pending_status;
-mod reconnect;
 mod refresh;
 mod review_fixes;
 mod target_oracle;

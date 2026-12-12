@@ -4,11 +4,7 @@ mod activation;
 pub mod behave;
 pub mod canvas;
 pub mod claim;
-#[cfg(script)]
-pub mod client;
 pub mod contain;
-#[cfg(script)]
-pub(crate) mod current;
 pub mod facts;
 pub mod image;
 pub mod interact;
@@ -17,34 +13,14 @@ mod list;
 pub mod loader;
 pub mod mailbox;
 pub mod node;
-#[cfg(feature = "ts")]
-pub mod pipe;
-// A build with the script carrier and without `ts` has no JS host: it walks plugin directories with the pipe's tree
-// walker alone, of which what only the JS host calls goes unused.
-#[cfg(all(script, not(feature = "ts")))]
-pub mod pipe {
-    #[allow(dead_code)]
-    pub(crate) mod tree;
-}
 pub mod reconcile;
-#[cfg(script)]
-pub(crate) mod report;
 mod route;
 pub mod schedule;
-#[cfg(script)]
-pub mod script;
 pub mod slot;
 pub mod source;
 
-/// Generated TypeScript declarations for `opencode:plugin` (`script/gen/plugin-types-ts.ts`).
-pub const SCRIPT_TYPES: &str = include_str!("script/opencode-plugin.d.ts");
-/// Psychoscript's ambient global library, used with `noLib: true`.
-#[cfg(script)]
-pub const SCRIPT_GLOBALS: &str = psychoscript::GLOBALS_DTS;
 pub mod storage;
 pub mod surface;
-#[cfg(all(test, script))]
-pub(crate) mod twin;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

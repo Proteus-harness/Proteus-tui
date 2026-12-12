@@ -36,10 +36,6 @@ mod plugin_behave;
 mod plugin_builtins;
 mod plugin_canvas;
 mod plugin_claim;
-#[cfg(feature = "ts")]
-mod plugin_compat;
-#[cfg(feature = "ts")]
-mod plugin_fences;
 mod plugin_fetch;
 mod plugin_field_echo;
 mod plugin_flood;
@@ -48,23 +44,13 @@ mod plugin_limits;
 mod plugin_machines;
 mod plugin_mail;
 mod plugin_manager;
-#[cfg(feature = "ts")]
-mod plugin_npm;
-#[cfg(feature = "ts")]
-mod plugin_ownership;
 mod plugin_p0a;
 mod plugin_pending_focus;
-#[cfg(feature = "ts")]
-mod plugin_pipe;
 mod plugin_reads;
 mod plugin_reconcile;
 mod plugin_routing;
-#[cfg(script)]
-mod plugin_script;
 mod plugin_surface;
 mod plugin_timers;
-#[cfg(script)]
-mod plugin_twins;
 mod plugins;
 // ConPTY may not pass the reports on.
 #[cfg(unix)]

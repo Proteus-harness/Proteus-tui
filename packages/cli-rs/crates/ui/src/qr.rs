@@ -369,7 +369,7 @@ mod tests {
     // Each hex row has a leading sentinel bit.
     #[test]
     fn matches_the_reference_encoder() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../util/test/fixtures/qr.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../parity/fixtures/qr.json");
         let fixtures: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         for fixture in fixtures.as_array().unwrap() {
             let version = fixture["version"].as_u64().unwrap() as usize;

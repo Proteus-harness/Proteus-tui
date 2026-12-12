@@ -1,8 +1,6 @@
-//! `cfg(script)`: the `script` feature. Code that runs the script carrier is behind this cfg.
-
+// The upstream Rust sources still distinguish the two optional carriers.
+// Neither is a Cargo feature in this fork, including under --all-features.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(script)");
-    if std::env::var_os("CARGO_FEATURE_SCRIPT").is_some() {
-        println!("cargo::rustc-cfg=script");
-    }
+    println!("cargo::rustc-check-cfg=cfg(feature, values(\"ts\", \"script\"))");
 }

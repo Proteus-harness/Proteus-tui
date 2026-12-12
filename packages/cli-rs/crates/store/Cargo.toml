@@ -25,7 +25,6 @@ tokio-util.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 opencode-local.workspace = true
-opencode-service.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

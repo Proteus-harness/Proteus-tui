@@ -1,39 +1,81 @@
-# OpenCode native CLI
+# Сборка Proteus TUI
 
-The OpenCode CLI and TUI in Rust, built on OpenTUI's Rust crates. It is a client of the TypeScript `opencode`
-server and talks to it over HTTP. Its binary is `opencode-native`, and it does not ship yet.
+Клиент собирается из исходников Rust. OpenTUI связывается статически.
+Для загрузки библиотеки нужен Python 3 со стандартной библиотекой. При
+запуске достаточно нативного файла `proteus-tui` и поставки Proteus Core.
 
-## Build and run
+## Локальная сборка
+
+Понадобятся Rust, компилятор C/C++ и Git. Версия Rust исходного проекта
+закреплена в `rust-toolchain.toml`. Для сборки из корня репозитория выполните
 
 ```sh
-bun run --cwd packages/cli-rs cargo build --release --bin opencode-native
+cd packages/cli-rs
+python3 -B script/opentui_native.py
+cargo build --locked -p proteus-tui
 ```
 
-Always run cargo through `bun run cargo`: it installs OpenTUI's native library first, and cargo reads
-`.cargo/config.toml` only inside `packages/cli-rs`.
+Команды Cargo запускайте именно в `packages/cli-rs`, чтобы применялся
+файл `.cargo/config.toml`. Собранная программа находится в
+`target/debug/proteus-tui`, если переменная `CARGO_TARGET_DIR` не задана.
+Проверить её можно командой `target/debug/proteus-tui --version`.
 
-Run `target/release/opencode-native` in a project directory to open the TUI, or add `-c` to continue the last
-session there.
+Для поставки соберите `cargo build --locked --release -p proteus-tui`.
+Поместите `target/release/proteus-tui` рядом с основным `proteus`.
+Включите в материалы поставки [лицензию исходного проекта](../../LICENSE),
+лицензии ресурсов и каталог `.opentui/v0.9.15/host/licenses` с уведомлениями
+из релиза OpenTUI. На Windows у исполняемых файлов суффикс `.exe`.
 
-## Server
+## Сборка с ограничением ресурсов и без сети
 
-The client runs the server from `OPENCODE_TS_BIN`, else the `opencode` beside its own executable, else `opencode` on
-`PATH`. It shares sessions, the background service, and `cli.json` with the TypeScript client.
+На Linux сборка проверяется также с Rust 1.100.1 и одним заданием Cargo.
+В директории `packages/cli-rs` можно использовать следующие параметры.
 
-## Editor
+```sh
+export RUSTUP_TOOLCHAIN=1.100.1
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+python3 -B script/opentui_native.py --archive /path/to/opentui-native-v0.9.15-linux-x64.zip
+cargo build --offline --locked -p proteus-tui
+cargo test --offline --locked -p proteus-tui
+cargo test --offline --locked -p opencode-ui -p opencode-tui --lib
+```
 
-rust-analyzer finds no project at the repository root. Open `packages/cli-rs`, or set
-`"rust-analyzer.linkedProjects": ["packages/cli-rs/Cargo.toml"]`.
+Для работы без сети заранее заполните кэш Cargo, в том числе закреплённые
+Git-зависимости. В режиме по умолчанию скрипт загружает архив из
+[релиза OpenTUI 0.9.15](https://github.com/anomalyco/opentui/releases/tag/v0.9.15).
+Архив проверяется по SHA-256, заголовочный файл по контрольному значению
+из исходного проекта. Скрипт извлекает только статическую библиотеку,
+заголовок и лицензии. Повторный запуск сверяет файлы и не заменяет другую
+установку. Для иной цели укажите `--target` и присвойте выведенный путь
+переменной `OPENTUI_LIB_DIR` перед сборкой Cargo для этой цели.
 
-## Plugins
+## Подключение
 
-The client runs the TypeScript TUI plugins on its own Bun process. It also runs script plugins in its own process:
-a directory with a `plugin.toml` and an `init.js`, in a confined JavaScript.
+[Точка входа](crates/cli/src/main.rs) требует адрес адаптера на `127.0.0.1`
+через `--server` и одноразовый пароль в окружении процесса. Эти параметры
+формирует команда `proteus tui`. Пароль убирается из окружения до запуска
+потоков интерфейса. Выбор проекта и открытие чата через `--session` проверяет
+адаптер Core. При отсутствии запрошенного чата запуск завершается с ошибкой.
+Вкладки и параметры интерфейса сохраняются в отдельном каталоге Proteus.
 
-- [`docs/plugins.md`](docs/plugins.md): how plugins work and how to write one.
-- [`docs/plugin-abi.md`](docs/plugin-abi.md): the full plugin contract.
+Стандартный `opencode_tui::run` запускает оригинальные компоненты
+`crates/tui` и `crates/ui`. Данные чата поступают через `crates/api` и
+`crates/store`. Разрешения, инструменты, модели и сохранённые чаты остаются
+в Core. Загрузка сторонних расширений и запуск другого сервера исключены.
+Встроенные обработчики формул и диаграмм работают на Rust.
+Bun, Node.js и TypeScript для сборки и запуска этого клиента не требуются.
 
-## More
+## Происхождение
 
-- [`docs/architecture.md`](docs/architecture.md): the crates, the server connection, the store, and the TUI.
-- [`docs/testing.md`](docs/testing.md): the parity suites against the TypeScript client and the other checks.
+База этой ветки — [anomalyco/opencode v2.5.1](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2),
+коммит `d98c6c183c72d0f9aa66108721b2a27c04936df2`, каталог `packages/cli-rs`.
+Точка входа адаптирована из `crates/cli/src/commands/default.rs`.
+Проверки архива перенесены из `script/opentui-native.ts`.
+Пять встроенных звуков перенесены из `packages/ui/src/assets/audio`
+в `assets/audio`, тестовая тема из `packages/tui/src/theme/assets/tokyonight.json`
+в `assets/theme`, а контрольные данные для QR из
+`packages/util/test/fixtures/qr.json` в `parity/fixtures/qr.json`.
+Список исходных имён команд в `parity/fixtures/app-commands.txt` извлечён
+из `appCommands` в `packages/tui/src/app.tsx` указанного коммита.
+Полная исходная история доступна в ветке `dev`.

@@ -78,7 +78,7 @@ fn paste_chip_text_is_the_page_color_on_a_transparent_page() {
         catalog.load("system", mode).unwrap().theme
     };
     let mut unknown: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../../tui/src/theme/assets/tokyonight.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../assets/theme/tokyonight.json")).unwrap();
     unknown["theme"]["background"] = "none".into();
     let mut catalog = Catalog::default();
     catalog.set_custom(IndexMap::from([("unknown".to_owned(), unknown)]));
