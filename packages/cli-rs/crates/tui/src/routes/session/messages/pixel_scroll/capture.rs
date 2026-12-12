@@ -7,7 +7,6 @@ use opentui::{
     sys,
     term::TerminalPalette,
 };
-use unicode_width::UnicodeWidthChar;
 
 const MAX_FRAME: u32 = 512 * 1024;
 const MAX_VIEW: u32 = 128 * 1024;
@@ -93,24 +92,27 @@ pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<C
         let mut line = Vec::with_capacity(width as usize);
         for col in x..right {
             let i = (row * s.width + col) as usize;
-            // The trailing half can be just outside the crop.
-            if col + 1 < s.width && chars[i + 1] & sys::OT_CELL_CHAR_KIND_MASK == sys::OT_CELL_CHAR_CONTINUATION {
-                return None;
-            }
-            let mut ch = match chars[i] & sys::OT_CELL_CHAR_KIND_MASK {
-                0 => char::from_u32(chars[i])?,
+            // Use the actual cell footprint. A terminal may give the same
+            // character one or two columns depending on presentation.
+            let kind = chars[i] & sys::OT_CELL_CHAR_KIND_MASK;
+            let wide = kind != sys::OT_CELL_CHAR_CONTINUATION
+                && col + 1 < right
+                && chars[i + 1] & sys::OT_CELL_CHAR_KIND_MASK == sys::OT_CELL_CHAR_CONTINUATION;
+            let (mut ch, mut mark) = match kind {
+                0 => (char::from_u32(chars[i])?, None),
                 sys::OT_CELL_CHAR_GRAPHEME => {
                     if resolved.is_none() {
                         resolved = Some(Resolved::read(&lease, total)?);
                     }
-                    resolved.as_mut()?.scalar(i)?
+                    resolved.as_mut()?.glyph(i)?
                 }
-                _ => return None, // Image or continuation.
+                // A crop may start on the second cell. Keep the background.
+                sys::OT_CELL_CHAR_CONTINUATION => (' ', None),
+                _ => return None, // Inline image.
             };
-            if ch == '\0' {
+            if ch.is_control() {
                 ch = ' ';
-            } else if !ch.is_ascii_graphic() && ch.width() != Some(1) {
-                return None;
+                mark = None;
             }
             let (mut fg, mut bg) = (rgb(fg[i], &palette, true), rgb(bg[i], &palette, false));
             if attrs[i] & sys::OT_ATTR_INVERSE != 0 {
@@ -118,6 +120,7 @@ pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<C
             }
             if attrs[i] & sys::OT_ATTR_HIDDEN != 0 {
                 ch = ' ';
+                mark = None;
                 fg = bg;
             }
             let style = (attrs[i]
@@ -126,7 +129,7 @@ pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<C
                     | sys::OT_ATTR_ITALIC
                     | sys::OT_ATTR_UNDERLINE
                     | sys::OT_ATTR_STRIKETHROUGH)) as u8;
-            line.push(Cell { ch, fg, bg, style });
+            line.push(Cell { ch, mark, wide, fg, bg, style });
         }
         rows.push(line);
     }
@@ -177,21 +180,41 @@ impl Resolved {
     }
 
     // Each skipped cell is visited at most once. Its contents do not matter.
-    fn scalar(&mut self, index: usize) -> Option<char> {
+    fn glyph(&mut self, index: usize) -> Option<(char, Option<char>)> {
         for &length in self.lengths.get(self.index..index)? {
             self.offset += usize::from(length);
         }
         self.index = index;
         let end = self.offset + usize::from(*self.lengths.get(index)?);
         let mut chars = std::str::from_utf8(self.bytes.get(self.offset..end)?).ok()?.chars();
-        let ch = chars.next()?;
-        chars.next().is_none().then_some(ch)
+        // During motion keep a base and common combining accent. Joined
+        // emoji retain the original footprint. Kitty shapes the resting text.
+        let ch = chars.next().unwrap_or(' ');
+        let mark = chars.next().filter(|c| matches!(*c, '\u{0300}'..='\u{036f}'));
+        Some((ch, mark))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_text_keeps_columns_after_accents_and_joined_emoji() {
+        let clusters = ["xx", "е\u{301}", "🚀", "", "👩‍💻", "", "終", "", "a"];
+        let mut text = Resolved {
+            bytes: clusters.concat().into_bytes(),
+            lengths: clusters.map(|s| s.len() as u8).to_vec(),
+            index: 0,
+            offset: 0,
+        };
+        assert_eq!(text.glyph(1), Some(('е', Some('\u{301}'))));
+        assert_eq!(text.glyph(2), Some(('🚀', None)));
+        assert_eq!(text.glyph(4), Some(('👩', None)));
+        assert_eq!(text.glyph(6), Some(('終', None)));
+        assert_eq!(text.glyph(8), Some(('a', None)));
+        assert!(text.glyph(9).is_none());
+    }
 
     #[test]
     fn terminal_palette_overrides_only_nonliteral_colors() {

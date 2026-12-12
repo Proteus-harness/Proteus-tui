@@ -415,6 +415,11 @@ pub(in crate::routes::session) fn install(
         data.last_top = top;
         let manual = event.cause == ScrollCause::Wheel
             || (data.holding && event.cause == ScrollCause::Program && delta.unsigned_abs() <= 2);
+        // Repeated edge events and horizontal-only changes must not
+        // discard an in-flight glide to the last reachable row.
+        if manual && delta == 0 {
+            return;
+        }
         if !manual || Grid::read(&tui, &widget).and_then(|grid| data.wheel(grid, delta)).is_none() {
             data.active = None;
             return;

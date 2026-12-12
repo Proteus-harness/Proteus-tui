@@ -93,6 +93,8 @@ impl Layer {
         let mut dirty = dirty.into_iter().peekable();
         let mut allocated: usize = self.images.values().sum();
         let mut rgb = Vec::new();
+        let bytes_per_row = self.grid.width() as usize * self.grid.h as usize * 3;
+        let strip_limit = (768 * 1024 / bytes_per_row).clamp(1, MAX_STRIP);
         while let Some(&(first, _)) = dirty.peek() {
             let id = rand::random::<u32>() | 0x8000_0000;
             if self.images.contains_key(&id) {
@@ -100,7 +102,7 @@ impl Layer {
             }
             let mut n = 0;
             rgb.clear();
-            while n < MAX_STRIP
+            while n < strip_limit
                 && let Some((row, cells)) = dirty.next_if(|(row, _)| *row == first + n as i32)
             {
                 rgb.extend_from_slice(&raster.row(&cells)?);

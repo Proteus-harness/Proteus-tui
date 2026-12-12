@@ -2,6 +2,7 @@
 use freetype::{Face, Library, bitmap::PixelMode, face::LoadFlag};
 use opentui::sys;
 use std::{
+    cell::OnceCell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
     process::Command,
@@ -12,21 +13,26 @@ use zeno::{Command as PathCommand, Mask, PathBuilder};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Cell {
     pub ch: char,
+    pub mark: Option<char>,
+    pub wide: bool,
     pub style: u8,
     pub fg: [u8; 3],
     pub bg: [u8; 3],
 }
 
+const TILE_BUDGET: usize = 1024 * 1024;
 const ROW_BUDGET: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Raster {
     fonts: [Option<Face>; 4],
+    fallback: OnceCell<Vec<Face>>,
+    size: isize,
     baseline: i32,
     width: usize,
     height: usize,
     tiles: HashMap<Cell, Box<[u8]>>,
     fifo: VecDeque<Cell>,
-    limit: usize,
+    tile_bytes: usize,
     rows: VecDeque<(Box<[Cell]>, Box<[u8]>)>,
     row_bytes: usize,
 }
@@ -54,15 +60,16 @@ impl Raster {
                 *font = None;
             }
         }
-        let limit = (1024 * 1024 / (width * height * 3)).min(512);
         Some(Self {
             fonts,
+            fallback: OnceCell::new(),
+            size,
             baseline,
             width,
             height,
             tiles: HashMap::new(),
             fifo: VecDeque::new(),
-            limit,
+            tile_bytes: 0,
             rows: VecDeque::new(),
             row_bytes: 0,
         })
@@ -84,10 +91,14 @@ impl Raster {
             return Some(bytes.to_vec());
         }
         let mut rgb = vec![0; len];
-        for (i, &cell) in cells.iter().enumerate() {
+        let mut i = 0;
+        while i < cells.len() {
+            let mut cell = cells[i];
+            cell.wide &= i + 1 < cells.len();
+            let span = if cell.wide { 2 } else { 1 };
             let decorated = u32::from(cell.style) & (sys::OT_ATTR_UNDERLINE | sys::OT_ATTR_STRIKETHROUGH) != 0;
             let key = if (!decorated && (cell.ch.is_whitespace() || cell.ch.is_control())) || cell.fg == cell.bg {
-                Cell { ch: ' ', style: 0, fg: cell.bg, bg: cell.bg }
+                Cell { ch: ' ', mark: None, style: 0, fg: cell.bg, ..cell }
             } else {
                 cell
             };
@@ -95,15 +106,18 @@ impl Raster {
                 tile
             } else {
                 let data = self.tile(key)?;
-                if self.tiles.len() == self.limit {
-                    self.tiles.remove(&self.fifo.pop_front()?);
+                while self.tiles.len() >= 512 || self.tile_bytes + data.len() > TILE_BUDGET {
+                    self.tile_bytes -= self.tiles.remove(&self.fifo.pop_front()?)?.len();
                 }
+                self.tile_bytes += data.len();
                 self.fifo.push_back(key);
                 self.tiles.entry(key).or_insert(data)
             };
-            for (source, target) in tile.chunks_exact(line).zip(rgb[i * line..].chunks_mut(stride)) {
-                target[..line].copy_from_slice(source);
+            let bytes = span * line;
+            for (source, target) in tile.chunks_exact(bytes).zip(rgb[i * line..].chunks_mut(stride)) {
+                target[..bytes].copy_from_slice(source);
             }
+            i += span;
         }
         let cost = rgb.len() + std::mem::size_of_val(cells);
         if cost <= ROW_BUDGET {
@@ -118,7 +132,8 @@ impl Raster {
     }
 
     fn tile(&self, cell: Cell) -> Option<Box<[u8]>> {
-        let pixels = self.width * self.height;
+        let width = if cell.wide { self.width * 2 } else { self.width };
+        let pixels = width * self.height;
         let style = u32::from(cell.style);
         if matches!(cell.ch, ' ' | '\u{2800}') && style == 0 {
             return Some(cell.bg.repeat(pixels).into_boxed_slice());
@@ -126,41 +141,31 @@ impl Raster {
         let mut alpha = vec![0; pixels];
         if matches!(cell.ch, '\u{2801}'..='\u{28ff}') {
             let mut path = Vec::new();
-            braille(&mut path, cell.ch as u8, self.width, self.height);
-            Mask::new(&path).size(self.width as u32, self.height as u32).render_into(&mut alpha, None);
+            braille(&mut path, cell.ch as u8, width, self.height);
+            Mask::new(&path).size(width as u32, self.height as u32).render_into(&mut alpha, None);
         } else if !cell.ch.is_whitespace() && cell.ch != '\u{2800}' {
             let index = usize::from(style & sys::OT_ATTR_BOLD != 0) + 2 * usize::from(style & sys::OT_ATTR_ITALIC != 0);
-            let face = self.fonts[index].as_ref().or(self.fonts[0].as_ref())?;
-            let glyph = face.get_char_index(cell.ch as usize)?;
-            face.load_glyph(glyph, FLAGS).ok()?;
-            let slot = face.glyph();
-            let bitmap = slot.bitmap();
-            if bitmap.pixel_mode().ok()? != PixelMode::Gray {
-                return None;
-            }
-            let width = self.width.min(usize::try_from(bitmap.width()).ok()?);
-            let pitch = usize::try_from(bitmap.pitch()).ok()?;
-            let left = slot.bitmap_left().min((self.width - width) as i32);
-            for row in 0..bitmap.rows() {
-                let y = self.baseline - slot.bitmap_top() + row;
-                if !(0..self.height as i32).contains(&y) {
-                    continue;
-                }
-                let from = row as usize * pitch;
-                for (col, a) in bitmap.buffer().get(from..from + width)?.iter().enumerate() {
-                    let x = left + col as i32;
-                    if (0..self.width as i32).contains(&x) {
-                        alpha[y as usize * self.width + x as usize] = *a;
-                    }
-                }
+            let normal = self.fonts[0].as_ref()?;
+            let face = self.fonts[index].as_ref().unwrap_or(normal);
+            let metrics = Tile { width, height: self.height, baseline: self.baseline };
+            let mut paint = |ch, centered| {
+                metrics.draw(&mut alpha, face, ch, centered)
+                    || (index != 0 && metrics.draw(&mut alpha, normal, ch, centered))
+                    || self.fallbacks().iter().any(|font| metrics.draw(&mut alpha, font, ch, centered))
+            };
+            if !paint(cell.ch, cell.wide) {
+                // One missing glyph must not disable the whole viewport.
+                paint(char::REPLACEMENT_CHARACTER, true);
+            } else if let Some(mark) = cell.mark {
+                paint(mark, true);
             }
         }
         for (flag, y) in
             [(sys::OT_ATTR_UNDERLINE, self.baseline + 1), (sys::OT_ATTR_STRIKETHROUGH, self.baseline * 2 / 3)]
         {
             if style & flag != 0 && (0..self.height as i32).contains(&y) {
-                let at = y as usize * self.width;
-                alpha[at..at + self.width].fill(255);
+                let at = y as usize * width;
+                alpha[at..at + width].fill(255);
             }
         }
         let colors = Linear::get();
@@ -172,6 +177,63 @@ impl Raster {
             }
         }
         Some(data.into_boxed_slice())
+    }
+
+    fn fallbacks(&self) -> &[Face] {
+        self.fallback.get_or_init(|| {
+            let Ok(library) = Library::init() else { return Vec::new() };
+            fallback_files()
+                .iter()
+                .flatten()
+                .filter_map(|(path, index)| {
+                    let face = library.new_face(path, *index).ok()?;
+                    face.set_char_size(0, self.size, 96, 96).ok()?;
+                    Some(face)
+                })
+                .collect()
+        })
+    }
+}
+
+struct Tile {
+    width: usize,
+    height: usize,
+    baseline: i32,
+}
+
+impl Tile {
+    fn draw(&self, alpha: &mut [u8], face: &Face, ch: char, centered: bool) -> bool {
+        let Some(glyph) = face.get_char_index(ch as usize) else { return false };
+        if face.load_glyph(glyph, FLAGS).is_err() {
+            return false;
+        }
+        let slot = face.glyph();
+        let bitmap = slot.bitmap();
+        if !matches!(bitmap.pixel_mode(), Ok(PixelMode::Gray)) || bitmap.pitch() <= 0 || bitmap.rows() <= 0 {
+            return false;
+        }
+        let width = self.width.min(bitmap.width().max(0) as usize);
+        let left = if centered {
+            ((self.width - width) / 2) as i32
+        } else {
+            slot.bitmap_left().min((self.width - width) as i32)
+        };
+        let mut drawn = false;
+        for (row, pixels) in bitmap.buffer().chunks_exact(bitmap.pitch() as usize).enumerate() {
+            let y = self.baseline - slot.bitmap_top() + row as i32;
+            if !(0..self.height as i32).contains(&y) {
+                continue;
+            }
+            for (col, &a) in pixels.iter().take(width).enumerate() {
+                let x = left + col as i32;
+                if a != 0 && (0..self.width as i32).contains(&x) {
+                    let target = &mut alpha[y as usize * self.width + x as usize];
+                    *target = (*target).max(a);
+                    drawn = true;
+                }
+            }
+        }
+        drawn
     }
 }
 
@@ -261,31 +323,59 @@ pub(super) fn warm() {
         let _ = std::thread::Builder::new().name("tui-font".into()).spawn(|| {
             font_files();
             Linear::get();
+            fallback_files();
         });
     });
 }
 
 fn font_files() -> &'static [FontFile; 4] {
     FILES.get_or_init(|| {
-        ["", ":bold", ":italic", ":bold:italic"].map(|style| {
-            let output = Command::new("fc-match")
-                .args(["-f", "%{file}\n%{index}", &format!("DejaVu Sans Mono{style}")])
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let (file, index) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
-            let path = PathBuf::from(file);
-            let info = path.metadata().ok()?;
-            (info.is_file() && info.len() <= 16 * 1024 * 1024).then(|| (path, index.parse().unwrap_or(0)))
-        })
+        ["", ":bold", ":italic", ":bold:italic"].map(|style| match_font(&format!("DejaVu Sans Mono{style}")))
     })
+}
+
+fn fallback_files() -> &'static [FontFile; 3] {
+    static FILES: OnceLock<[FontFile; 3]> = OnceLock::new();
+    FILES.get_or_init(|| ["DejaVu Sans", "Symbola:charset=1f680", "Droid Sans Fallback:charset=754c"].map(match_font))
+}
+
+fn match_font(pattern: &str) -> FontFile {
+    let output = Command::new("fc-match").args(["-f", "%{file}\\n%{index}", pattern]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let (file, index) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
+    let path = PathBuf::from(file);
+    let info = path.metadata().ok()?;
+    (info.is_file() && info.len() <= 16 * 1024 * 1024).then(|| (path, index.parse().unwrap_or(0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wide_or_missing_glyph_preserves_the_following_columns() {
+        let Some(mut raster) = Raster::new(10, 21) else { return };
+        let plain = Cell { ch: 'A', mark: None, wide: false, style: 0, fg: [220; 3], bg: [0; 3] };
+        let accent = Cell { ch: 'е', mark: Some('\u{301}'), ..plain };
+        let reference = raster.row(&[plain, accent]).unwrap();
+        let row_bytes = 10 * 3;
+        for ch in ['漢', '🚀', '\u{10ffff}'] {
+            let wide = Cell { ch, wide: true, ..plain };
+            let cells = [wide, Cell { bg: [254; 3], ..plain }, plain, accent];
+            let data = raster.row(&cells).unwrap();
+            assert_eq!(data.len(), 4 * row_bytes * 21);
+            assert_eq!(data, raster.row(&cells).unwrap());
+            assert!(data.chunks_exact(4 * row_bytes).any(|row| row[..2 * row_bytes].iter().any(|&v| v > 0)));
+            for (line, expected) in data.chunks_exact(4 * row_bytes).zip(reference.chunks_exact(2 * row_bytes)) {
+                assert_eq!(&line[2 * row_bytes..], expected);
+                assert!(!line[..2 * row_bytes].contains(&254));
+            }
+            assert_eq!(raster.row(&[wide]).unwrap().len(), row_bytes * 21);
+            assert!(raster.tile_bytes <= TILE_BUDGET);
+        }
+    }
 
     #[test]
     fn antialiasing_is_in_linear_light() {
