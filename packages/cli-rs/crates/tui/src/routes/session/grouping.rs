@@ -893,7 +893,7 @@ impl GroupView {
             return (None, None);
         }
         let header = Header {
-            icon: if expanded { "−" } else { "+" },
+            icon: opencode_ui::disclosure(expanded),
             label,
             spinner: !expanded && active,
             color: HeaderColor::Muted,

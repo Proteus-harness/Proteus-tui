@@ -151,7 +151,9 @@ fn scroll_all() {
     let probe = Probe::start();
     first(&h);
     malloc.sample();
+    let id = SessionID(LONG.into());
     let mut steps = 0;
+    let mut max_loaded = 0;
     for command in ["session.page.down", "session.page.up"] {
         let mut screen = h.app.text();
         let mut still = 0;
@@ -159,21 +161,34 @@ fn scroll_all() {
             assert!(steps < 20_000, "{command} never reached an end:\n{screen}");
             h.dispatch(command);
             settle(&h.app);
+            assert!(
+                h.app.wait_until(WAIT, || {
+                    frame(&h.app);
+                    h.tui.synced() && !h.tui.data.read(|state| state.messages_loading(&id)) && !h.app.needs_frame()
+                }),
+                "page read did not settle"
+            );
+            max_loaded = max_loaded.max(h.tui.data.read(|state| state.messages(&id).len()));
             malloc.sample();
             steps += 1;
             let now = h.app.text();
             still = if now == screen { still + 1 } else { 0 };
             screen = now;
         }
+        if command == "session.page.down" {
+            assert!(screen.contains(&format!("Answer {TURNS}.{}", PARTS - 1)), "stopped before the tail:\n{screen}");
+        }
     }
     settle(&h.app);
-    let malloc = malloc.finish();
+    let mut malloc = malloc.finish();
+    malloc["max_loaded"] = json!(max_loaded);
+    assert!(max_loaded <= opencode_store::MAX_MESSAGES + opencode_store::PAGE_SIZE as usize);
     probe.finish_with("scroll_all", steps, malloc);
     let screen = h.app.text();
     assert!(screen.contains("Question 1 "), "the head never showed again:\n{screen}");
 }
 
-/// The jumps of a reader in a long session: Home (which loads every older page), End, Home and End again, then ten
+/// The jumps of a reader in a long session: Home, End, Home and End again, then ten
 /// steps back by user message from the bottom. A step that finds no target among the mounted rows mounts the next
 /// chunk; it used to mount every row.
 #[test]
@@ -184,10 +199,9 @@ fn jump_home_end() {
     settle(&h.app);
     let probe = Probe::start();
     first(&h);
-    for command in ["session.last", "session.first", "session.last"] {
-        h.dispatch(command);
-        settle(&h.app);
-    }
+    last(&h);
+    first(&h);
+    last(&h);
     for _ in 0..10 {
         h.dispatch("session.message.user.previous");
         settle(&h.app);
@@ -205,8 +219,7 @@ fn resize() {
     let h = mount(Server::new().long(), support::session_route(LONG), 120, 40);
     wait_tail(&h, LONG, TURNS);
     first(&h);
-    h.dispatch("session.last");
-    settle(&h.app);
+    last(&h);
     let probe = Probe::start();
     let sizes = [(100, 40), (80, 30), (60, 24), (140, 50), (90, 40), (120, 40)];
     for _ in 0..5 {
@@ -238,8 +251,7 @@ fn find_long() {
     h.app.set_verify(false);
     wait_tail(&h, LONG, TURNS);
     first(&h);
-    h.dispatch("session.last");
-    settle(&h.app);
+    last(&h);
     let probe = Probe::start();
     h.dispatch("session.find");
     frame(&h.app);
@@ -317,8 +329,7 @@ fn find_plugin_fences() {
     h.app.set_verify(false);
     wait_tail(&h, LONG, TURNS);
     first(&h);
-    h.dispatch("session.last");
-    settle(&h.app);
+    edge(&h, "session.last", &format!("msg_{TURNS:04}b"), &format!("Reply {TURNS}"));
     let live_before = live.lock().unwrap().len();
     assert!(live_before < TURNS, "expected most plugin fences off-window before Find (live={live_before})");
 
@@ -713,16 +724,29 @@ fn wait_tail(h: &support::Harness, session: &str, turns: usize) {
     assert!(loaded, "the tail never loaded:\n{}", h.app.text());
 }
 
-/// Jumps to the first message, which loads every older page, and paints until it shows.
-fn first(h: &support::Harness) {
-    let tui: &Rc<Tui> = &h.tui;
+/// The reader swaps a bounded window on Home and End. Wait for the
+/// requested edge to be visible instead of requiring all 500 messages.
+fn edge(h: &support::Harness, command: &str, target: &str, visible: &str) {
     let id = SessionID(LONG.into());
-    h.dispatch("session.first");
+    h.dispatch(command);
     let loaded = h.app.wait_until(WAIT, || {
-        tui.synced() && tui.data.read(|state| state.messages(&id).len() == 2 * TURNS && !state.messages_loading(&id))
+        frame(&h.app);
+        h.tui.synced()
+            && h.tui.data.read(|state| state.message(&id, target).is_some() && !state.messages_loading(&id))
+            && h.app.text().contains(visible)
     });
-    assert!(loaded, "the history never loaded:\n{}", h.app.text());
+    assert!(loaded, "{command} never showed {visible:?}:\n{}", h.app.text());
     settle(&h.app);
+    let count = h.tui.data.read(|state| state.messages(&id).len());
+    assert!(count <= opencode_store::MAX_MESSAGES, "{command} retained {count} messages");
+}
+
+fn first(h: &support::Harness) {
+    edge(h, "session.first", "msg_0001a", "Question 1 ");
+}
+
+fn last(h: &support::Harness) {
+    edge(h, "session.last", &format!("msg_{TURNS:04}b"), &format!("Answer {TURNS}.{}", PARTS - 1));
 }
 
 /// The bytes malloc has handed out and not taken back, for every thread and for OpenTUI's native side as well as
@@ -1046,14 +1070,13 @@ impl Server {
     }
 }
 
-/// Messages newest first, `limit` at a time, with a cursor that counts the messages older than the page.
+/// The real reader requests the head in ascending order and can page
+/// in either direction, even when the opposite edge has left the store.
 fn message_page(messages: &[String], query: &HashMap<String, String>) -> Bytes {
-    let limit: usize = query.get("limit").map_or(20, |limit| limit.parse().unwrap());
-    let end = query.get("cursor").map_or(messages.len(), |cursor| cursor.parse().unwrap());
-    let start = end.saturating_sub(limit);
-    let page: Vec<&str> = messages[start..end].iter().rev().map(String::as_str).collect();
-    let next = if start > 0 { format!("\"{start}\"") } else { "null".into() };
-    Bytes::from(format!("{{\"data\":[{}],\"cursor\":{{\"next\":{next}}}}}", page.join(",")))
+    let get = |key: &str| query.get(key).map_or("", String::as_str);
+    let (indices, cursors) = support::message_window(messages.len(), get("limit"), get("order"), get("cursor"));
+    let page: Vec<&str> = indices.iter().map(|&index| messages[index].as_str()).collect();
+    Bytes::from(format!("{{\"data\":[{}],\"cursor\":{cursors}}}", page.join(",")))
 }
 
 impl Transport for Server {

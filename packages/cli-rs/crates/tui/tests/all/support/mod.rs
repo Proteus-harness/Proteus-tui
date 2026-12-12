@@ -115,7 +115,17 @@ pub fn respond(status: u16, body: &Value) -> Response {
 /// `asc`), or on from `cursor` in its order, with cursors past the page's first and last message. A cursor here is
 /// `<a|d>:<index>:<p|n>`: `next` lists on in the page's order, `previous` back toward the other end.
 pub fn message_page(messages: &[Value], limit: &str, order: &str, cursor: &str) -> Value {
-    let (len, limit) = (messages.len(), limit.parse().unwrap_or(50));
+    let (page, cursors) = message_window(messages.len(), limit, order, cursor);
+    json!({
+        "data": page.iter().map(|index| messages[*index].clone()).collect::<Vec<_>>(),
+        "cursor": cursors,
+    })
+}
+
+/// The performance transport keeps pre-encoded messages and uses the same
+/// bidirectional paging as the interactive fixtures.
+pub fn message_window(len: usize, limit: &str, order: &str, cursor: &str) -> (Vec<usize>, Value) {
+    let limit: usize = limit.parse().unwrap_or(50);
     let parts: Vec<&str> = cursor.split(':').collect();
     let asc = if cursor.is_empty() { order == "asc" } else { parts[0] == "a" };
     let range = match parts[..] {
@@ -131,10 +141,11 @@ pub fn message_page(messages: &[Value], limit: &str, order: &str, cursor: &str) 
     };
     let page: Vec<usize> = if asc { range.collect() } else { range.rev().collect() };
     let cursor = |index: &usize, direction: &str| format!("{}:{index}:{direction}", if asc { "a" } else { "d" });
-    json!({
-        "data": page.iter().map(|index| messages[*index].clone()).collect::<Vec<_>>(),
-        "cursor": { "previous": page.first().map(|index| cursor(index, "p")), "next": page.last().map(|index| cursor(index, "n")) },
-    })
+    let cursors = json!({
+        "previous": page.first().map(|index| cursor(index, "p")),
+        "next": page.last().map(|index| cursor(index, "n")),
+    });
+    (page, cursors)
 }
 
 pub fn not_found() -> Reply {
