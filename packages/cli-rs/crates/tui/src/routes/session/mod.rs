@@ -40,6 +40,7 @@ pub struct Session {
     location: crate::routes::location_missing::LocationMissing,
     prompt: crate::prompt::editor::Prompt,
     blocked_by_request: Rc<Cell<bool>>,
+    parent_link: Text,
     /// The grammars of the first page are still to prewarm, once its read settles.
     prewarm: Cell<bool>,
 }
@@ -78,6 +79,26 @@ impl Session {
         let actions = actions::Actions::new(tui, &id, &scroll, &find, prompt_available);
         scroll.follow_submits(&prompt);
         let queued = queued::Queued::new(tui, &id, prompt.weak());
+        let parent_link = Text::new(app, "← Родительский чат  ·  Только чтение")
+            .fg(tui.page().text.feedback.info.base)
+            .wrap(WrapMode::None)
+            .truncate(true)
+            .selectable(false)
+            .mouse_pointer(MousePointer::POINTER)
+            .visible(false);
+        let child = id.clone();
+        let weak = tui.weak();
+        parent_link.on_click(move |cx, _| {
+            if let Some(tui) = weak.upgrade()
+                && let Some(parent) = read_only_parent(&tui, &child)
+            {
+                cx.stop_propagation();
+                tui.app.defer(bind!(tui, |tui, _| {
+                    crate::tabs::open(&tui, parent.as_str());
+                    tui.show_session(parent);
+                }));
+            }
+        });
         let rest = View::new(app)
             .column()
             .shrink(0.0)
@@ -85,6 +106,7 @@ impl Session {
             .child(form.root())
             .child(location.root())
             .child(find.root())
+            .child(&parent_link)
             .child(prompt.root());
         let composer = crate::composer::Composer::new(tui, &id, {
             let (rest, textarea) = (rest.clone(), prompt.textarea().clone());
@@ -169,6 +191,7 @@ impl Session {
             location,
             prompt,
             blocked_by_request,
+            parent_link,
             prewarm: Cell::new(true),
         }
     }
@@ -200,18 +223,20 @@ impl RouteView for Session {
         {
             self.find.sync(tui, changes.any(Touched::INFO));
         }
-        let prompting = self.permission.active() || self.form.active() || self.location.active();
+        let prompting = self.blocked_by_request.get();
         self.permission.sync(tui, changes);
         self.form.sync(tui, changes, self.permission.active());
         self.location.sync(tui);
         let next_blocked = self.permission.active() || self.form.active() || self.location.active();
-        self.blocked_by_request.set(next_blocked);
+        let read_only = read_only_parent(tui, &self.id).is_some();
+        self.parent_link.visible(read_only && !next_blocked);
+        self.blocked_by_request.set(next_blocked || read_only);
         if next_blocked && self.find.is_open() {
             self.find.close(tui, false);
         }
         // Before the composer follows: a composer that closes as a request shows must not focus the prompt it hides,
         // and one that opens as the last request goes takes the keys from the prompt shown here.
-        if next_blocked != prompting {
+        if self.blocked_by_request.get() != prompting {
             self.prompt.root().visible(prompting && !self.find.is_open());
             if prompting && tui.dialogs.is_open() {
                 tui.dialogs.refocus(self.prompt.textarea());
@@ -224,6 +249,9 @@ impl RouteView for Session {
         self.queued.sync(tui, changes, blocked);
         crate::plugins::host::changed(tui, changes, |changed| self.slot.borrow().sync(tui, changed));
         self.prompt.sync(tui, changes);
+        if read_only && tui.app.focused().is_some_and(|widget| widget.id() == self.prompt.textarea().id()) {
+            tui.app.blur();
+        }
         self.sidebar.sync(tui, changes);
     }
 
@@ -241,6 +269,7 @@ impl RouteView for Session {
         self.location.restyle(tui);
         self.prompt.restyle(tui);
         self.frame.restyle(tui);
+        self.parent_link.fg(tui.page().text.feedback.info.base);
         self.sidebar.restyle(tui);
         true
     }
@@ -254,9 +283,19 @@ impl RouteView for Session {
         {
             return Some(input.as_any());
         }
-        (!self.permission.active() && !self.location.active() && !self.composer.open())
-            .then(|| self.prompt.textarea().as_any())
+        (!self.blocked_by_request.get() && !self.composer.open()).then(|| self.prompt.textarea().as_any())
     }
+}
+
+fn read_only_parent(tui: &Tui, id: &SessionID) -> Option<SessionID> {
+    tui.data.read(|state| {
+        let data = state.session(id)?.metadata.as_ref()?.get("proteus")?;
+        if !data.get("readOnly")?.as_bool()? {
+            return None;
+        }
+        let parent = data.get("parentSessionID")?.as_str()?;
+        (parent != id.as_str() && parent.starts_with("ses_")).then(|| SessionID(parent.to_owned()))
+    })
 }
 
 fn composer_slot(tui: &Tui, parent: &View, id: &SessionID) -> opencode_plugin::SlotMount {

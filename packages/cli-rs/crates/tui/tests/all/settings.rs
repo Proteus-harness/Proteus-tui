@@ -84,7 +84,7 @@ fn settings_table_omits_service_highlights_and_advertises_only_command_hints() {
         ("session.new_location", json!("launch")),
         ("tabs.mode", json!("auto")),
         ("tabs.scope", json!("cwd")),
-        ("tabs.layout", json!("horizontal")),
+        ("tabs.layout", json!("auto")),
         ("tabs.indicators", json!("status")),
         ("diffs.wrap", json!("word")),
         ("scroll.kitty_smooth", json!(true)),

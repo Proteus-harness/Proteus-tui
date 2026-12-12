@@ -41,6 +41,8 @@ pub struct Frame {
     /// `session.sidebar` as last seen, so a change of it can be told from other config changes.
     sidebar_config: Cell<Option<Sidebar>>,
     pub(crate) strip: Custom<strip::Strip>,
+    tab_bar: View,
+    tab_menu: Text,
     main: View,
     /// The column under the routes that holds the `app` slot.
     column: View,
@@ -61,8 +63,18 @@ impl Frame {
     /// The frame's widgets; [`install`] places them once the TUI exists.
     pub fn new(app: &App, tui: Weak<Tui>) -> Self {
         let main = View::new(app).column().grow(1.0).basis(Length::Auto).min_height(0);
-        let strip = strip::new(app, tui.clone());
-        let routes = View::new(app).column().grow(1.0).min_height(0).child(&strip).child(&main);
+        let strip = strip::new(app, tui.clone()).grow(1.).shrink(1.).min_width(0);
+        let tab_menu =
+            Text::new(app, " ☰ ").width(3).height(1).shrink(0.).selectable(false).mouse_pointer(MousePointer::POINTER);
+        let weak = tui.clone();
+        tab_menu.on_click(move |cx, _| {
+            cx.stop_propagation();
+            cx.defer(bind!(weak, |tui, _| {
+                if vertical(&tui) { toggle_rail(&tui) } else { crate::dialogs::session_list::show(&tui) }
+            }));
+        });
+        let tab_bar = View::new(app).row().height(1).shrink(0.).child(&tab_menu).child(&strip);
+        let routes = View::new(app).column().grow(1.0).min_height(0).child(&tab_bar).child(&main);
         let column = View::new(app).column().grow(1.0).min_width(0).min_height(0).child(&routes);
         let rail = rail::new(app, tui.clone());
         let rail_tooltip = rail::tooltip(app, tui.clone());
@@ -109,6 +121,8 @@ impl Frame {
             resting: Cell::default(),
             sidebar_config: Cell::default(),
             strip,
+            tab_bar,
+            tab_menu,
             main,
             column,
             app: RefCell::default(),
@@ -171,7 +185,7 @@ impl Frame {
 
 fn tabs_rules() -> Rules {
     Rules {
-        default: Box::new(|_| SESSION_SIDEBAR_WIDTH),
+        default: Box::new(|tui| if adaptive(tui) { 27 } else { SESSION_SIDEBAR_WIDTH }),
         clamp: Box::new(|tui, width| layout::clamp_tabs_width(width, i64::from(tui.app.size().0))),
         from_mouse: Box::new(|_, x| i64::from(x) + 1),
         commit: Box::new(|tui, width| save_width(&tui.frame.tabs_resize, tui, "verticalTabsWidth", width)),
@@ -270,6 +284,7 @@ pub fn mount_app(tui: &Tui, remount: bool) {
 
 /// Restyles the `app` slot's claims in place, or mounts the slot again when one cannot.
 pub fn restyle_app(tui: &Tui) {
+    tui.frame.tab_menu.fg(tui.page().text.feedback.info.base);
     let slot = tui.frame.app.borrow().as_ref().map(|(_, slot)| slot.clone());
     if !slot.is_some_and(|slot| slot.restyle(tui)) {
         mount_app(tui, true);
@@ -345,9 +360,14 @@ fn visible(tui: &Tui) -> bool {
     available(tui) && !fullscreen_panel(tui)
 }
 
-/// Only the setting picks the orientation: no width turns the rail into the strip, which has no handle to drag back.
+fn adaptive(tui: &Tui) -> bool {
+    tui.config().tabs.layout == TabsLayout::Auto
+}
+
+/// Keep explicitly chosen layouts. Auto reserves room for the chat and
+/// switches to the horizontal strip on a narrow terminal.
 fn vertical(tui: &Tui) -> bool {
-    tui.config().tabs.layout == TabsLayout::Vertical
+    tui.config().tabs.layout == TabsLayout::Vertical || (adaptive(tui) && tui.app.size().0 >= 112)
 }
 
 /// Shows or hides the vertical tabs.
@@ -364,7 +384,7 @@ pub(crate) fn rail_hidden(tui: &Tui) -> bool {
 }
 
 fn stored_hidden(tui: &Tui) -> bool {
-    tui.frame.layout.borrow()[TABS_HIDDEN] == json!(true)
+    tui.frame.layout.borrow()[TABS_HIDDEN].as_bool().unwrap_or_else(|| adaptive(tui) && tui.tabs.tabs(tui).len() < 2)
 }
 
 /// Hides the vertical tabs, or shows them again.
@@ -375,7 +395,7 @@ pub(crate) fn toggle_rail(tui: &Tui) {
 /// Hides or shows the vertical tabs, by key, command or drag. The first hide says how to bring them back.
 fn set_rail_hidden(tui: &Tui, hide: bool) {
     save_layout(tui, TABS_HIDDEN, json!(hide), None);
-    if hide && tui.frame.layout.borrow()[TABS_HINTED] != json!(true) {
+    if hide && !adaptive(tui) && tui.frame.layout.borrow()[TABS_HINTED] != json!(true) {
         save_layout(tui, TABS_HINTED, json!(true), None);
         let message = match tui.keymap.shortcut(TOGGLE_TABS) {
             Some(key) => format!("Tabs hidden · {key}"),
@@ -521,8 +541,12 @@ pub(crate) fn sync(tui: &Tui) {
     let visible = visible(tui);
     let docked = visible && vertical && !hidden;
     // Hidden, the rail's handle waits at the screen's left edge, where a click or a drag brings the tabs back.
-    let edge = visible && hidden && tabs_toggle_available(tui);
-    frame.strip.visible(visible && !vertical);
+    let auto = adaptive(tui);
+    let edge = visible && hidden && !auto && tabs_toggle_available(tui);
+    let above = visible && (!vertical || (auto && hidden));
+    frame.tab_bar.visible(above);
+    frame.tab_menu.visible(above && auto && width > 7).fg(tui.page().text.feedback.info.base);
+    frame.strip.visible(above);
     let shown = frame.rail.is_visible();
     frame.rail.visible(docked);
     frame.rail_handle.visible(docked || edge);
@@ -535,7 +559,7 @@ pub(crate) fn sync(tui: &Tui) {
         session.layout(tui);
     }
     relay_sidebar(tui, None);
-    if !visible || vertical {
+    if !above {
         strip::forget(&frame.strip);
     }
     // A hidden rail paints nothing and takes no pointer, so what it forgets keeps until it shows again.

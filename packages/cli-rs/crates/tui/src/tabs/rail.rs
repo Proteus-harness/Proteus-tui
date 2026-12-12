@@ -133,7 +133,7 @@ pub fn new(app: &App, tui: Weak<Tui>) -> Custom<Rail> {
             let y = i32::from(event.y) - rect.screen_y.floor() as i32;
             let clickable = hover.with(|rail| {
                 let compact = rail.compact(rect.width as u32);
-                rail.row_at(compact, y).is_some() || (compact && y == 1)
+                rail.row_at(compact, y).is_some() || (compact && y == 1) || (!compact && y == 0)
             });
             hover.mouse_pointer(opencode_ui::click_pointer(clickable));
         }
@@ -817,6 +817,13 @@ impl Component for Rail {
             painter.text(0, 2, &glyph.repeat(width as usize), Style::new().fg(highlight).bg(bg));
         } else {
             painter.fill(0, 0, width, 1, background);
+            let title = format!("‹ Вкладки · {}", items.len());
+            painter.text(
+                1,
+                0,
+                if width >= 18 { &title } else { "‹ Вкладки" },
+                Style::new().fg(theme.text.feedback.info.base),
+            );
         }
         *self.rows.borrow_mut() = rows;
         *self.titles.borrow_mut() = titles;
@@ -863,7 +870,7 @@ impl Component for Rail {
             MouseEventKind::Down(MouseButton::Left) => {
                 let row = self.row_at(compact, y);
                 self.dragged = false;
-                self.search_pressed = compact && y == 1;
+                self.search_pressed = if compact { y == 1 } else { y == 0 };
                 self.add_pressed = row.as_ref().is_some_and(Option::is_none);
                 self.pressed = row.flatten();
                 if self.pressed.is_some() {
@@ -887,8 +894,12 @@ impl Component for Rail {
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if std::mem::take(&mut self.search_pressed) && compact && y == 1 {
-                    defer(cx, Box::new(crate::dialogs::session_list::show));
+                if std::mem::take(&mut self.search_pressed) {
+                    if compact && y == 1 {
+                        defer(cx, Box::new(crate::dialogs::session_list::show));
+                    } else if !compact && y == 0 {
+                        defer(cx, Box::new(crate::frame::toggle_rail));
+                    }
                     return true;
                 }
                 if std::mem::take(&mut self.add_pressed)

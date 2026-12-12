@@ -82,7 +82,7 @@ fn decode_and_resolve_profile_values() {
         "attention":{"notifications":false,"sound":false,"volume":0.4,"sound_pack":"opencode.default","sounds":{}},
         "leader":{"timeout":2000}, "mouse":true, "cursor":{"style":"block","blinking":true},
         "session":{"new_location":"launch","permissions":"prompt","tps":true},
-        "tabs":{"mode":"auto","enabled":true,"scope":"cwd","layout":"horizontal","indicators":"status"}
+        "tabs":{"mode":"auto","enabled":true,"scope":"cwd","layout":"auto","indicators":"status"}
     });
     let mut valid = 0;
     for case in cases {

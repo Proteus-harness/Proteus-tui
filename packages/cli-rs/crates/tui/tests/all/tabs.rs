@@ -115,6 +115,31 @@ fn cwd() -> String {
 }
 
 #[test]
+fn auto_layout_shows_a_left_list_and_switches_back_on_narrow_windows() {
+    let h = mount(140, json!({"animations":false,"session":{"sidebar":"hide"}}));
+    h.wait_for("☰");
+    assert_eq!(h.tui.frame.rail_width(&h.tui), 0);
+    h.open("ses_b");
+    let screen = h.wait_for_all(&["Вкладки · 2", "Fix the parser", "Write the docs"]);
+    assert_eq!(h.tui.frame.rail_width(&h.tui), 27, "{screen}");
+    let (x, y) = support::at(&screen, "Вкладки").unwrap();
+    h.app.click(x, y);
+    let strip = h.wait_for("☰");
+    assert_eq!(h.tui.frame.rail_width(&h.tui), 0);
+    let (x, y) = support::at(&strip, "☰").unwrap();
+    h.app.click(x, y);
+    h.wait_for("Вкладки · 2");
+    h.app.resize(76, 30);
+    let narrow = h.wait_for("☰");
+    assert!(!narrow.contains("Вкладки · 2"), "{narrow}");
+    h.app.resize(140, 30);
+    let screen = h.wait_for("Вкладки · 2");
+    let (x, y) = support::at(&screen, "Fix the parser").unwrap();
+    h.app.click(x, y);
+    h.wait_tabs(&["ses_a", "ses_b"], Some("ses_a"));
+}
+
+#[test]
 fn tabs_open_close_and_persist_in_the_cwd_scope() {
     let h = mount(100, json!({ "animations": false }));
     h.open("ses_b");

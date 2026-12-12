@@ -179,7 +179,7 @@ literals!(NewLocation { Launch = "launch", Inherit = "inherit" });
 literals!(Permissions { Prompt = "prompt", Autoaccept = "autoaccept" });
 literals!(TabsMode { Auto = "auto", On = "on", Off = "off" });
 literals!(TabsScope { Global = "global", Cwd = "cwd" });
-literals!(TabsLayout { Horizontal = "horizontal", Vertical = "vertical" });
+literals!(TabsLayout { Auto = "auto", Horizontal = "horizontal", Vertical = "vertical" });
 literals!(TabsIndicators { Status = "status", Numbers = "numbers" });
 literals!(MiniWorkSpinner {
     BlockSoftSlide = "block-soft-slide",
@@ -711,7 +711,7 @@ impl Resolved {
                 mode,
                 enabled: mode == TabsMode::On || (mode == TabsMode::Auto && !herdr),
                 scope: tabs.scope.unwrap_or(TabsScope::Cwd),
-                layout: tabs.layout.unwrap_or(TabsLayout::Horizontal),
+                layout: tabs.layout.unwrap_or(TabsLayout::Auto),
                 indicators: tabs.indicators.unwrap_or(TabsIndicators::Status),
             },
             info,

@@ -16,6 +16,16 @@ fn fake(messages: Vec<Value>, permissions: Vec<Value>) -> Fake {
         ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
         ("GET", "/api/session/ses_t") => (200, json!({ "data": session("ses_t", "Tools") })),
         ("GET", "/api/session/ses_child") => (200, json!({ "data": session("ses_child", "Child work") })),
+        ("GET", "/api/session/ses_agent_test") => (
+            200,
+            json!({ "data": support::merge(
+            session("ses_agent_test", "Agent view"),
+            json!({"metadata":{"proteus":{"readOnly":true,"parentSessionID":"ses_t"}}}),
+        ) }),
+        ),
+        ("GET", "/api/session/ses_agent_test/message") => {
+            (200, json!({ "data": [support::user("msg_child", 2000, "Agent input")], "cursor": {} }))
+        }
         ("GET", "/api/session/ses_t/message") => {
             (200, json!({ "data": messages.iter().rev().collect::<Vec<_>>(), "cursor": {} }))
         }
@@ -974,6 +984,27 @@ fn a_subagent_row_opens_its_child_session() {
     assert_eq!(*h.tui.route(), support::session_route("ses_child"));
     assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_t", "ses_child"]);
     assert_eq!(h.text(), "child draft");
+}
+
+#[test]
+fn a_bound_child_is_read_only_and_its_back_link_restores_the_parent_draft() {
+    let call = tool(
+        "tc",
+        "task",
+        completed(json!({"agent":"review","description":"Read child"}), "done", json!({"sessionID":"ses_agent_test"})),
+    );
+    let h = open(114, 36, turn(vec![call]), Vec::new());
+    h.wait_for("Read child");
+    h.app.type_text("Parent changes");
+    h.click("Read child");
+    let child = h.wait_for_all(&["Родительский чат", "Только чтение", "Agent input"]);
+    assert!(!child.contains("Parent changes"), "{child}");
+    h.app.type_text("xyz");
+    h.app.press("enter");
+    assert!(!h.log().iter().any(|e| e.contains("ses_agent_test/prompt")));
+    h.click("Родительский чат");
+    h.wait_for_all(&["Parent changes", "Read child"]);
+    assert_eq!(h.text(), "Parent changes");
 }
 
 #[test]

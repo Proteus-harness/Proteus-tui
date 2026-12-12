@@ -363,6 +363,9 @@ fn tool_rows() {
     assert!(!screen.contains("let value_"), "the closed patch allocated a diff:\n{screen}");
     let (x, y) = support::at(&screen, "apply_patch src/big.rs").unwrap_or_else(|| panic!("{screen}"));
     h.app.click(x, y);
+    settle(&h.app);
+    // The disclosure keeps its header in place at the bottom of the viewport.
+    h.dispatch("session.page.down");
     h.wait_for("let value_");
 }
 
