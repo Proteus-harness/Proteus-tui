@@ -318,7 +318,12 @@ fn proteus_unknown_command_stays_in_draft_and_double_slash_is_literal() {
     setup.app.press("return");
     let sent = setup.wait_request("POST", "/prompt", 1);
     assert_eq!(sent[0]["text"], "/review now");
-    assert!(setup.wait_history(1).contains("//review now"));
+    // Ctrl+C saves the long rejected draft. The history worker appends the
+    // submitted prompt after it, independently of the recorded HTTP request.
+    let history = setup.wait_history(2);
+    let mut entries = history.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    assert_eq!(entries.next().unwrap()["text"], "/disconnected example");
+    assert_eq!(entries.next().unwrap()["text"], "//review now");
     assert!(setup.requests("POST", "/command").is_empty());
     setup.app.type_text("!example");
     setup.app.press("return");
