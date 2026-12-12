@@ -10,7 +10,7 @@ use opentui::testing::TestApp;
 fn a_theme_change_keeps_a_pending_leader_and_the_focus() {
     let app = TestApp::new(80, 30);
     let tui = opencode_tui::mount(&app, support::deps(Arc::new(support::empty())));
-    support::wait_for(&app, "█▀▀█");
+    support::wait_for(&app, "Введите задачу…");
 
     // The terminal reports a light background between the leader and its second key.
     app.press("ctrl+x");
@@ -38,7 +38,7 @@ fn the_system_theme_follows_the_terminal_palette_after_a_color_scheme_change() {
     let info = opencode_local::cli_config::Info { theme: Some(theme), ..Default::default() };
     let deps = Deps { config: support::config(info), route: Route::Home, ..support::deps(Arc::new(support::empty())) };
     let tui = opencode_tui::mount(&app, deps);
-    support::wait_for(&app, "█▀▀█");
+    support::wait_for(&app, "Введите задачу…");
     let foreground = Color::rgb(0xe0, 0xd0, 0xc0);
     assert_ne!(tui.page().text.base, foreground);
 
@@ -53,5 +53,5 @@ fn the_system_theme_follows_the_terminal_palette_after_a_color_scheme_change() {
         app.event(Event::Color(color));
     }
     assert_eq!(tui.page().text.base, foreground, "the system theme takes the new foreground");
-    support::wait_for(&app, "█▀▀█");
+    support::wait_for(&app, "Введите задачу…");
 }

@@ -1,7 +1,5 @@
 //! Home route, prompt and footer.
 
-use opencode_ui::theme::tint;
-
 use super::RouteView;
 
 use crate::prelude::*;
@@ -32,10 +30,16 @@ const PALETTE: [Color; 9] = [
     Color::rgb(153, 0, 48),
 ];
 
-pub(crate) const LOGO_LEFT: [&str; 4] = ["              ", "█▀▀█ █▀▀█ █▀▀█", "█▄▄█ █▄▄▀ █__█", "█    █  █ ▀▀▀▀"];
-pub(crate) const LOGO_RIGHT: [&str; 4] =
-    ["                    ", "▀▀█▀▀ █▀▀▀ █  █ █▀▀▀", "  █   █^^~ █__█ ▀▀▀█", "  ▀   ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"];
-pub(crate) const GO_RIGHT: [&str; 4] = ["    ", "█▀▀█", "█  █", "▀  ▀"];
+// The colored project mark is the P. The R uses both half-blocks for a
+// diagonal leg. All six glyphs share the mark's ten-pixel cap height.
+pub(crate) const LETTERS: [&str; 5] = [
+    " ██████▄  ▄█████▄  ████████  ███████  ██   ██  ▄██████",
+    " ██   ██  ██   ██     ██     ██       ██   ██  ██     ",
+    " ██████▀  ██   ██     ██     ██████   ██   ██  ▀█████▄",
+    " ██ ▀█▄   ██   ██     ██     ██       ██   ██       ██",
+    " ██  ▀██  ▀█████▀     ██     ███████  ▀█████▀  ██████▀",
+];
+pub(crate) const LOGO_COLUMNS: u16 = 66;
 
 pub(crate) fn mark(row: usize) -> impl Iterator<Item = (char, Option<Color>, Option<Color>)> {
     let color = |pixel: u8| PALETTE.get(pixel.wrapping_sub(b'a') as usize).copied();
@@ -180,13 +184,8 @@ pub(crate) fn paint_logo(app: &App, logo: &View, theme: &Theme, width: u16, heig
                 Span::styled(ch.to_string(), style)
             })
             .collect();
-        if width >= 54 {
-            line.push(Span::styled("   ", Style::new()));
-            if row < 4 {
-                line.extend(spans(theme, LOGO_LEFT[row], theme.text.base, true));
-                line.push(Span::styled(" ", Style::new()));
-                line.extend(spans(theme, LOGO_RIGHT[row], theme.text.base, true));
-            }
+        if width >= LOGO_COLUMNS + 4 {
+            line.push(Span::styled(LETTERS[row], Style::new().fg(theme.text.base)));
         }
         logo.add(&Text::new(app, line).selectable(false));
     }
@@ -202,25 +201,8 @@ mod brand_tests {
         assert_eq!(cells.iter().filter(|v| v.0 == ' ').count(), 32);
         assert!(PALETTE.iter().all(|c| cells.iter().any(|(_, a, b)| a.as_ref() == Some(c) || b.as_ref() == Some(c))));
         assert_eq!(cells[2], ('▀', Some(PALETTE[1]), Some(PALETTE[0])));
-        assert!(LOGO_LEFT.iter().all(|s| s.chars().count() == 14));
-        assert!(LOGO_RIGHT.iter().all(|s| s.chars().count() == 20));
+        assert!(LETTERS.iter().all(|s| s.chars().count() + 12 == usize::from(LOGO_COLUMNS)));
+        assert!(LETTERS[3].starts_with(" ██ ▀█▄"));
+        assert!(LETTERS[4].starts_with(" ██  ▀██"));
     }
-}
-
-/// `renderLine`: one span per cell, so each shadow cell gets its own colors.
-fn spans(theme: &Theme, line: &str, fg: Color, bold: bool) -> Vec<Span<'static>> {
-    let shadow = tint(theme.background.base, fg, 0.25);
-    let attributes = if bold { Attributes::BOLD } else { Attributes::NONE };
-    line.chars()
-        .map(|char| {
-            let (text, style) = match char {
-                '_' => (' ', Style::new().fg(fg).bg(shadow)),
-                '^' => ('▀', Style::new().fg(fg).bg(shadow)),
-                '~' => ('▀', Style::new().fg(shadow)),
-                ',' => ('▄', Style::new().fg(shadow)),
-                char => (char, Style::new().fg(fg)),
-            };
-            Span::styled(text.to_string(), style.add(attributes))
-        })
-        .collect()
 }

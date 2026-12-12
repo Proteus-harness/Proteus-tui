@@ -238,51 +238,29 @@ fn calendar(read: &dyn Read, stats: &SessionStatsInfo, width: u16) -> Node {
 }
 
 fn logo(read: &dyn Read, width: u16, height: u16) -> Node {
-    use crate::routes::home::{GO_RIGHT, LOGO_LEFT, LOGO_RIGHT};
-    let (base, muted, background) =
-        (color(read, "text.base"), color(read, "text.muted"), color(read, "background.base"));
-    let line = |left: Option<&str>, right: Option<&str>| {
-        let mut row = Vec::new();
-        if let Some(left) = left {
-            row.push(Node::text(spans(left, muted, background, false)).unselectable());
+    use crate::routes::home::{LETTERS, LOGO_COLUMNS, mark};
+    let mut rows = Vec::new();
+    if height >= 13 && width >= 14 {
+        for (row, letters) in LETTERS.iter().enumerate() {
+            let mut line: Vec<_> = mark(row)
+                .map(|(ch, fg, bg)| {
+                    let mut part = Span::new(ch);
+                    if let Some(c) = fg {
+                        part = part.fg(rgba(c));
+                    }
+                    if let Some(c) = bg {
+                        part.bg = Some(rgba(c).into());
+                    }
+                    part
+                })
+                .collect();
+            if width >= LOGO_COLUMNS + 4 {
+                line.push(Span::new(*letters).fg(rgba(color(read, "text.base"))));
+            }
+            rows.push(Node::text(line).unselectable());
         }
-        if let Some(right) = right {
-            row.push(Node::text(spans(right, base, background, true)).unselectable());
-        }
-        Node::row(row).gap(1)
-    };
-    let rows: Vec<Node> = if height < 12 {
-        Vec::new()
-    } else if width < 22 {
-        GO_RIGHT[1..].iter().map(|right| line(None, Some(right))).collect()
-    } else if width < 44 {
-        LOGO_LEFT[1..]
-            .iter()
-            .map(|left| line(Some(left), None))
-            .chain(LOGO_RIGHT.iter().map(|right| line(None, Some(right))))
-            .collect()
-    } else {
-        LOGO_LEFT.iter().zip(LOGO_RIGHT).map(|(left, right)| line(Some(left), Some(right))).collect()
-    };
+    }
     Node::column(rows).layout(Layout::default().shrink(false))
-}
-
-/// `renderLine`: one span per cell, so each shadow cell gets its own colors.
-fn spans(line: &str, fg: Color, background: Color, bold: bool) -> Vec<Span> {
-    let shadow = rgba(tint(background, fg, 0.25));
-    let fg = rgba(fg);
-    line.chars()
-        .map(|char| {
-            let (text, fg, bg) = match char {
-                '_' => (' ', fg, Some(shadow)),
-                '^' => ('▀', fg, Some(shadow)),
-                '~' => ('▀', shadow, None),
-                ',' => ('▄', shadow, None),
-                char => (char, fg, None),
-            };
-            Span { bold, bg: bg.map(Into::into), ..Span::new(text).fg(fg) }
-        })
-        .collect()
 }
 
 fn color(read: &dyn Read, token: &str) -> Color {

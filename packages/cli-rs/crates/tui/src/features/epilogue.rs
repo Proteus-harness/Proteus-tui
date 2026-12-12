@@ -6,7 +6,7 @@ const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[90m";
 
-use crate::routes::home::{LOGO_LEFT, LOGO_RIGHT, mark};
+use crate::routes::home::{LETTERS, LOGO_COLUMNS, mark};
 
 #[derive(Default)]
 pub struct Epilogue {
@@ -112,17 +112,7 @@ fn render(session: Option<(&str, &str)>, updated: Option<&str>, cli: &str) -> Op
 }
 
 fn wordmark(pad: &str) -> Vec<String> {
-    let draw = |line: &str, fg: &str, shadow: &str, bg: &str| -> String {
-        line.chars()
-            .map(|char| match char {
-                '_' => format!("{bg} {RESET}"),
-                '^' => format!("{fg}{bg}▀{RESET}"),
-                '~' => format!("{shadow}▀{RESET}"),
-                ' ' => " ".to_owned(),
-                char => format!("{fg}{char}{RESET}"),
-            })
-            .collect()
-    };
+    let width = std::env::var("COLUMNS").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(80);
     let colored = std::env::var_os("NO_COLOR").is_none();
     (0..5)
         .map(|row| {
@@ -140,10 +130,8 @@ fn wordmark(pad: &str) -> Vec<String> {
                     line.push(if ch == ' ' { ' ' } else { '█' });
                 }
             }
-            if row > 0 && row < 4 {
-                let left = draw(LOGO_LEFT[row], BOLD, "\x1b[38;5;238m", "\x1b[48;5;238m");
-                let right = draw(LOGO_RIGHT[row], BOLD, "\x1b[38;5;238m", "\x1b[48;5;238m");
-                line.push_str(&format!("   {left} {right}"));
+            if width >= LOGO_COLUMNS + pad.len() as u16 {
+                line.push_str(LETTERS[row]);
             }
             line
         })
