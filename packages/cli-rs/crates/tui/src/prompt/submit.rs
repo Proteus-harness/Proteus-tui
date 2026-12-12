@@ -53,7 +53,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     }
     let exit = matches!(trimmed, "exit" | "quit" | ":q");
     let text = super::paste::expanded_text(prompt);
-    let slash = local_slash(tui, &text);
+    let menu = if commands::slash_head(&text).is_some() {
+        commands::Menu::new(tui.keymap.commands())
+    } else {
+        commands::Menu::default()
+    };
+    let slash = menu.local_action(&text);
     if queue && (exit || slash.is_some()) {
         warn(tui, "This prompt cannot be queued");
         return false;
@@ -84,8 +89,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return true;
     };
     prompt.startup.take();
-    let Some(submission) = commands::submission(&text, |name| catalog.commands.iter().any(|item| item.name == name))
-    else {
+    let Some(submission) = menu.submit(&text, &catalog.commands) else {
         warn(tui, "Неизвестная команда. Начните с //, чтобы отправить текст с символом /.");
         return false;
     };
@@ -416,15 +420,6 @@ fn steer_first_queued(tui: &Tui, session: &SessionID) -> bool {
         |_, _| {},
     );
     true
-}
-
-fn local_slash(tui: &Tui, text: &str) -> Option<(String, String)> {
-    let (name, arguments) = commands::slash_head(text)?;
-    tui.keymap.commands().into_iter().find_map(|command| {
-        let slash = command.slash.as_ref().filter(|slash| slash.arguments || arguments.trim().is_empty())?;
-        (slash.name == name || slash.aliases.iter().any(|alias| alias == name))
-            .then(|| (command.id.clone(), arguments.to_owned()))
-    })
 }
 
 fn warn(tui: &Tui, message: &str) {

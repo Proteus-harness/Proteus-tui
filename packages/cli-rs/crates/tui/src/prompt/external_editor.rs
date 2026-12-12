@@ -11,9 +11,7 @@ use crate::prelude::*;
 
 pub fn open(tui: &Tui, prompt: &Rc<Inner>) {
     tui.dialogs.clear();
-    let Some(command) =
-        ["VISUAL", "EDITOR"].iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-    else {
+    let Some(command) = crate::features::commands::editor_command() else {
         failed(tui, "Set $VISUAL or $EDITOR to open an external editor");
         return;
     };

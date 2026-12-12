@@ -1157,21 +1157,25 @@ fn directory_argument(tui: &Tui, before: &str) -> Option<usize> {
 }
 
 fn command_items(tui: &Tui, location: &Location) -> Vec<Item> {
-    let mut items: Vec<Item> = tui
-        .keymap
-        .commands()
-        .into_iter()
-        .filter_map(|command| {
-            let slash = command.slash?;
+    let menu = crate::features::commands::Menu::new(tui.keymap.commands());
+    let mut items: Vec<Item> = menu
+        .local
+        .iter()
+        .map(|command| {
+            let slash = &command.slash;
             let display = format!("/{}", slash.name);
-            let action = if slash.arguments { Action::Slash(slash.name) } else { Action::Run(command.id) };
-            let description = command.description.or(command.title);
-            Some(Item { aliases: slash.aliases, description, ..Item::new(display, action) })
+            let action =
+                if slash.arguments { Action::Slash(slash.name.clone()) } else { Action::Run(command.id.clone()) };
+            Item {
+                aliases: slash.aliases.clone(),
+                description: command.description.clone(),
+                ..Item::new(display, action)
+            }
         })
         .collect();
     let server =
         tui.data.read(|state| state.location(Some(location)).and_then(|data| data.command.clone()).unwrap_or_default());
-    items.extend(server.iter().map(|command| Item {
+    items.extend(menu.server(&server).map(|command| Item {
         description: command.description.clone(),
         queueable: true,
         ..Item::new(format!("/{}", command.name), Action::Slash(command.name.clone()))

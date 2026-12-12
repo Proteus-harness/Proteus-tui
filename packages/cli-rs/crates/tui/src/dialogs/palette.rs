@@ -69,6 +69,10 @@ struct State {
 }
 
 impl Lookup for Palette {
+    fn pin_suggestions(&self) -> bool {
+        true
+    }
+
     fn commands(&self) -> Vec<SelectOption<String>> {
         let Some(tui) = self.tui.upgrade() else { return Vec::new() };
         let Some(prompt) = tui.prompt.current.borrow().upgrade() else { return Vec::new() };
@@ -76,9 +80,8 @@ impl Lookup for Palette {
         if !prompt.submittable(&tui) {
             return Vec::new();
         }
-        catalog
-            .commands
-            .iter()
+        let menu = crate::features::commands::Menu::new(tui.keymap.commands());
+        menu.server(&catalog.commands)
             .map(|command| {
                 let label = format!("/{}", command.name);
                 let input = format!("{label} ");
