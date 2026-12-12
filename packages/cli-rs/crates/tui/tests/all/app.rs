@@ -38,18 +38,8 @@ fn scenarios() {
     assert!(!recordings.is_empty(), "no P-APP recording matches {only:?}");
     let mut failed = Vec::new();
     for recording in &recordings {
-        // An npm scenario runs its packages on the JS host, so without bun it is skipped, as the JS host's own rows are
-        // (`OPENCODE_RS_REQUIRE_TS=1` makes a missing bun fail instead).
-        let npm = recording.env.get("OPENCODE_PARITY_PLUGIN").is_some_and(|plugin| plugin == "npm");
-        #[cfg(feature = "ts")]
-        if npm && crate::plugin_pipe::bun().is_none() {
-            eprintln!("skip {} (no bun)", recording.scenario);
-            continue;
-        }
-        // A build without the `ts` feature has no JS host to run them on (ts-feature).
-        #[cfg(not(feature = "ts"))]
-        if npm {
-            eprintln!("skip {} (built without the ts feature)", recording.scenario);
+        // The native client does not execute upstream package plugins.
+        if recording.env.get("OPENCODE_PARITY_PLUGIN").is_some_and(|plugin| plugin == "npm") {
             continue;
         }
         let (passed, report) = run(recording);
@@ -65,15 +55,6 @@ fn scenarios() {
 fn run(recording: &Recording) -> (bool, String) {
     let memory = Memory::new(routes(recording));
     let app = TestApp::new(recording.width, recording.height);
-    #[cfg(feature = "ts")]
-    let npm = recording.env.get("OPENCODE_PARITY_PLUGIN").is_some_and(|plugin| plugin == "npm");
-    #[cfg(feature = "ts")]
-    let config_text = match npm {
-        true => npm_config(&recording.config),
-        false => recording.config.to_string(),
-    };
-    // An npm scenario is skipped before it runs in such a build.
-    #[cfg(not(feature = "ts"))]
     let config_text = recording.config.to_string();
     let config = cli_config::decode_text(&config_text).unwrap_or_default();
     let args = &recording.args;
@@ -118,24 +99,6 @@ fn run(recording: &Recording) -> (bool, String) {
         Some("fence") => opencode_tui::plugins::host::add(&tui, fence_plugin().into()),
         _ => {}
     }
-    #[cfg(feature = "ts")]
-    let _plugins = npm.then(|| {
-        let bun = crate::plugin_pipe::bun().expect("an npm scenario needs bun (OPENCODE_BUN or bun on the path)");
-        let config = opencode_plugin::pipe::Config {
-            version: "test".to_owned(),
-            channel: "test".to_owned(),
-            // Match the recorder's UTC time zone for plugin-local timestamps.
-            env: vec![("TZ".to_owned(), "UTC".to_owned())],
-            ..opencode_plugin::pipe::Config::new(bun)
-        };
-        let root = opencode_util::temp::tempdir().expect("plugin root");
-        let external = opencode_tui::plugins::host::External {
-            config_dir: root.path().join("config"),
-            cwd: root.path().to_path_buf(),
-        };
-        opencode_tui::plugins::host::external_with(&tui, external, Some(config));
-        root
-    });
     let ide = recording.ide.as_ref().map(|_| ide::Ide::start());
     let zed = recording.zed.as_ref().map(|zed| {
         let directory = opencode_util::temp::tempdir().expect("zed directory");
@@ -160,21 +123,17 @@ fn run(recording: &Recording) -> (bool, String) {
     // Wait for plugin registration before replaying keys. The recorder's first frame already has the plugin's commands.
     let starting = || {
         tui.plugins.entries().iter().any(|entry| match &entry.status {
-            opencode_plugin::Status::Skipped(reason) => {
+            opencode_plugin::Status::Skipped(_reason) => {
                 #[cfg(script)]
-                let script = reason == opencode_plugin::script::STARTING;
+                let script = _reason == opencode_plugin::script::STARTING;
                 #[cfg(not(script))]
                 let script = false;
-                script || reason == opencode_plugin::loader::STARTING
+                script
             }
             _ => false,
         })
     };
     app.wait_until(Duration::from_secs(20), || !starting());
-    #[cfg(feature = "ts")]
-    if let Some(scripts) = tui.plugins.scripts.borrow().clone() {
-        crate::plugin_pipe::settle_app(&app, &tui, &scripts);
-    }
     let mut passed = true;
     let mut report = String::new();
     for (index, step) in recording.steps.iter().enumerate() {
@@ -512,29 +471,6 @@ fn fence_margin_plugin() -> abi::Plugin {
         Ok(())
     }
     abi::Plugin { id: "parity.fence-margin", setup }
-}
-
-/// The scenario's config with each local `./plugins/<dir>` entry made absolute, for the JS host.
-#[cfg(feature = "ts")]
-fn npm_config(config: &serde_json::Value) -> String {
-    let parity = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("parity");
-    let mut config = config.clone();
-    let entries = config.get_mut("plugins").and_then(serde_json::Value::as_array_mut).into_iter().flatten();
-    for entry in entries {
-        let target = match entry {
-            serde_json::Value::String(target) => target,
-            serde_json::Value::Object(map) => match map.get_mut("package") {
-                Some(serde_json::Value::String(target)) => target,
-                _ => continue,
-            },
-            _ => continue,
-        };
-        if target.starts_with("./plugins/") {
-            let local = target.split('/').skip(1).fold(parity.clone(), |path, part| path.join(part));
-            *target = local.to_string_lossy().into_owned();
-        }
-    }
-    config.to_string()
 }
 
 /// The scenario routes first, then each recorded read by its exact query, then by path alone. TS never reads what waits

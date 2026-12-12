@@ -373,7 +373,7 @@ impl Definition {
     }
 
     /// Marks an external plugin loaded from `target`; `error` reports its failure while it is active.
-    #[cfg_attr(not(any(feature = "ts", script)), allow(dead_code))]
+    #[cfg_attr(not(script), allow(dead_code))]
     pub(crate) fn external(mut self, target: impl Into<String>, error: ErrorFn) -> Self {
         self.target = Some(target.into());
         self.error = Some(error);
@@ -381,7 +381,7 @@ impl Definition {
     }
 
     /// Names the build of an external plugin.
-    #[cfg_attr(not(any(feature = "ts", script)), allow(dead_code))]
+    #[cfg_attr(not(script), allow(dead_code))]
     pub(crate) fn digest(mut self, digest: u64) -> Self {
         self.digest = Some(format!("{digest:016x}"));
         self
@@ -2109,12 +2109,6 @@ pub(crate) struct Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// The first error recorded by a registration call, if one failed.
-    #[cfg(feature = "ts")]
-    pub(crate) fn take_error(&mut self) -> Option<String> {
-        self.error.take()
-    }
-
     /// The host; closures keep a [`std::rc::Weak`] of it.
     pub(crate) fn host(&self) -> &Rc<dyn Host> {
         self.host
@@ -2131,7 +2125,7 @@ impl Setup<'_> {
     }
 
     /// The first activation of the chain this one goes on from, whose dialogs it owns ([`Registry::owns`]).
-    #[cfg_attr(not(feature = "ts"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn continues(&mut self, since: Option<u64>) {
         self.registration.continues = since;
     }
@@ -2464,15 +2458,9 @@ impl Entry {
     }
 }
 
-/// Reason a configured script plugin is listed but not loaded.
-pub const SKIPPED: &str = "TypeScript TUI plugins do not run in opencode-native yet";
-/// Why a TypeScript plugin directory the JS host found no TUI module in is not loaded, before what its resolution
-/// said.
-pub const NO_TUI_MODULE: &str = "it has no TUI module";
-pub const SKIPPED_JS_OFF: &str = "TypeScript TUI plugins run on the JS host, which OPENCODE_PLUGIN_JS turns off: unset it to turn the JS host back on";
-/// Why a TypeScript plugin is not loaded in a build without the `ts` feature, which has no JS host at all (ts-feature).
-pub const SKIPPED_NO_TS: &str =
-    "this build of opencode-native has no TypeScript plugin support (built without the ts feature)";
+/// Legacy entries can be displayed without loading external code.
+pub const SKIPPED: &str = "Proteus loads only its built-in TUI plugins";
+pub const SKIPPED_OFF: &str = SKIPPED;
 /// Why a Luau plugin directory is not loaded: Luau was removed.
 pub const SKIPPED_NO_LUAU: &str =
     "Luau plugins are gone: port it to a script plugin (https://opencode.ai/docs/plugins)";
@@ -2482,17 +2470,10 @@ pub const SKIPPED_NO_SCRIPT: &str =
 /// Why a script plugin is not loaded when `OPENCODE_PLUGIN_SCRIPT` turns script plugins off.
 pub const SKIPPED_SCRIPT_OFF: &str =
     "script plugins are turned off by OPENCODE_PLUGIN_SCRIPT: unset it to turn them back on";
-/// Why a TypeScript plugin is not loaded when no JS host runs: [`SKIPPED_JS_OFF`], or [`SKIPPED_NO_TS`] in a build without
-/// the `ts` feature, which has none to turn on.
-pub const SKIPPED_OFF: &str = if cfg!(feature = "ts") { SKIPPED_JS_OFF } else { SKIPPED_NO_TS };
 /// Why a native plugin library (`plugin.so`, `plugin.dylib`, `plugin.dll`) is not loaded.
 pub const SKIPPED_NATIVE: &str = "opencode-native does not load native plugin libraries";
 /// Why an external plugin is not loaded in a run started with `--no-plugins` ([`loader::Loader::without_plugins`]).
 pub const SKIPPED_NO_PLUGINS: &str = "opencode-native started with --no-plugins, which loads no external plugin";
-/// Why a TypeScript plugin is not loaded when no Bun runs the JS host: neither the local server's opencode binary nor
-/// `bun` on the path.
-pub const SKIPPED_NO_BUN: &str = "TypeScript TUI plugins run on the JS host, which needs Bun: neither the server's opencode nor bun on the path runs it; install Bun 1.4 or newer, or set OPENCODE_BUN to its absolute path";
-
 struct Plugin {
     definition: Definition,
     source: Source,

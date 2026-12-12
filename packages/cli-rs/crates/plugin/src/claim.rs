@@ -55,7 +55,7 @@ pub(crate) enum Viewed {
     /// It panicked, its result was refused, or its plugin is no longer called.
     Failed,
     /// The asynchronous view has no reply yet; keep displaying the previous result.
-    #[cfg_attr(not(feature = "ts"), allow(dead_code))]
+    #[allow(dead_code)]
     Pending,
 }
 

@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -14,7 +14,7 @@ use opencode_local::serial::Serial;
 use opencode_local::storage::Storage;
 use opencode_plugin::abi;
 use opencode_plugin::loader::approval::{self, Approvals, Artifact, Decision};
-use opencode_plugin::loader::{Configured, Loader, ServerPart};
+use opencode_plugin::loader::{Configured, Loader};
 use opencode_plugin::node::{abi_mode, assign, refill, theme_color};
 use opencode_plugin::{Builtin, Definition, Host, Registry, RouteMount, SlotInput, SlotMount, Status};
 use opencode_store::State;
@@ -29,8 +29,6 @@ use crate::prelude::*;
 pub struct Plugins {
     registry: Registry,
     loader: RefCell<Option<Rc<Loader>>>,
-    #[cfg(feature = "ts")]
-    pub scripts: RefCell<Option<Rc<opencode_plugin::pipe::Scripts>>>,
     /// Last plugin list delivered to subscribers.
     told: RefCell<Vec<opencode_plugin::Entry>>,
     telling: Cell<bool>,
@@ -220,8 +218,7 @@ impl Host for Tui {
                 "This project wants to run a script plugin inside opencode. Run /plugins to approve or decline it.";
             return pending_toast(self, target, message);
         }
-        let message =
-            "This project wants to run TypeScript code in opencode's JS host. Run /plugins to approve or decline it.";
+        let message = "Внешние плагины отключены в Proteus.";
         pending_toast(self, target, message);
     }
 
@@ -1246,8 +1243,6 @@ pub fn registry(info: &opencode_local::cli_config::Info, external: Vec<Builtin>)
     Plugins {
         registry: Registry::new(builtins(external), targets),
         loader: RefCell::default(),
-        #[cfg(feature = "ts")]
-        scripts: RefCell::default(),
         told: RefCell::default(),
         telling: Cell::new(false),
         fallback: RefCell::default(),
@@ -1336,34 +1331,19 @@ fn sync_server_plugins(tui: &Tui) {
 
 /// Reconcile TUI entries supplied by the active server plugins.
 fn set_server_parts(tui: &Rc<Tui>, plugins: &[PluginInfo]) {
-    let Some(loader) = tui.plugins.loader.borrow().clone() else { return };
-    let here = same_machine(tui.startup.args.local, tui.data.client().base_url());
-    let typed: Vec<ServerPart> = plugins
-        .iter()
-        .filter(|plugin| matches!(plugin.state, PluginState::Active(_)) && plugin.features.tui == Some(true))
-        .filter_map(|plugin| {
-            let id = plugin.id.as_ref().map(|id| id.0.clone());
-            match &plugin.source {
-                PluginSource::Package(package) => Some(ServerPart::Package { spec: package.target.clone(), id }),
-                PluginSource::Local(local) if here => Some(ServerPart::Local { path: local.path.clone(), id }),
-                _ => None,
-            }
-        })
-        .collect();
-    let parts: Vec<String> = typed
-        .iter()
-        .map(|part| match part {
-            ServerPart::Package { spec: target, .. } | ServerPart::Local { path: target, .. } => target.clone(),
-        })
-        .collect();
-    if js_host(tui) {
-        tui.plugins.server_parts.replace(parts);
-        if loader.set_server(typed, user_plugins(tui, loader.config_dir())) {
-            loader.reconcile(&host(tui), &tui.plugins);
-            tell_plugins(tui);
-        }
+    if tui.plugins.loader.borrow().is_none() {
         return;
     }
+    let here = same_machine(tui.startup.args.local, tui.data.client().base_url());
+    let parts: Vec<String> = plugins
+        .iter()
+        .filter(|plugin| matches!(plugin.state, PluginState::Active(_)) && plugin.features.tui == Some(true))
+        .filter_map(|plugin| match &plugin.source {
+            PluginSource::Package(package) => Some(package.target.clone()),
+            PluginSource::Local(local) if here => Some(local.path.clone()),
+            _ => None,
+        })
+        .collect();
     let skipped = Status::Skipped(opencode_plugin::SKIPPED_OFF.to_owned());
     let before = tui.plugins.server_parts.replace(parts.clone());
     let entries = tui.plugins.entries();
@@ -1385,8 +1365,7 @@ fn set_server_parts(tui: &Rc<Tui>, plugins: &[PluginInfo]) {
     }
 }
 
-/// Report each skipped plugin once per run, grouped by reason: TypeScript plugins, unless a library or a script plugin
-/// is among them, which a build without its carrier skips.
+/// Report skipped legacy entries once, grouped by reason.
 fn tell_skipped(tui: &Tui) {
     if !tui.plugins.heard_server.get() || tui.plugins.loader.borrow().is_none() {
         return;
@@ -1395,7 +1374,7 @@ fn tell_skipped(tui: &Tui) {
     let mut reasons: Vec<(String, Vec<String>)> = Vec::new();
     for entry in tui.plugins.entries() {
         let Status::Skipped(reason) = &entry.status else { continue };
-        let starting = reason == opencode_plugin::loader::STARTING;
+        let starting = false;
         #[cfg(script)]
         let starting = starting || reason == opencode_plugin::script::STARTING;
         if !entry.key.starts_with("target:") || starting || !told.insert(entry.key) {
@@ -1412,20 +1391,9 @@ fn tell_skipped(tui: &Tui) {
         return;
     }
     let lines: Vec<String> = reasons.iter().map(|(reason, names)| format!("{}: {reason}.", names.join(", "))).collect();
-    let other = [
-        opencode_plugin::SKIPPED_NATIVE,
-        opencode_plugin::SKIPPED_NO_LUAU,
-        opencode_plugin::SKIPPED_NO_SCRIPT,
-        opencode_plugin::SKIPPED_SCRIPT_OFF,
-        opencode_plugin::SKIPPED_NO_PLUGINS,
-    ];
-    let kind = match reasons.iter().any(|(reason, _)| other.contains(&reason.as_str())) {
-        true => "",
-        false => "TypeScript ",
-    };
     let title = match count {
-        1 => format!("1 {kind}plugin not loaded"),
-        count => format!("{count} {kind}plugins not loaded"),
+        1 => "1 plugin not loaded".to_owned(),
+        count => format!("{count} plugins not loaded"),
     };
     let options = ToastOptions::new(Variant::Warning, format!("{}\nRun /plugins to view details.", lines.join("\n")))
         .title(title)
@@ -1448,28 +1416,6 @@ fn same_machine(local: bool, url: &url::Url) -> bool {
             Some(url::Host::Ipv6(address)) => address.is_loopback(),
             None => false,
         }
-}
-
-/// Apply global config entries and removals in configuration order.
-fn user_plugins(tui: &Tui, config_dir: &Path) -> Vec<String> {
-    let global = ["opencode.json", "opencode.jsonc"]
-        .iter()
-        .filter_map(|name| std::fs::read_to_string(config_dir.join(name)).ok())
-        .filter_map(|text| opencode_local::jsonc::parse(&text))
-        .flat_map(|config| match config.get("plugins") {
-            Some(Value::Array(entries)) => entries.clone(),
-            _ => Vec::new(),
-        })
-        .filter_map(|entry| match entry {
-            Value::String(spec) => Some(spec),
-            Value::Object(entry) => entry.get("package").and_then(Value::as_str).map(str::to_owned),
-            _ => None,
-        });
-    let cli = tui.config().info.plugins.clone().unwrap_or_default().into_iter().map(|plugin| match plugin {
-        opencode_local::cli_config::Plugin::Name(name) => name,
-        opencode_local::cli_config::Plugin::Package { package, .. } => package,
-    });
-    global.chain(cli).collect()
 }
 
 fn server_failed(plugins: &[PluginInfo]) -> usize {
@@ -1504,56 +1450,14 @@ pub struct External {
 
 struct PluginsChanged;
 
-/// How the JS host runs ([`external_with`]): `opencode_plugin::pipe::Config` in a build with the `ts` feature; in one
-/// without it, nothing can be made, so only `None` is passed (ts-feature).
-#[cfg(feature = "ts")]
-pub type JsHost = opencode_plugin::pipe::Config;
-/// How the JS host runs ([`external_with`]): in a build without the `ts` feature there is none (ts-feature).
-#[cfg(not(feature = "ts"))]
-pub enum JsHost {}
-
-/// Whether this client can run JavaScript plugins.
-fn js_host(tui: &Tui) -> bool {
-    #[cfg(feature = "ts")]
-    return tui.plugins.scripts.borrow().is_some();
-    #[cfg(not(feature = "ts"))]
-    return {
-        let _ = tui;
-        false
-    };
-}
-
-#[cfg(not(feature = "ts"))]
+/// Discover configured legacy entries so the manager can explain why they are skipped.
 pub fn external(tui: &Rc<Tui>, external: External) {
-    external_with(tui, external, None);
-}
-
-#[cfg(feature = "ts")]
-pub fn external(tui: &Rc<Tui>, external: External) {
-    let args = &tui.startup.args;
-    let server = match args.local {
-        true => opencode_plugin::pipe::Server::Local(args.server_executable.clone()),
-        false => opencode_plugin::pipe::Server::Remote,
-    };
-    let scripts = opencode_plugin::pipe::Config::from_env(&server).map(|config| opencode_plugin::pipe::Config {
-        version: crate::dialogs::debug::VERSION.to_owned(),
-        channel: opencode_local::channel::Channels::from_env().channel,
-        ..config
-    });
-    external_with(tui, external, scripts);
-}
-
-/// Load external plugins using the given JS host configuration. Without a host, list TypeScript plugins as skipped.
-pub fn external_with(tui: &Rc<Tui>, external: External, scripts: Option<JsHost>) {
     let entries = configured(tui, tui.plugins.skipped());
     let project = opencode_plugin::loader::project_root(&external.cwd);
     let loader = Loader::new(external.config_dir, external.cwd, entries);
     // `--no-plugins`: no carrier starts, and every target is listed as skipped.
     let off = tui.startup.args.no_plugins;
-    let (loader, scripts) = match off {
-        true => (loader.without_plugins(), None),
-        false => (loader, scripts),
-    };
+    let loader = if off { loader.without_plugins() } else { loader };
     #[cfg(script)]
     let loader = match opencode_plugin::script::enabled() && !off {
         true => {
@@ -1564,36 +1468,12 @@ pub fn external_with(tui: &Rc<Tui>, external: External, scripts: Option<JsHost>)
         }
         false => loader,
     };
-    let loader = match tui.cache_dir() {
-        Some(cache) => loader.with_npm(cache),
-        None => loader,
-    };
     // Without real roots the decisions last as long as the TUI.
     let loader = match tui.state_dir() {
         Some(state) => loader.with_approvals(Approvals::open(state.join(approval::FILE), &project)),
         None => loader,
     };
-    #[cfg(feature = "ts")]
-    let loader = {
-        let scripts = scripts.map(|config| opencode_plugin::pipe::Scripts::new(config, &host(tui)));
-        let loader = Rc::new(match &scripts {
-            Some(scripts) => loader.with_scripts(scripts.clone()),
-            None => loader,
-        });
-        if let Some(scripts) = &scripts {
-            let proxy = tui.app.proxy();
-            scripts.on_reconcile(Rc::new(move || {
-                let _ = proxy.send(PluginsChanged);
-            }));
-            *tui.plugins.scripts.borrow_mut() = Some(scripts.clone());
-        }
-        loader
-    };
-    #[cfg(not(feature = "ts"))]
-    let loader = match scripts {
-        None => Rc::new(loader),
-        Some(none) => match none {},
-    };
+    let loader = Rc::new(loader);
     tui.plugins.set_loader(loader.clone());
     loader.reconcile(&host(tui), &tui.plugins);
     let watches: Rc<RefCell<Vec<Watched>>> = Rc::default();
@@ -1618,7 +1498,6 @@ pub fn external_with(tui: &Rc<Tui>, external: External, scripts: Option<JsHost>)
         let targets = tui.plugins.set_targets(&host, current.iter().flatten().map(target));
         plugins.replace(current);
         loader.set_configured(configured(&tui, targets));
-        loader.set_user(user_plugins(&tui, loader.config_dir()));
         loader.reconcile(&host, &tui.plugins);
         watch(&tui, &loader, &watches);
         tell_plugins(&tui);

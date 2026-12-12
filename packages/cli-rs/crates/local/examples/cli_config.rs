@@ -1,7 +1,7 @@
 //! Reads the user's `cli.json` without writing anything, then edits a copy of it in a temporary
 //! directory to show that comments and formatting stay.
 //!
-//!   bun run --cwd packages/cli-rs cargo run -q -p opencode-local --example cli_config
+//!   cargo run -q -p opencode-local --example cli_config
 
 use std::fs;
 

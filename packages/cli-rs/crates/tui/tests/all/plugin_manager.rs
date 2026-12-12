@@ -461,7 +461,7 @@ fn a_skipped_entry_added_to_the_config_is_heard() {
 }
 
 #[test]
-fn typescript_plugins_not_loaded_are_told_once_and_listed() {
+fn external_plugins_are_reported_once_and_listed() {
     let fake = Fake::new(|seen| match seen.path.as_str() {
         "/api/plugin" => {
             let energy = serde_json::json!({
@@ -489,14 +489,14 @@ fn typescript_plugins_not_loaded_are_told_once_and_listed() {
         config_dir: root.path().join("config"),
         cwd: root.path().to_path_buf(),
     };
-    opencode_tui::plugins::host::external_with(&harness.tui, external, None);
+    opencode_tui::plugins::host::external(&harness.tui, external);
     harness.wait("the notice", || {
         settle(&harness);
         harness.tui.toasts.current().is_some()
     });
     let toast = harness.tui.toasts.current().expect("the notice");
-    assert_eq!(toast.title.as_deref(), Some("3 TypeScript plugins not loaded"));
-    // A package named by npm, a directory and a server plugin's TUI part all wait for the JS host (js-npm): one reason.
+    assert_eq!(toast.title.as_deref(), Some("3 plugins not loaded"));
+    // Legacy entries from config, local discovery and the server have one reason.
     let reason = format!(": {}.", opencode_plugin::SKIPPED_OFF);
     let line = toast.message.lines().find(|line| line.ends_with(&reason)).unwrap_or_default();
     for name in ["opencode-tokens@0.1.3", "opencode-pulse-ticker", "opencode-energy@1.0.0"] {

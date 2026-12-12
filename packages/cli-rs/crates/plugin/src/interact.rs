@@ -110,10 +110,6 @@ struct Listener {
     deliver: Deliver,
 }
 
-/// How long after a plugin's dialog surface opens the input waits for its field to take the focus, at most.
-#[cfg(feature = "ts")]
-pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// How many events a hold keeps; at the limit it is released, and what it kept goes on in order.
 pub const HOLD_LIMIT: usize = 256;
 
@@ -186,7 +182,7 @@ pub(crate) trait InputHold {
 
 /// The listeners of every key that heard a key already, by the address of their handler.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(feature = "ts"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) enum Heard {
     #[default]
     Nobody,
@@ -329,14 +325,6 @@ impl Owner {
     /// Whether its tree names a node: the pipe's mount shows a placeholder of none until the JS host's first revision.
     pub(crate) fn named(&self) -> bool {
         !self.ids.borrow().is_empty()
-    }
-
-    /// Runs `then` once a node of the mount takes the focus, a view of the plugin's tree settled the focus it asked
-    /// for, or the mount ends. `then` is told `true` when only that view showed, with no focus taken: over the pipe the
-    /// focus a view asks for comes after its tree.
-    #[cfg(feature = "ts")]
-    pub(crate) fn when_focused(&self, then: FocusWaiter) {
-        self.focus_waiters.borrow_mut().push(then);
     }
 
     fn focused_now(&self, shown: bool) {
@@ -922,21 +910,6 @@ impl Router {
         taken
     }
 
-    /// Returns the key being routed and the listeners it has passed. Resume below them after an asynchronous
-    /// decline.
-    #[cfg(feature = "ts")]
-    pub(crate) fn listened(&self) -> Option<(KeyEvent, Vec<usize>)> {
-        self.listened.borrow().clone()
-    }
-
-    /// Adds `hold`, which a paste waits behind, the reserved chord ends, and whose put-back keys skip what heard them.
-    #[cfg(feature = "ts")]
-    pub(crate) fn add_hold(&self, hold: Weak<dyn InputHold>) {
-        let mut others = self.others.borrow_mut();
-        others.retain(|other| other.strong_count() > 0);
-        others.push(hold);
-    }
-
     /// The reserved chord: every plugin mode ends, what a hold kept is dropped, as a terminal's interrupt drops
     /// typed-ahead input, and the plugins' layers stop holding where the focus is until it moves. The chord goes on to
     /// the host. The host calls it before anything else sees the key: its selection, the hold and the keymap.
@@ -1128,19 +1101,6 @@ impl Router {
     /// Whether the focus is in a live surface of a plugin: a slot claim's, a panel, an overlay or a route.
     pub fn surface_focused(&self, host: &dyn Host) -> bool {
         self.offered(host)
-    }
-
-    /// The mount of a plugin's dialog surface on top, opened less than [`OPENING`] ago, that has shown no tree of the
-    /// plugin's yet: its tree and the focus it asks for come with the JS host's next revisions.
-    #[cfg(feature = "ts")]
-    pub(crate) fn opening(&self, host: &dyn Host) -> Option<Rc<Owner>> {
-        let owners: Vec<Rc<Owner>> = self.owners.borrow().iter().filter_map(Weak::upgrade).collect();
-        owners.into_iter().rev().find(|owner| {
-            owner.alive()
-                && owner.dialog.get().is_some_and(|born| born.elapsed() < OPENING)
-                && !owner.viewed.get()
-                && owner.on_top(host)
-        })
     }
 
     /// Whether an overlay has the focus.

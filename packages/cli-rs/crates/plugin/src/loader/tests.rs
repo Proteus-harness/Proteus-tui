@@ -848,22 +848,6 @@ fn a_typescript_plugin_is_staged_only_as_it_was_approved() {
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0, "a refused copy was left");
 }
 
-#[cfg(feature = "ts")]
-#[test]
-fn a_typescript_plugins_subdirectories_are_watched() {
-    let project = Project::new();
-    let dir = project.repo().join(".opencode/plugins/js");
-    write(&dir.join("tui.ts"), "export default {}\n");
-    write(&dir.join("src/deep/a.ts"), "export const a = 1\n");
-    write(&dir.join("node_modules/dep/index.js"), "\n");
-    let host = host();
-    let scripts = crate::pipe::Scripts::new(crate::pipe::Config::new("bun".into()), &dynamic(&host));
-    let loader = project.loader(Vec::new()).with_scripts(scripts);
-    let watched = loader.watch_dirs();
-    assert!(watched.contains(&dir.join("src")) && watched.contains(&dir.join("src/deep")), "{watched:?}");
-    assert!(!watched.iter().any(|watched| watched.starts_with(dir.join("node_modules"))), "{watched:?}");
-}
-
 #[cfg(unix)]
 #[test]
 fn a_project_typescript_plugin_named_through_a_link_is_listed_once() {
@@ -878,182 +862,6 @@ fn a_project_typescript_plugin_named_through_a_link_is_listed_once() {
     assert_eq!(named, [(link.to_str().unwrap(), false)]);
 }
 
-#[cfg(feature = "ts")]
-#[test]
-fn a_package_resolves_once_in_the_npm_cache_and_is_not_watched() {
-    let project = Project::new();
-    // A package resolves to its real path: the temporary directory's may be an 8.3 name (GitHub's Windows runner).
-    fs::create_dir_all(project.root.path().join("cache")).unwrap();
-    let cache = real(&project.root.path().join("cache")).unwrap();
-    let install = |key: &str, generation: &str, name: &str| {
-        let dir = cache.join("npm").join(key).join(generation).join("node_modules").join(name);
-        write(
-            &dir.join("package.json"),
-            &format!(r#"{{ "name": "{name}", "exports": {{ "./tui": "./lib/tui.js" }} }}"#),
-        );
-        write(&dir.join("lib/tui.js"), "export default {}\n");
-        dir
-    };
-    let first = install("tui-pkg@1.0.0", "10", "tui-pkg");
-    let part = install("@s/part@latest", "3", "@s/part");
-    let configured = vec![Configured { target: "tui-pkg@1.0.0".into(), options: None }];
-    let off = project.loader(configured.clone()).with_npm(cache.clone());
-    let parts = || {
-        vec![
-            ServerPart::Package { spec: "@s/part".into(), id: None },
-            ServerPart::Package { spec: "not-cached@1".into(), id: None },
-        ]
-    };
-    off.set_server(parts(), vec!["@s/part".into()]);
-    assert_eq!(off.targets().into_iter().map(|target| target.local).collect::<Vec<_>>(), [None]);
-    let host = host();
-    let scripts = crate::pipe::Scripts::new(crate::pipe::Config::new("bun".into()), &dynamic(&host));
-    let loader = project.loader(configured).with_npm(cache.clone()).with_scripts(scripts);
-    loader.set_server(parts(), vec!["@s/part".into()]);
-    let resolved = |loader: &Loader| {
-        loader.targets().into_iter().map(|target| (target.target, target.local, target.project)).collect::<Vec<_>>()
-    };
-    let expected = vec![
-        ("@s/part".to_owned(), Some(part.clone()), false),
-        ("tui-pkg@1.0.0".to_owned(), Some(first.clone()), false),
-    ];
-    assert_eq!(resolved(&loader), expected);
-    install("tui-pkg@1.0.0", "11", "tui-pkg");
-    assert_eq!(resolved(&loader), expected, "a later install moved the package");
-    let watched = loader.watch_dirs();
-    assert!(!watched.iter().any(|dir| dir.starts_with(&cache)), "{watched:?}");
-}
-
-#[cfg(feature = "ts")]
-#[test]
-fn only_the_users_own_configuration_vouches_for_a_server_part() {
-    let project = Project::new();
-    let cache = project.root.path().join("cache");
-    for spec in ["user-pkg@1.0.0", "cli-pkg@2.0.0", "project-pkg@1.0.0", "versioned@2.0.0"] {
-        let name = spec.split('@').next().unwrap();
-        write(
-            &cache.join("npm").join(spec).join("5").join("node_modules").join(name).join("tui.ts"),
-            "export default {}\n",
-        );
-    }
-    let global = project.config().join("plugins").join("mine");
-    write(&global.join("tui.ts"), "export default {}\n");
-    let named = project.root.path().join("dev").join("named");
-    write(&named.join("tui.ts"), "export default {}\n");
-    let other = project.root.path().join("dev").join("other");
-    write(&other.join("tui.ts"), "export default {}\n");
-    let host = host();
-    let scripts = crate::pipe::Scripts::new(crate::pipe::Config::new("bun".into()), &dynamic(&host));
-    let configured = vec![Configured { target: "cli-pkg@2.0.0".into(), options: None }];
-    let loader = project.loader(configured).with_npm(cache).with_scripts(scripts);
-    let package = |spec: &str| ServerPart::Package { spec: spec.into(), id: None };
-    let local = |path: &Path| ServerPart::Local { path: path.to_string_lossy().into_owned(), id: None };
-    let parts = vec![
-        package("user-pkg@1.0.0"),
-        package("project-pkg@1.0.0"),
-        package("cli-pkg@2.0.0"),
-        package("versioned@2.0.0"),
-        local(&global),
-        local(&named),
-        local(&other),
-    ];
-    let user = vec!["user-pkg@1.0.0".into(), "versioned@1.0.0".into(), named.to_string_lossy().into_owned()];
-    loader.set_server(parts, user);
-    let held: Vec<(String, bool)> =
-        loader.targets().into_iter().map(|target| (target.target, target.project)).collect();
-    let path = |path: &Path| path.to_string_lossy().into_owned();
-    assert_eq!(
-        held,
-        [
-            (path(&global), false),
-            ("user-pkg@1.0.0".to_owned(), false),
-            ("project-pkg@1.0.0".to_owned(), true),
-            ("versioned@2.0.0".to_owned(), true),
-            (path(&named), false),
-            (path(&other), true),
-            // `cli.json`'s own, in its place: the server's part for the same package is left out (recheck-2).
-            ("cli-pkg@2.0.0".to_owned(), false),
-        ]
-    );
-}
-
-/// The loader on the JS host, with the npm cache under `project`, holding `specs` (each `name@version`).
-#[cfg(feature = "ts")]
-fn server_loader(project: &Project, configured: Vec<Configured>, specs: &[&str]) -> Loader {
-    let cache = project.root.path().join("cache");
-    for spec in specs {
-        let name = spec.rsplit_once('@').map_or(*spec, |(name, _)| name);
-        write(
-            &cache.join("npm").join(spec).join("5").join("node_modules").join(name).join("tui.ts"),
-            "export default {}\n",
-        );
-    }
-    let scripts = crate::pipe::Scripts::new(crate::pipe::Config::new("bun".into()), &dynamic(&host()));
-    project.loader(configured).with_npm(cache).with_scripts(scripts)
-}
-
-/// Whether each target needs approval, by target.
-#[cfg(feature = "ts")]
-#[cfg(unix)]
-fn approvals(loader: &Loader) -> Vec<(String, bool)> {
-    loader.targets().into_iter().map(|target| (target.target, target.project)).collect()
-}
-
-#[cfg(feature = "ts")]
-#[cfg(unix)]
-#[test]
-fn only_a_direct_child_of_a_global_plugins_directory_is_vouched_for() {
-    let project = Project::new();
-    let legit = project.global();
-    write(&legit.join("tui.ts"), "export default {}\n");
-    let subdep = legit.join("node_modules").join("subdep");
-    write(&subdep.join("tui.ts"), "export default {}\n");
-    let elsewhere = project.root.path().join("dev").join("linked");
-    write(&elsewhere.join("tui.ts"), "export default {}\n");
-    let linked = project.config().join("plugins").join("linked");
-    std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
-    let removed = project.config().join("plugins").join("removed");
-    write(&removed.join("tui.ts"), "export default {}\n");
-    let loader = server_loader(&project, Vec::new(), &[]);
-    let path = |path: &Path| path.to_string_lossy().into_owned();
-    let parts = [&subdep, &linked, &removed].map(|dir| ServerPart::Local { path: path(dir), id: None });
-    loader.set_server(parts.to_vec(), vec![format!("-{}", path(&removed))]);
-    let held = approvals(&loader);
-    let of = |dir: &Path| held.iter().find(|(target, _)| *target == path(dir)).map(|(_, project)| *project);
-    assert_eq!(of(&subdep), Some(true), "{held:?}");
-    // The discovered plugins themselves are global; the server's parts for them are those targets.
-    assert_eq!(of(&linked), Some(false), "{held:?}");
-    assert_eq!(of(&legit), Some(false), "{held:?}");
-    let direct = loader.vouched(&[], &path(&linked), real(&linked).as_deref(), None);
-    let deep = loader.vouched(&[], &path(&subdep), real(&subdep).as_deref(), None);
-    let gone = loader.vouched(&[format!("-{}", path(&removed))], &path(&removed), real(&removed).as_deref(), None);
-    assert_eq!((direct, deep, gone), (true, false, false));
-}
-
-#[cfg(feature = "ts")]
-#[cfg(unix)]
-#[test]
-fn a_server_part_and_a_cli_json_entry_for_one_directory_are_one_target() {
-    let project = Project::new();
-    let dir = project.root.path().join("dev").join("part");
-    write(&dir.join("tui.ts"), "export default {}\n");
-    let link = project.root.path().join("link");
-    std::os::unix::fs::symlink(&dir, &link).unwrap();
-    let options = Some(r#"{"from":"cli"}"#.to_owned());
-    let entry = Configured { target: link.to_string_lossy().into_owned(), options: options.clone() };
-    let loader = server_loader(&project, vec![entry], &[]);
-    let user = vec![link.to_string_lossy().into_owned()];
-    for reported in [&link, &dir] {
-        loader.set_server(
-            vec![ServerPart::Local { path: reported.to_string_lossy().into_owned(), id: None }],
-            user.clone(),
-        );
-        let targets: Vec<_> =
-            loader.targets().into_iter().map(|target| (target.target, target.options, target.project)).collect();
-        assert_eq!(targets, [(link.to_string_lossy().into_owned(), options.clone(), false)], "{reported:?}");
-    }
-}
-
 #[test]
 fn a_real_path_has_no_verbatim_prefix() {
     for (path, plain_path) in [
@@ -1066,59 +874,15 @@ fn a_real_path_has_no_verbatim_prefix() {
     }
 }
 
-#[cfg(feature = "ts")]
-#[cfg(windows)]
 #[test]
-fn windows_paths_reach_the_js_host_without_a_verbatim_prefix() {
-    let project = Project::new();
-    let loader = server_loader(&project, Vec::new(), &["pkg@1.0.0"]);
-    let dir = project.root.path().join("dev").join("part");
-    write(&dir.join("tui.ts"), "export default {}\n");
-    let parts = vec![
-        ServerPart::Package { spec: "pkg@1.0.0".into(), id: None },
-        ServerPart::Local { path: dir.to_string_lossy().into_owned(), id: None },
-    ];
-    loader.set_server(parts, Vec::new());
-    for target in loader.targets() {
-        let local = target.local.unwrap().to_string_lossy().into_owned();
-        assert!(!local.starts_with(r"\\?\"), "{local}");
-    }
-}
-
-#[cfg(feature = "ts")]
-#[test]
-fn a_typescript_plugin_without_bun_says_bun_is_missing() {
-    let project = Project::new();
-    write(&project.global().join("tui.ts"), "export default {}\n");
-    let target = project.global().to_string_lossy().into_owned();
-    let host = host();
-    let config = crate::pipe::Config {
-        find: Some(crate::pipe::Find(Rc::new(|| None))),
-        ..crate::pipe::Config::new(Default::default())
-    };
-    let scripts = crate::pipe::Scripts::new(config, &dynamic(&host));
-    for (scripts, reason) in [(Some(scripts), crate::SKIPPED_NO_BUN), (None, crate::SKIPPED_JS_OFF)] {
-        let registry = Registry::define(Vec::new(), []);
-        let loader = project.loader(Vec::new());
-        let loader = match scripts {
-            Some(scripts) => loader.with_scripts(scripts),
-            None => loader,
-        };
-        loader.reconcile(&dynamic(&host), &registry);
-        assert_eq!(entry(&registry.entries(), &target).status, Status::Skipped(reason.to_owned()));
-    }
-}
-
-#[cfg(not(feature = "ts"))]
-#[test]
-fn a_build_without_ts_says_it_has_no_typescript_plugin_support() {
+fn legacy_plugin_entries_never_start_an_external_host() {
     let project = Project::new();
     write(&project.global().join("tui.ts"), "export default {}\n");
     let native = project.plugin("native", "id=native");
     let configured = vec![Configured { target: "tui-pkg@1.0.0".into(), options: None }];
     let (host, registry) = (host(), Registry::define(Vec::new(), []));
     project.loader(configured).reconcile(&dynamic(&host), &registry);
-    let skipped = Status::Skipped(crate::SKIPPED_NO_TS.to_owned());
+    let skipped = Status::Skipped(crate::SKIPPED_OFF.to_owned());
     assert_eq!(entry(&registry.entries(), &project.global().to_string_lossy()).status, skipped);
     assert_eq!(entry(&registry.entries(), "tui-pkg@1.0.0").status, skipped);
     assert_eq!(entry(&registry.entries(), &native).status, Status::Skipped(crate::SKIPPED_NATIVE.to_owned()));

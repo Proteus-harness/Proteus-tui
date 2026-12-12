@@ -101,42 +101,6 @@ fn ticks_without_frames(carrier: Carrier) {
     );
 }
 
-#[cfg(feature = "ts")]
-#[test]
-fn the_pipe_refuses_a_timer_without_giving_it_an_id() {
-    let Some(config) = crate::plugin_pipe::config() else { return };
-    let root = opencode_util::temp::tempdir().unwrap();
-    let log = root.path().join("log");
-    let plugin = root.path().join("config").join("plugins").join("timer");
-    std::fs::create_dir_all(&plugin).unwrap();
-    let script = format!(
-        r#"import {{ appendFileSync }} from "node:fs"
-export default {{ id: "example.timer", setup(api) {{
-  const carrier = api[Symbol.for("opencode.carrier")]
-  carrier.command({{ name: "timer.go", title: "timer.go" }}, () => {{
-    carrier.effect({{ type: "timer", ms: 20 }}).then(
-      (result) => appendFileSync({log:?}, "result " + JSON.stringify(result) + "\n"),
-      (error) => appendFileSync({log:?}, "error " + error + "\n"),
-    )
-  }})
-}} }}
-"#
-    );
-    std::fs::write(plugin.join("tui.ts"), script).unwrap();
-    let harness = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
-    let external = opencode_tui::plugins::host::External {
-        config_dir: root.path().join("config"),
-        cwd: root.path().to_path_buf(),
-    };
-    opencode_tui::plugins::host::external_with(&harness.tui, external, Some(config));
-    let pipe = crate::plugin_pipe::Pipe { harness, root: opencode_util::temp::tempdir().unwrap() };
-    pipe.active("example.timer");
-    pipe.harness.tui.keymap.dispatch("timer.go", None);
-    let read = || std::fs::read_to_string(&log).unwrap_or_default();
-    pipe.until("the timer's call answered", || !read().is_empty());
-    assert_eq!(read(), "result null\n", "the pipe gave a timer an ID");
-}
-
 thread_local! {
     static MOUNT_TICKS: Cell<u32> = const { Cell::new(0) };
 }
