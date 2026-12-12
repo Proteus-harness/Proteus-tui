@@ -805,7 +805,7 @@ impl GroupView {
             }
         };
         let header = Header {
-            icon: if expanded { "-" } else { "+" },
+            icon: opencode_ui::disclosure(expanded),
             label,
             spinner: !completed,
             color: if completed { HeaderColor::Warning { open: expanded } } else { HeaderColor::Base },
@@ -842,7 +842,7 @@ impl GroupView {
         }
         let completed = completed || tools.iter().all(|tool| tool.time.completed.is_some());
         let header = Header {
-            icon: if completed { "→" } else { "✱" },
+            icon: if completed { opencode_ui::disclosure(expanded) } else { "✱" },
             label: exploration_label(&tools, completed),
             spinner: !completed,
             color: HeaderColor::Muted,
@@ -882,7 +882,7 @@ impl GroupView {
             let count = if roots == 0 { items.len() } else { roots };
             let header = Header {
                 icon: if failed { "✗" } else { "✓" },
-                label: format!("Инструменты · {count}  {}", if expanded { "⌄" } else { "›" }),
+                label: format!("Инструменты · {count}  {}", opencode_ui::disclosure(expanded)),
                 spinner: false,
                 color: HeaderColor::Tools,
             };

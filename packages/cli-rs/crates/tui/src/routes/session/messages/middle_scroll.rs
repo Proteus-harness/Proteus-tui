@@ -109,7 +109,7 @@ struct Indicator {
 impl Indicator {
     fn new(app: &App, status: &View) -> Self {
         let labels = status.children().into_iter().map(|label| label.downgrade()).collect();
-        let arrow = Text::new(app, "↕")
+        let arrow = Text::new(app, "▲▼")
             .absolute()
             .position(Edge::Left, 0)
             .position(Edge::Top, 0)
@@ -244,7 +244,7 @@ impl Controller {
             handlers: [mouse, focus, resize, key, layout],
             _settings: settings,
         }));
-        self.indicator.arrow.set_text("↕").fg(tui.page().text.feedback.info.base);
+        self.indicator.arrow.set_text("▲▼").fg(tui.page().text.feedback.info.base);
         self.indicator.fit();
         true
     }
@@ -295,7 +295,7 @@ impl Controller {
         }
         let Some(pace) = pace else {
             hold.run = None;
-            self.indicator.arrow.set_text("↕");
+            self.indicator.arrow.set_text("▲▼");
             // Cancel a row still waiting for the graphics overlay, too.
             (self.active)(false);
             return;
@@ -307,7 +307,7 @@ impl Controller {
                 run
             }
             _ => {
-                self.indicator.arrow.set_text(if pace.row < 0 { "↑" } else { "↓" });
+                self.indicator.arrow.set_text(if pace.row < 0 { "▲" } else { "▼" });
                 // A reversal starts a new direction even without an intervening
                 // neutral event. Invalidate any delayed step of the old one.
                 (self.active)(true);

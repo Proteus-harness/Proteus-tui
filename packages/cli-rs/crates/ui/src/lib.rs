@@ -31,6 +31,11 @@ pub mod tool_info;
 
 use opentui::prelude::MousePointer;
 
+/// A one-cell marker for rows that reveal content in place.
+pub fn disclosure(open: bool) -> &'static str {
+    if open { "▼" } else { "▶" }
+}
+
 /// Show a hand pointer only over actionable elements.
 pub fn click_pointer(clickable: bool) -> MousePointer {
     if clickable { MousePointer::POINTER } else { MousePointer::DEFAULT }

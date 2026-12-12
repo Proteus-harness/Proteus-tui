@@ -48,6 +48,17 @@ fn assert_dialog(app: &TestApp, name: &str, title: &str) {
             cell.fg = opentui::prelude::Color::rgb(0x45, 0x45, 0x45);
         }
     }
+    // Proteus uses full-size triangles in the same two selector cells.
+    for row in top..=bottom {
+        for x in left..=right {
+            let cell = expected.cell_mut(x, row).unwrap();
+            match cell.symbol.as_str() {
+                "‹" => cell.symbol = "◀".into(),
+                "›" => cell.symbol = "▶".into(),
+                _ => {}
+            }
+        }
+    }
     if let Err(message) = support::panel_diff(app, name, &expected, |cell| cell.bg == panel) {
         panic!("{message}");
     }
@@ -284,7 +295,7 @@ fn column(line: &str, needle: &str) -> u16 {
     line[..line.find(needle).unwrap()].chars().count() as u16
 }
 
-/// The footer of the row titled `title`, without the marks of the selected row's `‹ value ›` or `value ↵`.
+/// The footer of the row titled `title`, without the marks of the selected row's `◀ value ▶` or `value ↵`.
 fn footer(app: &TestApp, title: &str) -> String {
     // The home logo may be visible on either side of a centered dialog.
     // Only match text belonging to the panel, including its selection gutter.
@@ -303,7 +314,7 @@ fn footer(app: &TestApp, title: &str) -> String {
         })
         .unwrap_or_else(|| panic!("no {title:?} row:\n{screen}"));
     let value = line[title.len()..].trim();
-    let value = value.strip_prefix("‹ ").and_then(|value| value.strip_suffix(" ›")).unwrap_or(value);
+    let value = value.strip_prefix("◀ ").and_then(|value| value.strip_suffix(" ▶")).unwrap_or(value);
     value.trim_end_matches(" ↵").to_owned()
 }
 

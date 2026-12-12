@@ -416,7 +416,7 @@ impl Component for Strip {
 
         let mut x = 0usize;
         if layout.before > 0 {
-            painter.text(0, 0, &format!("‹{}", layout.before), Style::new().fg(theme.text.muted));
+            painter.text(0, 0, &format!("◀{}", layout.before), Style::new().fg(theme.text.muted));
             x += model::overflow_width(layout.before);
         }
         let number_width = items.len().to_string().len().max(2);
@@ -611,7 +611,7 @@ impl Component for Strip {
         }
         drop(markers);
         if layout.after > 0 {
-            painter.text(x as i32, 0, &format!(" {}›", layout.after), Style::new().fg(theme.text.muted));
+            painter.text(x as i32, 0, &format!(" {}▶", layout.after), Style::new().fg(theme.text.muted));
             x += model::overflow_width(layout.after);
         }
         self.plus.set(None);

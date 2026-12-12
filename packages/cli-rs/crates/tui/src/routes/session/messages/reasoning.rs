@@ -195,7 +195,7 @@ impl Inner {
             let row = View::new(&self.app).row();
             let mut texts = Vec::new();
             if header.toggleable {
-                texts.push(Text::new(&self.app, if header.open { "-" } else { "+" }).width(2).shrink(0.0).fg(fg));
+                texts.push(Text::new(&self.app, opencode_ui::disclosure(header.open)).width(2).shrink(0.0).fg(fg));
             }
             let mut text = "Thought".to_owned();
             if header.title.is_some() || header.duration.is_some() {

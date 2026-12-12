@@ -120,7 +120,7 @@ fn auto_layout_shows_a_left_list_and_switches_back_on_narrow_windows() {
     h.wait_for("☰");
     assert_eq!(h.tui.frame.rail_width(&h.tui), 0);
     h.open("ses_b");
-    let screen = h.wait_for_all(&["Вкладки · 2", "Fix the parser", "Write the docs"]);
+    let screen = h.wait_for_all(&["◀ Вкладки · 2", "Fix the parser", "Write the docs"]);
     assert_eq!(h.tui.frame.rail_width(&h.tui), 27, "{screen}");
     let (x, y) = support::at(&screen, "Вкладки").unwrap();
     h.app.click(x, y);

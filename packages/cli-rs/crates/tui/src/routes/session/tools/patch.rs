@@ -101,6 +101,7 @@ impl Patch {
         inline.text = preview.title;
         inline.counts = Some(preview.counts);
         inline.clickable = preview.clickable;
+        inline.disclosure = preview.clickable.then_some(shown.open);
         inline.error_click = true;
         if shown.status == Status::Error && inline.error.as_deref().is_none_or(str::is_empty) {
             inline.error = Some("Инструмент завершился с ошибкой".to_owned());

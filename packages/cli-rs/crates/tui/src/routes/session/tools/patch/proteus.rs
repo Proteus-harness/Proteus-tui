@@ -422,7 +422,7 @@ fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: 
         colors.clear();
         body.clear();
         body.visible(open);
-        arrow.set_text(if open { "⌄" } else { "›" });
+        arrow.set_text(opencode_ui::disclosure(open));
         if open {
             add_diff(&app, &theme.get(), &body, &file, wrap, &colors);
         }

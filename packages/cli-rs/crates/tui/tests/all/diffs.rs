@@ -989,9 +989,9 @@ fn a_taller_view_reads_the_image_cards_it_brings_near() {
 #[test]
 fn a_folder_closes_and_opens_on_a_click() {
     let h = route(2, 4, 120, 30);
-    let (x, y) = h.find("▾ src");
+    let (x, y) = h.find("▼ src");
     h.app.click(x, y);
-    h.wait("the folder did not close", || h.app.text().contains("▸ src"));
+    h.wait("the folder did not close", || h.app.text().contains("▶ src"));
     assert!(!h.settle().contains("≡ f0000.rs"), "{}", h.app.text());
     h.app.click(x, y);
     h.wait_for("≡ f0000.rs");

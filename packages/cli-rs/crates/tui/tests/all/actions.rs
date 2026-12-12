@@ -660,7 +660,7 @@ fn export_saves_markdown_or_sanitized_json_and_shows_the_path() {
     kit.app.press("down");
     kit.app.press("down");
     kit.app.press("space");
-    kit.wait_for("‹ on ›");
+    kit.wait_for("◀ on ▶");
     kit.app.press("return");
     kit.wait_for("Session exported");
     assert_eq!(kit.reads("/api/experimental/session/ses_export_js/export?sanitize=true"), 1);
@@ -678,7 +678,7 @@ fn export_saves_markdown_or_sanitized_json_and_shows_the_path() {
     kit.wait_for("Export session");
     kit.app.press("down");
     kit.app.press("space");
-    kit.wait_for("‹ temp ›");
+    kit.wait_for("◀ temp ▶");
     kit.app.press("return");
     let screen = kit.wait_for("Session exported");
     let temp = opencode_local::paths::temp();

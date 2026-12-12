@@ -64,13 +64,13 @@ fn hold(h: &Harness) -> (u16, u16) {
     let (x, y) = support::at(&screen, "row-080").expect("the newest paragraph");
     h.app.mouse(Down(Middle), x, y);
     let screen = h.app.text();
-    assert!(screen.contains('↕'), "{screen}");
+    assert!(screen.contains("▲▼"), "{screen}");
     (x, y)
 }
 
 fn quiet(h: &Harness) {
     let stopped = first(h);
-    assert!(!h.app.text().contains('↕'));
+    assert!(!h.app.text().contains("▲▼"));
     h.app.idle(Duration::from_secs(1));
     assert_eq!(first(h), stopped, "{}", h.app.text());
 }
@@ -99,7 +99,7 @@ fn one_drag_keeps_moving_until_release_outside_the_transcript() {
     let held = h.app.text();
     let jump = support::at(&held, "Jump to latest").expect("the reader is still above the tail");
     let status = held.lines().nth(usize::from(jump.1)).unwrap();
-    assert!(status.split_once("Jump to latest").unwrap().0.contains('↓'), "{held}");
+    assert!(status.split_once("Jump to latest").unwrap().0.contains('▼'), "{held}");
     h.app.mouse(Up(Middle), 99, HEIGHT - 1);
     assert_eq!(h.tui.settings.listener_count(), listeners);
     assert_eq!(support::at(&h.app.text(), "Jump to latest"), Some(jump));
@@ -116,7 +116,7 @@ fn a_brief_excursion_is_not_a_step_and_a_small_offset_allows_single_steps() {
     h.app.mouse(Drag(Middle), x, y);
     h.app.idle(Duration::from_secs(1));
     assert_eq!(first(&h), initial);
-    assert!(h.app.text().contains('↕'));
+    assert!(h.app.text().contains("▲▼"));
 
     h.app.mouse(Drag(Middle), x, y - 2);
     h.app.idle(Duration::from_millis(80));
@@ -262,6 +262,6 @@ fn a_held_button_cannot_move_a_different_session() {
     h.app.idle(Duration::from_secs(1));
     let screen = h.app.text();
     assert_eq!(support::at(&screen, "other-080"), Some(last), "{screen}");
-    assert!(!screen.contains('↕') && !screen.contains("Jump to latest"), "{screen}");
+    assert!(!screen.contains("▲▼") && !screen.contains("Jump to latest"), "{screen}");
     h.app.mouse(Up(Middle), x, 1);
 }

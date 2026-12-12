@@ -291,7 +291,7 @@ impl Block {
             } else {
                 more_label(text.lines().count().saturating_sub(peek.lines().count()))
             };
-            self.more.set_text(label);
+            self.more.set_text(format!("{} {label}", if full { "▲" } else { "▼" }));
         }
         self.copy.fg(theme.text.action.secondary.base);
     }
@@ -349,7 +349,7 @@ impl CommandRow {
 
     pub(crate) fn paint(&self, cmd: Command<'_>) {
         let clean = clean(cmd.text);
-        let width = cmd.width.saturating_sub(6 + if cmd.background { 7 } else { 0 });
+        let width = cmd.width.saturating_sub(8 + if cmd.background { 7 } else { 0 });
         let short = one_line(&clean, width);
         let long = short.as_str() != clean.as_ref();
         let failed = cmd.error.is_some();
@@ -378,6 +378,7 @@ impl CommandRow {
             clickable,
             badge: cmd.background.then(|| "В фоне".to_owned()),
             counts: None,
+            disclosure: clickable.then_some(self.expanded.get()),
             error_click: true,
         });
         if !clickable || !self.expanded.get() {

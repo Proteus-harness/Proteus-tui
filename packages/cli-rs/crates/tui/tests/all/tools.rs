@@ -163,11 +163,11 @@ fn inline_tools_show_pending_running_and_finished_lines() {
     // name maps to its view: `bash` is the shell, here before its command arrives.
     h.wait_for_all(&[
         "   ⋯ Read src/a.rs:10-89\n",
-        "   → Read src/b.rs\n",
+        "   → Read src/b.rs ▶\n",
         "      ↳ Loaded AGENTS.md\n",
         "   ⋯ Finding files…\n",
-        "   ✱ Glob \"**/*.rs\" in src (3 matches)\n",
-        "   ✱ Grep \"TODO\" (1 match)\n",
+        "   ✱ Glob \"**/*.rs\" in src (3 matches) ▶\n",
+        "   ✱ Grep \"TODO\" (1 match) ▶\n",
         "   ← Write new.rs\n",
         "Writing command…",
     ]);
@@ -221,7 +221,7 @@ fn shell_blocks_collapse_their_output_and_read_a_named_shell_on_click() {
     assert!(!screen.contains("<shell status>"), "{screen}");
     let theme = h.tui.page();
     h.click("$ seq 20");
-    let screen = h.wait_for_all(&["line 1\n", "line 12\n", "Показать ещё 8 строк"]);
+    let screen = h.wait_for_all(&["line 1\n", "line 12\n", "▼ Показать ещё 8 строк"]);
     assert!(!screen.contains("line 13\n"), "{screen}");
     assert_ne!(h.fg("line 1"), h.fg("line 12"));
     assert_eq!(h.bg("line 1"), theme.background.raised.base);
@@ -229,7 +229,7 @@ fn shell_blocks_collapse_their_output_and_read_a_named_shell_on_click() {
     let first = h.find("line 1");
     assert!(h.find("Показать ещё").1 > h.find("line 12").1);
     h.click("Показать ещё");
-    let screen = h.wait_for_all(&["line 20", "Свернуть"]);
+    let screen = h.wait_for_all(&["line 20", "▲ Свернуть"]);
     assert_eq!(header, h.find("$ seq 20"), "{screen}");
     assert_eq!(first, h.find("line 1"), "{screen}");
     assert!(h.find("Свернуть").1 > h.find("line 20").1);
@@ -374,7 +374,7 @@ fn proteus_patch_and_git_output_have_numbered_unified_rows() {
             ),
         ]);
         let h = open(130, 50, messages, Vec::new());
-        let before = h.wait_for_all(&["✓ apply_patch src/один.rs +1 −1", "✓ git_diff b.rs +1 −1"]);
+        let before = h.wait_for_all(&["✓ apply_patch src/один.rs +1 −1 ▶", "✓ git_diff b.rs +1 −1 ▶"]);
         assert!(!before.contains("old();") && !before.contains("now();") && !before.contains("Копировать"), "{before}");
         assert_eq!(h.fg("✓ apply_patch"), h.tui.page().text.feedback.success.base);
         assert_eq!(h.fg("+1"), h.tui.page().diff.text.added);
@@ -580,11 +580,11 @@ fn a_generic_tool_keeps_its_arguments_in_the_heading_only() {
     let screen = h.wait_for("mcp_fetch");
     let theme = h.tui.page();
     assert!(
-        screen.contains("   ✓ mcp_fetch [url=https://example.com, depth=2, options={\"deep\":true}]\n"),
+        screen.contains("   ✓ mcp_fetch [url=https://example.com, depth=2, options={\"deep\":true}] ▶\n"),
         "{screen}"
     );
     assert!(screen.contains("   ⋯ mcp_scan [target=a b]\n"), "{screen}");
-    assert!(screen.contains("   ✗ mcp_drop\n"), "{screen}");
+    assert!(screen.contains("   ✗ mcp_drop ▶\n"), "{screen}");
     assert_eq!(h.fg("mcp_drop"), theme.text.feedback.error.base);
 
     let (x, y) = h.find("mcp_fetch");
@@ -593,7 +593,7 @@ fn a_generic_tool_keeps_its_arguments_in_the_heading_only() {
     assert_eq!(h.fg("mcp_fetch"), theme.text.base);
 
     h.click("mcp_fetch");
-    let screen = h.wait_for("fetched 3 pages");
+    let screen = h.wait_for_all(&["fetched 3 pages", "options={\"deep\":true}] ▼"]);
     for token in ["https://example.com", "depth=2", "options={\"deep\":true}"] {
         assert_eq!(screen.matches(token).count(), 1, "{screen}");
         assert_eq!(h.find("mcp_fetch").1, h.find(token).1);
@@ -913,8 +913,8 @@ fn a_theme_switch_restyles_these_rows_in_place() {
                 "Check the docs",
             ]);
             h.click("✓ apply_patch");
-            h.wait_for_all(&["› a.rs", "− gone.rs"]);
-            h.click("› a.rs");
+            h.wait_for_all(&["▶ a.rs", "− gone.rs"]);
+            h.click("▶ a.rs");
             h.wait_for("1 + new");
             h.click("✗ apply_patch");
             h.wait_for("context mismatch");
@@ -953,8 +953,8 @@ fn a_subagent_row_opens_its_child_session() {
     ]);
     let h = open(100, 30, messages, Vec::new());
     let screen = h.wait_for_all(&[
-        "   ⋯ Explore Subagent — Survey the views · provider/model (high)\n",
-        "   ✓ General Subagent — Check the docs\n",
+        "   ⋯ Explore Subagent — Survey the views · provider/model (high)  ▶\n",
+        "   ✓ General Subagent — Check the docs  ▶\n",
         "   ↳ Continue subagent — Resume\n",
     ]);
     assert!(!screen.contains("Background"), "{screen}");
@@ -991,10 +991,14 @@ fn a_bound_child_is_read_only_and_its_back_link_restores_the_parent_draft() {
     let call = tool(
         "tc",
         "task",
-        completed(json!({"agent":"review","description":"Read child"}), "done", json!({"sessionID":"ses_agent_test"})),
+        completed(
+            json!({"agent_type":"review","description":"Read child"}),
+            "done",
+            json!({"sessionID":"ses_agent_test"}),
+        ),
     );
     let h = open(114, 36, turn(vec![call]), Vec::new());
-    h.wait_for("Read child");
+    h.wait_for("Review Subagent — Read child  ▶");
     h.app.type_text("Parent changes");
     h.click("Read child");
     let child = h.wait_for_all(&["Родительский чат", "Только чтение", "Agent input"]);
@@ -1067,6 +1071,10 @@ fn a_subagent_row_needs_a_bridge_address_and_keeps_unlinked_errors_expandable() 
     let h = open(100, 32, messages, Vec::new());
     let screen = h.wait_for_all(&["No address", "Thread only", "Input only", "✗ General Subagent — Failed to start"]);
     assert!(!screen.contains("cannot delegate"), "{screen}");
+    for name in ["No address", "Thread only", "Input only"] {
+        let row = screen.lines().find(|line| line.contains(name)).unwrap();
+        assert!(!row.contains('▶'), "{row}");
+    }
     for title in ["No address", "Thread only", "Input only"] {
         let color = h.fg(title);
         let (x, y) = h.find(title);
@@ -1106,14 +1114,14 @@ fn a_subagent_row_follows_its_child_status() {
         ),
     )]);
     let h = open(100, 30, messages, Vec::new());
-    h.wait_for("   ✓ General Subagent — Check the docs\n");
+    h.wait_for("   ✓ General Subagent — Check the docs  ▶\n");
     let child = support::merge(session("ses_child", "Child work"), json!({ "parentID": "ses_t" }));
     h.tui.data.remember(serde_json::from_value(child).unwrap());
     let child = SessionID("ses_child".into());
     h.tui.data.set_status(&child, opencode_store::SessionStatus::Running);
-    h.wait_for("   ⋯ General Subagent — Check the docs\n");
+    h.wait_for("   ⋯ General Subagent — Check the docs  ▶\n");
     h.tui.data.set_status(&child, opencode_store::SessionStatus::Idle);
-    h.wait_for("   ✓ General Subagent — Check the docs\n");
+    h.wait_for("   ✓ General Subagent — Check the docs  ▶\n");
 }
 
 #[test]
@@ -1143,9 +1151,9 @@ fn execute_lists_its_calls_and_opens_the_dialog() {
     let h = open(120, 40, messages, Vec::new());
     h.wait_for_all(&[
         "   ⋯ execute\n",
-        "   › read [path=src/a.rs]\n",
+        "   ▶ read [path=src/a.rs]\n",
         "   ✗ grep [pattern=TODO]\n",
-        "   › glob\n",
+        "   · glob\n",
         "   ✓ execute\n",
         "   ✗ execute\n",
         "Error: boom\n",
@@ -1192,7 +1200,7 @@ fn execute_shows_the_files_its_script_changed_below_it() {
     )]);
     let h = open(100, 60, messages, Vec::new());
     h.wait_for_all(&[
-        "   ⋯ execute\n     › edit [path=src/a.rs]\n\n  ┃\n  ┃  ← Patched src/a.rs\n",
+        "   ⋯ execute\n     ▶ edit [path=src/a.rs]\n\n  ┃\n  ┃  ← Patched src/a.rs\n",
         "1 - old();",
         "1 + new();",
     ]);

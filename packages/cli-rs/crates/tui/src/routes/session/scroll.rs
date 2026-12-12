@@ -42,7 +42,7 @@ impl Controls {
     pub fn new(tui: &Tui, transcript: &Transcript) -> Self {
         let app = &tui.app;
         let theme = tui.page();
-        let latest_text = Text::new(app, "Jump to latest ↓").fg(theme.text.action.secondary.base);
+        let latest_text = Text::new(app, "Jump to latest ▼").fg(theme.text.action.secondary.base);
         let latest = View::new(app).padding_edge(Edge::Left, 1).visible(false).child(&latest_text);
         transcript.status().add(&latest);
         // Visible while empty too, so its place marks the end of the rows.

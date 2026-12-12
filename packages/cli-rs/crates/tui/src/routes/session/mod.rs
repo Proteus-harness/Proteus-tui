@@ -79,7 +79,7 @@ impl Session {
         let actions = actions::Actions::new(tui, &id, &scroll, &find, prompt_available);
         scroll.follow_submits(&prompt);
         let queued = queued::Queued::new(tui, &id, prompt.weak());
-        let parent_link = Text::new(app, "← Родительский чат  ·  Только чтение")
+        let parent_link = Text::new(app, "◀ Родительский чат  ·  Только чтение")
             .fg(tui.page().text.feedback.info.base)
             .wrap(WrapMode::None)
             .truncate(true)

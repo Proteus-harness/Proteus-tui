@@ -61,7 +61,8 @@ impl Subagent {
             || status == Status::Completed
                 && session.as_ref().is_some_and(|id| cx.state.status(id) == SessionStatus::Running);
         let description = input.description().non_empty();
-        let agent = input.legacy_agent().non_empty().unwrap_or("General");
+        let agent =
+            props.input.get("agent_type").non_empty().or_else(|| input.legacy_agent().non_empty()).unwrap_or("General");
         let title =
             if continuation { "Continue subagent".to_owned() } else { format!("{} Subagent", titlecase(agent)) };
         let find = |provider: &str, model: &str| cx.tui.local.find_model(cx.models, provider, model);
@@ -75,9 +76,10 @@ impl Subagent {
         };
         let inline = Inline::new(props, icon, "Delegating…", status != Status::Streaming);
         let description = description.map_or_else(String::new, |value| format!(" — {value}"));
+        let link = if session.is_some() { "  ▶" } else { "" };
         self.inline.set(Inline {
             spinner: running,
-            text: format!("{title}{description}{model}"),
+            text: format!("{title}{description}{model}{link}"),
             // A failed call without an address keeps InlineTool's error disclosure.
             clickable: session.is_some(),
             error_click: session.is_some(),

@@ -46,7 +46,7 @@ pub enum Detail {
     View(Rc<dyn Fn(&DialogCx) -> AnyWidget>),
 }
 
-/// `DialogSelectChoice`: the trailing value of a row that can be changed. The selected row shows how: `‹ dark ›`
+/// `DialogSelectChoice`: the trailing value of a row that can be changed. The selected row shows how: `◀ dark ▶`
 /// cycles with ←/→, `opencode ↵` opens a picker. Other rows pad the value to the same width so it does not shift
 /// as the selection moves. The value extends two cells into the row's right padding, so it ends where plain
 /// footers do.
@@ -1710,7 +1710,7 @@ fn option_row<T>(
             let text = match (active, choice.open) {
                 (false, _) => format!("  {}  ", choice.value),
                 (true, true) => format!("  {} ↵", choice.value),
-                (true, false) => format!("‹ {} ›", choice.value),
+                (true, false) => format!("◀ {} ▶", choice.value),
             };
             let color = if active { theme.text.action.primary.focused } else { theme.text.muted };
             Some((text, color, 2))

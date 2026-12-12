@@ -107,7 +107,7 @@ pub(super) fn section(
 ) -> Node {
     let mut header = Vec::new();
     if foldable {
-        header.push(Node::text([Span::new(if open { "▼" } else { "▶" }).fg("text.base")]));
+        header.push(Node::text([Span::new(opencode_ui::disclosure(open)).fg("text.base")]));
     }
     header.push(Node::text(title));
     let mut header = Node::row(header).gap(1);

@@ -116,17 +116,15 @@ impl Disclosure {
         if self.opened.replace(open) && !open {
             self.panel.close();
         }
-        let limit = width.saturating_sub(6).max(1);
+        let limit = width.saturating_sub(8).max(1);
         let heading = clean(&inline.text);
         let short = one_line(&heading, limit);
         let long = short.as_str() != heading.as_ref();
         inline.text =
             if open && long { super::super::messages::shell::collapse_command(&heading, 4, limit).0 } else { short };
-        if code_mode {
-            inline.text.push_str(if open { "  ⌄" } else { "  ›" });
-        }
         inline.clickable =
             code_mode || long || props.error().is_some() || (!props.output_is(None) && !props.output_is(Some("")));
+        inline.disclosure = inline.clickable.then_some(open);
         inline.error_click = true;
         if let Some(error) = &mut inline.error {
             error.truncate(error.floor_char_boundary(512));

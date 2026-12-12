@@ -289,7 +289,13 @@ impl CallInner {
             theme.text.muted
         };
         self.icon.fg(color);
-        self.icon.set_text(if call.status == ExecuteStatus::Error { "✗" } else { "›" });
+        self.icon.set_text(if call.status == ExecuteStatus::Error {
+            "✗"
+        } else if self.expandable() {
+            opencode_ui::disclosure(expanded)
+        } else {
+            "·"
+        });
         self.text.fg(color);
         self.text.set_text(if expanded { call.tool.clone() } else { execute_call_summary(&call) });
         self.details.clear();

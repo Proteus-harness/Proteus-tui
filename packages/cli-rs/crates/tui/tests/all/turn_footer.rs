@@ -67,7 +67,7 @@ fn a_single_footer_follows_the_answer_and_precedes_the_next_prompt() {
     ]);
     let screen = h.wait_for_all(&["First prompt", "Final answer", "Second prompt", "Proteus · provider/model · 2.0s"]);
     assert_eq!(screen.matches(MODEL).count(), 2, "{screen}");
-    assert_eq!(screen.matches("✓ Инструменты · 3  ›").count(), 1, "{screen}");
+    assert_eq!(screen.matches("✓ Инструменты · 3  ▶").count(), 1, "{screen}");
     let (first, second) = screen.split_once("Second prompt").unwrap();
     assert!(
         first.split_once("Final answer").unwrap().1.contains("Proteus · provider/model · 5.0s · 20.0 tok/s"),
@@ -123,8 +123,8 @@ fn a_group_with_a_failed_tool_keeps_its_status_when_toggled() {
         fragment("msg_04", 4_000, json!({ "type": "text", "text": "Result" })),
         idle("msg_05", 4_000, "succeeded"),
     ]);
-    let closed = "✗ Инструменты · 2  ›";
-    let opened = "✗ Инструменты · 2  ⌄";
+    let closed = "✗ Инструменты · 2  ▶";
+    let opened = "✗ Инструменты · 2  ▼";
     let screen = h.wait_for("Result");
     let (x, y) = support::at(&screen, closed).unwrap_or_else(|| panic!("{screen}"));
     h.app.click(x + 2, y);

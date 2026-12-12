@@ -171,7 +171,7 @@ fn line_half_page_and_page_scroll_by_their_distances() {
 
     let screen = h.press("ctrl+alt+y");
     assert_eq!(Nav::row(&screen, anchor), Some(at + 1), "{screen}");
-    assert!(screen.contains("Jump to latest ↓"), "{screen}");
+    assert!(screen.contains("Jump to latest ▼"), "{screen}");
     let screen = h.press("ctrl+alt+e");
     assert_eq!(Nav::row(&screen, anchor), Some(at), "{screen}");
 
@@ -208,7 +208,7 @@ fn page_up_backfills_then_last_returns_to_the_tail() {
     }
     assert!(screen.contains("┃  Question 1\n"), "{screen}");
     assert!(h.older.load(Ordering::SeqCst) >= 2);
-    assert!(screen.contains("Jump to latest ↓"), "{screen}");
+    assert!(screen.contains("Jump to latest ▼"), "{screen}");
 
     // `session.last` (end): back at the newest rows, following the bottom.
     let screen = h.press("end");
@@ -225,7 +225,7 @@ fn first_loads_the_history_and_jump_to_latest_returns() {
     let screen = h.wait_for("┃  Question 1\n");
     assert_eq!(h.older.load(Ordering::SeqCst), 0, "one request, of the first page");
     assert_eq!(Nav::row(&screen, "Question 1"), Some(TOP + 2), "{screen}");
-    assert!(screen.contains("Jump to latest ↓"), "{screen}");
+    assert!(screen.contains("Jump to latest ▼"), "{screen}");
 
     // A click on "Jump to latest" is `session.last`.
     let (x, y) = position(&screen, "Jump to latest");
@@ -243,7 +243,7 @@ fn first_mounts_the_head_and_newer_rows_mount_on_the_way_down() {
     // and the scrollbar's thumb longer than with every row mounted.
     h.press("ctrl+g");
     let head = h.wait_for("┃  Question 1\n");
-    assert!(head.contains("Jump to latest ↓"), "{head}");
+    assert!(head.contains("Jump to latest ▼"), "{head}");
     let thumb = |screen: &str| {
         screen
             .lines()
@@ -326,7 +326,7 @@ fn message_navigation_aligns_messages_with_the_top() {
     // aligned one row above its text.
     let screen = settle(&h, h.dispatch("session.message.previous"));
     assert_eq!(Nav::row(&screen, "Answer 29 one."), Some(TOP + 1), "{screen}");
-    assert!(screen.contains("Jump to latest ↓"), "{screen}");
+    assert!(screen.contains("Jump to latest ▼"), "{screen}");
     // A new message keeps the view the jump holds.
     h.deliver(1, "Question 31");
     let screen = settle(&h, h.idle());
@@ -394,23 +394,23 @@ fn a_failed_transcript_read_toasts_its_message() {
 #[test]
 fn groups_open_on_click_and_follow_grouping_and_verbosity() {
     let screen = open(turns(3), Info::default()).app.text();
-    assert!(screen.contains("✓ Инструменты · 2  ›") && !screen.contains("Explored"), "{screen}");
+    assert!(screen.contains("✓ Инструменты · 2  ▶") && !screen.contains("Explored"), "{screen}");
 
     let medium =
         Info { session: Some(Session { verbosity: Some(Verbosity::Medium), ..Session::default() }), ..Info::default() };
     let h = open(turns(3), medium);
     let screen = h.app.text();
-    assert!(screen.contains("→ Explored: 2 reads"), "{screen}");
+    assert!(screen.contains("▶ Explored: 2 reads"), "{screen}");
     let read = "→ Read";
     assert!(!screen.contains(read), "{screen}");
 
-    let (x, _) = position(&screen, "→ Explored: 2 reads");
+    let (x, _) = position(&screen, "▶ Explored: 2 reads");
     let lines: Vec<_> = screen.lines().collect();
-    let last = lines.iter().rposition(|line| line.contains("→ Explored")).unwrap();
+    let last = lines.iter().rposition(|line| line.contains("▶ Explored")).unwrap();
     h.app.click(x as u16, last as u16);
     let opened = h.wait_for(read);
     let lines: Vec<_> = opened.lines().collect();
-    let header = lines.iter().rposition(|line| line.contains("→ Explored")).unwrap();
+    let header = lines.iter().rposition(|line| line.contains("▼ Explored")).unwrap();
     assert!(lines[header + 1].contains(read) && lines[header + 2].contains(read), "{opened}");
 
     let screen = settle(&h, h.dispatch("session.toggle.exploration_grouping"));
@@ -423,10 +423,10 @@ fn groups_open_on_click_and_follow_grouping_and_verbosity() {
     let h = open(turns(3), high);
     let screen = h.app.text();
     let lines: Vec<_> = screen.lines().collect();
-    let header = lines.iter().rposition(|line| line.contains("→ Explored")).unwrap();
+    let header = lines.iter().rposition(|line| line.contains("▼ Explored")).unwrap();
     assert!(lines[header + 1].contains(read), "{screen}");
     let screen = settle(&h, h.dispatch("session.verbosity.cycle"));
-    assert!(screen.contains("✓ Инструменты · 2  ›"), "{screen}");
+    assert!(screen.contains("✓ Инструменты · 2  ▶"), "{screen}");
     assert!(!screen.contains("Explored"), "{screen}");
 }
 
@@ -463,7 +463,7 @@ fn a_tab_reopens_where_the_reader_left_it() {
     }
     let screen = h.idle();
     let left = transcript(&screen);
-    assert!(left.iter().any(|line| line.contains("Jump to latest ↓")), "{screen}");
+    assert!(left.iter().any(|line| line.contains("Jump to latest ▼")), "{screen}");
 
     switch("ses_m");
     let other = h.app.wait_until(WAIT, || {
@@ -850,7 +850,7 @@ fn ungrouped() -> Info {
 
 /// The screen without the "Jump to latest" hint, which shows once the view leaves the bottom.
 fn unhinted(screen: &str) -> String {
-    let lines = screen.lines().map(|line| line.replace("Jump to latest ↓", "").trim_end().to_owned());
+    let lines = screen.lines().map(|line| line.replace("Jump to latest ▼", "").trim_end().to_owned());
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -1073,7 +1073,7 @@ fn align_top_paragraph(h: &Nav) -> (String, String) {
 
 /// Asserts `marker` stays at the top of the transcript (within rewrap tolerance) and away from the bottom.
 fn assert_top_held(screen: &str, marker: &str, label: &str) {
-    assert!(screen.contains("Jump to latest ↓"), "{label} lost away state:\n{screen}");
+    assert!(screen.contains("Jump to latest ▼"), "{label} lost away state:\n{screen}");
     let found = Nav::row(screen, marker);
     assert!(
         found.is_some_and(|at| (TOP..=TOP + 2).contains(&at)),
@@ -1093,7 +1093,7 @@ fn resize_in_the_middle_keeps_the_top_row_across_width_and_height_changes() {
         h.press("pagedown");
     }
     let (before, marker) = align_top_paragraph(&h);
-    assert!(before.contains("Jump to latest ↓"), "{before}");
+    assert!(before.contains("Jump to latest ▼"), "{before}");
     for (width, height) in [(115, 25), (115, 45), (50, 25), (115, 45), (60, 25)] {
         assert_top_held(&resize_settle(&h, width, height), &marker, &format!("bounded {width}x{height}"));
     }
@@ -1225,12 +1225,12 @@ fn resize_right_after_page_up_keeps_the_scrolled_position() {
 
     // Right after a single Page Up from the bottom: resizing must not jump back to the bottom or overshoot upward.
     let after_one = h.press("pageup");
-    assert!(after_one.contains("Jump to latest ↓"), "{after_one}");
+    assert!(after_one.contains("Jump to latest ▼"), "{after_one}");
     let (one_row, one_marker) =
         top_marker(&after_one).unwrap_or_else(|| panic!("no marker after 1 pageup:\n{after_one}"));
     for (width, height) in [(50, 25), (120, 25), (120, 18), (80, 25)] {
         let screen = resize_settle(&h, width, height);
-        assert!(screen.contains("Jump to latest ↓"), "after 1 pageup {width}x{height} snapped to bottom:\n{screen}");
+        assert!(screen.contains("Jump to latest ▼"), "after 1 pageup {width}x{height} snapped to bottom:\n{screen}");
         let found = Nav::row(&screen, &one_marker);
         assert!(
             found.is_some_and(|at| at.abs_diff(one_row) <= 3),
@@ -1250,7 +1250,7 @@ fn resize_right_after_page_up_keeps_the_scrolled_position() {
         h.app.press("pageup");
         let (width, height) = sizes[step % sizes.len()];
         let after = resize_settle(&h, width, height);
-        assert!(after.contains("Jump to latest ↓"), "step {step} ({width}x{height}) snapped to bottom:\n{after}");
+        assert!(after.contains("Jump to latest ▼"), "step {step} ({width}x{height}) snapped to bottom:\n{after}");
         let after_marker = top_marker(&after).unwrap_or_else(|| panic!("step {step} no marker after:\n{after}"));
         let after_turn: u64 =
             after_marker.1.split_whitespace().nth(1).unwrap().split('.').next().unwrap().parse().unwrap();

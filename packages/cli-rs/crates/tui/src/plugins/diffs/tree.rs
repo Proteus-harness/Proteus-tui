@@ -270,8 +270,8 @@ pub fn pane(input: &Pane<'_>, tree: &Tree, cx: &mut v2::View<'_>) -> v2::Node {
             };
             let marker = match row.kind {
                 Kind::File => "≡ ",
-                Kind::Directory if input.expanded.contains(&row.id) => "▾ ",
-                Kind::Directory => "▸ ",
+                Kind::Directory if input.expanded.contains(&row.id) => "▼ ",
+                Kind::Directory => "▶ ",
             };
             let depth = (row.depth as i64).min(((content_width - 3) / 2).max(0)).max(0);
             let indent = "│ ".repeat(depth as usize);

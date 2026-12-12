@@ -341,6 +341,8 @@ pub struct Inline {
     pub clickable: bool,
     /// The `status` prop: a [`status_badge`] after the text.
     pub badge: Option<String>,
+    /// Only controls that expand in place receive a disclosure marker.
+    pub disclosure: Option<bool>,
     /// File additions and deletions on the same line as the tool name.
     pub counts: Option<(usize, usize)>,
     /// `onErrorClick`: a click on a failed call runs the click handler instead of expanding the error.
@@ -362,6 +364,7 @@ impl Inline {
             clickable: false,
             badge: None,
             counts: None,
+            disclosure: None,
             error_click: false,
         }
     }
@@ -461,7 +464,7 @@ impl InlineTool {
     pub fn restyle(&self) {
         let inner = &self.0;
         let Some(state) = inner.state.borrow().clone() else { return };
-        if matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() {
+        if matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() || state.disclosure.is_some() {
             inner.state.take();
             self.set(state);
             return;
@@ -499,7 +502,7 @@ impl InlineTool {
                 .child(&text.shrink(0.0).grow(0.0).max_width(Length::Percent(100.0)))
                 .child(&badge)
         };
-        let counts = |row: &View, text: &Text| {
+        let suffix = |row: &View, text: &Text| {
             if let Some((added, removed)) = inline.counts {
                 text.min_width(0).shrink(1.0).grow(0.).wrap(WrapMode::None).truncate(true);
                 for (count, sign, color) in
@@ -512,15 +515,26 @@ impl InlineTool {
                     }
                 }
             }
+            if let Some(open) = inline.disclosure {
+                if inline.badge.is_none() {
+                    text.min_width(0).shrink(1.0).grow(0.);
+                }
+                row.add(
+                    &Text::new(&inner.app, format!(" {}", opencode_ui::disclosure(open)))
+                        .fg(theme.text.muted)
+                        .shrink(0.)
+                        .selectable(false),
+                );
+            }
         };
         let painted = if inline.spinner || !(inline.complete || inline.failed()) {
             let text = if inline.spinner { inline.text.clone() } else { inline.pending.clone() };
             let spinner = Spinner::new(&inner.app).color(fg);
             match badge(&inner.app).filter(|_| inline.spinner) {
-                _ if inline.counts.is_some() => {
+                _ if inline.counts.is_some() || (inline.disclosure.is_some() && inline.badge.is_none()) => {
                     let text = Text::new(&inner.app, text).fg(fg).selectable(false);
                     let row = View::new(&inner.app).row().child(&spinner).child(&text.margin_edge(Edge::Left, 1));
-                    counts(&row, &text);
+                    suffix(&row, &text);
                     inner.root.add(&row);
                     Painted::Labeled(spinner, text)
                 }
@@ -556,7 +570,7 @@ impl InlineTool {
                 Some(badge) => row.add(&label(&text, badge)),
                 None => row.add(&text),
             };
-            counts(&row, &text);
+            suffix(&row, &text);
             inner.root.add(&row);
             Painted::Row(icon, text)
         };

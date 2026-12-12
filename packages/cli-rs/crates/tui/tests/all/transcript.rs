@@ -154,7 +154,7 @@ fn user_markdown_reasoning_and_footer_render_as_the_typescript_rows() {
     assert!(screen.contains("┃   skill  rust\n"), "{screen}");
     assert!(screen.contains("┃   file  parser.rs\n"), "{screen}");
     assert!(screen.contains("     The parser drops the last token in next()."), "{screen}");
-    assert!(screen.contains("+ Thought: Reading the parser · 1.5s"), "{screen}");
+    assert!(screen.contains("▶ Thought: Reading the parser · 1.5s"), "{screen}");
     assert!(!screen.contains("The loop stops early."), "{screen}");
     assert!(screen.contains("Build · provider/model · 3.0s · 33.3 tok/s"), "{screen}");
     assert!(screen.contains("+ Tokens: 1 step · latest: 1,250 new · 3,000 cached · 4,250 total"), "{screen}");
@@ -162,10 +162,10 @@ fn user_markdown_reasoning_and_footer_render_as_the_typescript_rows() {
     let positions: Vec<_> = order.iter().map(|text| screen.find(text).unwrap()).collect();
     assert!(positions.is_sorted(), "{screen}");
 
-    let row = screen.lines().position(|line| line.contains("+ Thought")).unwrap();
+    let row = screen.lines().position(|line| line.contains("▶ Thought")).unwrap();
     h.app.click(8, row as u16);
     let expanded = h.wait_for("The loop stops early.");
-    assert!(expanded.contains("- Thought · 1.5s"), "{expanded}");
+    assert!(expanded.contains("▼ Thought · 1.5s"), "{expanded}");
 
     let shown = Info { session: Some(Session { thinking: Some(Visibility::Show), ..medium() }), ..Info::default() };
     let messages = vec![assistant(
@@ -189,7 +189,7 @@ fn config_changes_reach_the_transcript_without_a_restart() {
         Some(4000),
     )];
     let h = open(80, 20, "ses_r", messages, Info { session: Some(medium()), ..Info::default() });
-    let screen = h.wait_for("+ Thought");
+    let screen = h.wait_for("▶ Thought");
     assert!(!screen.contains("Plan the fix."), "{screen}");
     assert!(screen.contains("tok/s"), "{screen}");
     opencode_tui::dialogs::settings::update(&h.tui, |draft| {
@@ -254,7 +254,7 @@ fn a_streamed_reply_updates_in_place_and_gains_its_footer() {
     let screen = h.wait_for("Build ·");
     assert!(screen.contains("Build · provider/model · 9.0s"), "{screen}");
     // The group's duration counts finished parts only, so this part adds none.
-    assert!(screen.lines().any(|line| line.trim() == "+ Thought"), "{screen}");
+    assert!(screen.lines().any(|line| line.trim() == "▶ Thought"), "{screen}");
     assert!(screen.contains("The plan has three steps."), "{screen}");
 }
 
@@ -809,7 +809,7 @@ fn a_theme_switch_restyles_groups_in_place() {
                 h.app.advance(Duration::from_millis(1));
             };
             click("2 thoughts, 3 reads");
-            click("+ Thought: Reading");
+            click("▶ Thought: Reading");
             click("Explored: 2 reads");
         },
         |screen| screen.contains("- Tokens") && screen.contains("let a = 1;") && screen.contains("Read b.rs"),

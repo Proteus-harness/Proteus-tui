@@ -817,11 +817,11 @@ impl Component for Rail {
             painter.text(0, 2, &glyph.repeat(width as usize), Style::new().fg(highlight).bg(bg));
         } else {
             painter.fill(0, 0, width, 1, background);
-            let title = format!("‹ Вкладки · {}", items.len());
+            let title = format!("◀ Вкладки · {}", items.len());
             painter.text(
                 1,
                 0,
-                if width >= 18 { &title } else { "‹ Вкладки" },
+                if width >= 18 { &title } else { "◀ Вкладки" },
                 Style::new().fg(theme.text.feedback.info.base),
             );
         }
