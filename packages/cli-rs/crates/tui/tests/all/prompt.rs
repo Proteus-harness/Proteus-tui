@@ -265,6 +265,10 @@ fn proteus_core_command_in_palette_is_prepared_and_only_submitted_on_request() {
     setup.app.type_text("/comp");
     setup.wait_for("Shorten context");
     setup.app.press("escape");
+    // Dismissing completion keeps the typed prefix. Clear it explicitly
+    // before exercising the empty-draft palette path.
+    assert_eq!(setup.textarea().text(), "/comp");
+    setup.app.press("ctrl+c");
     assert_eq!(setup.textarea().text(), "");
     setup.app.press("ctrl+p");
     setup.wait_for("Search commands");
