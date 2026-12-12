@@ -24,11 +24,9 @@ fn session(plugins: &[&str], extra: Vec<opencode_plugin::Builtin>) -> Harness {
         ..support::deps(Arc::new(Fake::new(|seen| support::base(seen, DIRECTORY))))
     };
     let harness = support::mount_still(170, 34, deps);
-    // The card shows once the integrations loaded; without the footer that draws it, the location stands in.
-    harness.wait_for(match plugins.contains(&"-opencode.sidebar.footer") {
-        true => "Fix the parser",
-        false => "Getting started",
-    });
+    // All variants mount the session and its model without the provider onboarding card.
+    let screen = harness.wait_for_all(&["Fix the parser", "Model M"]);
+    assert!(!screen.contains("Getting started"), "{screen}");
     settle(&harness);
     harness
 }
@@ -179,7 +177,7 @@ fn a_stats_reply_after_the_route_closed_reaches_nothing() {
         ..support::deps(Arc::new(fake))
     };
     let harness = support::mount_still(100, 30, deps);
-    harness.wait_for("Ask anything");
+    harness.wait_for("Введите задачу…");
     let route = opencode_tui::Route::Plugin { id: "opencode.stats".into(), name: "stats".into() };
     harness.tui.navigate(route.clone());
     harness.wait_for("Gathering your stats");
@@ -191,7 +189,7 @@ fn a_stats_reply_after_the_route_closed_reaches_nothing() {
         harness.app.advance(Duration::from_millis(5));
     }
     let screen = harness.app.render().text();
-    assert!(screen.contains("Ask anything") && !screen.contains("TOKENS"), "{screen}");
+    assert!(screen.contains("Введите задачу…") && !screen.contains("TOKENS"), "{screen}");
     assert_eq!(surface::ledger_of("opencode.stats"), surface::Ledger::default());
     harness.tui.navigate(route);
     harness.wait_for("TOKENS");
@@ -271,10 +269,7 @@ fn a_disabled_built_in_holds_nothing_and_draws_as_one_never_enabled() {
             settle(&harness);
         };
         toggle(false);
-        let screen = |harness: &Harness| {
-            let text = harness.app.render().text();
-            text.lines().filter(|line| !line.contains("Ask anything")).collect::<Vec<_>>().join("\n")
-        };
+        let screen = |harness: &Harness| harness.app.render().text();
         let shown = screen(&harness);
         let disabled = format!("-{id}");
         let twin = open(&[disabled.as_str()]);

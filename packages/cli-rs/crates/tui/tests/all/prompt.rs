@@ -725,21 +725,26 @@ fn a_missing_session_closes_its_tab() {
 }
 
 #[test]
-fn home_prompt_shows_a_placeholder_example_and_a_shell_one_in_shell_mode() {
+fn brand_home_hint_adapts_to_width_and_stays_out_of_session_drafts() {
     let setup = Setup::new(Route::Home);
     setup.ready();
-    let screen = setup.wait_for("Ask anything… \"");
-    let examples = ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"];
-    assert!(examples.iter().any(|example| screen.contains(&format!("Ask anything… \"{example}\""))), "{screen}");
+    let screen = setup.wait_for("Введите задачу…");
+    assert!(!screen.contains("Ask anything"), "{screen}");
+    setup.app.resize(18, 24);
+    setup.wait_for("Задача…");
+    setup.app.resize(100, 24);
+    setup.wait_for_all(&["Введите задачу…", "ctrl+p commands"]);
+    assert_eq!(setup.textarea().text(), "");
+
     restore_legacy_shell(&setup, "");
-    let screen = setup.wait_for("Run a command… \"");
-    assert!(
-        ["ls -la", "git status", "pwd"].iter().any(|example| screen.contains(&format!("\"{example}\""))),
-        "{screen}"
-    );
+    let screen = setup.wait_for("Esc — к задаче");
+    assert!(!screen.contains("Run a command"), "{screen}");
+    setup.app.press("escape");
+    setup.wait_for("Введите задачу…");
+
     let setup = Setup::new(session_route());
     setup.ready();
-    assert!(!setup.app.text().contains("Ask anything"), "{}", setup.app.text());
+    assert!(!setup.app.text().contains("Введите задачу"), "{}", setup.app.text());
 }
 
 #[test]

@@ -1,6 +1,12 @@
 //! Terminal titles for home and session routes.
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 use crate::prelude::*;
+
+pub(super) const APP_NAME: &str = "Proteus";
+const NAME_CELLS: usize = 38;
 
 #[derive(Default)]
 pub struct Title {
@@ -45,9 +51,9 @@ pub fn route_changed(tui: &Tui) {
         return;
     }
     let title = match &*tui.route() {
-        Route::Home => "OpenCode".to_owned(),
-        Route::Session { .. } => session_title(session.as_ref().and_then(|(_, title)| title.as_deref())),
-        Route::Plugin { name, .. } => format!("OC | {name}"),
+        Route::Home => APP_NAME.to_owned(),
+        Route::Session { .. } => display_title(session.as_ref().and_then(|(_, title)| title.as_deref())),
+        Route::Plugin { name, .. } => display_title(Some(name)),
     };
     tui.title.set(tui, title);
 }
@@ -85,16 +91,31 @@ fn enabled(tui: &Tui) -> bool {
     crate::features::system_commands::title_enabled(&tui.config().info)
 }
 
-/// "OpenCode" without a title or with a fallback title; otherwise "OC | " and the title cut to 40 characters.
-fn session_title(title: Option<&str>) -> String {
-    match title {
-        None => "OpenCode".to_owned(),
-        Some(title) if is_fallback(title) => "OpenCode".to_owned(),
-        Some(title) if title.chars().count() > 40 => {
-            format!("OC | {}…", title.chars().take(37).collect::<String>())
-        }
-        Some(title) => format!("OC | {title}"),
+/// The terminal and desktop notifications share a short, single-line title.
+/// Keep the stored session name untouched, including for the deletion toast.
+pub(super) fn display_title(title: Option<&str>) -> String {
+    let Some(title) = title else { return APP_NAME.to_owned() };
+    let plain = opencode_ui::terminal_text(title);
+    let clean = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = clean.strip_prefix(APP_NAME).and_then(|rest| rest.strip_prefix(" · ")).unwrap_or(&clean);
+    if name.is_empty() || name == APP_NAME || is_fallback(name) {
+        return APP_NAME.to_owned();
     }
+
+    // Preserve complete graphemes, including combining marks and emoji.
+    // Keep one cell for an ellipsis only if the name actually overflows.
+    let mut room = NAME_CELLS;
+    let mut before_ellipsis = 0;
+    for (start, grapheme) in name.grapheme_indices(true) {
+        let Some(left) = room.checked_sub(grapheme.width()) else {
+            return format!("{APP_NAME} · {}…", name[..before_ellipsis].trim_end());
+        };
+        room = left;
+        if room > 0 {
+            before_ellipsis = start + grapheme.len();
+        }
+    }
+    format!("{APP_NAME} · {name}")
 }
 
 pub(crate) fn is_fallback(title: &str) -> bool {
@@ -107,4 +128,35 @@ pub(crate) fn is_fallback(title: &str) -> bool {
             b'd' => byte.is_ascii_digit(),
             other => byte == *other,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_titles_are_single_line_and_do_not_repeat_the_application() {
+        for name in [
+            None,
+            Some("   "),
+            Some("Proteus"),
+            Some("New session - 2026-12-12T10:22:24.112Z"),
+            Some("Child session - 2026-12-12T10:22:24.112Z"),
+        ] {
+            assert_eq!(display_title(name), "Proteus");
+        }
+        assert_eq!(display_title(Some("  Работа\n\tс   файлами  ")), "Proteus · Работа с файлами");
+        assert_eq!(display_title(Some("Proteus · Задача")), "Proteus · Задача");
+        assert_eq!(display_title(Some("\x1b[31mOpenCode\x1b[0m SDK")), "Proteus · OpenCode SDK");
+    }
+
+    #[test]
+    fn brand_titles_limit_columns_without_splitting_a_grapheme() {
+        let fit = "界".repeat(19);
+        assert_eq!(display_title(Some(&fit)), format!("Proteus · {fit}"));
+        let long = format!("{}е\u{301}я!", "界".repeat(18));
+        let result = display_title(Some(&long));
+        assert_eq!(result, format!("Proteus · {}е\u{301}…", "界".repeat(18)));
+        assert_eq!(result.width(), 48);
+    }
 }

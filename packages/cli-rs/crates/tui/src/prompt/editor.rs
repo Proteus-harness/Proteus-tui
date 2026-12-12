@@ -29,9 +29,6 @@ use crate::prelude::*;
 /// How long an armed interrupt waits for the second Escape.
 const INTERRUPT_WINDOW: Duration = Duration::from_secs(5);
 const CLEAR_RETENTION_CHARS: usize = 20;
-const PLACEHOLDERS: [&str; 3] =
-    ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"];
-const SHELL_PLACEHOLDERS: [&str; 3] = ["ls -la", "git status", "pwd"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -40,6 +37,19 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The empty home composer has five cells of border and padding. Use
+    /// complete phrases even when the terminal is resized to a narrow pane.
+    fn home_hint(self, columns: u16) -> &'static str {
+        use unicode_width::UnicodeWidthStr;
+        let choices = match self {
+            Self::Normal => ["Введите задачу…", "Задача…", "…"],
+            // Only an older draft can have this mode. Return to editing with Esc.
+            Self::Shell => ["Esc — к задаче", "Esc", "…"],
+        };
+        let available = usize::from(columns.saturating_sub(5));
+        choices.into_iter().find(|hint| hint.width() <= available).unwrap_or_default()
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
@@ -288,7 +298,6 @@ pub struct Inner {
     /// The scanner, only while the session runs, as `<Show when={busy}>` mounts it; dropping it stops its timer.
     spinner: RefCell<Option<Spinner>>,
     pub(crate) mode: Cell<Mode>,
-    pub(crate) placeholder: Cell<usize>,
     pub(crate) prompt: RefCell<Value>,
     /// Counts restores and resets, so kept files read again for an earlier draft are not put in this one.
     restores: Cell<u64>,
@@ -513,7 +522,6 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         busy: Cell::new(false),
         spinner: RefCell::new(None),
         mode: Cell::new(Mode::Normal),
-        placeholder: Cell::new(rand::random::<u32>() as usize),
         prompt: RefCell::new(empty_prompt()),
         restores: Cell::new(0),
         kept: RefCell::new(None),
@@ -867,7 +875,7 @@ impl Inner {
         self.bottom.border_color(border);
         self.metadata.set(&theme, mode, &display, highlight, self.app.size().0);
         if self.session.is_none() {
-            self.textarea.placeholder(self.placeholder_text());
+            self.textarea.placeholder(mode.home_hint(self.app.size().0));
         }
 
         let running = self.running(tui);
@@ -915,26 +923,6 @@ impl Inner {
         self.editor_file.set_text(vec![file.fg(color)]);
         self.mount_footer(tui);
         self.app.request_redraw();
-    }
-
-    fn placeholder_text(&self) -> String {
-        let (label, examples) = match self.mode.get() {
-            Mode::Shell => ("Run a command…", SHELL_PLACEHOLDERS),
-            Mode::Normal => ("Ask anything…", PLACEHOLDERS),
-        };
-        let text = format!("{label} \"{}\"", examples[self.placeholder.get() % examples.len()]);
-        let width = usize::from(self.app.size().0);
-        let width =
-            if width < 44 { width.saturating_sub(5) } else { 75.min(width.saturating_sub(4)).saturating_sub(5) };
-        let mut used = 0;
-        let cut: String = text
-            .chars()
-            .take_while(|char| {
-                used += unicode_width::UnicodeWidthChar::width(*char).unwrap_or(0);
-                used <= width.max(1)
-            })
-            .collect();
-        cut.trim_end().to_owned()
     }
 
     /// Activity scanner in the agent's color. Show a still glyph when animations are disabled.
@@ -1289,6 +1277,22 @@ mod tests {
             "type": "assistant", "id": id, "agent": "build",
             "model": { "providerID": "p", "id": "m" }, "time": { "created": 2 }, "content": content,
         }))
+    }
+
+    #[test]
+    fn brand_home_hint_fits_narrow_panes_without_cutting_words() {
+        use unicode_width::UnicodeWidthStr;
+        for width in 0_u16..=100 {
+            for mode in [Mode::Normal, Mode::Shell] {
+                assert!(mode.home_hint(width).width() <= usize::from(width.saturating_sub(5)));
+            }
+        }
+        assert_eq!(Mode::Normal.home_hint(5), "");
+        assert_eq!(Mode::Normal.home_hint(12), "Задача…");
+        assert_eq!(Mode::Normal.home_hint(40), "Введите задачу…");
+        assert_eq!(Mode::Normal.home_hint(140), "Введите задачу…");
+        assert_eq!(Mode::Shell.home_hint(12), "Esc");
+        assert_eq!(Mode::Shell.home_hint(80), "Esc — к задаче");
     }
 
     #[test]

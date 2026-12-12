@@ -6,10 +6,10 @@ use indexmap::IndexMap;
 use opentui::native::{ProgramKind, ProgramState, ProgramStatus};
 use regex::Regex;
 
+use crate::features::title::APP_NAME;
 use crate::prelude::*;
 use crate::tabs::Attention;
 
-const APP: &str = "opencode";
 const ROOT: &str = "";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,7 +147,7 @@ fn root(sessions: &[Pending]) -> Record {
     let summary = |state, message: String| Record {
         state,
         id: ROOT.to_owned(),
-        app: Some(APP),
+        app: Some(APP_NAME),
         title: None,
         message: Some(message),
     };
@@ -166,7 +166,7 @@ fn root(sessions: &[Pending]) -> Record {
         }
         ([], 1) => record(&sessions[0], ROOT),
         ([], 0) => {
-            Record { state: ProgramState::Idle, id: ROOT.to_owned(), app: Some(APP), title: None, message: None }
+            Record { state: ProgramState::Idle, id: ROOT.to_owned(), app: Some(APP_NAME), title: None, message: None }
         }
         ([], count) => summary(ProgramState::Working, format!("{count} sessions working")),
     }
@@ -177,7 +177,7 @@ fn record(session: &Pending, id: &str) -> Record {
         PendingState::Working => (ProgramState::Working, None),
         PendingState::Blocked { kind, message } => (ProgramState::Blocked(Some(*kind)), clip(Some(message), 2048)),
     };
-    Record { state, id: id.to_owned(), app: Some(APP), title: clip(session.title.as_deref(), 192), message }
+    Record { state, id: id.to_owned(), app: Some(APP_NAME), title: clip(session.title.as_deref(), 192), message }
 }
 
 /// `recordID`: record IDs must be 1 to 32 bytes of `[A-Za-z0-9_.+-]`, but session IDs only need a `ses` prefix.
@@ -270,7 +270,9 @@ mod tests {
         let keys: Vec<&str> = all.keys().map(String::as_str).collect();
         assert_eq!(keys, ["", "ses_a", "ses_4b2d2ff66c98b2a1"]);
         assert_eq!(all["ses_a"].state, ProgramState::Working);
-        assert_eq!(all["ses_a"].app, Some(APP));
+        assert!(all.values().all(|record| record.status().app == "Proteus"));
+        assert_eq!(all["ses_a"].status().title, "A");
+        assert_eq!(Record::clear("ses_a").status().app, "");
         assert_eq!(all[2].id, "ses_4b2d2ff66c98b2a1");
         assert_eq!(all[2].message.as_deref(), Some("Permission needs input"));
     }

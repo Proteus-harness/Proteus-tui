@@ -682,10 +682,7 @@ fn an_outside_theme_change_restyles_each_kind_of_open_dialog_in_place() {
     let info =
         || opencode_local::cli_config::merge(&[Some(json!({ "theme": { "name": "opencode" }, "animations": false }))]);
     let rows = |screen: &opentui::native::Capture| -> Vec<Vec<opentui::native::Cell>> {
-        (0..screen.height)
-            .filter(|&y| !screen.row(y).contains("Ask anything"))
-            .map(|y| (0..screen.width).map(|x| screen.cell(x, y).unwrap().clone()).collect())
-            .collect()
+        (0..screen.height).map(|y| (0..screen.width).map(|x| screen.cell(x, y).unwrap().clone()).collect()).collect()
     };
     let light = |app: &TestApp, tui: &opencode_tui::app::Tui, file: bool| match file {
         true => settings::update(tui, |draft| settings::set_path(draft, &["theme", "mode"], json!("light"))),

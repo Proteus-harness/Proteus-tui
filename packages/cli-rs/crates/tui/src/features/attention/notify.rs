@@ -8,8 +8,8 @@ use regex::Regex;
 
 use super::focus::{self, Focus, Skip, When};
 use crate::app::Tui;
+use crate::features::title::{APP_NAME, display_title};
 
-const DEFAULT_TITLE: &str = "OpenCode";
 const TITLE_LIMIT: usize = 80;
 const MESSAGE_LIMIT: usize = 240;
 
@@ -95,7 +95,7 @@ fn decide(
     let requested = notifications && request.notification.is_some();
     let notification = requested
         && notification_skip.is_none()
-        && trigger(&message, &normalize_text(request.title.as_deref(), DEFAULT_TITLE, TITLE_LIMIT));
+        && trigger(&message, &normalize_text(Some(&display_title(request.title.as_deref())), APP_NAME, TITLE_LIMIT));
     let requested_sound = request.sound.as_ref().filter(|_| sounds);
     let sound_skip = requested_sound.and_then(|sound| focus::skip(sound.when, focus));
     let volume = config.volume.map_or(0.4, |volume| volume.0);
@@ -193,6 +193,22 @@ mod tests {
     }
 
     #[test]
+    fn brand_notifications_name_the_client_and_preserve_session_titles() {
+        let enabled = info(true, false);
+        for (name, expected) in [
+            (None, "Proteus"),
+            (Some("   "), "Proteus"),
+            (Some("Проект\nА"), "Proteus · Проект А"),
+            (Some("Proteus · Проект А"), "Proteus · Проект А"),
+        ] {
+            let mut notification = request(Some(When::Blurred), None);
+            notification.title = name.map(str::to_owned);
+            let (_, sent) = run(&enabled, Focus::Blurred, &notification);
+            assert_eq!(sent, Some(("Session done".to_owned(), expected.to_owned())));
+        }
+    }
+
+    #[test]
     fn requests_choose_their_own_rules() {
         let on = info(true, true);
         assert_eq!(
@@ -258,12 +274,12 @@ mod tests {
             ("one  \r\n\t two\nthree", "", 240, "one two three"),
             ("bell\x07 and\x7f\u{85} c1", "", 240, "bell and c1"),
             ("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "", 240, "link"),
-            ("   ", "OpenCode", 80, "OpenCode"),
+            ("   ", APP_NAME, 80, "Proteus"),
             ("ééééé", "", 3, "ééé"),
         ];
         for (input, fallback, limit, expected) in table {
             assert_eq!(normalize_text(Some(input), fallback, limit), expected, "{input:?}");
         }
-        assert_eq!(normalize_text(None, "OpenCode", 80), "OpenCode");
+        assert_eq!(normalize_text(None, APP_NAME, 80), "Proteus");
     }
 }
