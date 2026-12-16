@@ -1372,8 +1372,6 @@ fn tell_skipped(tui: &Tui) {
     for entry in tui.plugins.entries() {
         let Status::Skipped(reason) = &entry.status else { continue };
         let starting = false;
-        #[cfg(script)]
-        let starting = starting || reason == opencode_plugin::script::STARTING;
         if !entry.key.starts_with("target:") || starting || !told.insert(entry.key) {
             continue;
         }
@@ -1451,16 +1449,6 @@ pub fn external(tui: &Rc<Tui>, external: External) {
     // `--no-plugins`: no carrier starts, and every target is listed as skipped.
     let off = tui.startup.args.no_plugins;
     let loader = if off { loader.without_plugins() } else { loader };
-    #[cfg(script)]
-    let loader = match opencode_plugin::script::enabled() && !off {
-        true => {
-            let proxy = tui.app.proxy();
-            loader.with_script(move || {
-                let _ = proxy.send(PluginsChanged);
-            })
-        }
-        false => loader,
-    };
     // Without real roots the decisions last as long as the TUI.
     let loader = match tui.state_dir() {
         Some(state) => loader.with_approvals(Approvals::open(state.join(approval::FILE), &project)),

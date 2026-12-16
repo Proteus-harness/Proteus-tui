@@ -615,12 +615,12 @@ impl Inner {
     }
 
     pub(crate) fn restore(&self, prompt: Value) {
-        let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
         let mode = match prompt.get("mode").and_then(Value::as_str) {
             Some("shell") => Mode::Shell,
             _ => Mode::Normal,
         };
-        self.textarea.set_text(&text);
+        self.textarea.set_text(text);
         *self.prompt.borrow_mut() = prompt;
         self.restores.set(self.restores.get() + 1);
         parts::restore(self);
@@ -633,13 +633,20 @@ impl Inner {
     /// restarts the grace window of the kept media (`keepPromptMedia`). A submit meanwhile waits for them; a file that
     /// cannot be read is left out when the prompt is sent.
     fn read_kept(&self) {
-        let prompt = self.prompt.borrow().clone();
-        let files = prompt["files"].as_array().map(Vec::as_slice).unwrap_or_default();
-        if !files.iter().any(|file| file["path"].is_string()) {
-            self.kept.take();
-            return;
-        }
-        let kept = files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| uri.starts_with("file:")));
+        // Only the files array belongs to the worker. Keep the original file indices for
+        // put_kept, but do not copy the draft text or any of its collapsed pastes.
+        let (prompt, kept) = {
+            let draft = self.prompt.borrow();
+            let files = draft["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if !files.iter().any(|file| file["path"].is_string()) {
+                self.kept.take();
+                return;
+            }
+            let kept = files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| uri.starts_with("file:")));
+            let mut request = json!({});
+            request["files"] = draft["files"].clone();
+            (request, kept)
+        };
         let restore = self.restores.get();
         *self.kept.borrow_mut() = kept.then_some((restore, None));
         let (weak, state) = (self.this.clone(), self.tui.upgrade().and_then(|tui| tui.state_dir()));
@@ -826,9 +833,13 @@ impl Inner {
         if self.textarea.text() != text {
             return;
         }
-        // After the change that made it ready: a submit can navigate, which drops this prompt.
+        // A submit can navigate, so defer it. A later edit, explicit submit or restore can
+        // replace the draft before that callback runs, even with identical visible text.
+        let restore = self.restores.get();
         tui.app.defer(bind!(self.this, |prompt, _| {
-            super::submit::submit(&prompt, delivery);
+            if prompt.restores.get() == restore && prompt.textarea.text() == text {
+                super::submit::submit(&prompt, delivery);
+            }
         }));
     }
 
@@ -1040,6 +1051,14 @@ fn border_chars(vertical: char, bottom_left: char, horizontal: char) -> [char; 1
 
 fn connect(inner: &Rc<Inner>) {
     inner.textarea.on_change(bind!(inner, |prompt, _, text| {
+        // Enter while attachments load applies to this text, not to the next edit. Keep
+        // the read alive: a new Enter must still wait for it.
+        if let Some((_, waiting)) = prompt.kept.borrow_mut().as_mut()
+            && waiting.is_some()
+            && prompt.prompt.borrow()["text"].as_str() != Some(text)
+        {
+            *waiting = None;
+        }
         prompt.prompt.borrow_mut()["text"] = Value::String(text.to_owned());
         parts::sync(&prompt);
         prompt.parts_changed();

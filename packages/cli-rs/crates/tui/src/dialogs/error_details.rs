@@ -94,32 +94,20 @@ pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
         body.add(&Text::new(app, format!("Reference: {reference}")).fg(theme.text.muted));
     }
 
-    let scroll_by = |rows: f64| {
-        let scroll = scroll.clone();
-        move |_: Option<&str>, _: Option<&KeyEvent>| {
-            scroll.scroll_by(0.0, rows);
-        }
-    };
     let on_back = props.on_back.clone();
     let (copy_key, investigate_key) = (copy.clone(), investigate.clone());
-    let top = scroll.clone();
-    let bottom = scroll.clone();
+    let [up, down, previous, next] = super::scroll_steps(&scroll, ["up", "down"], "Dialog", || 20.0);
+    let [home, end] = super::scroll_edges(&scroll, "Dialog");
     cx.layer(KeymapLayer::new(vec![
         TuiCommand::inline("escape", move |_, _| on_back()).title("Back").group("Dialog"),
         TuiCommand::inline("c", move |_, _| copy_key()).title("Copy details").group("Dialog"),
         TuiCommand::inline("i", move |_, _| investigate_key()).title("Investigate error").group("Dialog"),
-        TuiCommand::inline("up", scroll_by(-1.0)).group("Dialog"),
-        TuiCommand::inline("down", scroll_by(1.0)).group("Dialog"),
-        TuiCommand::inline("pageup", scroll_by(-20.0)).group("Dialog"),
-        TuiCommand::inline("pagedown", scroll_by(20.0)).group("Dialog"),
-        TuiCommand::inline("home", move |_, _| {
-            top.scroll_to(0.0, 0.0);
-        })
-        .group("Dialog"),
-        TuiCommand::inline("end", move |_, _| {
-            bottom.scroll_to(0.0, f64::MAX);
-        })
-        .group("Dialog"),
+        up,
+        down,
+        previous,
+        next,
+        home,
+        end,
     ]));
 
     let title = Text::new(app, props.title.clone())

@@ -262,69 +262,54 @@ fn label(kind: &str) -> &'static str {
     }
 }
 
-pub fn parse_files(value: Option<&Value>) -> Vec<File<'_>> {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
+/// Edit, patch and script calls share a file format, but only scripts can
+/// omit the diff or counts. Only patch metadata accepts legacy aliases.
+pub(super) enum Changes {
+    Patch,
+    Script,
+}
+
+impl Changes {
+    pub(super) fn files(self, value: Option<&Value>) -> impl Iterator<Item = File<'_>> {
+        value.and_then(Value::as_array).into_iter().flatten().filter_map(move |item| {
             let file = item.as_object()?;
             let text = |key: &str| file.get(key).and_then(Value::as_str);
             let number = |key: &str| file.get(key).and_then(opencode_ui::tool_info::finite_number);
-            let kind = text("type").or(match text("status") {
+            let status = match text("status") {
                 Some("added") => Some("add"),
                 Some("deleted") => Some("delete"),
                 Some("modified") => Some("update"),
                 _ => None,
-            })?;
-            let relative = text("file").or(text("relativePath"))?;
-            let absolute = text("filePath").or(Some(relative))?;
-            let additions = number("additions")?;
-            let deletions = number("deletions")?;
-            if kind.is_empty() || relative.is_empty() || absolute.is_empty() {
+            };
+            let (kind, relative_path) = match self {
+                Self::Patch => (text("type").or(status)?, text("file").or(text("relativePath"))?),
+                Self::Script => (status?, text("file")?),
+            };
+            if kind.is_empty() || relative_path.is_empty() {
                 return None;
             }
-            Some(File {
-                kind,
-                relative_path: relative,
-                patch: text("patch")?,
-                additions: Some(additions),
-                deletions: Some(deletions),
-            })
+            let patch = text("patch");
+            let additions = number("additions");
+            let deletions = number("deletions");
+            if matches!(self, Self::Patch)
+                && (text("filePath") == Some("") || patch.is_none() || additions.is_none() || deletions.is_none())
+            {
+                return None;
+            }
+            Some(File { kind, relative_path, patch: patch.unwrap_or_default(), additions, deletions })
         })
-        .collect()
+    }
 }
 
-/// `parseScriptChanges`: a script's changes, like a patch's files, but a change may have no patch and, where nothing
-/// could be derived without reading the file, no counts.
+pub fn parse_files(value: Option<&Value>) -> Vec<File<'_>> {
+    Changes::Patch.files(value).collect()
+}
+
 pub fn parse_script_changes(value: Option<&Value>) -> Vec<File<'_>> {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let file = item.as_object()?;
-            let text = |key: &str| file.get(key).and_then(Value::as_str);
-            let number = |key: &str| file.get(key).and_then(opencode_ui::tool_info::finite_number);
-            let kind = match text("status")? {
-                "added" => "add",
-                "deleted" => "delete",
-                "modified" => "update",
-                _ => return None,
-            };
-            let relative = text("file").filter(|file| !file.is_empty())?;
-            Some(File {
-                kind,
-                relative_path: relative,
-                patch: text("patch").unwrap_or_default(),
-                additions: number("additions"),
-                deletions: number("deletions"),
-            })
-        })
-        .collect()
+    Changes::Script.files(value).collect()
 }
 
-fn applied(value: Option<&Value>) -> Vec<(String, String)> {
+fn applied(value: Option<&Value>) -> Vec<(&str, &str)> {
     value
         .and_then(Value::as_array)
         .into_iter()
@@ -332,7 +317,7 @@ fn applied(value: Option<&Value>) -> Vec<(String, String)> {
         .filter_map(|item| {
             let kind = item.get("type")?.as_str().filter(|kind| !kind.is_empty())?;
             let resource = item.get("resource")?.as_str().filter(|resource| !resource.is_empty())?;
-            Some((kind.to_owned(), resource.to_owned()))
+            Some((kind, resource))
         })
         .collect()
 }
@@ -363,6 +348,22 @@ mod tests {
     use super::{applied, parse_files, targets};
 
     #[test]
+    fn scripts_allow_partial_changes_but_not_patch_aliases() {
+        let files = json!([
+            {"file":"partial", "status":"added", "filePath":""},
+            {"file":"legacy", "type":"move", "patch":"", "additions":1, "deletions":0},
+            {"file":"both", "type":"add", "status":"deleted", "patch":"@@", "additions":0, "deletions":2},
+        ]);
+        let script = super::parse_script_changes(Some(&files));
+        let patch = parse_files(Some(&files));
+        assert_eq!(script.len(), 2);
+        assert_eq!((script[0].relative_path, script[0].patch, script[0].additions), ("partial", "", None));
+        assert_eq!(script[1].kind, "delete");
+        assert_eq!(patch.len(), 2);
+        assert_eq!((patch[0].relative_path, patch[0].kind, patch[1].kind), ("legacy", "move", "add"));
+    }
+
+    #[test]
     fn targets_match_the_patch_headers() {
         let patch = "*** Begin Patch\n*** Add File: a.rs\n+x\n*** Update File:  b.rs \r\n*** Delete File: \n*** Move File: c\n*** Delete File: d.rs";
         assert_eq!(targets(patch), ["a.rs", "b.rs", "d.rs"]);
@@ -383,9 +384,6 @@ mod tests {
             files.iter().map(|file| (file.kind, file.relative_path, file.deletions)).collect::<Vec<_>>(),
             [("add", "a.rs", Some(0.0)), ("delete", "b.rs", Some(3.0))]
         );
-        assert_eq!(
-            applied(Some(&json!([{ "type": "add", "resource": "x" }, { "type": "add" }, 1]))),
-            [("add".to_owned(), "x".to_owned())]
-        );
+        assert_eq!(applied(Some(&json!([{ "type": "add", "resource": "x" }, { "type": "add" }, 1]))), [("add", "x")]);
     }
 }

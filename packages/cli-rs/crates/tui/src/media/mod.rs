@@ -4,6 +4,7 @@ pub mod checks;
 pub mod files;
 pub mod model;
 pub mod pip;
+pub(crate) mod preview;
 pub mod scan;
 pub mod seek;
 mod stills;

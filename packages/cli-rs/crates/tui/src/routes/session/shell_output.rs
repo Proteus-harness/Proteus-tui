@@ -1,0 +1,276 @@
+//! Shell page retention and command previews shared by messages, tools and automation cards.
+
+use std::borrow::Cow;
+
+use opencode_api::client::Client;
+use opencode_api::generated::{LocationQueryInput, ShellID, ShellOutputInput};
+use opencode_util::text_boundary;
+use opentui::input::strip_ansi_sequences;
+use unicode_width::UnicodeWidthChar;
+
+/// Output retention and request limit, in UTF-16 code units.
+const LIMIT: usize = 1024 * 1024;
+
+/// Retain the tail of shell output across pages. Advance by the server cursor, not the length of the stripped display
+/// text.
+#[derive(Default)]
+pub(crate) struct Output {
+    text: String,
+    truncated: bool,
+    cursor: i64,
+    reading: Reading,
+}
+
+#[derive(Default, PartialEq)]
+enum Reading {
+    #[default]
+    Idle,
+    Running,
+    ThenDrain,
+}
+
+/// What one [`Output::start`] read: the pages' output, the cursor after them, and whether it skipped ahead.
+pub(crate) type Pages = (Vec<String>, i64, bool);
+
+/// What [`Output::finish`] did with a read.
+pub(crate) struct Finished {
+    /// Another drain was asked for while it ran.
+    pub(crate) again: bool,
+    /// The text changed: the read found output, or skipped some.
+    pub(crate) changed: bool,
+}
+
+impl Output {
+    /// A row decides when its live pages apply. Only expanded, clipped pages need a new string.
+    pub(crate) fn display<'a>(
+        &'a self,
+        printed: Option<&'a str>,
+        use_page: bool,
+        expanded: impl FnOnce() -> bool,
+    ) -> Cow<'a, str> {
+        let text = if use_page && !self.text.is_empty() { &self.text } else { printed.unwrap_or_default() };
+        if use_page && self.truncated && expanded() {
+            Cow::Owned(format!("[Начало вывода пропущено]\n{text}"))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    /// Reads from the cursor; `drain` keeps reading to the end, skipping to the last [`LIMIT`] characters. `None`
+    /// while a read runs: a drain asked meanwhile runs once it ends.
+    pub(crate) fn start(
+        &mut self,
+        client: &Client,
+        id: ShellID,
+        directory: Option<String>,
+        drain: bool,
+    ) -> Option<impl Future<Output = Pages> + Send + use<>> {
+        if self.reading != Reading::Idle {
+            if drain {
+                self.reading = Reading::ThenDrain;
+            }
+            return None;
+        }
+        self.reading = Reading::Running;
+        let client = client.clone();
+        let start = self.cursor;
+        let location = directory.map(|directory| LocationQueryInput { directory: Some(directory) });
+        Some(async move {
+            let mut chunks = Vec::new();
+            let mut cursor = start;
+            let mut skipped = false;
+            loop {
+                let input = ShellOutputInput {
+                    id: id.clone(),
+                    location: location.clone(),
+                    cursor: Some(cursor),
+                    limit: Some(LIMIT as i64),
+                };
+                let Ok(response) = client.shell_output(&input).await else { break };
+                let data = response.data;
+                if !data.output.is_empty() {
+                    chunks.push(data.output);
+                }
+                if data.cursor <= cursor {
+                    break;
+                }
+                cursor = data.cursor;
+                if !drain || cursor >= data.size {
+                    break;
+                }
+                let tail = cursor.max(data.size - LIMIT as i64);
+                if tail > cursor {
+                    cursor = tail;
+                    skipped = true;
+                }
+            }
+            (chunks, cursor, skipped)
+        })
+    }
+
+    /// Appends the finished read.
+    pub(crate) fn finish(&mut self, (chunks, cursor, skipped): Pages) -> Finished {
+        let changed = !chunks.is_empty() || skipped && !self.truncated;
+        for chunk in chunks {
+            let next = strip_ansi_sequences(&format!("{}{chunk}", self.text));
+            let tail = text_boundary::tail(&next, LIMIT);
+            self.text = if tail.len() < next.len() {
+                self.truncated = true;
+                tail.to_owned()
+            } else {
+                next
+            };
+        }
+        self.truncated |= skipped;
+        self.cursor = cursor;
+        Finished { again: std::mem::take(&mut self.reading) == Reading::ThenDrain, changed }
+    }
+}
+
+pub struct Collapsed {
+    pub input: String,
+    pub output: String,
+    pub overflow: bool,
+}
+
+pub fn collapse_shell_output(input: &str, output: &str, max_lines: usize, max_chars: usize) -> Collapsed {
+    if input.is_empty() {
+        let overflow = overflows(output, max_lines, max_chars);
+        return Collapsed {
+            input: String::new(),
+            output: if overflow { collapse_tail(output, max_lines, max_chars) } else { output.to_owned() },
+            overflow,
+        };
+    }
+    let line_chars = (max_chars / max_lines.max(1)).max(1);
+    let (command, command_overflow, command_lines) = collapse_command(input, max_lines.min(2), line_chars);
+    if output.is_empty() {
+        return Collapsed { input: command, output: String::new(), overflow: command_overflow };
+    }
+    let lines = max_lines.saturating_sub(command_lines + 1).max(1);
+    let chars = max_chars.saturating_sub(command.chars().count() + 2).max(1);
+    let overflow = overflows(output, lines, chars);
+    Collapsed {
+        input: command,
+        output: if overflow { collapse_tail(output, lines, chars) } else { output.to_owned() },
+        overflow: command_overflow || overflow,
+    }
+}
+
+/// Whether `output` has more than `max_lines` lines or `max_chars` characters. It reads no further than that, as the
+/// collapsed previews do: a row shows ten lines of an output of any size.
+fn overflows(output: &str, max_lines: usize, max_chars: usize) -> bool {
+    max_lines == 0 || newlines(output).nth(max_lines - 1).is_some() || output.chars().nth(max_chars).is_some()
+}
+
+fn newlines(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    text.bytes().enumerate().filter_map(|(at, byte)| (byte == b'\n').then_some(at))
+}
+
+/// `collapseToolOutput`: the first `max_lines` lines and `max_chars` characters, and whether it cut.
+pub(crate) fn collapse_tool_output(output: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
+    if !overflows(output, max_lines, max_chars) {
+        return (output.to_owned(), false);
+    }
+    let end = if max_lines == 0 { Some(0) } else { newlines(output).nth(max_lines - 1) };
+    let head = &output[..end.unwrap_or(output.len())];
+    let ellipsis = end.is_some() && max_lines > 0;
+    if head.chars().take(max_chars + 1).count() + usize::from(ellipsis) > max_chars {
+        let cut = head.char_indices().nth(max_chars.saturating_sub(1)).map_or(head.len(), |(at, _)| at);
+        return (format!("{}…", &head[..cut]), true);
+    }
+    (format!("{head}{}", if ellipsis { "…" } else { "" }), true)
+}
+
+pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize) -> (String, bool, usize) {
+    let mut visible: Vec<char> = Vec::new();
+    let mut lines = 1;
+    let mut width = 0;
+    let mut overflow = false;
+    for character in input.chars() {
+        if character == '\n' {
+            if lines >= max_lines {
+                overflow = true;
+                break;
+            }
+            visible.push(character);
+            lines += 1;
+            width = 0;
+            continue;
+        }
+        let next = character.width().unwrap_or(0);
+        if width + next > line_width {
+            if lines >= max_lines {
+                overflow = true;
+                break;
+            }
+            lines += 1;
+            width = 0;
+        }
+        visible.push(character);
+        width += next;
+    }
+    if !overflow {
+        return (input.to_owned(), false, lines);
+    }
+    if width >= line_width {
+        visible.pop();
+    }
+    let mut text: String = visible.into_iter().collect();
+    text.push('…');
+    (text, true, lines)
+}
+
+/// `collapseTail`: `(N earlier lines)` and the last lines that fit.
+pub(crate) fn collapse_tail(output: &str, max_lines: usize, max_chars: usize) -> String {
+    if !overflows(output, max_lines, max_chars) {
+        return output.to_owned();
+    }
+    let count = (newlines(output).count() + 1).saturating_sub(max_lines.saturating_sub(1)).max(1);
+    let label = format!("({count} earlier {})", if count == 1 { "line" } else { "lines" });
+    if max_lines <= 1 {
+        return label;
+    }
+    let start = newlines(output).nth_back(max_lines - 2).map_or(0, |at| at + 1);
+    let available = max_chars as isize - label.chars().count() as isize - 1;
+    if available <= 0 {
+        return label;
+    }
+    let preview = &output[start..];
+    let cut = preview.char_indices().nth_back(available as usize - 1).map_or(0, |(at, _)| at);
+    format!("{label}\n{}", &preview[cut..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_active_clipped_pages_show_the_note_even_while_falling_back_to_printed_text() {
+        let mut out = Output::default();
+        out.finish((vec![], 7, true));
+        assert_eq!(out.display(Some("old"), true, || true), "[Начало вывода пропущено]\nold");
+        out.finish((vec!["live".into()], 11, false));
+        assert_eq!(out.display(Some("old"), true, || false), "live");
+        assert_eq!(out.display(Some("old"), false, || unreachable!()), "old");
+        assert_eq!(out.display(None, false, || unreachable!()), "");
+    }
+
+    // `tput sgr0` resets the character set before the SGR reset; neither sequence produces text.
+    #[test]
+    fn the_output_drops_a_charset_reset() {
+        let mut output = Output::default();
+        output.finish((vec!["ok\u{1b}(B\u{1b}[mdone".into()], 1, false));
+        assert_eq!(output.text, "okdone");
+    }
+
+    // The cap falls between the emoji's surrogate halves.
+    #[test]
+    fn the_retained_tail_starts_on_a_whole_character() {
+        let rest = format!("{}{}", format!("{}\n", "x".repeat(1023)).repeat(1023), "x".repeat(1023));
+        let mut output = Output::default();
+        output.finish((vec!["😀".into(), rest.clone()], 1, false));
+        assert!(output.truncated);
+        assert_eq!(output.text, rest);
+    }
+}

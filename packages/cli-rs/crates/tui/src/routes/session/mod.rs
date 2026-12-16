@@ -11,6 +11,7 @@ pub mod navigation;
 pub mod permission;
 pub mod queued;
 pub mod scroll;
+pub(crate) mod shell_output;
 pub mod sidebar;
 pub mod tools;
 

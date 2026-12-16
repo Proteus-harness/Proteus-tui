@@ -2,6 +2,7 @@
 
 mod marquee;
 pub mod model;
+mod paint;
 pub mod pulse;
 pub mod rail;
 pub mod strip;
@@ -22,6 +23,7 @@ use crate::routes::session::form::quiet;
 use crate::routes::session::messages::list::ScrollAnchor;
 use model::{Closed, History, NEW_SESSION_TAB_TITLE, Tab, Unread};
 
+const NEW_TAB: &str = "new";
 const VIEW_RETRY_DELAY: Duration = Duration::from_millis(250);
 const VIEW_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 /// `TAB_PREFETCH_DELAY`: background tabs read their inboxes after this.
@@ -69,6 +71,22 @@ impl Status {
     /// The running sweep shows while busy and nothing waits on the user.
     pub fn runs(&self) -> bool {
         self.busy && self.attention.is_none()
+    }
+}
+
+/// `TabIndicator`'s `createComputed` runs on every status change, not on paint: a marker that a `session.view`
+/// clears before the next paint still fades out.
+fn observe_markers(markers: &RefCell<HashMap<String, paint::MarkerFade>>, tui: &Tui) {
+    let theme = tui.page();
+    let animations = opencode_ui::motion::enabled(tui.config().info.animations);
+    let now = tui.app.now();
+    let mut markers = markers.borrow_mut();
+    for (session, marker) in markers.iter_mut().filter(|(session, _)| *session != NEW_TAB) {
+        let status = tui.tabs.status(tui, session);
+        marker.set(&status, paint::feedback(&status, &theme).unwrap_or(theme.accent().step(200)), animations, now);
+    }
+    if markers.values().any(|marker| marker.moving(now)) {
+        crate::frame::wake_markers(tui);
     }
 }
 
@@ -676,7 +694,7 @@ pub fn reorder(tui: &Tui, session: &str, index: usize) {
         return;
     }
     let root = tui.data.read(|state| state.root(session).to_owned());
-    if model::reorder(&tui.tabs.tabs(tui), &root, index).is_none() {
+    if model::movement(&tui.tabs.tabs(tui), &root, index).is_none() {
         return;
     }
     update(tui, move |scope| {

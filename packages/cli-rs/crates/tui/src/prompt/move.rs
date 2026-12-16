@@ -302,7 +302,12 @@ fn select_workspace(tui: &Tui, prompt: &Rc<Inner>, selection: Selection) {
 }
 
 /// `create`: the worktree, then its location info, so the new session finds its project.
-fn create(tui: &Tui, prompt: &Rc<Inner>, name: String, then: impl FnOnce(&Tui, &Rc<Inner>, Option<String>) + 'static) {
+pub(super) fn create(
+    tui: &Tui,
+    prompt: &Rc<Inner>,
+    name: String,
+    then: impl FnOnce(&Tui, &Rc<Inner>, Option<String>) + 'static,
+) {
     let staging = &prompt.staging;
     staging.set_creating(prompt, true);
     staging.set_progress(prompt, Some("Creating worktree"));

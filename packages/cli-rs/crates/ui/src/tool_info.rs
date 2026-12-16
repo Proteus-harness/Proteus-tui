@@ -79,26 +79,47 @@ pub struct ExecuteCall {
     pub input: Option<Map<String, Value>>,
 }
 
-pub fn execute_calls(value: &Value) -> Vec<ExecuteCall> {
-    let Some(calls) = value.as_array() else { return Vec::new() };
-    calls
-        .iter()
-        .filter_map(|call| {
-            let call = call.as_object()?;
-            let status = match call.get("status")?.as_str()? {
-                "running" => ExecuteStatus::Running,
-                "completed" => ExecuteStatus::Completed,
-                "error" => ExecuteStatus::Error,
-                "interrupted" => ExecuteStatus::Interrupted,
-                _ => return None,
-            };
-            Some(ExecuteCall {
-                tool: call.get("tool")?.as_str()?.to_owned(),
-                status,
-                input: call.get("input").and_then(Value::as_object).cloned(),
-            })
+/// Borrow from the metadata during a render. Only retained rows need to own their input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExecuteCallRef<'a> {
+    pub tool: &'a str,
+    pub status: ExecuteStatus,
+    pub input: Option<&'a Map<String, Value>>,
+}
+
+impl ExecuteCallRef<'_> {
+    pub fn into_owned(self) -> ExecuteCall {
+        ExecuteCall { tool: self.tool.to_owned(), status: self.status, input: self.input.cloned() }
+    }
+}
+
+impl ExecuteCall {
+    pub fn borrowed(&self) -> ExecuteCallRef<'_> {
+        ExecuteCallRef { tool: &self.tool, status: self.status, input: self.input.as_ref() }
+    }
+}
+
+/// Accept the same calls in the activity summary and the individual rows, in wire order.
+pub fn execute_call_refs(value: Option<&Value>) -> impl Iterator<Item = ExecuteCallRef<'_>> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(|call| {
+        let call = call.as_object()?;
+        let status = match call.get("status")?.as_str()? {
+            "running" => ExecuteStatus::Running,
+            "completed" => ExecuteStatus::Completed,
+            "error" => ExecuteStatus::Error,
+            "interrupted" => ExecuteStatus::Interrupted,
+            _ => return None,
+        };
+        Some(ExecuteCallRef {
+            tool: call.get("tool")?.as_str()?,
+            status,
+            input: call.get("input").and_then(Value::as_object),
         })
-        .collect()
+    })
+}
+
+pub fn execute_calls(value: &Value) -> Vec<ExecuteCall> {
+    execute_call_refs(Some(value)).map(ExecuteCallRef::into_owned).collect()
 }
 
 pub fn execute_call_summary(call: &ExecuteCall) -> String {

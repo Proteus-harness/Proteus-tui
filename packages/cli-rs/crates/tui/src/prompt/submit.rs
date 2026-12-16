@@ -1,5 +1,7 @@
 //! Submit, queue, and steer prompts. Restore the snapshot on failure only if the user has not started a new draft.
 
+use std::borrow::Cow;
+
 use indexmap::IndexMap;
 use opencode_api::client::Client;
 use opencode_api::generated::{
@@ -38,13 +40,14 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     }
     let text = prompt.textarea.text();
     let trimmed = text.trim();
+    let empty = trimmed.is_empty();
     let queue = delivery == SessionInboxDelivery::Queue;
     // A draft restored from older history may still carry the old shell mode.
     if prompt.mode.get() == Mode::Shell {
         warn(tui, "Режим оболочки недоступен. Нажмите Esc, чтобы вернуться к вводу.");
         return false;
     }
-    if trimmed.is_empty() && (prompt.session.is_none() || queue) {
+    if empty && (prompt.session.is_none() || queue) {
         // An empty Enter in a session steers its first queued prompt.
         return match (&prompt.session, queue) {
             (Some(session), false) => steer_first_queued(tui, session),
@@ -52,7 +55,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         };
     }
     let exit = matches!(trimmed, "exit" | "quit" | ":q");
-    let text = super::paste::expanded_text(prompt);
+    let text = super::paste::expand_input(prompt, text, None);
     let menu = if commands::slash_head(&text).is_some() {
         commands::Menu::new(tui.keymap.commands())
     } else {
@@ -119,7 +122,15 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     // Files history or the stash kept as local paths go as the bytes read again, never as this machine's paths.
     let local = tui.startup.args.local;
     let server = super::media::prompt_server(tui.data.client().base_url());
-    let (sent, unreadable) = super::media::sendable(&entry, local, tui.rich_media().then_some(server.as_str()));
+    // A plain draft has no files to filter. Borrow it instead of copying every pasted body;
+    // still use the ordinary wire conversion so missing and empty stay distinct.
+    let origin = tui.rich_media().then_some(server.as_str());
+    let (sent, unreadable) = if entry["files"].as_array().is_some_and(Vec::is_empty) {
+        (Cow::Borrowed(&entry), Vec::new())
+    } else {
+        let (sent, unreadable) = super::media::sendable(&entry, local, origin);
+        (Cow::Owned(sent), unreadable)
+    };
     if !unreadable.is_empty() {
         let them = if unreadable.len() == 1 { "it" } else { "them" };
         let message = format!("Could not read {} again, so the prompt was sent without {them}", unreadable.join(", "));
@@ -131,17 +142,18 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         parts::agents(&entry),
         parts::skills(&entry),
     );
-    if !trimmed.is_empty() {
+    if !empty {
         prompt.reset();
         let hook = prompt.on_submit.borrow().clone();
         if let Some(hook) = hook {
             hook(tui);
         }
     }
-    // A staged new worktree is created first; then the prompt comes back and submits into it.
-    if prompt.session.is_none() {
-        let (pending, delivery) = (entry.clone(), delivery.clone());
-        let staged = super::r#move::create_staged(tui, prompt, move |tui, prompt, directory| {
+    // Check staging before moving the draft: ordinary first sends need no backup copy.
+    if prompt.session.is_none()
+        && let Some(name) = prompt.staging.pending_new()
+    {
+        super::r#move::create(tui, prompt, name, move |tui, prompt, directory| {
             let typed = prompt.textarea.text();
             if !typed.is_empty() {
                 // Preserve text typed during worktree creation as the home draft.
@@ -149,15 +161,13 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 draft["text"] = Value::String(typed);
                 tui.prompt.drafts.save(None, Draft { prompt: draft, cursor: u32::MAX });
             }
-            prompt.restore(pending);
+            prompt.restore(entry);
             prompt.textarea.set_cursor_offset(prompt.text_end());
             if directory.is_some() {
                 submit(prompt, delivery);
             }
         });
-        if staged {
-            return true;
-        }
+        return true;
     }
     let agent = selection.agent.id.clone();
     let model = model.model_ref();
@@ -193,13 +203,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     };
     tui.local.track_commit(&target, &commit.model, &selection.agent.id.0);
 
-    if trimmed.is_empty() {
+    if empty {
         // A blank Enter commits the selection, then steers the first queued prompt.
         let (owner, weak) = (tui.weak(), prompt.this.clone());
-        let entry = entry.clone();
         tui.app.spawn(async move { commit.run().await }, move |_, result| {
             if let Err(error) = result {
-                fail(&owner, &weak, "Failed to prepare session", &error, &entry);
+                fail(&owner, &weak, "Failed to prepare session", &error, entry);
             } else if let Some(tui) = weak.upgrade().and_then(|prompt| prompt.tui.upgrade())
                 && let Some(session) = weak.upgrade().and_then(|prompt| prompt.session.clone())
             {
@@ -209,7 +218,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return true;
     }
 
-    tui.prompt.history.append(&tui.app, entry.clone(), server.clone());
+    tui.prompt.history.append(&tui.app, entry.clone(), server);
     prompt.history.reset();
     let failure = Failure {
         tui: tui.weak(),
@@ -253,7 +262,6 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 delivery: Some(Some(delivery)),
                 ..SessionPromptInput::default()
             };
-            let entry = failure.entry.clone();
             // The context is admitted first, hidden (`resume: false`), after the session exists.
             let gate = editor.as_ref().map(|selection| -> Gate {
                 let client = tui.data.client().clone();
@@ -272,7 +280,9 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                     client.session_synthetic(&input).await.map(drop).map_err(Error::new)
                 })
             });
-            let send = move |tui: &Tui| {
+            // Revert and send are sequential. Pass the original recovery snapshot along, never
+            // re-read the editor or keep a second copy while the revert is pending.
+            let send = move |tui: &Tui, failure: Failure| {
                 let task = tui.data.prompt(Prompt {
                     input,
                     gate,
@@ -286,19 +296,20 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 let client = tui.data.client().clone();
                 let input = SessionRevertCommitInput { session_id: target.clone() };
                 // The send follows the TUI, not this composer: leaving the session must not drop it.
-                let (owner, weak) = (tui.weak(), prompt.this.clone());
                 tui.app.spawn(
                     async move { client.session_revert_commit(&input).await.map_err(Error::new) },
                     move |_, result| {
-                        let Some(tui) = owner.upgrade() else { return };
+                        let Some(tui) = failure.tui.upgrade() else { return };
                         match result {
-                            Ok(()) => send(&tui),
-                            Err(error) => fail(&owner, &weak, "Failed to commit revert", &error, &entry),
+                            Ok(()) => send(&tui, failure),
+                            Err(error) => {
+                                fail(&failure.tui, &failure.prompt, "Failed to commit revert", &error, failure.entry)
+                            }
                         }
                     },
                 );
             } else {
-                send(tui);
+                send(tui, failure);
             }
             if editor.is_some() {
                 tui.prompt.editor.mark_sent();
@@ -361,7 +372,7 @@ impl Failure {
     fn check<T>(self, title: &str, result: Result<T, Error>) {
         let Err(error) = result else { return };
         let Some(session) = self.session else {
-            fail(&self.tui, &self.prompt, title, &error, &self.entry);
+            fail(&self.tui, &self.prompt, title, &error, self.entry);
             return;
         };
         let Some(tui) = self.tui.upgrade() else { return };
@@ -392,12 +403,12 @@ impl Failure {
 }
 
 /// Report submission failure even after unmount; restore the draft only if no new text replaces it.
-fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, error: &Error, entry: &Value) {
+fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, error: &Error, entry: Value) {
     let Some(tui) = tui.upgrade() else { return };
     tui.toasts.show(ToastOptions::new(Variant::Error, error.tui_message()).title(title));
     let Some(prompt) = prompt.upgrade() else { return };
     if prompt.textarea.text().is_empty() {
-        prompt.restore(entry.clone());
+        prompt.restore(entry);
         prompt.textarea.set_cursor_offset(prompt.text_end());
     }
 }

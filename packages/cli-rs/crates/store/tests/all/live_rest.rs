@@ -6,7 +6,7 @@ use std::time::Duration;
 use opencode_api::client::{Auth, Client};
 use opencode_api::events::{self, Status};
 use opencode_api::generated::*;
-use opencode_store::target::{Prepared, TargetInput, resolve_session_target};
+use opencode_store::target::find_session;
 use opencode_store::{Data, Options};
 
 fn command(args: &[&str]) -> String {
@@ -80,16 +80,12 @@ async fn live_store_reads_locations_and_resolves_a_session() {
         println!("live: no session to resolve");
         return;
     };
-    let target = resolve_session_target(
-        &client,
-        TargetInput { session: Some(latest.id.clone()), ..Default::default() },
-        |preparation| async move { Ok(Prepared { model: preparation.model, agent: preparation.agent }) },
-    )
-    .await
-    .unwrap();
-    assert!(target.resume);
-    println!(
-        "live: --session {} resolves at {} with agent {:?}",
-        target.session.id.0, target.location.directory.0, target.agent
-    );
+    let session = find_session(&client, &latest.id).await.unwrap().expect("listed session exists");
+    let location = client
+        .location_get(&LocationGetInput {
+            location: Some(LocationQueryInput { directory: Some(session.location.directory.0) }),
+        })
+        .await
+        .unwrap();
+    println!("live: --session {} resolves at {} with agent {:?}", session.id.0, location.directory.0, session.agent);
 }

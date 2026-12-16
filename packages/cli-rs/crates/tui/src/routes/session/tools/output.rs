@@ -23,7 +23,7 @@ pub(crate) fn clean(text: &str) -> Cow<'_, str> {
 }
 
 pub(crate) fn one_line(text: &str, width: usize) -> String {
-    let (line, _, _) = super::super::messages::shell::collapse_command(text, 1, width.max(1));
+    let (line, _, _) = super::super::shell_output::collapse_command(text, 1, width.max(1));
     line
 }
 
@@ -369,7 +369,7 @@ impl CommandRow {
             pending: String::new(),
             spinner: cmd.running && !cmd.permission,
             text: if long && self.expanded.get() {
-                super::super::messages::shell::collapse_command(&clean, PEEK_LINES, width.max(1)).0
+                super::super::shell_output::collapse_command(&clean, PEEK_LINES, width.max(1)).0
             } else {
                 short
             },

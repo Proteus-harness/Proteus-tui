@@ -1,7 +1,7 @@
 //! Expandable nested calls and code-mode execution results.
 
 use opencode_api::generated::{SessionID, SessionMessageAssistantContentItem, SessionMessageInfo};
-use opencode_ui::tool_info::{ExecuteCall, ExecuteStatus, execute_call_summary, execute_calls};
+use opencode_ui::tool_info::{ExecuteCall, ExecuteCallRef, ExecuteStatus, execute_call_refs, execute_call_summary};
 
 use super::dispatch::{BlockTool, ICON_WIDTH, Inline, InlineTool, Props, Status, content_width};
 use super::output::Panel;
@@ -123,7 +123,7 @@ impl Execute {
             )
         });
 
-        let calls = execute_calls(props.metadata.get("toolCalls").unwrap_or(&Value::Null));
+        let calls: Vec<_> = execute_call_refs(props.metadata.get("toolCalls")).collect();
         let mut rows = inner.rows.borrow_mut();
         // `Index` drops rows from the end; the column is rebuilt when it shrinks.
         if calls.len() < rows.len() {
@@ -139,7 +139,7 @@ impl Execute {
                 None => {
                     let expanded = cx.toggles.switch();
                     expanded.key(format!("execute {} {index}", props.part.id));
-                    let row = Call::new(&inner.app, &inner.theme, call, expanded, cx.events.clone());
+                    let row = Call::new(&inner.app, &inner.theme, call.into_owned(), expanded, cx.events.clone());
                     inner.calls.add(row.root());
                     rows.push(row);
                 }
@@ -255,11 +255,11 @@ impl Call {
         &self.0.root
     }
 
-    fn set(&self, call: ExecuteCall) {
-        if *self.0.call.borrow() == call {
+    fn set(&self, call: ExecuteCallRef<'_>) {
+        if self.0.call.borrow().borrowed() == call {
             return;
         }
-        *self.0.call.borrow_mut() = call;
+        *self.0.call.borrow_mut() = call.into_owned();
         self.0.paint();
     }
 }

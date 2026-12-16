@@ -157,46 +157,46 @@ fn draw_plan(grid: &mut Grid, plan: &RenderPlan, ramp: bool) {
 /// narrower.
 pub fn draw(source: &Diagram, max_width: Option<i32>) -> Result<Grid, DrawError> {
     super::routing::LABEL_CHECKS.set(super::routing::MAX_LABEL_CHECKS);
-    let direction = source.direction;
-    let (Some(max_width), true) = (max_width, direction.horizontal()) else { return draw_with(source, direction) };
-    let fallback = if direction == FlowDirection::RL { FlowDirection::BT } else { FlowDirection::TB };
-    let drawing = match draw_with(source, direction) {
+    let mut diagram = visible(source);
+    let drawing = draw_with(&diagram);
+    let (Some(max_width), true) = (max_width, diagram.direction.horizontal()) else { return drawing };
+    diagram.direction = if diagram.direction == FlowDirection::RL { FlowDirection::BT } else { FlowDirection::TB };
+    let drawing = match drawing {
         Ok(grid) => grid,
-        Err(DrawError::Size(_)) => return draw_with(source, fallback),
+        Err(DrawError::Size(_)) => return draw_with(&diagram),
         Err(error) => return Err(error),
     };
-    if drawing.text_width(TRIM_BOTH) <= max_width.max(1) {
+    let width = drawing.text_width(TRIM_BOTH);
+    if width <= max_width.max(1) {
         return Ok(drawing);
     }
-    let folded = draw_with(source, fallback)?;
-    if folded.text_width(TRIM_BOTH) >= drawing.text_width(TRIM_BOTH) {
+    let folded = draw_with(&diagram)?;
+    if folded.text_width(TRIM_BOTH) >= width {
         return Ok(drawing);
     }
     Ok(folded)
 }
 
-fn draw_with(source: &Diagram, direction: FlowDirection) -> Result<Grid, DrawError> {
-    let diagram = visible(&Diagram { direction, ..source.clone() });
+fn draw_with(diagram: &Diagram) -> Result<Grid, DrawError> {
     let mut budget = super::MAX_SEARCH_VISITS;
-    let mut layout = create(&diagram, 5, &mut budget).map_err(DrawError::Layout)?;
+    let mut layout = create(diagram, 5, &mut budget).map_err(DrawError::Layout)?;
     let bottoms = layout.bounds.values().map(|&i| layout.arena[i]).chain(layout.notes.iter().map(|n| n.bounds));
     let lane_y = bottoms.clone().map(|b| b.top + b.height).fold(0, i32::max) + 3;
     let top_y = bottoms.map(|b| b.top).fold(0, i32::min) - 3;
-    expand_for_feedback(&diagram, &mut layout, lane_y);
+    expand_for_feedback(diagram, &mut layout, lane_y);
     let attempts = diagram.states.len() + diagram.composites.len() + 1;
     let mut plans: Vec<RenderPlan> = Vec::new();
     for attempt in 0..attempts {
-        let notes = layout.notes.clone();
         plans = render_plans(
-            &diagram,
+            diagram,
             &layout.boxes(),
             lane_y,
-            &RenderOptions { feedback_top_y: Some(top_y), notes: &notes, repair: true },
+            &RenderOptions { feedback_top_y: Some(top_y), notes: &layout.notes, repair: true },
             &mut budget,
         )
         .map_err(DrawError::Layout)?;
-        expand_for_internal_transitions(&diagram, &mut layout, &plans);
-        if !separate_external(&diagram, &mut layout) {
+        expand_for_internal_transitions(diagram, &mut layout, &plans);
+        if !separate_external(diagram, &mut layout) {
             break;
         }
         if attempt == attempts - 1 {
@@ -300,7 +300,7 @@ fn draw_with(source: &Diagram, direction: FlowDirection) -> Result<Grid, DrawErr
         let source = diagram.states.iter().find(|s| s.id == plan.route.from_id);
         draw_plan(&mut grid, plan, source.is_some_and(|s| s.kind == StateKind::State));
     }
-    for junction in junction_plans(&diagram, &layout.boxes(), &plans) {
+    for junction in junction_plans(diagram, &layout.boxes(), &plans) {
         let (ch, style) = if junction.choice {
             ("◆", Style::Choice)
         } else {

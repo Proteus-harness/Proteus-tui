@@ -1,21 +1,17 @@
-//! Discovers plugin targets and reconciles them with the registry. A failed rebuild leaves the running plugin
-//! active. Project plugins require approval before loading.
+//! Discover legacy plugin entries for the manager. Only built-in plugins run in this TUI.
 
 // Legacy plugin entries are listed without activating an external runtime.
-#![cfg_attr(not(feature = "script"), allow(dead_code, unused_imports, unused_variables))]
+#![allow(dead_code, unused_imports, unused_variables)]
 
 pub mod approval;
 pub(crate) mod requests;
 
 use std::cell::RefCell;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-#[cfg(script)]
-use std::hash::{DefaultHasher, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use crate::{Definition, ErrorFn, Host, Registry, SKIPPED, SKIPPED_OFF, Status};
+use crate::{Host, Registry, SKIPPED, SKIPPED_OFF, Status};
 use approval::{Approvals, Artifact, Decision};
 
 /// The file name of a native plugin library, which no carrier loads: `plugin.so`, `plugin.dylib`, or `plugin.dll`.
@@ -59,10 +55,6 @@ impl Target {
 pub enum Found {
     /// Nothing to approve, and why: a target that names no plugin the loader runs.
     Refused(String),
-    /// A script plugin's directory, checked separately from the UI thread
-    /// ([`crate::script::artifact`]); also identified off the UI thread.
-    #[cfg(script)]
-    Script(PathBuf),
 }
 
 impl Found {
@@ -70,8 +62,6 @@ impl Found {
     pub fn identify(self) -> Result<Artifact, String> {
         match self {
             Self::Refused(error) => Err(error),
-            #[cfg(script)]
-            Self::Script(dir) => Artifact::tree(&dir).map(crate::script::artifact),
         }
     }
 
@@ -79,18 +69,8 @@ impl Found {
     pub fn walks(&self) -> bool {
         match self {
             Self::Refused(_) => false,
-            #[cfg(script)]
-            Self::Script(_) => true,
         }
     }
-}
-
-/// What the loader last saw of a target.
-struct Seen {
-    /// The digest of the build it loaded or failed on.
-    digest: u64,
-    /// The failure of a new build while the previous one keeps running.
-    reload: Rc<RefCell<Option<String>>>,
 }
 
 pub struct Loader {
@@ -99,14 +79,12 @@ pub struct Loader {
     config_dir: PathBuf,
     cwd: PathBuf,
     configured: RefCell<Vec<Configured>>,
-    seen: RefCell<HashMap<String, Seen>>,
+    // Reconcile on the host thread, even without a running plugin handle.
+    _ui_thread: std::marker::PhantomData<Rc<()>>,
     /// The targets of the last reconcile, so a removed one leaves the registry whatever its status.
     listed: RefCell<Vec<String>>,
     /// The targets logged as skipped.
     skipped: RefCell<HashSet<String>>,
-    /// The targets whose last build was refused for an ID another plugin has, with that ID; each loads again once it is
-    /// free.
-    waiting: RefCell<HashMap<String, String>>,
     /// The user's decisions on project plugins.
     approvals: Approvals,
     /// The project targets held back for approval, with the artifact the user is asked about, or why it cannot be
@@ -114,20 +92,8 @@ pub struct Loader {
     held: RefCell<HashMap<String, Result<Artifact, String>>>,
     /// The last answer the user gave on each target, counted ([`Loader::deciding`]).
     answers: RefCell<HashMap<String, u64>>,
-    /// A directory with a `plugin.toml` whose entry is `.js` runs as a script plugin ([`crate::script`]).
-    #[cfg(script)]
-    script: Option<crate::pipe::tree::Trees>,
-    /// A script plugin's sources, read and compiled on threads of their own.
-    #[cfg(script)]
-    script_builds: Option<crate::script::Builds>,
     /// Lists every target as skipped and loads none ([`Loader::without_plugins`]).
     off: bool,
-}
-
-/// The path `realpath` gives: `canonicalize`, without the verbatim prefix it gives on Windows (`\\?\C:\x` is `C:\x`),
-/// so it compares equal to paths entered by the user.
-fn real(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok().map(plain)
 }
 
 /// `path` without a verbatim prefix ([`opencode_util::path::strip_verbatim`]).
@@ -151,17 +117,12 @@ impl Loader {
             config_dir,
             cwd,
             configured: RefCell::new(configured),
-            seen: RefCell::default(),
+            _ui_thread: std::marker::PhantomData,
             listed: RefCell::default(),
             skipped: RefCell::default(),
-            waiting: RefCell::default(),
             approvals: Approvals::default(),
             held: RefCell::default(),
             answers: RefCell::default(),
-            #[cfg(script)]
-            script: None,
-            #[cfg(script)]
-            script_builds: None,
             off: false,
         }
     }
@@ -170,47 +131,6 @@ impl Loader {
     /// not asked about. The client's `--no-plugins`, the way out of a plugin that keeps it from starting.
     pub fn without_plugins(self) -> Self {
         Self { off: true, ..self }
-    }
-
-    /// Runs the directories with a `plugin.toml` targeting script (`.js`) and no native build as script plugins.
-    #[cfg(script)]
-    pub fn with_script(self, walked: impl Fn() + Send + Sync + 'static) -> Self {
-        let walked: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(walked);
-        let wake = walked.clone();
-        Self {
-            script: Some(crate::pipe::tree::Trees::new(move || wake())),
-            script_builds: Some(crate::script::Builds::new(walked)),
-            ..self
-        }
-    }
-
-    /// Whether `target` runs as a script plugin: a directory with a `plugin.toml` targeting script and no native build.
-    #[cfg(script)]
-    fn script_target(&self, target: &Target) -> bool {
-        self.script.is_some()
-            && target.library().is_none()
-            && target
-                .local
-                .as_deref()
-                .is_some_and(|dir| dir.is_dir() && crate::source::carrier(dir) == Some(crate::source::Carrier::Script))
-    }
-
-    /// Whether a walk, a copy or a compilation of a script plugin's files runs.
-    #[cfg(script)]
-    pub fn script_walking(&self) -> bool {
-        self.script.as_ref().is_some_and(crate::pipe::tree::Trees::walking)
-            || self.script_builds.as_ref().is_some_and(crate::script::Builds::running)
-    }
-
-    /// Whether a compiled script build waits for the next reconcile.
-    #[cfg(script)]
-    pub fn script_ready(&self) -> bool {
-        self.script_builds.as_ref().is_some_and(crate::script::Builds::ready)
-    }
-
-    #[cfg(not(script))]
-    fn script_target(&self, _: &Target) -> bool {
-        false
     }
 
     /// Keeps the decisions on project plugins in `approvals` rather than in memory.
@@ -288,13 +208,6 @@ impl Loader {
             .filter_map(|dir| dir.ancestors().take(3).find(|dir| dir.is_dir()).map(Path::to_path_buf))
             .collect();
         for target in self.targets() {
-            if self.script_target(&target)
-                && let Some(local) = &target.local
-            {
-                let mut found = Vec::new();
-                subdirectories(local, &mut found, 0);
-                dirs.extend(found);
-            }
             let Some(local) = target.local else { continue };
             let dir = if local.is_dir() { local } else { local.parent().map(Path::to_path_buf).unwrap_or(local) };
             dirs.push(dir);
@@ -313,17 +226,6 @@ impl Loader {
     pub fn reconcile(&self, host: &Rc<dyn Host>, registry: &Registry) -> bool {
         let targets = self.targets();
         let mut changed = false;
-        let stale: Vec<String> = self
-            .seen
-            .borrow()
-            .keys()
-            .filter(|target| {
-                !targets
-                    .iter()
-                    .any(|known| known.target == **target && (known.library().is_some() || self.script_target(known)))
-            })
-            .cloned()
-            .collect();
         let removed = self
             .listed
             .borrow()
@@ -331,40 +233,15 @@ impl Loader {
             .filter(|target| !targets.iter().any(|known| known.target == **target))
             .cloned()
             .collect::<Vec<_>>();
-        for target in stale.into_iter().chain(removed) {
-            self.seen.borrow_mut().remove(&target);
-            self.waiting.borrow_mut().remove(&target);
+        for target in removed {
             self.held.borrow_mut().remove(&target);
             registry.unload(host, &target);
             registry.set_unloaded(&target, None);
             changed = true;
         }
         self.listed.replace(targets.iter().map(|target| target.target.clone()).collect());
-        #[cfg(script)]
-        if let Some(builds) = &self.script_builds {
-            builds.retain(|name| targets.iter().any(|known| known.target == name && self.script_target(known)));
-        }
         for target in &targets {
             changed |= self.reconcile_target(host, registry, target);
-        }
-        // A build refused for an ID loads again once its owner was removed or took another ID; a refused one waits
-        // again, so this ends.
-        loop {
-            let mut free = Vec::new();
-            self.waiting.borrow_mut().retain(|target, id| {
-                let taken = registry.id_taken(id, target);
-                if !taken {
-                    free.push(target.clone());
-                }
-                taken
-            });
-            if free.is_empty() {
-                break;
-            }
-            for target in targets.iter().filter(|target| free.contains(&target.target)) {
-                self.seen.borrow_mut().remove(&target.target);
-                changed |= self.reconcile_target(host, registry, target);
-            }
         }
         if changed {
             crate::behave::remount(&**host);
@@ -403,13 +280,6 @@ impl Loader {
             match carrier {
                 crate::source::Carrier::Luau => return skip(crate::SKIPPED_NO_LUAU),
                 crate::source::Carrier::Script => {
-                    #[cfg(script)]
-                    if self.script.is_some() {
-                        return self.script_plugin(host, registry, target, dir, &listed);
-                    }
-                    #[cfg(script)]
-                    return skip(crate::SKIPPED_SCRIPT_OFF);
-                    #[cfg(not(script))]
                     return skip(crate::SKIPPED_NO_SCRIPT);
                 }
             }
@@ -419,7 +289,6 @@ impl Loader {
             // What ran from a project's plugin whose build went stops now, not at the next reconcile.
             if target.project {
                 registry.unload(host, name);
-                self.seen.borrow_mut().remove(name);
             }
             if target.local.is_none() && registry.selects(name) {
                 registry.set_unloaded(name, None);
@@ -432,147 +301,6 @@ impl Loader {
             });
         }
         skip(crate::SKIPPED_NATIVE)
-    }
-
-    /// Registers the `definition` of `target`'s build `digest`, whose failure `error` reports.
-    #[allow(clippy::too_many_arguments)]
-    fn register(
-        &self,
-        host: &Rc<dyn Host>,
-        registry: &Registry,
-        listed: &Option<Status>,
-        name: &str,
-        definition: Definition,
-        error: ErrorFn,
-        digest: u64,
-    ) -> bool {
-        let reload: Rc<RefCell<Option<String>>> = Rc::default();
-        let failure = {
-            let reload = reload.clone();
-            Rc::new(move || error().or_else(|| reload.borrow().clone()))
-        };
-        // Starting the plugin again (the plugin manager) starts this build; the failed build is old news.
-        let setup = definition.setup.clone();
-        let definition = Definition {
-            setup: Rc::new({
-                let reload = reload.clone();
-                move |registering: &mut crate::Setup<'_>| {
-                    reload.take();
-                    setup(registering)
-                }
-            }),
-            ..definition
-        };
-        match registry.load(host, definition.external(name, failure).digest(digest)) {
-            Some(failed) if failed.kept => return self.fail(&**host, registry, listed, name, digest, failed.error),
-            // The plugin is listed as failed, and enabling it runs this build's setup again.
-            Some(failed) => self.tell(&**host, registry, listed, name, failed.error),
-            None => {}
-        }
-        self.seen.borrow_mut().insert(name.to_owned(), Seen { digest, reload });
-        true
-    }
-
-    /// Brings the script plugin of `target`, the directory `dir`, in line with its files: loaded when new or changed,
-    /// in process ([`crate::script`]). A running build keeps running while the next fails to compile or set up. A
-    /// project's plugin runs only once the user approved its directory as a script plugin ([`crate::script::artifact`]),
-    /// from the staged copy of the approved bytes.
-    #[cfg(script)]
-    fn script_plugin(
-        &self,
-        host: &Rc<dyn Host>,
-        registry: &Registry,
-        target: &Target,
-        dir: &Path,
-        listed: &Option<Status>,
-    ) -> bool {
-        let name = target.target.as_str();
-        let (Some(trees), Some(builds)) = (&self.script, &self.script_builds) else { return false };
-        let walking = || !registry.loaded(name) && script_starting(registry, name, listed);
-        let (from, build) = match target.project {
-            true => {
-                let Some(tree) = trees.artifact(dir) else { return walking() };
-                let artifact = match self.approved(host, registry, name, tree.map(crate::script::artifact)) {
-                    Ok(artifact) => artifact,
-                    Err(changed) => return changed,
-                };
-                let mut hasher = DefaultHasher::new();
-                hasher.write(artifact.sha256.as_bytes());
-                let tree = crate::script::tree_of(&artifact);
-                match self.approvals.staging().map(|root| trees.staged(&tree, &root)) {
-                    Ok(None) => return walking(),
-                    Ok(Some(Ok(staged))) => (staged, hasher.finish()),
-                    Ok(Some(Err(error))) | Err(error) => {
-                        trees.rewalk(dir);
-                        return self.hold(host, registry, name, Err(error), None);
-                    }
-                }
-            }
-            false => match trees.light(dir) {
-                None => return walking(),
-                Some(Ok(light)) => (dir.to_path_buf(), light),
-                Some(Err(error)) => return self.fail(&**host, registry, listed, name, 0, error),
-            },
-        };
-        let digest = {
-            let mut hasher = DefaultHasher::new();
-            hasher.write_u64(build);
-            hasher.write(target.options.as_deref().unwrap_or_default().as_bytes());
-            hasher.finish()
-        };
-        if self.seen.borrow().get(name).is_some_and(|seen| seen.digest == digest) {
-            return false;
-        }
-        let built = match builds.built(name, &from, build, !target.project) {
-            None => return walking(),
-            Some(Ok(built)) => built,
-            Some(Err(error)) => return self.fail(&**host, registry, listed, name, digest, error),
-        };
-        self.waiting.borrow_mut().remove(name);
-        let loaded = built.define(target.options.as_deref(), crate::script::MEMORY).and_then(|loaded| {
-            if !registry.id_taken(&loaded.0.id, name) {
-                return Ok(loaded);
-            }
-            self.waiting.borrow_mut().insert(name.to_owned(), loaded.0.id.clone());
-            Err(format!("plugin ID {} is already registered", loaded.0.id))
-        });
-        match loaded {
-            Ok((definition, error)) => {
-                log::info!("plugin {} loaded as script from {}", definition.id, from.display());
-                self.register(host, registry, listed, name, definition, error, digest)
-            }
-            Err(error) => self.fail(&**host, registry, listed, name, digest, error),
-        }
-    }
-
-    /// Records that the build of `target` failed: the running previous version, if any, keeps running and
-    /// reports the failure; otherwise the target is listed as failed. A new failure tells the host.
-    fn fail(
-        &self,
-        host: &dyn Host,
-        registry: &Registry,
-        listed: &Option<Status>,
-        target: &str,
-        digest: u64,
-        error: String,
-    ) -> bool {
-        log::error!("plugin {target} failed to load: {error}");
-        let reload = match self.seen.borrow_mut().entry(target.to_owned()) {
-            Entry::Occupied(mut seen) => {
-                seen.get_mut().digest = digest;
-                seen.get().reload.clone()
-            }
-            Entry::Vacant(seen) => seen.insert(Seen { digest, reload: Rc::default() }).reload.clone(),
-        };
-        // The registry asks the running build whether it panicked, without the last reload's failure.
-        reload.take();
-        // The same error is a new notification if the previous build no longer runs.
-        let error = match registry.failed_load(target, &error) {
-            true => reload.borrow_mut().insert(format!("{error} (previous version still active)")).clone(),
-            false => error,
-        };
-        self.tell(host, registry, listed, target, error);
-        true
     }
 
     /// Records the user's `decision` on `artifact`, the build of `target` they were shown, once `now`, what
@@ -614,10 +342,6 @@ impl Loader {
     /// Find the local target for a pending decision. External packages remain disabled.
     pub fn found(&self, target: &str) -> Option<Found> {
         let known = self.targets().into_iter().find(|known| known.target == target)?;
-        #[cfg(script)]
-        if let (true, Some(dir)) = (self.script_target(&known), &known.local) {
-            return Some(Found::Script(dir.clone()));
-        }
         Some(Found::Refused(match known.library() {
             Some(file) => format!("{}: {}", file.display(), crate::SKIPPED_NATIVE),
             None => format!("{}: no build", known.target),
@@ -664,9 +388,7 @@ impl Loader {
         if let Err(error) = &artifact {
             log::warn!("plugin {target} is held back: {error}");
         }
-        // A build that waits for its ID stays in `waiting`: once the ID is free, it is held again.
         registry.unload(host, target);
-        self.seen.borrow_mut().remove(target);
         let listed =
             registry.entries().iter().any(|entry| entry.target.as_deref() == Some(target) && entry.status == status);
         registry.set_unloaded(target, Some(status.clone()));
@@ -677,43 +399,11 @@ impl Loader {
         // A plugin loaded from `target` was not listed with this status, so its unload counts too.
         !listed
     }
-
-    /// Tells the host that `target` failed with `error`, unless the manager `listed` that failure before this reconcile
-    /// (TS `context.tsx` compares the failures it lists). The host names the plugin by the ID its build described, and by
-    /// `target` only when no build of it ever described one.
-    fn tell(&self, host: &dyn Host, registry: &Registry, listed: &Option<Status>, target: &str, error: String) {
-        if listed.as_ref() != Some(&Status::Failed(error)) {
-            let id = registry.with_target(target, |plugin| plugin.definition.id.clone());
-            host.failed(id.as_deref().unwrap_or(target));
-        }
-    }
 }
 
 /// The project root of `cwd`: the nearest ancestor with `.git` or `.hg`, else `cwd`.
 pub fn project_root(cwd: &Path) -> PathBuf {
     cwd.ancestors().find(|dir| dir.join(".git").exists() || dir.join(".hg").exists()).unwrap_or(cwd).to_path_buf()
-}
-
-/// Lists the script plugin `name` as starting while its files are walked: whether the manager's list changed.
-#[cfg(script)]
-fn script_starting(registry: &Registry, name: &str, listed: &Option<Status>) -> bool {
-    let status = Status::Skipped(crate::script::STARTING.to_owned());
-    let changed = listed.as_ref() != Some(&status);
-    registry.set_unloaded(name, Some(status));
-    changed
-}
-
-/// The subdirectories of `dir`, `node_modules` and `.git` left out, to a depth of 8 and at most 64 in all.
-fn subdirectories(dir: &Path, found: &mut Vec<PathBuf>, depth: usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if depth >= 8 || found.len() >= 64 || name == "node_modules" || name == ".git" || !entry.path().is_dir() {
-            continue;
-        }
-        found.push(entry.path());
-        subdirectories(&entry.path(), found, depth + 1);
-    }
 }
 
 /// What tells a file from another however it is named: its device and inode, or its file index on Windows.

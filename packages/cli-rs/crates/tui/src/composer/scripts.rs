@@ -1,6 +1,6 @@
 //! Scripts tab: the Code Mode scripts the session runs in the background (`scripts-tab.tsx`).
 
-use super::{Inner, Page, Row, RowState, Tab, window};
+use super::{Inner, Page, Row, RowState, Tab};
 use opencode_api::generated::{
     JobInfo, SessionMessageAssistantContentItem, SessionMessageAssistantToolState, SessionMessageInfo,
 };
@@ -27,6 +27,14 @@ pub(super) struct State {
 }
 
 impl State {
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        super::window(self.entries.len(), self.offset)
+    }
+
+    pub(super) fn point(&mut self, slot: usize) -> super::Hit {
+        super::point(self.visible_rows(), slot, &mut self.selected)
+    }
+
     fn settle(&mut self) {
         let height = self.running.len().min(super::ROWS) as isize;
         let y = self.selected as isize - self.offset as isize;
@@ -132,36 +140,24 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
     ]
 }
 
-pub(super) fn hover(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
-    let changed = {
-        let mut state = inner.scripts.borrow_mut();
-        let range = window(&state.entries, state.offset);
-        let index = range.start + slot;
-        index < range.end && std::mem::replace(&mut state.selected, index) != index
-    };
-    if changed {
-        inner.redraw_later(tui);
-    }
-}
-
 pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
-    let (entries, selected, offset) = {
-        let state = inner.scripts.borrow();
-        (state.entries.clone(), state.selected, state.offset)
-    };
+    let state = inner.scripts.borrow();
     let now = crate::dialogs::session_list::now_ms();
-    let rows = window(&entries, offset)
+    let rows = state
+        .visible_rows()
         .map(|index| {
-            let entry = &entries[index];
+            let entry = &state.entries[index];
             Row {
-                state: if index == selected { RowState::Focused } else { RowState::Base },
+                state: if index == state.selected { RowState::Focused } else { RowState::Base },
                 text: entry.label.clone(),
                 status: Some(elapsed(now - entry.started)),
                 clickable: false,
             }
         })
         .collect();
-    let hints = if entries.get(selected).is_none() {
+    let has_selection = state.entries.get(state.selected).is_some();
+    drop(state);
+    let hints = if !has_selection {
         Vec::new()
     } else {
         vec![("cancel".to_owned(), tui.keymap.shortcut("composer.script.cancel").unwrap_or_default())]

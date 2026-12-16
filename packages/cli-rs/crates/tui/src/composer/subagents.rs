@@ -5,7 +5,7 @@ use opencode_store::SessionStatus;
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::{Inner, Page, Row, RowState, Tab, clamp_offset, window};
+use super::{Inner, Page, Row, RowState, Tab, clamp_offset};
 
 use crate::prelude::*;
 
@@ -40,6 +40,14 @@ pub(super) struct State {
 }
 
 impl State {
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        super::window(self.entries.len(), self.offset)
+    }
+
+    pub(super) fn point(&mut self, slot: usize) -> super::Hit {
+        super::point(self.visible_rows(), slot, &mut self.selected)
+    }
+
     fn move_to(&mut self, next: usize, center: bool) {
         self.selected = next;
         self.scroll_to_index(next, center);
@@ -174,43 +182,27 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
     ]
 }
 
-pub(super) fn hover(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
-    let changed = {
-        let mut state = inner.subagents.borrow_mut();
-        let range = window(&state.entries, state.offset);
-        let index = range.start + slot;
-        index < range.end && std::mem::replace(&mut state.selected, index) != index
-    };
-    if changed {
-        inner.redraw_later(tui);
-    }
-}
-
 pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
     let id = {
         let mut state = inner.subagents.borrow_mut();
-        let range = window(&state.entries, state.offset);
-        let index = range.start + slot;
-        if index >= range.end {
+        if state.point(slot) == super::Hit::Outside {
             return;
         }
-        state.selected = index;
-        state.entries[index].session.clone()
+        state.entries[state.selected].session.clone()
     };
     tui.app.defer(bind!(tui, |tui, _| tui.navigate(Route::Session { id })));
 }
 
 pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
     let filter = tui.composer.active.get();
-    let (entries, selected, offset) = {
-        let state = inner.subagents.borrow();
-        (state.entries.clone(), state.selected, state.offset)
-    };
-    let empty = entries.is_empty().then(|| format!(" No {} subagents", if filter { "active" } else { "inactive" }));
-    let rows = window(&entries, offset)
+    let state = inner.subagents.borrow();
+    let empty =
+        state.entries.is_empty().then(|| format!(" No {} subagents", if filter { "active" } else { "inactive" }));
+    let rows = state
+        .visible_rows()
         .map(|index| {
-            let entry = &entries[index];
-            let state = if index == selected {
+            let entry = &state.entries[index];
+            let state = if index == state.selected {
                 RowState::Focused
             } else if entry.current {
                 RowState::Selected
@@ -225,8 +217,10 @@ pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
             }
         })
         .collect();
+    let active = state.entries.get(state.selected).is_some_and(Entry::active);
+    drop(state);
     let mut hints = Vec::new();
-    if entries.get(selected).is_some_and(Entry::active) {
+    if active {
         hints.push(("interrupt".to_owned(), tui.keymap.shortcut("composer.subagent.interrupt").unwrap_or_default()));
     }
     hints.push((

@@ -21,6 +21,10 @@ impl Tab {
     pub fn new(session_id: impl Into<String>, title: Option<String>) -> Self {
         Self { session_id: session_id.into(), title }
     }
+
+    pub(super) fn display_title(&self, stored: Option<&str>) -> String {
+        stored.or(self.title.as_deref()).unwrap_or("Untitled session").to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,16 +111,28 @@ pub fn reopen(stack: &mut Vec<Closed>, tabs: &[Tab], session: Option<&str>) -> O
     None
 }
 
-pub fn reorder(tabs: &[Tab], session: &str, index: usize) -> Option<Vec<Tab>> {
+/// Resolve against the current list, including when a pending write is replayed over a reload.
+pub(super) fn movement(tabs: &[Tab], session: &str, index: usize) -> Option<(usize, usize)> {
     let from = tabs.iter().position(|tab| tab.session_id == session)?;
-    let to = index.min(tabs.len().saturating_sub(1));
-    if from == to {
-        return None;
-    }
+    let to = index.min(tabs.len() - 1);
+    (from != to).then_some((from, to))
+}
+
+pub fn reorder(tabs: &[Tab], session: &str, index: usize) -> Option<Vec<Tab>> {
+    let (from, to) = movement(tabs, session, index)?;
     let mut next = tabs.to_vec();
     let tab = next.remove(from);
     next.insert(to, tab);
     Some(next)
+}
+
+/// Both views preview the same order. A synthetic tab belongs to the strip, never to a drag target.
+pub(super) fn preview(tabs: &[Tab], drag: Option<&(String, usize)>, extra: Option<Tab>) -> Option<Vec<Tab>> {
+    let mut items = drag.and_then(|(session, index)| reorder(tabs, session, *index));
+    if let Some(extra) = extra {
+        items.get_or_insert_with(|| tabs.to_vec()).push(extra);
+    }
+    items
 }
 
 pub fn cycle<'a>(
@@ -273,6 +289,22 @@ pub fn layout(tabs: &[&str], active: Option<&str>, available: i64, previous_star
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_and_strip_preview_the_same_live_tabs_without_moving_the_new_tab() {
+        let tabs = [Tab::new("a", Some("saved".into())), Tab::new("b", None)];
+        assert!(preview(&tabs, None, None).is_none());
+        assert!(preview(&tabs, Some(&("b".into(), 99)), None).is_none());
+        let drag = ("a".to_owned(), usize::MAX);
+        let rail = preview(&tabs, Some(&drag), None).unwrap();
+        let strip = preview(&tabs, Some(&drag), Some(Tab::new("new", None))).unwrap();
+        assert_eq!(&strip[..2], &rail[..]);
+        assert_eq!(strip[2].session_id, "new");
+        assert_eq!(rail[0].session_id, "b");
+        assert_eq!(rail[1].display_title(Some("")), "");
+        assert_eq!(rail[1].display_title(None), "saved");
+        assert_eq!(tabs[0].session_id, "a");
+    }
 
     #[test]
     fn detail_appends_the_branch_of_a_worktree() {

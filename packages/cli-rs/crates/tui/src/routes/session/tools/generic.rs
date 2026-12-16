@@ -1,9 +1,10 @@
 //! Keep inputs on the tool line. Only materialize a result when that call is open.
 use super::dispatch::{Inline, InlineTool, Props, Status};
+use super::inline;
 use super::output::{Panel, clean, one_line};
 use crate::prelude::*;
 use crate::routes::session::messages::list::{Context, RowEvent};
-use opencode_ui::tool_info::ToolInput;
+use opencode_ui::tool_info::{ToolInput, ToolKind};
 use serde_json::Value;
 
 /// Avoid formatting huge arrays or nested JSON in a collapsed transcript.
@@ -43,71 +44,70 @@ pub(super) fn summary<'a>(name: &str, input: impl Iterator<Item = (&'a String, &
     if args.is_empty() { name.into() } else { format!("{name} [{}]", args.join(", ")) }
 }
 
-pub struct Generic(Disclosure);
-
-impl Generic {
-    pub fn new(cx: &Context<'_>) -> Self {
-        Self(Disclosure::new(cx))
-    }
-
-    pub fn root(&self) -> &View {
-        self.0.root()
-    }
-
-    pub fn restyle(&self, _cx: &Context<'_>) {
-        self.0.restyle();
-    }
-
-    pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
-        let status = props.status();
-        let tool = props.part.name.as_str();
-        let icon = match status {
-            Status::Error => "✗",
-            Status::Unknown => "·",
-            _ => "✓",
-        };
-        let text = if tool == "code_mode" {
-            summary("Code Mode", props.input.iter().filter(|(key, _)| key.as_str() != "code"))
-        } else {
-            summary(tool, props.input.iter())
-        };
-        self.0.set(
-            cx,
-            props,
-            Inline {
-                spinner: matches!(status, Status::Streaming | Status::Running),
-                text,
-                ..Inline::new(props, icon, tool, true)
-            },
-        );
+fn fallback(props: &Props<'_>) -> Inline {
+    let status = props.status();
+    let tool = props.part.name.as_str();
+    let icon = match status {
+        Status::Error => "✗",
+        Status::Unknown => "·",
+        _ => "✓",
+    };
+    let text = if tool == "code_mode" {
+        summary("Code Mode", props.input.iter().filter(|(key, _)| key.as_str() != "code"))
+    } else {
+        summary(tool, props.input.iter())
+    };
+    Inline {
+        spinner: matches!(status, Status::Streaming | Status::Running),
+        text,
+        ..Inline::new(props, icon, tool, true)
     }
 }
 
-pub(super) struct Disclosure {
+/// One disclosure owns the result, toggle and click handling. Tools only
+/// specialize the heading; the read tool also has a separate list of paths.
+pub struct Generic {
+    kind: ToolKind,
     root: View,
     inline: InlineTool,
     panel: Panel,
     opened: Cell<bool>,
 }
 
-impl Disclosure {
-    pub(super) fn new(cx: &Context<'_>) -> Self {
+impl Generic {
+    pub fn new(cx: &Context<'_>) -> Self {
+        Self::for_kind(cx, ToolKind::Other)
+    }
+
+    pub(super) fn for_kind(cx: &Context<'_>, kind: ToolKind) -> Self {
         let inline = InlineTool::new(cx);
         let panel = Panel::new(cx);
         let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(panel.root());
-        Self { root, inline, panel, opened: Cell::new(false) }
+        Self { kind, root, inline, panel, opened: Cell::new(false) }
     }
 
-    pub(super) fn root(&self) -> &View {
+    pub fn root(&self) -> &View {
         &self.root
     }
 
-    pub(super) fn restyle(&self) {
+    pub fn restyle(&self, _cx: &Context<'_>) {
         self.inline.restyle();
         self.panel.restyle();
     }
 
-    pub(super) fn set(&self, cx: &Context<'_>, props: &Props<'_>, mut inline: Inline) {
+    pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
+        let mut inline = match self.kind {
+            ToolKind::Read => inline::read(cx, props),
+            ToolKind::Glob => inline::glob(cx, props),
+            ToolKind::Grep => inline::grep(cx, props),
+            ToolKind::WebFetch => inline::webfetch(cx, props),
+            ToolKind::WebSearch => inline::websearch(cx, props),
+            ToolKind::Skill => inline::skill(cx, props),
+            _ => fallback(props),
+        };
+        if !matches!(props.status(), Status::Running | Status::Streaming) {
+            inline.complete = true;
+        }
         let width = cx.content_width();
         let id = &props.part.id;
         let code_mode = props.part.name == "code_mode";
@@ -121,7 +121,7 @@ impl Disclosure {
         let short = one_line(&heading, limit);
         let long = short.as_str() != heading.as_ref();
         inline.text =
-            if open && long { super::super::messages::shell::collapse_command(&heading, 4, limit).0 } else { short };
+            if open && long { super::super::shell_output::collapse_command(&heading, 4, limit).0 } else { short };
         inline.clickable =
             code_mode || long || props.error().is_some() || (!props.output_is(None) && !props.output_is(Some("")));
         inline.disclosure = inline.clickable.then_some(open);

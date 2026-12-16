@@ -9,8 +9,9 @@ use std::time::Instant;
 use opentui::app::{AnimationTick, Tick, TimerId};
 use unicode_width::UnicodeWidthStr;
 
-use super::strip::take_width;
+use super::paint::{FADE_WIDTH, char_width, draw_chars, fade, take_width};
 use crate::prelude::*;
+use opencode_ui::theme::tint;
 
 const DELAY: Duration = Duration::from_millis(600);
 const INTERVAL: Duration = Duration::from_millis(80);
@@ -57,7 +58,67 @@ impl Leading {
     }
 }
 
+/// The same title cells in both layouts; the caller supplies the layout-specific glow.
+pub(super) struct Title {
+    parts: Vec<(char, bool)>,
+    leading: f64,
+    fades: bool,
+}
+
+impl Title {
+    pub(super) fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        (x, y): (i32, i32),
+        background: Color,
+        bold: bool,
+        foreground: impl Fn(usize) -> Color,
+    ) {
+        draw_chars(painter, x, y, self.parts.iter().map(|part| part.0), |index| {
+            let mut color = foreground(index);
+            if self.fades {
+                color = fade(color, background, index, self.parts.len(), self.leading);
+            }
+            if self.parts[index].1 {
+                color = tint(color, background, 0.55);
+            }
+            let style = Style::new().fg(color);
+            if bold { style.bold() } else { style }
+        });
+    }
+}
+
 impl Marquee {
+    pub(super) fn title(&self, value: &str, width: usize, scrolling: bool, now: Instant) -> Title {
+        Title {
+            parts: if scrolling {
+                text_parts(value, width, self.offset())
+            } else {
+                take_width(value, width).map(|character| (character, false)).collect()
+            },
+            leading: if scrolling { self.leading(now) } else { 0.0 },
+            fades: width > FADE_WIDTH && overflows(value, width),
+        }
+    }
+
+    pub(super) fn hover(
+        &self,
+        app: &App,
+        session: Option<&str>,
+        left: Option<&str>,
+        titles: &RefCell<HashMap<String, (String, usize)>>,
+        animations: impl FnOnce() -> bool,
+    ) {
+        match session.and_then(|id| titles.borrow().get(id).cloned().map(|title| (id, title))) {
+            Some((id, (title, width))) => self.enter(app, id, &title, width, animations()),
+            None => {
+                if let Some(left) = left {
+                    self.leave(app, left);
+                }
+            }
+        }
+    }
+
     /// The pointer is over `session`, whose `title` shows in `width` cells while hovered. A title that fits ends any
     /// scroll; the tab that already scrolls goes on.
     pub fn enter(&self, app: &App, session: &str, title: &str, width: usize, animations: bool) {
@@ -195,27 +256,24 @@ pub fn text_parts(value: &str, width: usize, offset: usize) -> Vec<(char, bool)>
     if width == 0 {
         return Vec::new();
     }
-    if value.width() <= width || offset == 0 {
+    if offset == 0 || value.width() <= width {
         return take_width(value, width).map(|character| (character, false)).collect();
     }
-    let lap: Vec<(char, bool)> = value.chars().map(|c| (c, false)).chain(GAP.chars().map(|c| (c, c == '·'))).collect();
+    // At most two laps, without materialising either copy of a long title.
+    let lap = value.chars().map(|c| (c, false)).chain(GAP.chars().map(|c| (c, c == '·')));
+    let mut parts = lap.clone().chain(lap);
     let cursor = offset % cycle_width(value);
-    let parts: Vec<(char, bool)> = lap.iter().chain(lap.iter()).copied().collect();
-    let cell = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
-    let mut start = 0;
     let mut used = 0;
-    while used < cursor && start < parts.len() {
-        used += cell(parts[start].0);
-        start += 1;
+    while used < cursor {
+        let Some((character, _)) = parts.next() else { return Vec::new() };
+        used += char_width(character);
     }
     let mut shown = 0;
-    parts[start..]
-        .iter()
+    parts
         .take_while(|(character, _)| {
-            shown += cell(*character);
+            shown += char_width(*character);
             shown <= width
         })
-        .copied()
         .collect()
 }
 

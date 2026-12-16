@@ -1429,6 +1429,9 @@ fn plugin_memo(setup: &mut abi::Setup) -> Result<(), String> {
         if DECLINE.with_borrow(|decline| decline.contains(&key)) {
             return None;
         }
+        if ARMED.with_borrow(|armed| armed.as_ref().is_some_and(|(id, _)| *id == key)) {
+            return view_a(cx, part);
+        }
         Some(cx.memo("line", key.clone(), |_| v2::Node::text(vec![abi::Span::new(format!("memo {key}"))])))
     }));
     Ok(())
@@ -1448,11 +1451,17 @@ fn the_ledger_counts_what_a_declined_part_keeps_and_what_went() {
     world.settle();
     assert!(!world.frame().text().contains("memo call_0"));
     assert_eq!(ledger().memo_entries, 30, "the declined part's value went: {:?}", ledger());
+    // The next view is full. Clearing the memo still counts when this view runs over its limit.
+    DECLINE.with_borrow_mut(HashSet::clear);
+    ARMED.set(Some(("call_0".to_owned(), Fault::Overrun)));
+    world.emit("session.tool.input.delta", json!({ "id": "call_0", "delta": "y" }));
+    world.settle();
+    assert_eq!(world.harness.tui.plugins.monitor().host_overruns(), 1);
+    assert_eq!(ledger().memo_entries, 29);
     world.harness.tui.navigate(opencode_tui::Route::Home);
     world.settle();
     assert_eq!((ledger().mounts, ledger().memo_entries), (0, 0));
     assert_eq!(opencode_plugin::claim::registered(), 0, "the registry keeps parts that went");
-    DECLINE.with_borrow_mut(HashSet::clear);
 }
 
 thread_local! {

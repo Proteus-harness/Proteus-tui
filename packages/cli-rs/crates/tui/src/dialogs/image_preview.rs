@@ -6,8 +6,8 @@ use opencode_ui::prompt_input::attach::data_uri;
 use opentui::native::ImageFit;
 use opentui::widget::ImageView;
 
+use crate::media::model::media_hash;
 use crate::prelude::*;
-use crate::routes::session::messages::images::media_hash;
 
 pub fn show(tui: &Tui, images: Vec<(String, Option<String>)>, initial: usize) {
     show_closing(tui, images, initial, None, None);

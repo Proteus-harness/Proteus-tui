@@ -6,12 +6,12 @@ use opentui::app::{AnimationTick, Tick};
 use opentui::input::{MouseButton, MouseEvent, MouseEventKind};
 use unicode_width::UnicodeWidthStr;
 
-use super::marquee::{self, Marquee};
+use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
-use super::pulse::{self, Pulse};
-use super::strip::{
+use super::paint::{
     FADE_WIDTH, MarkerFade, draw_chars, fade, feedback, hold, indicator, paint_pulse, spinner_fps, step, take_width,
 };
+use super::pulse::{self, Pulse};
 use super::{Status, Unread};
 use crate::frame::layout::SESSION_TABS_COMPACT_BREAKPOINT;
 use crate::prelude::*;
@@ -186,12 +186,12 @@ pub fn fading(rail: &Custom<Rail>, now: std::time::Instant) -> bool {
 }
 
 pub fn observe(rail: &Custom<Rail>, tui: &Tui) {
-    rail.with(|rail| super::strip::observe_markers(&rail.fades, tui));
+    rail.with(|rail| super::observe_markers(&rail.fades, tui));
 }
 
 /// What one tab shows, before it is drawn.
-struct Item {
-    tab: Tab,
+struct Item<'a> {
+    tab: &'a Tab,
     status: Status,
     title: String,
     detail: String,
@@ -212,14 +212,6 @@ impl Rail {
     /// own padding.
     fn top(&self, compact: bool) -> i32 {
         if compact { 3 } else { 1 }
-    }
-
-    fn ordered_tabs(&self, tui: &Tui) -> Vec<Tab> {
-        let tabs = tui.tabs.tabs(tui);
-        match &self.preview {
-            Some((session, index)) => model::reorder(&tabs, session, *index).unwrap_or_else(|| tabs.to_vec()),
-            None => tabs.to_vec(),
-        }
     }
 
     fn viewport_top(&self, compact: bool) -> i32 {
@@ -270,15 +262,14 @@ impl Rail {
         self.clamp_scroll(scroll, height, count, compact)
     }
 
-    fn items(&self, tui: &Tui) -> Vec<Item> {
-        let tabs = self.ordered_tabs(tui);
+    fn items<'a>(&self, tui: &Tui, tabs: &'a [Tab]) -> Vec<Item<'a>> {
         let active = if tui.tabs.new_tab() { None } else { tui.tabs.current(tui) };
         let statuses: Vec<Status> = tabs.iter().map(|tab| tui.tabs.status(tui, &tab.session_id)).collect();
         tui.data.read(|state| {
-            tabs.into_iter()
+            tabs.iter()
                 .zip(statuses)
                 .map(|(tab, status)| {
-                    let (title, detail) = session_text(state, &tab);
+                    let (title, detail) = session_text(state, tab);
                     let selected = active.as_deref() == Some(tab.session_id.as_str());
                     let glows = status.attention.is_some() || (!selected && !status.busy && status.unread.is_some());
                     Item { tab, status, title, detail, selected, glows }
@@ -289,17 +280,9 @@ impl Rail {
 
     /// `onMouseOver` of the tab under the pointer, or `onMouseOut` of the one it left.
     fn hover_marquee(&self, app: &App, tui: &Tui, session: Option<&str>) {
-        match session.and_then(|session| self.titles.borrow().get(session).cloned().map(|title| (session, title))) {
-            Some((session, (title, width))) => {
-                let animations = opencode_ui::motion::enabled(tui.config().info.animations);
-                self.marquee.enter(app, session, &title, width, animations);
-            }
-            None => {
-                if let Some(left) = &self.hovered {
-                    self.marquee.leave(app, left);
-                }
-            }
-        }
+        self.marquee.hover(app, session, self.hovered.as_deref(), &self.titles, || {
+            opencode_ui::motion::enabled(tui.config().info.animations)
+        });
     }
 
     fn row_at(&self, compact: bool, y: i32) -> Option<Option<String>> {
@@ -370,10 +353,7 @@ fn set_tooltip(tooltip: &Custom<Tooltip>, next: Option<TooltipState>) {
 
 fn session_text(state: &opencode_store::State, tab: &Tab) -> (String, String) {
     let session = state.session(&tab.session_id);
-    let title = session
-        .and_then(|session| session.title.clone())
-        .or_else(|| tab.title.clone())
-        .unwrap_or_else(|| "Untitled session".to_owned());
+    let title = tab.display_title(session.and_then(|session| session.title.as_deref()));
     let detail = session.map_or_else(String::new, |session| {
         let location = Location::from(&session.location);
         let data = state.location(Some(&location));
@@ -421,7 +401,9 @@ impl Component for Rail {
         let highlight = blend(hovered_bg);
         painter.fill(0, 0, width, height as u32, background);
 
-        let items = self.items(&tui);
+        let tabs = tui.tabs.tabs(&tui);
+        let preview = model::preview(&tabs, self.preview.as_ref(), None);
+        let items = self.items(&tui, preview.as_deref().unwrap_or(&tabs));
         let new_tab = tui.tabs.new_tab();
         let marquee_session = self.marquee.active();
         if self.was_compact.replace(Some(compact)).is_some_and(|was| was != compact)
@@ -579,7 +561,7 @@ impl Component for Rail {
             let previous = index.checked_sub(1).and_then(|before| items.get(before));
             let previous_status = previous.map_or_else(Status::default, |item| item.status);
             let previous_glows = previous.is_some_and(|item| item.glows);
-            let previous_hue = super::strip::feedback(&previous_status, &theme).unwrap_or(unread_color);
+            let previous_hue = super::paint::feedback(&previous_status, &theme).unwrap_or(unread_color);
             let previous_level = if previous.is_some_and(|item| item.selected) && previous_status.attention.is_some() {
                 0.7
             } else {
@@ -676,30 +658,17 @@ impl Component for Rail {
             let resting = (width as usize).saturating_sub(prefix + 1).max(1);
             let title_width = if hovered { resting.saturating_sub(1).max(1) } else { resting };
             let scrolling = marquee_session.as_deref() == Some(session);
-            let parts = if scrolling {
-                marquee::text_parts(&item.title, title_width, self.marquee.offset())
-            } else {
-                take_width(&item.title, title_width).map(|character| (character, false)).collect()
-            };
-            let visible: Vec<char> = parts.iter().map(|(character, _)| *character).collect();
-            let leading = if scrolling { self.marquee.leading(now) } else { 0.0 };
-            let fades = marquee::overflows(&item.title, title_width) && title_width > FADE_WIDTH;
-            let length = visible.len();
-            let glow_text = f64::from(u8::from(item.glows));
-            draw_chars(painter, prefix as i32, y, visible, |character| {
-                let color = if glow_text == 0.0 {
-                    foreground
-                } else {
+            let label = self.marquee.title(&item.title, title_width, scrolling, now);
+            label.draw(painter, (prefix as i32, y), pulse_bg, item.selected, |character| {
+                if item.glows {
                     tint(
                         foreground,
                         glow_color,
-                        0.12 * pulse::unread_glow_intensity(1 + number_width + character, width as usize) * glow_text,
+                        0.12 * pulse::unread_glow_intensity(1 + number_width + character, width as usize),
                     )
-                };
-                let color = if fades { fade(color, pulse_bg, character, length, leading) } else { color };
-                let color = if parts[character].1 { tint(color, pulse_bg, 0.55) } else { color };
-                let style = Style::new().fg(color);
-                if item.selected { style.bold() } else { style }
+                } else {
+                    foreground
+                }
             });
             if hovered {
                 let color = if self.close_hovered { theme.text.base } else { theme.text.muted };

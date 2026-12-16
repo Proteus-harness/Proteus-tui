@@ -338,20 +338,26 @@ fn expand(prompt: &Inner, mark: opentui::widget::ExtmarkId) -> bool {
 }
 
 pub fn expanded_text(prompt: &Inner) -> String {
+    expand_input(prompt, prompt.textarea.text(), None)
+}
+
+/// Resolve the same tracked pastes for the submitted buffer and for an exact selection within it.
+/// Offsets are cells in the editor; the replacement spans are byte ranges in `text`.
+pub(super) fn expand_input(prompt: &Inner, text: String, selection: Option<(u32, u32)>) -> String {
     let textarea = &prompt.textarea;
     let info = prompt.prompt.borrow();
-    let index = |offset| prompt_input::index_at(textarea, offset);
+    let base = selection.map_or(0, |(start, _)| prompt_input::index_at(textarea, start));
+    let index = |offset| prompt_input::index_at(textarea, offset) - base;
     let ranges = textarea
         .extmarks()
         .into_iter()
+        .filter(|mark| selection.is_none_or(|(start, end)| mark.start >= start && mark.end <= end))
         .filter_map(|mark| match prompt.parts.get(mark.id)? {
-            (Kind::Pasted, at) => {
-                Some((index(mark.start), index(mark.end), info["pasted"][at]["text"].as_str()?.to_owned()))
-            }
+            (Kind::Pasted, at) => Some((index(mark.start), index(mark.end), info["pasted"][at]["text"].as_str()?)),
             _ => None,
         })
         .collect();
-    expand_tracked(&textarea.text(), ranges)
+    expand_tracked(text, ranges)
 }
 
 /// The text a copy of the mouse selection puts on the clipboard: with the prompt focused, its paste labels
@@ -364,25 +370,11 @@ pub fn clipboard_text(tui: &crate::app::Tui, text: &str) -> String {
     }
     let textarea = &prompt.textarea;
     let range = textarea.view().selection().ok().flatten();
+    if let Some(range) = range.filter(|_| text == textarea.selected_text()) {
+        return expand_input(&prompt, text.to_owned(), Some(range));
+    }
     let info = prompt.prompt.borrow();
-    let Some((start, end)) = range.filter(|_| text == textarea.selected_text()) else {
-        return expand_placeholders(text, info["pasted"].as_array().map(Vec::as_slice).unwrap_or_default());
-    };
-    // Byte indices in `text`, which is the textarea's text from `start`.
-    let base = prompt_input::index_at(textarea, start);
-    let index = |offset| prompt_input::index_at(textarea, offset) - base;
-    let ranges = textarea
-        .extmarks()
-        .into_iter()
-        .filter(|mark| mark.start >= start && mark.end <= end)
-        .filter_map(|mark| match prompt.parts.get(mark.id)? {
-            (Kind::Pasted, at) => {
-                Some((index(mark.start), index(mark.end), info["pasted"][at]["text"].as_str()?.to_owned()))
-            }
-            _ => None,
-        })
-        .collect();
-    expand_tracked(text, ranges)
+    expand_placeholders(text, info["pasted"].as_array().map(Vec::as_slice).unwrap_or_default())
 }
 
 /// `expandPastedTextPlaceholders`: each paste's label, found in order of where the paste sits, becomes its
@@ -409,14 +401,14 @@ fn expand_placeholders(text: &str, pasted: &[Value]) -> String {
 /// each paste moved by the length it gained, for the external editor. `index` gives the byte index of an offset in
 /// the prompt's text, from the buffer that shows it; the pasted text is in no buffer, so [`measure`] counts it.
 pub fn expand_prompt(app: &App, prompt: &Value, index: impl Fn(u32) -> usize) -> Value {
-    let ranges: Vec<(u32, u32, String)> = prompt["pasted"]
+    let ranges: Vec<(u32, u32, &str)> = prompt["pasted"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
         .filter_map(|part| {
             let offset = |key: &str| part["source"][key].as_f64().map(|value| value as u32);
-            Some((offset("start")?, offset("end")?, part["text"].as_str()?.to_owned()))
+            Some((offset("start")?, offset("end")?, part["text"].as_str()?))
         })
         .collect();
     let mut next = prompt.clone();
@@ -436,24 +428,55 @@ pub fn expand_prompt(app: &App, prompt: &Value, index: impl Fn(u32) -> usize) ->
             }
         }
     }
-    let text = prompt["text"].as_str().unwrap_or_default();
+    let text = match next["text"].take() {
+        Value::String(text) => text,
+        _ => String::new(),
+    };
     let ranges = ranges.into_iter().map(|(start, end, part)| (index(start), index(end), part)).collect();
     next["text"] = Value::String(expand_tracked(text, ranges));
     next
 }
 
-/// Replaces each `(start, end)` byte range of `text` with its text, right to left so earlier indices
-/// stay valid.
-fn expand_tracked(text: &str, mut ranges: Vec<(usize, usize, String)>) -> String {
+/// Build the final prompt once, without scanning text inserted by another paste.
+fn expand_tracked(text: String, mut ranges: Vec<(usize, usize, &str)>) -> String {
+    if ranges.is_empty() {
+        return text;
+    }
     ranges.sort_by_key(|range| std::cmp::Reverse(range.0));
-    ranges
-        .into_iter()
-        .fold(text.to_owned(), |result, (start, end, part)| format!("{}{part}{}", &result[..start], &result[end..]))
+    let (mut right, mut size) = (text.len(), text.len());
+    for &(start, end, part) in &ranges {
+        if end > right || start > end {
+            // Overlapping marks in a restored draft address the result of the preceding edit.
+            return ranges
+                .into_iter()
+                .fold(text, |s, (start, end, part)| format!("{}{part}{}", &s[..start], &s[end..]));
+        }
+        size = size - (end - start) + part.len();
+        right = start;
+    }
+    let mut out = String::with_capacity(size);
+    let mut cursor = 0;
+    for (start, end, part) in ranges.into_iter().rev() {
+        out.push_str(&text[cursor..start]);
+        out.push_str(part);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_pastes_are_literal_at_their_own_offsets() {
+        let text = "Я [x][x]!";
+        assert_eq!(expand_tracked(text.into(), vec![(6, 9, "🙂"), (3, 6, "[x]")]), "Я [x]🙂!");
+        assert_eq!(expand_tracked(text.into(), vec![(3, 6, ""), (6, 9, "")]), "Я !");
+        assert_eq!(expand_tracked("ab".into(), vec![(1, 1, "1"), (1, 1, "2")]), "a21b");
+        assert_eq!(expand_tracked("abcde".into(), vec![(0, 4, "β"), (2, 3, "Xyz")]), "βzde");
+    }
 
     #[test]
     fn copied_labels_become_their_text_in_paste_order() {

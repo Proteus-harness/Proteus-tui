@@ -1,7 +1,6 @@
 //! Search and manage sessions in the current location or across projects.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use opencode_api::client::Client;
@@ -180,7 +179,6 @@ struct State {
     request: u64,
 }
 
-#[derive(Clone)]
 struct Results {
     query: String,
     all_projects: bool,
@@ -391,7 +389,7 @@ impl List {
         let picker = picker_location(tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            self.sessions(store, location).iter().find(|session| &session.id == id).map(title)
+            session_rows(&self.state.borrow(), store, location).find(|session| &session.id == id).map(title)
         })
     }
 
@@ -399,30 +397,10 @@ impl List {
         let picker = picker_location(tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            self.sessions(store, location)
-                .iter()
+            session_rows(&self.state.borrow(), store, location)
                 .find(|session| &session.id == id)
                 .map(|session| Location::from(&session.location))
         })
-    }
-
-    /// `sessions()`: the read's results, or the loaded sessions while a read is pending or failed.
-    fn sessions(&self, store: &Store, location: Option<&LocationPublicInfo>) -> Vec<SessionInfo> {
-        let state = self.state.borrow();
-        let query = state.filter.trim();
-        let local = || local_sessions(store, &state, location, query);
-        if query != state.search.trim() {
-            return state.results.as_ref().map_or_else(local, |results| results.sessions.clone());
-        }
-        if state.loading {
-            return state.results.as_ref().map(|results| results.sessions.clone()).unwrap_or_default();
-        }
-        match &state.results {
-            Some(results) if results.query == query && results.all_projects == state.all_projects && !results.error => {
-                results.sessions.clone()
-            }
-            _ => local(),
-        }
     }
 
     fn search_state(&self) -> (String, bool) {
@@ -467,24 +445,17 @@ impl List {
             pins::slots(&tui).into_iter().enumerate().map(|(index, id)| (id, index + 1)).collect()
         };
         let delete_key = tui.keymap.shortcut("session.delete").unwrap_or_default();
-        let to_delete = self.state.borrow().to_delete.clone();
-        let exact_id = crate::features::session_links::parse_id(&self.state.borrow().filter).map(str::to_owned);
         let picker = picker_location(&tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            let sessions: Vec<SessionInfo> = self
-                .sessions(store, location)
-                .into_iter()
-                .filter(|session| session.parent_id.is_none() || exact_id.as_deref() == Some(session.id.as_str()))
-                .collect();
-            let by_id: HashMap<&SessionID, &SessionInfo> =
-                sessions.iter().map(|session| (&session.id, session)).collect();
-            let pinned: Vec<&SessionID> = pinned_ids.iter().filter(|id| by_id.contains_key(id)).collect();
-            let pinned_set: HashSet<&SessionID> = pinned.iter().copied().collect();
+            let state = self.state.borrow();
+            let exact_id = crate::features::session_links::parse_id(&state.filter);
+            let sessions = session_rows(&state, store, location)
+                .filter(|session| session.parent_id.is_none() || exact_id == Some(session.id.as_str()));
             let today = date_string(now_ms());
             let option = |session: &SessionInfo, category: String| {
                 let project = store.project(&session.project_id);
-                let deleting = to_delete.as_ref() == Some(&session.id);
+                let deleting = state.to_delete.as_ref() == Some(&session.id);
                 let mut option = SelectOption::new(
                     if deleting { format!("Press {delete_key} again to confirm") } else { title(session) },
                     session.id.clone(),
@@ -509,13 +480,14 @@ impl List {
                 );
                 option
             };
-            let mut options: Vec<SelectOption<SessionID>> =
-                pinned.iter().map(|id| option(by_id[id], "Pinned".into())).collect();
-            options.extend(sessions.iter().filter(|session| !pinned_set.contains(&session.id)).map(|session| {
-                let date = date_string(session.time.updated);
-                option(session, if date == today { "Today".into() } else { date })
-            }));
-            options
+            picker_options(sessions, &pinned_ids, |session, pinned| {
+                if pinned {
+                    option(session, "Pinned".into())
+                } else {
+                    let date = date_string(session.time.updated);
+                    option(session, if date == today { "Today".into() } else { date })
+                }
+            })
         })
     }
 }
@@ -524,17 +496,60 @@ pub fn dialog_theme(tui: &Tui) -> Theme {
     tui.page().surface(opencode_ui::theme::Surface::Dialog)
 }
 
-fn local_sessions(
-    store: &Store,
+/// Borrow the most recent reply, or use the loaded sessions as the local fallback.
+fn session_rows<'a>(
+    state: &'a State,
+    store: &'a Store,
+    location: Option<&LocationPublicInfo>,
+) -> impl Iterator<Item = &'a SessionInfo> + use<'a> {
+    let query = state.filter.trim();
+    let read = state.results.as_ref();
+    let remote = if query != state.search.trim() {
+        read.map(|results| results.sessions.as_slice())
+    } else if state.loading {
+        Some(read.map(|results| results.sessions.as_slice()).unwrap_or_default())
+    } else {
+        read.filter(|results| results.query == query && results.all_projects == state.all_projects && !results.error)
+            .map(|results| results.sessions.as_slice())
+    };
+    // Some(empty) is a chosen reply, not a signal to use loaded rows.
+    let local = if remote.is_none() { local_sessions(store, state, location, query) } else { Vec::new() };
+    remote.into_iter().flatten().chain(local)
+}
+
+fn picker_options<'a, T>(
+    sessions: impl Iterator<Item = &'a SessionInfo>,
+    pins: &[SessionID],
+    mut option: impl FnMut(&SessionInfo, bool) -> T,
+) -> Vec<T> {
+    // Only pins need a random lookup. A duplicate reply updates that slot
+    // with the last visible row, while the original pin list sets its order.
+    let mut pinned: HashMap<_, Option<&SessionInfo>> = pins.iter().map(|id| (id, None)).collect();
+    let ordinary: Vec<_> = sessions
+        .filter(|session| match pinned.get_mut(&session.id) {
+            Some(slot) => {
+                *slot = Some(*session);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let mut rows: Vec<_> = pins.iter().filter_map(|id| pinned[id]).map(|session| option(session, true)).collect();
+    rows.extend(ordinary.into_iter().map(|session| option(session, false)));
+    rows
+}
+
+fn local_sessions<'a>(
+    store: &'a Store,
     state: &State,
     location: Option<&LocationPublicInfo>,
     query: &str,
-) -> Vec<SessionInfo> {
+) -> Vec<&'a SessionInfo> {
     let raw = query.trim();
     if let Some(exact) =
         crate::features::session_links::parse_id(raw).and_then(|id| store.session(&SessionID(id.to_owned())))
     {
-        return vec![exact.clone()];
+        return vec![exact];
     }
     let query = raw.to_lowercase();
     store
@@ -552,7 +567,6 @@ fn local_sessions(
                 || (session.parent_id.is_none()
                     && (title(session).to_lowercase().contains(&query) || session.id.0.to_lowercase().contains(&query)))
         })
-        .cloned()
         .collect()
 }
 

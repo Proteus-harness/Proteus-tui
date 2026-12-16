@@ -57,43 +57,25 @@ pub fn show(tui: &Tui, version: &str, items: &[Highlight]) {
 
             let dialogs = cx.dialogs.clone();
             let close = move || dialogs.clear();
-            let by = |rows: f64| {
-                let scroll = scroll.clone();
-                move |_: Option<&str>, _: Option<&KeyEvent>| {
-                    scroll.scroll_by(0.0, rows);
-                }
-            };
-            let page = f64::from(max_height);
-            let (top, bottom) = (scroll.clone(), scroll.clone());
-            let mut commands = vec![
+            let [up, down, previous, next] =
+                super::scroll_steps(&scroll, ["up", "down"], "Dialog", move || f64::from(max_height));
+            let [home, end] = super::scroll_edges(&scroll, "Dialog");
+            cx.layer(KeymapLayer::new(vec![
                 TuiCommand::inline("return", {
                     let close = close.clone();
                     move |_, _| close()
                 })
                 .title("Close highlights")
                 .group("Dialog"),
-            ];
-            for bind in ["up", "k"] {
-                commands.push(TuiCommand::inline(bind, by(-1.0)).title("Scroll up").group("Dialog"));
-            }
-            for bind in ["down", "j"] {
-                commands.push(TuiCommand::inline(bind, by(1.0)).title("Scroll down").group("Dialog"));
-            }
-            commands.extend([
-                TuiCommand::inline("pageup", by(-page)).title("Previous page").group("Dialog"),
-                TuiCommand::inline("pagedown", by(page)).title("Next page").group("Dialog"),
-                TuiCommand::inline("home", move |_, _| {
-                    top.scroll_to(0.0, 0.0);
-                })
-                .title("Scroll to top")
-                .group("Dialog"),
-                TuiCommand::inline("end", move |_, _| {
-                    bottom.scroll_to(0.0, f64::MAX);
-                })
-                .title("Scroll to bottom")
-                .group("Dialog"),
-            ]);
-            cx.layer(KeymapLayer::new(commands));
+                up.clone().title("Scroll up"),
+                up.bind(Bind::Key("k".into())).title("Scroll up"),
+                down.clone().title("Scroll down"),
+                down.bind(Bind::Key("j".into())).title("Scroll down"),
+                previous.title("Previous page"),
+                next.title("Next page"),
+                home.title("Scroll to top"),
+                end.title("Scroll to bottom"),
+            ]));
 
             let mut ok = FooterAction::new("ok").key("enter");
             ok.on_trigger = Some(Rc::new(close));

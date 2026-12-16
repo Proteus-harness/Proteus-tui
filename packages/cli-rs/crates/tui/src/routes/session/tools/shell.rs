@@ -9,7 +9,7 @@ use super::dispatch::{Props, Status, format_path};
 use super::output::{Command, CommandRow};
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
-use crate::routes::session::messages::shell::Output;
+use crate::routes::session::shell_output::Output;
 
 pub struct Shell(Rc<Inner>);
 
@@ -263,18 +263,7 @@ impl Inner {
         let printed = self.printed.borrow();
         let pages = self.output.borrow();
         let use_page = call.shell.is_some() && !(call.status == Status::Completed && printed.is_some());
-        let output = if use_page && !pages.text.is_empty() {
-            pages.text.as_str()
-        } else {
-            printed.as_deref().unwrap_or_default()
-        };
-        let truncated;
-        let output = if use_page && pages.truncated && self.row.expanded.get() {
-            truncated = format!("[Начало вывода пропущено]\n{output}");
-            &truncated
-        } else {
-            output
-        };
+        let output = pages.display(printed.as_deref(), use_page, || self.row.expanded.get());
         self.row.paint(Command {
             id: &call.id,
             text: &label,
@@ -283,7 +272,7 @@ impl Inner {
             background: call.background,
             permission: call.permission,
             has_pages: call.shell.is_some(),
-            output,
+            output: &output,
             error: call.error.as_deref(),
         });
     }

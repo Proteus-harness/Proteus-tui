@@ -219,11 +219,14 @@ impl Inner {
     }
 
     fn hover_row(self: &Rc<Self>, tui: &Tui, slot: usize) {
-        match self.active.get() {
-            Tab::Subagents => subagents::hover(self, tui, slot),
-            Tab::Shell => shell::hover(self, tui, slot),
-            Tab::Scripts => scripts::hover(self, tui, slot),
-            Tab::Terminals => terminals::hover(self, tui, slot),
+        let hit = match self.active.get() {
+            Tab::Subagents => self.subagents.borrow_mut().point(slot),
+            Tab::Shell => self.shell.borrow_mut().point(slot),
+            Tab::Scripts => self.scripts.borrow_mut().point(slot),
+            Tab::Terminals => self.terminals.borrow_mut().point(slot),
+        };
+        if hit == Hit::Moved {
+            self.redraw_later(tui);
         }
     }
 
@@ -629,9 +632,23 @@ pub(crate) fn busy_tab(scripts: usize, subagents: usize, shells: usize) -> &'sta
     }
 }
 
-fn window<T>(rows: &[T], offset: usize) -> std::ops::Range<usize> {
-    let start = offset.min(rows.len().saturating_sub(ROWS));
-    start..(start + ROWS).min(rows.len())
+fn window(len: usize, offset: usize) -> std::ops::Range<usize> {
+    let start = offset.min(len.saturating_sub(ROWS));
+    start..(start + ROWS).min(len)
+}
+
+/// A click can activate the current row; a hover only repaints when focus moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Outside,
+    Current,
+    Moved,
+}
+
+fn point<T: From<usize> + Eq>(mut visible: std::ops::Range<usize>, slot: usize, selected: &mut T) -> Hit {
+    let Some(index) = visible.nth(slot) else { return Hit::Outside };
+    let old = std::mem::replace(selected, T::from(index));
+    if old == *selected { Hit::Current } else { Hit::Moved }
 }
 
 /// `scrollTo(y)` of a list of `len` rows in a box of at most [`ROWS`]: clamped to the last full window.
@@ -646,6 +663,20 @@ fn split_border() -> [char; 11] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_follows_the_same_window_after_shrinking_and_on_an_unselected_terminal() {
+        let mut selected = 9usize;
+        assert_eq!(point(window(8, 99), 4, &mut selected), Hit::Moved);
+        assert_eq!(selected, 7);
+        assert_eq!(point(window(8, 99), 4, &mut selected), Hit::Current);
+        assert_eq!(point(window(0, 99), 0, &mut selected), Hit::Outside);
+        assert_eq!(selected, 7);
+        let mut terminal: Option<usize> = None;
+        assert_eq!(point(window(1, 0), 0, &mut terminal), Hit::Moved);
+        assert_eq!(terminal, Some(0));
+        assert_eq!(point(window(1, 0), 1, &mut terminal), Hit::Outside);
+    }
 
     /// Down opens on running subagents whatever else runs.
     #[test]

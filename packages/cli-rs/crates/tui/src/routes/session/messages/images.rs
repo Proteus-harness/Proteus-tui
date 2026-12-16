@@ -1,22 +1,17 @@
 //! Image previews for user messages and tool results. Inline data decodes locally; media references fetch by hash.
 
 use opencode_api::generated::{
-    ExperimentalMediaGetInput, MediaHash, PromptFileAttachment, PromptFileSource, SessionMessageAssistantTool,
+    ExperimentalMediaGetInput, MediaHash, PromptFileAttachment, SessionMessageAssistantTool,
     SessionMessageAssistantToolState, ToolContent,
 };
 use opencode_store::Data;
 use opencode_ui::prompt_input::attach::data_uri;
-use opentui::native::ImageFit;
-use opentui::widget::ImageView;
 
 use super::list::Context;
 
+use crate::media::model::{AttachmentDisplay, attachment_uri, media_hash};
+use crate::media::preview::{self, Gallery};
 use crate::prelude::*;
-
-const VISIBLE: usize = 3;
-
-/// Images by URI, for the viewer (which takes each with an optional caption).
-type Gallery = Rc<[(String, Option<String>)]>;
 
 pub struct Images {
     /// The media tiles that replace the images under the `rich_media` flag (`SessionMedia`).
@@ -82,8 +77,7 @@ impl Images {
         }
         let items = if cx.image_preview { items } else { Vec::new() };
         self.root.visible(!items.is_empty());
-        let (_, rows) = cx.app.size();
-        let height = (rows / 4).clamp(4, 8);
+        let height = preview::height(cx.app);
         // The left border of a user message takes one more cell.
         let width = cx.content.saturating_sub(self.padding_left + 3);
         let (session, shown) = (cx.session.clone(), items.clone());
@@ -100,8 +94,7 @@ impl Images {
             self.root.clear();
         }
         let uris = if cx.image_preview { uris } else { Vec::new() };
-        let (_, rows) = cx.app.size();
-        let height = (rows / 4).clamp(4, 8);
+        let height = preview::height(cx.app);
         let same = |(shown, at): &(Gallery, u16)| *at == height && shown.iter().map(|(uri, _)| uri).eq(&uris);
         if self.rendered.borrow().as_ref().is_some_and(same) {
             return;
@@ -111,15 +104,8 @@ impl Images {
         self.root.visible(!uris.is_empty());
         // The row's one copy of its images, which every cell's click shares; the viewer copies it when one opens it.
         let images: Gallery = uris.into_iter().map(|uri| (uri, None)).collect();
-        for (index, (uri, _)) in images.iter().take(VISIBLE).enumerate() {
-            let cell = View::new(&self.app)
-                .width(height * 2)
-                .height(height)
-                .basis(Length::Cells(f32::from(height * 2)))
-                .shrink(1.0)
-                .align_items(Align::Center)
-                .justify(Justify::Center);
-            self.show(&cell, uri);
+        let overflow = preview::row(&self.app, &self.root, &images, height, |cell, uri, index| {
+            self.show(cell, uri);
             let (tui, images) = (self.tui.clone(), images.clone());
             cell.mouse_pointer(MousePointer::POINTER).on_mouse(move |cx, event| {
                 if event.kind != MouseEventKind::Up(MouseButton::Left) {
@@ -130,19 +116,9 @@ impl Images {
                     crate::dialogs::image_preview::show(&tui, images.to_vec(), index);
                 }
             });
-            self.root.add(&cell);
-        }
-        if images.len() > VISIBLE {
-            let more = Text::new(&self.app, format!("+{} more", images.len() - VISIBLE)).wrap(WrapMode::None);
-            self.root.add(
-                &View::new(&self.app)
-                    .width(8)
-                    .height(height)
-                    .shrink(1.0)
-                    .align_items(Align::Center)
-                    .justify(Justify::Center)
-                    .child(&more),
-            );
+        });
+        if let Some((cell, more)) = overflow {
+            self.root.add(&cell.child(&more));
             self.texts.borrow_mut().push(more);
         }
         *self.rendered.borrow_mut() = Some((images, height));
@@ -174,53 +150,14 @@ impl Images {
 
 fn place(app: &App, cell: &View, bytes: Option<&[u8]>, texts: &RefCell<Vec<Text>>) {
     cell.clear();
-    let image = ImageView::new(app).fit(ImageFit::Cover).width(Length::Percent(100.0)).height(Length::Percent(100.0));
-    match bytes.map(|bytes| image.load(bytes)) {
-        Some(Ok(image)) => {
-            cell.add(&image);
-        }
-        _ => {
-            let text = Text::new(app, "No preview");
-            cell.add(&text);
-            texts.borrow_mut().push(text);
-        }
-    };
+    if let Some(text) = preview::place(app, cell, bytes) {
+        texts.borrow_mut().push(text);
+    }
 }
 
 /// The images of a user message's attachments, each once (`deduplicateVisibleImages`).
 pub fn user_images(files: &[PromptFileAttachment]) -> Vec<String> {
-    let mut seen = Vec::new();
-    files
-        .iter()
-        .filter(|file| file.mime.starts_with("image/"))
-        .filter(|file| {
-            let mention = file.mention.as_ref().map(|mention| mention.text.as_str());
-            let inline = matches!(file.source, PromptFileSource::Inline(_));
-            let Some(mention) = mention.filter(|_| inline) else { return true };
-            let key = (
-                file.mime.clone(),
-                file.name.clone(),
-                file.description.clone(),
-                mention.to_owned(),
-                file.data.0.clone(),
-            );
-            if seen.contains(&key) {
-                return false;
-            }
-            seen.push(key);
-            true
-        })
-        .map(attachment_uri)
-        .collect()
-}
-
-/// Where an attachment's bytes are: its `media:` ref, as a read with refs leaves a stored file, else its inline bytes
-/// as a `data:` URI.
-pub(crate) fn attachment_uri(file: &PromptFileAttachment) -> String {
-    match media_hash(&file.data.0) {
-        Some(_) => file.data.0.clone(),
-        None => format!("data:{};base64,{}", file.mime, file.data.0),
-    }
+    AttachmentDisplay::Images.files(files).map(|(_, file)| attachment_uri(file)).collect()
 }
 
 pub fn tool_images(tool: &SessionMessageAssistantTool) -> Vec<String> {
@@ -245,11 +182,6 @@ pub fn tool_images(tool: &SessionMessageAssistantTool) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn media_hash(uri: &str) -> Option<&str> {
-    let hash = uri.strip_prefix("media:")?;
-    (hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))).then_some(hash)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +191,22 @@ mod tests {
         let hash = "a".repeat(64);
         assert_eq!(media_hash(&format!("media:{hash}")), Some(hash.as_str()));
         assert_eq!(media_hash("media:abc"), None);
+    }
+
+    #[test]
+    fn image_strips_and_galleries_keep_their_mention_rules_and_indices() {
+        use opencode_api::generated::{PromptBase64, PromptFileSource, PromptMention};
+        let image = |text: &str| PromptFileAttachment {
+            data: PromptBase64("QQ==".into()),
+            mime: "image/png".into(),
+            source: PromptFileSource::Inline(Default::default()),
+            name: None,
+            description: None,
+            mention: Some(PromptMention { text: text.into(), ..Default::default() }),
+        };
+        let files = [image(""), image(""), image("@a"), image("@a"), image("@b")];
+        let shown: Vec<_> = crate::media::model::visible_files(&files).map(|(index, _)| index).collect();
+        assert_eq!(shown, [0, 1, 2, 4]);
+        assert_eq!(user_images(&files), ["data:image/png;base64,QQ=="; 3]);
     }
 }

@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use opencode_api::client::Client;
 use opencode_api::error::Error;
-use opencode_api::generated::{MessageListInput, MessageListInputType, MessageListOutput};
+use opencode_api::generated::{MessageListInput, MessageListInputType, MessageListOutput, SessionInboxInfo};
 use opencode_store::State;
 
 use crate::prelude::*;
@@ -65,11 +65,6 @@ pub fn reaches_tail(state: &State, session: &SessionID) -> bool {
     !state.has_newer_messages(session)
 }
 
-/// The prompts waiting in the inbox of `session`, as the rows they show as at the tail, oldest first.
-pub fn pending_rows(state: &State, session: &SessionID) -> Vec<SessionMessageInfo> {
-    state.pending(session).iter().filter_map(opencode_store::inbox::row).collect()
-}
-
 impl<T> Scan<T> {
     /// Scans `messages`, the loaded ones, before `boundary`; `cursor` leads to older ones, if any.
     pub fn new(
@@ -86,17 +81,23 @@ impl<T> Scan<T> {
         }
     }
 
-    /// [`Scan::new`] over what the store holds of `session`.
-    pub fn of(state: &State, session: &SessionID, pick: fn(&SessionMessageInfo) -> Option<T>) -> Self {
+    /// [`Scan::new`] over what the store holds of `session`, with a direct reader of pending inputs if relevant.
+    pub(crate) fn of(
+        state: &State,
+        session: &SessionID,
+        pick: fn(&SessionMessageInfo) -> Option<T>,
+        pending: Option<fn(&SessionInboxInfo) -> Option<T>>,
+    ) -> Self {
         let revert = state.session(session).and_then(|info| info.revert.as_ref());
         let boundary = revert.map(|revert| revert.message_id.as_str());
         if !reaches_tail(state, session) {
             // The prompts in the inbox are newer than any message, as their rows at the tail are.
-            let mut latest = Latest::new(boundary);
-            let found = boundary.is_none().then(|| latest.feed(pending_rows(state, session).iter().rev(), pick));
-            return match found.flatten() {
+            let found = pending
+                .filter(|_| boundary.is_none())
+                .and_then(|pick| state.pending(session).iter().rev().find_map(pick));
+            return match found {
                 Some(found) => Self::Found(Some(found)),
-                None => Self::Older(latest, None),
+                None => Self::Older(Latest::new(boundary), None),
             };
         }
         Self::new(state.messages(session), boundary, state.older_messages(session), pick)

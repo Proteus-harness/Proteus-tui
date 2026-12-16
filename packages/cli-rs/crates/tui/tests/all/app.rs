@@ -124,9 +124,6 @@ fn run(recording: &Recording) -> (bool, String) {
     let starting = || {
         tui.plugins.entries().iter().any(|entry| match &entry.status {
             opencode_plugin::Status::Skipped(_reason) => {
-                #[cfg(script)]
-                let script = _reason == opencode_plugin::script::STARTING;
-                #[cfg(not(script))]
                 let script = false;
                 script
             }

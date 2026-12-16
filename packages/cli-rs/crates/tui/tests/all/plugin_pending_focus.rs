@@ -18,16 +18,10 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Carrier {
     Linked,
-    #[cfg(script)]
-    Script,
 }
 
 fn carriers() -> Vec<Carrier> {
-    vec![
-        Carrier::Linked,
-        #[cfg(script)]
-        Carrier::Script,
-    ]
+    vec![Carrier::Linked]
 }
 
 #[test]
@@ -67,14 +61,6 @@ fn open(carrier: Carrier) -> Harness {
     let h = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
     let definition = match carrier {
         Carrier::Linked => abi::Plugin { id: ID, setup: probe }.into(),
-        #[cfg(script)]
-        Carrier::Script => {
-            let sources = opencode_plugin::script::Sources::from_files([
-                ("plugin.toml", "id = \"test.focus\""),
-                ("init.js", SCRIPT),
-            ]);
-            opencode_plugin::script::define(&sources, None).unwrap().0
-        }
     };
     opencode_tui::plugins::host::add(&h.tui, definition);
     h.tui.navigate(Route::Plugin { id: ID.into(), name: "pf".into() });
@@ -123,28 +109,3 @@ fn page(wide: bool, show: bool) -> v2::Node {
     }
     v2::Node::column(nodes)
 }
-
-#[cfg(script)]
-const SCRIPT: &str = r#"import { define } from "opencode:plugin"
-let show = false
-const text = (text) => ({ type: "text", spans: [{ text }] })
-export default define((setup) => {
-  setup.command({ name: "pf.later", scope: { route: "pf" } }, (host) => host.focus("later"))
-  setup.command({ name: "pf.show", scope: { route: "pf" } }, (host) => {
-    show = true
-    host.focus("now")
-  })
-  setup.surface({ name: "pf", place: { type: "route", name: "pf" }, mounts: true }, (view) => {
-    const wide = (view.input.width ?? 0) >= 100
-    return view.memo("page", wide + " " + show, () => {
-      const children = [text(wide ? "focus page, wide page" : "focus page")]
-      if (wide) children.push({ type: "input", id: "later" })
-      if (show) {
-        children.push(text("field shown"))
-        children.push({ type: "input", id: "now" })
-      }
-      return { type: "box", children }
-    })
-  })
-})
-"#;

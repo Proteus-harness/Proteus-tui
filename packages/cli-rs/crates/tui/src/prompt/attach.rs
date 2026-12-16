@@ -1,13 +1,9 @@
-use opentui::native::ImageFit;
-use opentui::widget::ImageView;
-
 pub use opencode_ui::prompt_input::attach::*;
 
 use super::editor::Inner;
 
+use crate::media::preview::{self, Gallery};
 use crate::prelude::*;
-
-const VISIBLE: usize = 3;
 
 /// The draft's media tiles, with the items, width and height they show.
 type DraftStrip = (crate::media::tile::Strip, Vec<crate::media::model::MediaItem>, u16, u16);
@@ -59,20 +55,23 @@ impl Previews {
             self.rendered.take();
         }
         let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview).unwrap_or(false);
-        let height = (tui.app.size().1 / 4).clamp(4, 8);
+        let height = preview::height(&tui.app);
         let next = (fingerprint(&prompt.prompt.borrow()), height, enabled);
         if self.rendered.borrow().as_ref() == Some(&next) {
             return;
         }
         *self.rendered.borrow_mut() = Some(next);
         let images = if enabled { images(&prompt.prompt.borrow()) } else { Vec::new() };
-        let uris: Vec<String> = images.iter().map(|(uri, _)| uri.clone()).collect();
         let app = &tui.app;
         let theme = tui.page();
         self.root.clear();
         self.paints.clear();
-        self.root.visible(!uris.is_empty());
+        self.root.visible(!images.is_empty());
         self.root.height(height + 1);
+        if images.is_empty() {
+            return;
+        }
+        let images: Gallery = images.into();
         let open = |index: usize| {
             let weak = tui.weak();
             let images = images.clone();
@@ -81,49 +80,26 @@ impl Previews {
                     return;
                 }
                 if let Some(tui) = weak.upgrade() {
-                    crate::dialogs::image_preview::show(&tui, images.clone(), index);
+                    crate::dialogs::image_preview::show(&tui, images.to_vec(), index);
                 }
             }
         };
-        for (index, uri) in uris.iter().take(VISIBLE).enumerate() {
-            let cell = View::new(app)
-                .width(height * 2)
-                .height(height)
-                .basis(Length::Cells(f32::from(height * 2)))
-                .shrink(1.0)
-                .align_items(Align::Center)
-                .justify(Justify::Center);
-            let image =
-                ImageView::new(app).fit(ImageFit::Cover).width(Length::Percent(100.0)).height(Length::Percent(100.0));
-            match data_uri(uri).map(|bytes| image.load(&bytes)) {
-                Some(Ok(image)) => {
-                    cell.add(&image);
-                }
-                _ => {
-                    let text = Text::new(app, "No preview");
-                    cell.add(&text);
-                    self.paints.add(&theme, move |theme| {
-                        text.fg(theme.text.muted);
-                    });
-                }
-            };
-            cell.mouse_pointer(MousePointer::POINTER).on_mouse(open(index));
-            self.root.add(&cell);
-        }
-        if uris.len() > VISIBLE {
-            let label = Text::new(app, format!("+{} more", uris.len() - VISIBLE)).wrap(WrapMode::None).truncate(true);
-            let more = View::new(app)
-                .width(8)
-                .height(height)
-                .basis(Length::Cells(8.0))
-                .shrink(1.0)
-                .align_items(Align::Center)
-                .justify(Justify::Center)
-                .child(&label);
+        let muted = |text: Text| {
             self.paints.add(&theme, move |theme| {
-                label.fg(theme.text.muted);
+                text.fg(theme.text.muted);
             });
-            more.mouse_pointer(MousePointer::POINTER).on_mouse(open(VISIBLE));
+        };
+        let overflow = preview::row(app, &self.root, &images, height, |cell, uri, index| {
+            if let Some(text) = preview::place(app, cell, data_uri(uri).as_deref()) {
+                muted(text);
+            }
+            cell.mouse_pointer(MousePointer::POINTER).on_mouse(open(index));
+        });
+        if let Some((cell, label)) = overflow {
+            let label = label.truncate(true);
+            let more = cell.basis(Length::Cells(8.0)).child(&label);
+            muted(label);
+            more.mouse_pointer(MousePointer::POINTER).on_mouse(open(preview::VISIBLE));
             self.root.add(&more);
         }
     }
@@ -133,7 +109,7 @@ impl Previews {
     /// The draft's images and videos as media tiles, unless `prompt.image_preview` is off.
     fn update_media(&self, tui: &Tui, prompt: &Inner) {
         let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview) != Some(false);
-        let height = (tui.app.size().1 / 4).clamp(4, 8);
+        let height = preview::height(&tui.app);
         let laid = self.root.element().rect().width as u16;
         let width = if laid > 0 { laid } else { tui.app.size().0.saturating_sub(6) };
         let mut slot = self.strip.borrow_mut();

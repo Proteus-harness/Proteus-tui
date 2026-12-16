@@ -251,6 +251,17 @@ fn horizontal_corridor_crosses(
     !body_space(diagram, transition, bounds).is_free(&corridor, &Policy::default())
 }
 
+// The planner must test clearance at the same port where the renderer ends the lane.
+fn lane_port(from: &Bounds, to: &Bounds, side: Side) -> i32 {
+    if to.width <= 1 {
+        return to.center_x;
+    }
+    match (side, from.center_x > to.center_x) {
+        (Side::Bottom, true) | (Side::Top, false) => to.left + 1,
+        _ => to.left + to.width - 2,
+    }
+}
+
 fn bottom_approach_x(
     diagram: &Diagram,
     transition: &Transition,
@@ -259,11 +270,7 @@ fn bottom_approach_x(
     bounds: &Boxes,
     rail_y: i32,
 ) -> i32 {
-    let target_x = if to.width > 1 {
-        if from.center_x > to.center_x { to.left + 1 } else { to.left + to.width - 2 }
-    } else {
-        to.center_x
-    };
+    let target_x = lane_port(from, to, Side::Bottom);
     let target_bottom = to.top + to.height;
     let top = target_bottom.min(rail_y);
     let bottom = target_bottom.max(rail_y);
@@ -520,24 +527,37 @@ impl Builder {
         self.path.push((x, y));
     }
 
-    fn label_at(&mut self, x: i32, y: i32) {
-        let metrics = measure_label(&self.route.label);
-        if !metrics.lines.is_empty() {
-            self.label = Some(Label { x, y, lines: metrics.lines });
+    // Use the very same lines for measuring, positioning and drawing this label.
+    fn place_label(&mut self, position: impl FnOnce(i32, i32) -> (i32, i32)) {
+        if self.route.label.is_empty() {
+            return;
+        }
+        let LabelMetrics { width, height, lines } = measure_label(&self.route.label);
+        if !lines.is_empty() {
+            let (x, y) = position(width, height);
+            self.label = Some(Label { x, y, lines });
         }
     }
 
+    // Straight runs stop before the next corner or arrow. A run facing away from its end is empty.
     fn horizontal(&mut self, from: i32, to: i32, y: i32, step: i32) {
         let mut x = from;
-        while if step == 1 { x <= to } else { x >= to } {
+        while if step == 1 { x < to } else { x > to } {
             self.ch(x, y, "─");
             x += step;
         }
     }
 
+    fn between(&mut self, from: i32, to: i32, y: i32) {
+        if from != to {
+            let step = if from < to { 1 } else { -1 };
+            self.horizontal(from + step, to, y, step);
+        }
+    }
+
     fn vertical(&mut self, x: i32, from: i32, to: i32, step: i32) {
         let mut y = from;
-        while if step == 1 { y <= to } else { y >= to } {
+        while if step == 1 { y < to } else { y > to } {
             self.ch(x, y, "│");
             y += step;
         }
@@ -547,6 +567,26 @@ impl Builder {
         if bounds.width > 1 && bounds.height > 1 {
             self.ch(x, y, ch);
         }
+    }
+
+    fn leave_vertical(&mut self, x: i32, down: bool) -> i32 {
+        let from = self.route.from;
+        if down {
+            self.departure(&from, x, from.bottom() - 1, ROUNDED.top_t);
+            from.bottom()
+        } else {
+            self.departure(&from, x, from.top, ROUNDED.bottom_t);
+            from.top - 1
+        }
+    }
+
+    fn arrive_vertical(&mut self, x: i32, y: i32, down: bool, marker: &'static str) {
+        if self.route.target_is_hidden_marker {
+            self.ch(x, y, marker);
+        } else {
+            self.cell(x, y, Glyph::Arrow(if down { Direction::Down } else { Direction::Up }));
+        }
+        self.end_point();
     }
 
     fn end_point(&mut self) {
@@ -568,7 +608,7 @@ fn horizontal_forward(b: &mut Builder, left_to_right: bool) {
     let step = if left_to_right { 1 } else { -1 };
     let start = if left_to_right { from.left + from.width } else { from.left - 1 };
     let end = if left_to_right { to.left - 1 } else { to.left + to.width };
-    b.horizontal(start, end - step, y, step);
+    b.horizontal(start, end, y, step);
     if b.route.target_is_hidden_marker {
         b.ch(end, y, "─");
     } else {
@@ -577,36 +617,27 @@ fn horizontal_forward(b: &mut Builder, left_to_right: bool) {
     if b.route.target_is_choice || b.route.target_is_hidden_marker {
         b.point(to.left, y);
     }
-    if b.route.label.is_empty() {
-        return;
-    }
-    let metrics = measure_label(&b.route.label);
-    let x = start.min(end) + 1.max(((end - start).abs() - metrics.width).div_euclid(2));
-    b.label_at(x, 0.max(y - metrics.height));
+    b.place_label(|width, height| {
+        let x = start.min(end) + 1.max(((end - start).abs() - width).div_euclid(2));
+        (x, 0.max(y - height))
+    });
 }
 
 fn self_loop(b: &mut Builder, lane: i32) {
     let bounds = b.route.from;
-    let labeled = !b.route.label.is_empty();
     if bounds.width <= 1 || bounds.height <= 1 {
         let rail_x = bounds.left + 4 + lane * 4;
         let rail_y = bounds.top + 2 + lane * 2;
-        b.horizontal(bounds.left + 1, rail_x - 1, bounds.top, 1);
+        b.horizontal(bounds.left + 1, rail_x, bounds.top, 1);
         b.ch(rail_x, bounds.top, "╮");
-        b.vertical(rail_x, bounds.top + 1, rail_y - 1, 1);
+        b.vertical(rail_x, bounds.top + 1, rail_y, 1);
         b.ch(rail_x, rail_y, "╯");
-        b.horizontal(rail_x - 1, bounds.left + 1, rail_y, -1);
+        b.horizontal(rail_x - 1, bounds.left, rail_y, -1);
         b.ch(bounds.left, rail_y, "╰");
-        let mut y = rail_y - 1;
-        while y > bounds.top + 1 {
-            b.ch(bounds.left, y, "│");
-            y -= 1;
-        }
+        b.vertical(bounds.left, rail_y - 1, bounds.top + 1, -1);
         b.cell(bounds.left, bounds.top + 1, Glyph::Arrow(Direction::Up));
         b.point(bounds.left, bounds.top);
-        if labeled {
-            b.label_at(rail_x + 2, if lane == 0 { bounds.top + 1 } else { rail_y - 1 });
-        }
+        b.place_label(|_, _| (rail_x + 2, if lane == 0 { bounds.top + 1 } else { rail_y - 1 }));
         return;
     }
     let source_x = bounds.left + 2.max(bounds.width.div_euclid(3));
@@ -616,122 +647,50 @@ fn self_loop(b: &mut Builder, lane: i32) {
     let ceil = two_thirds.div_euclid(3) + i32::from(two_thirds.rem_euclid(3) != 0);
     let target_x = (source_x + 3).max(bounds.left + (bounds.width - 3).min(ceil)) + lane * 4;
     b.departure(&bounds, source_x, bottom, ROUNDED.top_t);
-    b.vertical(source_x, bottom + 1, rail_y - 1, 1);
+    b.vertical(source_x, bottom + 1, rail_y, 1);
     b.ch(source_x, rail_y, "╰");
-    for x in source_x + 1..target_x {
-        b.ch(x, rail_y, "─");
-    }
+    b.horizontal(source_x + 1, target_x, rail_y, 1);
     b.ch(target_x, rail_y, "╯");
-    let mut y = rail_y - 1;
-    while y > bottom + 1 {
-        b.ch(target_x, y, "│");
-        y -= 1;
-    }
+    b.vertical(target_x, rail_y - 1, bottom + 1, -1);
     b.cell(target_x, bottom + 1, Glyph::Arrow(Direction::Up));
-    if labeled {
-        b.label_at(target_x + 2, if lane == 0 { bottom + 1 } else { rail_y - 1 });
-    }
+    b.place_label(|_, _| (target_x + 2, if lane == 0 { bottom + 1 } else { rail_y - 1 }));
 }
 
-fn bottom_lane(b: &mut Builder, rail_y: i32, approach_x: i32) {
+// Top lanes return directly; only a bottom lane may need a detour past the source or another state.
+fn horizontal_lane(b: &mut Builder, rail_y: i32, bottom_approach: Option<i32>) {
     let (from, to) = (b.route.from, b.route.to);
     let source_x = from.center_x;
-    let target_x = if to.width > 1 {
-        if source_x > to.center_x { to.left + 1 } else { to.left + to.width - 2 }
-    } else {
-        to.center_x
+    let bottom = bottom_approach.is_some();
+    let target_x = lane_port(&from, &to, if bottom { Side::Bottom } else { Side::Top });
+    let rail_target = match bottom_approach {
+        Some(_) if target_x >= from.left && target_x <= from.right() - 1 => from.right().max(to.right()) + 2,
+        Some(approach_x) => approach_x,
+        None => target_x,
     };
-    let cuts_source = target_x >= from.left && target_x <= from.left + from.width - 1;
-    let rail_target = if cuts_source { (from.left + from.width).max(to.left + to.width) + 2 } else { approach_x };
-    let source_bottom = from.top + from.height;
-    let target_bottom = to.top + to.height;
-    b.departure(&from, source_x, from.top + from.height - 1, ROUNDED.top_t);
-    b.vertical(source_x, source_bottom, rail_y - 1, 1);
-    b.ch(source_x, rail_y, if source_x > rail_target { "╯" } else { "╰" });
-    if source_x != rail_target {
-        let step = if source_x < rail_target { 1 } else { -1 };
-        let mut x = source_x + step;
-        while x != rail_target {
-            b.ch(x, rail_y, "─");
-            x += step;
-        }
-    }
-    b.ch(rail_target, rail_y, if source_x > rail_target { "╰" } else { "╯" });
-    let mut y = rail_y - 1;
-    while y > target_bottom {
-        b.ch(rail_target, y, "│");
-        y -= 1;
-    }
+    let step = if bottom { 1 } else { -1 };
+    let (left, right) = if bottom { ("╰", "╯") } else { ("╭", "╮") };
+    let start_y = b.leave_vertical(source_x, bottom);
+    let target_y = if bottom { to.bottom() } else { to.top - 1 };
+    b.vertical(source_x, start_y, rail_y, step);
+    b.ch(source_x, rail_y, if source_x > rail_target { right } else { left });
+    b.between(source_x, rail_target, rail_y);
+    b.ch(rail_target, rail_y, if source_x > rail_target { left } else { right });
+    b.vertical(rail_target, rail_y - step, target_y, -step);
     if rail_target != target_x {
-        b.ch(rail_target, target_bottom, if rail_target < target_x { "╭" } else { "╮" });
-        let step = if rail_target < target_x { 1 } else { -1 };
-        let mut x = rail_target + step;
-        while x != target_x {
-            b.ch(x, target_bottom, "─");
-            x += step;
-        }
+        b.ch(rail_target, target_y, if rail_target < target_x { "╭" } else { "╮" });
+        b.between(rail_target, target_x, target_y);
     }
-    if b.route.target_is_hidden_marker {
-        b.ch(target_x, target_bottom, "│");
-    } else {
-        b.cell(target_x, target_bottom, Glyph::Arrow(Direction::Up));
-    }
-    b.end_point();
-    if b.route.label.is_empty() {
-        return;
-    }
-    let metrics = measure_label(&b.route.label);
-    let room = (source_x - rail_target).abs() - 2;
-    let x = if metrics.width <= room {
-        source_x.min(rail_target) + 1.max(((source_x - rail_target).abs() - metrics.width).div_euclid(2))
-    } else {
-        rail_target + 2
-    };
-    b.label_at(x, 0.max(rail_y - metrics.height));
-}
-
-fn top_feedback(b: &mut Builder, rail_y: i32) {
-    let (from, to) = (b.route.from, b.route.to);
-    let source_x = from.center_x;
-    let target_x = if to.width > 1 {
-        if source_x > to.center_x { to.left + to.width - 2 } else { to.left + 1 }
-    } else {
-        to.center_x
-    };
-    let source_top = from.top - 1;
-    let target_top = to.top - 1;
-    b.departure(&from, source_x, from.top, ROUNDED.bottom_t);
-    b.vertical(source_x, source_top, rail_y + 1, -1);
-    b.ch(source_x, rail_y, if source_x > target_x { "╮" } else { "╭" });
-    if source_x != target_x {
-        let step = if source_x < target_x { 1 } else { -1 };
-        let mut x = source_x + step;
-        while x != target_x {
-            b.ch(x, rail_y, "─");
-            x += step;
-        }
-    }
-    b.ch(target_x, rail_y, if source_x > target_x { "╭" } else { "╮" });
-    for y in rail_y + 1..target_top {
-        b.ch(target_x, y, "│");
-    }
-    if b.route.target_is_hidden_marker {
-        b.ch(target_x, target_top, "│");
-    } else {
-        b.cell(target_x, target_top, Glyph::Arrow(Direction::Down));
-    }
-    b.end_point();
-    if b.route.label.is_empty() {
-        return;
-    }
-    let metrics = measure_label(&b.route.label);
-    let room = (source_x - target_x).abs() - 2;
-    let x = if metrics.width <= room {
-        source_x.min(target_x) + 1.max(((source_x - target_x).abs() - metrics.width).div_euclid(2))
-    } else {
-        target_x + 2
-    };
-    b.label_at(x, rail_y - metrics.height);
+    b.arrive_vertical(target_x, target_y, !bottom, "│");
+    b.place_label(|width, height| {
+        let distance = (source_x - rail_target).abs();
+        let x = if width <= distance - 2 {
+            source_x.min(rail_target) + 1.max((distance - width).div_euclid(2))
+        } else {
+            rail_target + 2
+        };
+        let y = rail_y - height;
+        (x, if bottom { y.max(0) } else { y })
+    });
 }
 
 fn side_parallel(b: &mut Builder, rail_x: i32, approach: Option<Approach>) {
@@ -745,22 +704,13 @@ fn side_parallel(b: &mut Builder, rail_x: i32, approach: Option<Approach>) {
     };
     let step = if start_y <= end_y { 1 } else { -1 };
     b.departure(&from, from.left + from.width - 1, from.center_y, ROUNDED.left_t);
-    b.horizontal(start_x, rail_x - 1, start_y, 1);
+    b.horizontal(start_x, rail_x, start_y, 1);
     b.ch(rail_x, start_y, if step == 1 { "╮" } else { "╯" });
-    // The rows strictly between; none when the transition leaves on the row it arrives.
-    let mut y = start_y + step;
-    while (end_y - y) * step > 0 {
-        b.ch(rail_x, y, "│");
-        y += step;
-    }
+    b.vertical(rail_x, start_y + step, end_y, step);
     b.ch(rail_x, end_y, if step == 1 { "╯" } else { "╮" });
+    let target_x = if approach.is_some() { inner_connector_x(&to, from.center_x) } else { to.right() };
+    b.horizontal(rail_x - 1, target_x, end_y, -1);
     if let Some(approach) = approach {
-        let target_x = inner_connector_x(&to, from.center_x);
-        let mut x = rail_x - 1;
-        while x > target_x {
-            b.ch(x, end_y, "─");
-            x -= 1;
-        }
         let top = approach == Approach::Top;
         b.ch(target_x, end_y, if top { "╭" } else { "╰" });
         b.cell(
@@ -768,29 +718,13 @@ fn side_parallel(b: &mut Builder, rail_x: i32, approach: Option<Approach>) {
             if top { end_y + 1 } else { end_y - 1 },
             Glyph::Arrow(if top { Direction::Down } else { Direction::Up }),
         );
-        b.end_point();
-        if !b.route.label.is_empty() {
-            let metrics = measure_label(&b.route.label);
-            b.label_at(rail_x + 2, 0.max((start_y + to.center_y - metrics.height + 1).div_euclid(2)));
-        }
-        return;
-    }
-    let end_x = to.left + to.width;
-    let mut x = rail_x - 1;
-    while x > end_x {
-        b.ch(x, end_y, "─");
-        x -= 1;
-    }
-    if b.route.target_is_hidden_marker {
-        b.ch(end_x, end_y, "─");
+    } else if b.route.target_is_hidden_marker {
+        b.ch(target_x, end_y, "─");
     } else {
-        b.cell(end_x, end_y, Glyph::Arrow(Direction::Left));
+        b.cell(target_x, end_y, Glyph::Arrow(Direction::Left));
     }
     b.end_point();
-    if !b.route.label.is_empty() {
-        let metrics = measure_label(&b.route.label);
-        b.label_at(rail_x + 2, 0.max((start_y + end_y - metrics.height + 1).div_euclid(2)));
-    }
+    b.place_label(|_, height| (rail_x + 2, 0.max((start_y + to.center_y - height + 1).div_euclid(2))));
 }
 
 fn vertical_elbow(b: &mut Builder, has_reverse: bool, offset_connector: bool) {
@@ -799,14 +733,9 @@ fn vertical_elbow(b: &mut Builder, has_reverse: bool, offset_connector: bool) {
     let offset = if offset_connector { if down { -2 } else { 2 } } else { 0 };
     let start_x = inner_connector_x(&from, from.center_x + offset);
     let end_x = inner_connector_x(&to, to.center_x + offset);
-    let start_y = if down { from.top + from.height } else { from.top - 1 };
+    let start_y = b.leave_vertical(start_x, down);
     let end_y = if down { to.top - 1 } else { to.top + to.height };
     let step = if down { 1 } else { -1 };
-    if down {
-        b.departure(&from, start_x, from.top + from.height - 1, ROUNDED.top_t);
-    } else {
-        b.departure(&from, start_x, from.top, ROUNDED.bottom_t);
-    }
     let available = 0.max((end_y - start_y).abs() - 1);
     let bend_y = if start_x == end_x {
         end_y
@@ -817,11 +746,8 @@ fn vertical_elbow(b: &mut Builder, has_reverse: bool, offset_connector: bool) {
     };
     let approach_length = (end_y - bend_y).abs();
     let has_approach = approach_length > 0;
-    if start_y != bend_y {
-        b.vertical(start_x, start_y, bend_y - step, step);
-    }
+    b.vertical(start_x, start_y, bend_y, step);
     if start_x != end_x {
-        let h = if start_x < end_x { 1 } else { -1 };
         let right = start_x < end_x;
         b.ch(
             start_x,
@@ -833,11 +759,7 @@ fn vertical_elbow(b: &mut Builder, has_reverse: bool, offset_connector: bool) {
                 (false, false) => "╮",
             },
         );
-        let mut x = start_x + h;
-        while x != end_x {
-            b.ch(x, bend_y, "─");
-            x += h;
-        }
+        b.between(start_x, end_x, bend_y);
         if has_approach {
             b.ch(
                 end_x,
@@ -854,66 +776,45 @@ fn vertical_elbow(b: &mut Builder, has_reverse: bool, offset_connector: bool) {
             }
         }
     }
-    if b.route.target_is_hidden_marker {
-        let ch = if has_approach || start_x == end_x {
-            "│"
-        } else if down {
-            "┬"
-        } else {
-            "┴"
-        };
-        b.ch(end_x, end_y, ch);
+    let marker = if has_approach || start_x == end_x {
+        "│"
+    } else if down {
+        "┬"
     } else {
-        b.cell(end_x, end_y, Glyph::Arrow(if down { Direction::Down } else { Direction::Up }));
-    }
-    b.end_point();
-    if b.route.label.is_empty() {
-        return;
-    }
-    let metrics = measure_label(&b.route.label);
-    if down {
-        let left_x = start_x - metrics.width - 2;
-        let x = if from.width == 1 && (end_x - start_x).abs() >= metrics.width + 2 {
-            start_x.min(end_x) + ((end_x - start_x).abs() - metrics.width).div_euclid(2)
-        } else if has_reverse || end_x < start_x {
-            if left_x >= 0 { left_x } else { start_x + 4 }
+        "┴"
+    };
+    b.arrive_vertical(end_x, end_y, down, marker);
+    b.place_label(|width, height| {
+        if down {
+            let left_x = start_x - width - 2;
+            let x = if from.width == 1 && (end_x - start_x).abs() >= width + 2 {
+                start_x.min(end_x) + ((end_x - start_x).abs() - width).div_euclid(2)
+            } else if has_reverse || end_x < start_x {
+                if left_x >= 0 { left_x } else { start_x + 4 }
+            } else {
+                start_x + 2
+            };
+            (x, if has_approach { 0.max(bend_y - height) } else { (start_y + 1).min(end_y) })
         } else {
-            start_x + 2
-        };
-        b.label_at(x, if has_approach { 0.max(bend_y - metrics.height) } else { (start_y + 1).min(end_y) });
-    } else {
-        let x = start_x.min(end_x) + 1.max(((end_x - start_x).abs() - metrics.width).div_euclid(2));
-        b.label_at(
-            if start_x == end_x { start_x + 3 } else { x },
-            if has_approach { 0.max(bend_y - metrics.height) } else { 0.max(start_y) },
-        );
-    }
+            let x = start_x.min(end_x) + 1.max(((end_x - start_x).abs() - width).div_euclid(2));
+            (
+                if start_x == end_x { start_x + 3 } else { x },
+                if has_approach { 0.max(bend_y - height) } else { 0.max(start_y) },
+            )
+        }
+    });
 }
 
 fn vertical(b: &mut Builder) {
     let (from, to) = (b.route.from, b.route.to);
     let down = from.center_y <= to.center_y;
     let x = from.center_x;
-    let start_y = if down { from.top + from.height } else { from.top - 1 };
+    let start_y = b.leave_vertical(x, down);
     let end_y = if down { to.top - 1 } else { to.top + to.height };
     let step = if down { 1 } else { -1 };
-    if down {
-        b.departure(&from, x, from.top + from.height - 1, ROUNDED.top_t);
-    } else {
-        b.departure(&from, x, from.top, ROUNDED.bottom_t);
-    }
-    if start_y != end_y {
-        b.vertical(x, start_y, end_y - step, step);
-    }
-    if b.route.target_is_hidden_marker {
-        b.ch(x, end_y, "│");
-    } else {
-        b.cell(x, end_y, Glyph::Arrow(if down { Direction::Down } else { Direction::Up }));
-    }
-    b.end_point();
-    if !b.route.label.is_empty() {
-        b.label_at(x + 2, start_y.min(end_y) + 1);
-    }
+    b.vertical(x, start_y, end_y, step);
+    b.arrive_vertical(x, end_y, down, "│");
+    b.place_label(|_, _| (x + 2, start_y.min(end_y) + 1));
 }
 
 fn render_plan(route: RoutePlan) -> RenderPlan {
@@ -923,9 +824,9 @@ fn render_plan(route: RoutePlan) -> RenderPlan {
         RouteKind::SelfLoop { lane } => self_loop(&mut b, lane),
         RouteKind::HorizontalForward { left_to_right } => horizontal_forward(&mut b, left_to_right),
         RouteKind::BottomFeedback { rail_y, approach_x } | RouteKind::BottomParallel { rail_y, approach_x } => {
-            bottom_lane(&mut b, rail_y, approach_x)
+            horizontal_lane(&mut b, rail_y, Some(approach_x))
         }
-        RouteKind::TopFeedback { rail_y } => top_feedback(&mut b, rail_y),
+        RouteKind::TopFeedback { rail_y } => horizontal_lane(&mut b, rail_y, None),
         RouteKind::VerticalElbow { has_reverse, offset_connector } => {
             vertical_elbow(&mut b, has_reverse, offset_connector)
         }
@@ -1104,27 +1005,28 @@ fn alternate_safe(
     notes: &[NoteBox],
     search: &super::SearchSpace,
     budget: &mut i64,
-) -> RenderPlan {
-    let mut candidates: Vec<RenderPlan> = Vec::new();
+) -> Option<RenderPlan> {
+    let mut best: Option<RenderPlan> = None;
+    let targets = ports(&plan.route.to);
     for source in ports(&plan.route.from) {
-        for target in ports(&plan.route.to) {
+        for target in &targets {
             let Some(safe) = find_body_safe_path(source.0, target.0, diagram, bounds, plan, search, budget) else {
                 continue;
             };
             let from = plan.route.from;
-            let prefix: Vec<(i32, i32)> = if from.width > 1 && from.height > 1 { vec![source.1] } else { Vec::new() };
-            let suffix: Vec<(i32, i32)> = if plan.route.target_is_choice || plan.route.target_is_hidden_marker {
-                vec![(plan.route.to.left, plan.route.to.top)]
-            } else {
-                Vec::new()
-            };
-            let repaired = render_safe(plan, &safe, &prefix, &suffix, Some(source.2));
-            if !intersects_unrelated(&repaired, diagram, bounds, notes) {
-                candidates.push(repaired);
+            let prefix = (from.width > 1 && from.height > 1).then_some(source.1);
+            let suffix = (plan.route.target_is_choice || plan.route.target_is_hidden_marker)
+                .then_some((plan.route.to.left, plan.route.to.top));
+            let repaired = render_safe(plan, &safe, prefix.as_slice(), suffix.as_slice(), Some(source.2));
+            // Equal-length alternatives keep the first port. Still search all ports against the same budget.
+            if best.as_ref().is_none_or(|previous| repaired.path.len() < previous.path.len())
+                && !intersects_unrelated(&repaired, diagram, bounds, notes)
+            {
+                best = Some(repaired);
             }
         }
     }
-    candidates.into_iter().min_by_key(|candidate| candidate.path.len()).unwrap_or_else(|| plan.clone())
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1136,15 +1038,15 @@ fn body_safe(
     search: &super::SearchSpace,
     budget: &mut i64,
     force: bool,
-) -> RenderPlan {
+) -> Option<RenderPlan> {
     if !force && !intersects_unrelated(plan, diagram, bounds, notes) {
-        return plan.clone();
+        return None;
     }
     let source = plan.path.iter().position(|&p| !inside(p, &plan.route.from));
     let target = plan.path.iter().rposition(|&p| !inside(p, &plan.route.to));
-    let (Some(source), Some(target)) = (source, target) else { return plan.clone() };
+    let (Some(source), Some(target)) = (source, target) else { return None };
     if target < source {
-        return plan.clone();
+        return None;
     }
     let Some(safe) = find_body_safe_path(plan.path[source], plan.path[target], diagram, bounds, plan, search, budget)
     else {
@@ -1152,10 +1054,13 @@ fn body_safe(
     };
     let repaired = render_safe(plan, &safe, &plan.path[..source], &plan.path[target + 1..], None);
     if safe.len() <= plan.path.len() + 4 {
-        return repaired;
+        return Some(repaired);
     }
-    let alternate = alternate_safe(plan, diagram, bounds, notes, search, budget);
-    if alternate.repaired && alternate.path.len() < repaired.path.len() { alternate } else { repaired }
+    Some(
+        alternate_safe(plan, diagram, bounds, notes, search, budget)
+            .filter(|alternate| alternate.path.len() < repaired.path.len())
+            .unwrap_or(repaired),
+    )
 }
 
 // Labels.
@@ -1301,25 +1206,6 @@ fn closed_frame(b: &Bounds) -> [Point; 5] {
     ]
 }
 
-fn note_claims(notes: &[NoteBox], bounds: &Boxes) -> Vec<crate::core::spatial::Claim> {
-    notes
-        .iter()
-        .flat_map(|note| {
-            let mut claims =
-                vec![rect_claim(format!("note:{}", note.id), format!("note:{}", note.id), Role::Body, &note.bounds)];
-            if let Some(target) = bounds.get(&note.note.target) {
-                claims.push(path_claim(
-                    format!("note-connector:{}", note.id),
-                    format!("note-connector:{}", note.id),
-                    Role::Boundary,
-                    &note_connector_of(note, target).points,
-                ));
-            }
-            claims
-        })
-        .collect()
-}
-
 fn path_points(path: &[(i32, i32)]) -> Vec<Point> {
     path.iter().map(|&(x, y)| Point { x, y }).collect()
 }
@@ -1334,19 +1220,12 @@ thread_local! {
 }
 
 fn place_labels(
-    plans: Vec<RenderPlan>,
+    mut plans: Vec<RenderPlan>,
     diagram: &Diagram,
     bounds: &Boxes,
-    notes: &[NoteBox],
+    base: &SpatialIndex,
 ) -> Result<Vec<RenderPlan>, String> {
     let mut claims = Vec::new();
-    for state in &diagram.states {
-        if let Some(b) = bounds.get(&state.id)
-            && !is_hidden_composite_marker(Some(state))
-        {
-            claims.push(rect_claim(format!("state:{}", state.id), format!("state:{}", state.id), Role::Body, b));
-        }
-    }
     for (index, plan) in plans.iter().enumerate() {
         claims.push(path_claim(
             format!("route:{index}"),
@@ -1361,26 +1240,28 @@ fn place_labels(
             claims.push(path_claim(id.clone(), id, Role::Boundary, &closed_frame(b)));
         }
     }
-    claims.extend(note_claims(notes, bounds));
-    // Claims of one ID replace each other, as in a spatial index.
-    let mut cells = CellIndex::new(&SpatialIndex::default().add(claims));
+    // Base contains the states, notes and connectors. Route and composite IDs are disjoint from those.
+    let mut cells = CellIndex::new(&base.add(claims));
 
     let mut counts: HashMap<(&str, &str), i32> = HashMap::new();
     for plan in &plans {
         *counts.entry((&plan.route.from_id, &plan.route.to_id)).or_insert(0) += 1;
     }
-    let mut order: Vec<usize> = (0..plans.len()).collect();
-    order.sort_by_key(|&index| plans[index].repaired);
-    let mut placed: HashMap<usize, RenderPlan> = HashMap::new();
-    for index in order {
+    // Work in stable repair order. Only the label's coordinates change, not the path or its text.
+    let mut order: Vec<_> = plans
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            let ends = (plan.route.from_id.as_str(), plan.route.to_id.as_str());
+            (index, counts.get(&ends).copied().unwrap_or(0) > 1)
+        })
+        .collect();
+    order.sort_by_key(|&(index, _)| plans[index].repaired);
+    for (index, lanes) in order {
         let plan = &plans[index];
-        let Some(label) = &plan.label else {
-            placed.insert(index, plan.clone());
-            continue;
-        };
+        let Some(label) = &plan.label else { continue };
         let label_width = label.lines.iter().map(|line| width(line)).max().unwrap_or(0);
         let height = label.lines.len() as i32;
-        let lanes = counts.get(&(plan.route.from_id.as_str(), plan.route.to_id.as_str())).copied().unwrap_or(0) > 1;
         let padding = if lanes || label.lines.len() > 1 { 1 } else { 0 };
         let claim = |x: i32, y: i32| {
             rect_claim(
@@ -1480,11 +1361,12 @@ fn place_labels(
             return Err(format!("Transition {} has no clear label position", plan.route.from_id));
         }
         cells.add(&claim(x, y));
-        let mut next = plan.clone();
-        next.label = Some(Label { x, y, lines: label.lines.clone() });
-        placed.insert(index, next);
+        if let Some(label) = &mut plans[index].label {
+            label.x = x;
+            label.y = y;
+        }
     }
-    Ok((0..plans.len()).map(|index| placed.remove(&index).unwrap_or_else(|| plans[index].clone())).collect())
+    Ok(plans)
 }
 
 pub struct RenderOptions<'a> {
@@ -1500,11 +1382,8 @@ pub fn render_plans(
     options: &RenderOptions,
     budget: &mut i64,
 ) -> Result<Vec<RenderPlan>, String> {
-    let plans: Vec<RenderPlan> =
+    let mut plans: Vec<RenderPlan> =
         route_plans(diagram, bounds, lane_y, options.feedback_top_y).into_iter().map(render_plan).collect();
-    if !options.repair {
-        return place_labels(plans, diagram, bounds, options.notes);
-    }
     let mut base_claims = Vec::new();
     for state in &diagram.states {
         if let Some(b) = bounds.get(&state.id)
@@ -1513,36 +1392,42 @@ pub fn render_plans(
             base_claims.push(rect_claim(format!("state:{}", state.id), format!("state:{}", state.id), Role::Body, b));
         }
     }
-    base_claims.extend(note_claims(options.notes, bounds));
+    for note in options.notes {
+        let id = format!("note:{}", note.id);
+        base_claims.push(rect_claim(id.clone(), id, Role::Body, &note.bounds));
+        if let Some(target) = bounds.get(&note.note.target) {
+            let id = format!("note-connector:{}", note.id);
+            base_claims.push(path_claim(id.clone(), id, Role::Boundary, &note_connector_of(note, target).points));
+        }
+    }
     let base = SpatialIndex::default().add(base_claims);
-    let mut repaired: Vec<RenderPlan> = Vec::new();
-    for (index, plan) in plans.iter().enumerate() {
-        let disjoint: Vec<usize> = (0..repaired.len())
-            .filter(|&i| {
-                let ends = [repaired[i].route.from_id.as_str(), repaired[i].route.to_id.as_str()];
-                !ends.contains(&plan.route.from_id.as_str()) && !ends.contains(&plan.route.to_id.as_str())
-            })
-            .collect();
-        let obstacles: Vec<usize> = (0..repaired.len())
-            .filter(|i| {
-                disjoint.contains(i)
-                    || (repaired[*i].route.from_id == plan.route.to_id
-                        && repaired[*i].route.to_id == plan.route.from_id)
-            })
-            .collect();
-        let space = base.add(obstacles.iter().enumerate().map(|(previous_index, &i)| {
+    if !options.repair {
+        return place_labels(plans, diagram, bounds, &base);
+    }
+    for index in 0..plans.len() {
+        let (previous, pending) = plans.split_at_mut(index);
+        let plan = &mut pending[0];
+        // Reverse edges are obstacles too, but only a crossing with disjoint endpoints forces repair.
+        let mut force = false;
+        let obstacles = previous.iter().filter(|edge| {
+            let ends = [edge.route.from_id.as_str(), edge.route.to_id.as_str()];
+            let disjoint = !ends.contains(&plan.route.from_id.as_str()) && !ends.contains(&plan.route.to_id.as_str());
+            if disjoint && !force {
+                let occupied: HashSet<_> = edge.path.iter().copied().collect();
+                force = plan.path.iter().any(|p| occupied.contains(p));
+            }
+            disjoint || (edge.route.from_id == plan.route.to_id && edge.route.to_id == plan.route.from_id)
+        });
+        let space = base.add(obstacles.enumerate().map(|(previous_index, edge)| {
             let id = format!("transition:{index}:obstacle:{previous_index}");
-            path_claim(id.clone(), id, Role::Route, &path_points(&repaired[i].path))
+            path_claim(id.clone(), id, Role::Route, &path_points(&edge.path))
         }));
         let search = search_space(&space, |_| 0);
-        let force = disjoint.iter().any(|&i| {
-            let occupied: HashSet<(i32, i32)> = repaired[i].path.iter().copied().collect();
-            plan.path.iter().any(|p| occupied.contains(p))
-        });
-        let next = body_safe(plan, diagram, bounds, options.notes, &search, budget, force);
-        repaired.push(next);
+        if let Some(repaired) = body_safe(plan, diagram, bounds, options.notes, &search, budget, force) {
+            *plan = repaired;
+        }
     }
-    place_labels(repaired, diagram, bounds, options.notes)
+    place_labels(plans, diagram, bounds, &base)
 }
 
 pub struct Junction {

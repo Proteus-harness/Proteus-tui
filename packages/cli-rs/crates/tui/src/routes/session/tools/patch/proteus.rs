@@ -182,7 +182,7 @@ pub(super) struct Source<'a> {
     git: bool,
     raw: Cow<'a, str>,
     files: Vec<File<'a>>,
-    applied: Vec<(String, String)>,
+    applied: Vec<(&'a str, &'a str)>,
     path: Option<&'a str>,
 }
 
@@ -247,9 +247,9 @@ impl<'a> Source<'a> {
             parse_patch(&self.raw, open)
         };
         if files.is_empty() {
-            files.extend(self.applied.iter().map(|(kind, path)| Change {
+            files.extend(self.applied.iter().map(|&(kind, path)| Change {
                 operation: operation(kind),
-                path: path.clone(),
+                path: path.to_owned(),
                 ..Default::default()
             }));
         }

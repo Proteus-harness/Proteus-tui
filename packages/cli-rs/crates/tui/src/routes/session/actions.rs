@@ -14,9 +14,9 @@ use opencode_ui::keymap::Slash;
 
 use super::find_view::{self, FindInner};
 use super::history::{self, Scan};
-use super::messages::images::media_hash;
 use super::scroll;
 use crate::dialogs::{export, fork, rename, timeline};
+use crate::media::model::{attachment_uri, media_hash};
 use crate::prelude::*;
 use crate::prompt::draft::Draft;
 
@@ -215,7 +215,7 @@ impl Inner {
     /// `session.undo`: takes back the last prompt. A prompt still in the inbox is cancelled; a delivered one is
     /// interrupted, waited for, and reverted to. Either way its text goes back into the composer.
     fn undo(&self, tui: &Tui, _: Option<&str>) {
-        let scan = tui.data.read(|state| Scan::of(state, &self.session, prompt));
+        let scan = tui.data.read(|state| Scan::of(state, &self.session, prompt, Some(pending_prompt)));
         tui.dialogs.clear();
         let session = self.session.clone();
         let kind = Some(MessageListInputType::User);
@@ -243,7 +243,7 @@ impl Inner {
 
     /// `messages.copy`: the last reply's text, or the last completed compaction's summary.
     fn copy_last(&self, tui: &Tui, _: Option<&str>) {
-        let scan = tui.data.read(|state| Scan::of(state, &self.session, reply));
+        let scan = tui.data.read(|state| Scan::of(state, &self.session, reply, None));
         tui.dialogs.clear();
         history::answer(tui, &self.session, scan, None, reply, |tui, text| {
             let message = match text {
@@ -352,6 +352,16 @@ impl Inner {
 pub(super) fn prompt(message: &SessionMessageInfo) -> Option<SessionMessageUser> {
     match message {
         SessionMessageInfo::User(user) if !user.text.trim().is_empty() => Some(user.clone()),
+        _ => None,
+    }
+}
+
+fn pending_prompt(item: &SessionInboxInfo) -> Option<SessionMessageUser> {
+    if !matches!(item, SessionInboxInfo::User(user) if !user.payload.text.trim().is_empty()) {
+        return None;
+    }
+    match opencode_store::inbox::row(item) {
+        Some(SessionMessageInfo::User(user)) => Some(user),
         _ => None,
     }
 }
@@ -619,7 +629,7 @@ pub(crate) fn projected(
     let files = files.unwrap_or_default().iter().map(|file| {
         let uri = match &file.source {
             PromptFileSource::Uri(source) => source.uri.clone(),
-            _ => crate::routes::session::messages::images::attachment_uri(file),
+            _ => attachment_uri(file),
         };
         // A `media:` ref keeps its type for [`read_back`].
         let mime = media_hash(&uri).map(|_| Value::String(file.mime.clone()));
@@ -729,54 +739,54 @@ fn markdown(transcript: &Value, thinking: bool, tools: bool, out: &mut dyn Write
 }
 
 fn message_markdown(message: &Value, thinking: bool, tools: bool) -> Option<String> {
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    match message["type"].as_str()? {
-        "user" => Some(format!("## User\n\n{}", text(&message["text"]))),
+    let text = |key: &str| message[key].as_str().unwrap_or_default();
+    match text("type") {
+        "user" => Some(format!("## User\n\n{}", text("text"))),
         "shell" => Some(format!(
             "## Shell\n\n```\n$ {}\n{}\n```",
-            text(&message["command"]),
-            text(&message["output"]["output"]),
+            text("command"),
+            message["output"]["output"].as_str().unwrap_or_default(),
         )),
         "assistant" => {
-            let content: Vec<String> = message["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| match item["type"].as_str() {
-                    Some("text") => Some(text(&item["text"])),
-                    Some("reasoning") => thinking.then(|| format!("_Thinking:_\n\n{}", text(&item["text"]))),
-                    _ if !tools => None,
-                    _ => Some(tool_markdown(item)),
-                })
-                .collect();
-            (!content.is_empty()).then(|| format!("## Assistant\n\n{}", content.join("\n\n")))
+            let mut body = String::new();
+            for item in message["content"].as_array()? {
+                let prefix = if body.is_empty() { "## Assistant\n\n" } else { "\n\n" };
+                let text = item["text"].as_str().unwrap_or_default();
+                match item["type"].as_str() {
+                    Some("text") => body.extend([prefix, text]),
+                    Some("reasoning") if thinking => body.extend([prefix, "_Thinking:_\n\n", text]),
+                    Some("reasoning") => {}
+                    _ if tools => push_tool_markdown(&mut body, item, prefix),
+                    _ => {}
+                }
+            }
+            (!body.is_empty()).then_some(body)
         }
         _ => None,
     }
 }
 
-fn tool_markdown(item: &Value) -> String {
+fn push_tool_markdown(out: &mut String, item: &Value, prefix: &str) {
+    use std::{borrow::Cow, fmt::Write as _};
     let state = &item["state"];
-    let input = match &state["input"] {
-        Value::String(input) => input.clone(),
-        Value::Null if state.get("input").is_none() => "undefined".to_owned(),
-        input => serde_json::to_string_pretty(input).unwrap_or_default(),
+    let input = match state.get("input") {
+        None => Cow::Borrowed("undefined"),
+        Some(Value::String(input)) => Cow::Borrowed(input.as_str()),
+        Some(input) => Cow::Owned(serde_json::to_string_pretty(input).unwrap_or_default()),
     };
-    let output = match state["status"].as_str() {
-        Some("error") => state["error"]["message"].as_str().unwrap_or_default().to_owned(),
-        Some("streaming" | "running") => String::new(),
-        _ => state["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| match entry["type"].as_str() {
-                Some("text") => entry["text"].as_str().unwrap_or_default().to_owned(),
-                _ => entry["name"].as_str().or_else(|| entry["uri"].as_str()).unwrap_or_default().to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
-    format!("**Tool: {}**\n\n**Input:**\n```json\n{input}\n```\n\n{output}", item["name"].as_str().unwrap_or_default())
+    let name = item["name"].as_str().unwrap_or_default();
+    write!(out, "{prefix}**Tool: {name}**\n\n**Input:**\n```json\n{input}\n```\n\n").unwrap();
+    match state["status"].as_str() {
+        Some("error") => out.push_str(state["error"]["message"].as_str().unwrap_or_default()),
+        Some("streaming" | "running") => {}
+        _ => out.extend(state["content"].as_array().into_iter().flatten().enumerate().flat_map(|(index, entry)| {
+            let text = match entry["type"].as_str() {
+                Some("text") => entry["text"].as_str(),
+                _ => entry["name"].as_str().or_else(|| entry["uri"].as_str()),
+            };
+            [if index == 0 { "" } else { "\n" }, text.unwrap_or_default()]
+        })),
+    }
 }
 
 fn locale_string(ms: f64) -> String {

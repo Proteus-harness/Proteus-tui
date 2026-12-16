@@ -114,57 +114,44 @@ pub fn is_hidden_composite_marker(state: Option<&State>) -> bool {
     state.is_some_and(|state| state.parent_id.is_some() && matches!(state.kind, StateKind::Start | StateKind::End))
 }
 
-fn collapse_once(transitions: &[Transition], states: &[State]) -> Option<Vec<Transition>> {
-    let hidden: Vec<&str> = states
-        .iter()
-        .filter(|state| is_hidden_composite_marker(Some(state)))
-        .map(|state| state.id.as_str())
-        .collect::<indexmap::IndexSet<_>>()
-        .into_iter()
-        .collect();
-    for marker in hidden {
-        let incoming: Vec<usize> =
-            (0..transitions.len()).filter(|&i| transitions[i].to == marker && transitions[i].from != marker).collect();
-        let outgoing: Vec<usize> =
-            (0..transitions.len()).filter(|&i| transitions[i].from == marker && transitions[i].to != marker).collect();
-        if incoming.is_empty() || outgoing.is_empty() {
-            continue;
-        }
-        let skipped: HashSet<usize> = incoming.iter().chain(&outgoing).copied().collect();
-        let mut next: Vec<Transition> =
-            (0..transitions.len()).filter(|i| !skipped.contains(i)).map(|i| transitions[i].clone()).collect();
-        for &i in &incoming {
-            for &o in &outgoing {
-                let label = [transitions[i].label.as_str(), transitions[o].label.as_str()]
-                    .into_iter()
-                    .filter(|label| !label.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("<br/>");
-                next.push(Transition { from: transitions[i].from.clone(), to: transitions[o].to.clone(), label });
-            }
-        }
-        return Some(next);
-    }
-    None
-}
-
 /// `prepareVisibleStateDiagram`: composite start and end markers fold into the transitions through them.
 pub fn visible(diagram: &Diagram) -> Diagram {
     let mut transitions = diagram.transitions.clone();
-    while let Some(next) = collapse_once(&transitions, &diagram.states) {
-        transitions = next;
-    }
-    let by_id: HashMap<&str, &State> = diagram.states.iter().map(|state| (state.id.as_str(), state)).collect();
-    let mut referenced: HashSet<&str> = HashSet::new();
-    for transition in &transitions {
-        for id in [&transition.from, &transition.to] {
-            if let Some(state) = by_id.get(id.as_str())
-                && is_hidden_composite_marker(Some(state))
-            {
-                referenced.insert(state.id.as_str());
+    let hidden = diagram
+        .states
+        .iter()
+        .filter(|state| is_hidden_composite_marker(Some(state)))
+        .map(|state| state.id.as_str())
+        .collect::<indexmap::IndexSet<_>>();
+
+    // A join can only reuse an existing source and destination. A marker missing one
+    // direction cannot gain it from later joins, so never restart from the first marker.
+    for marker in hidden {
+        if !transitions.iter().any(|t| t.to == marker && t.from != marker)
+            || !transitions.iter().any(|t| t.from == marker && t.to != marker)
+        {
+            continue;
+        }
+        let (incoming, outgoing): (Vec<_>, Vec<_>) = transitions
+            .extract_if(.., |t| t.from != t.to && (t.from == marker || t.to == marker))
+            .partition(|t| t.to == marker);
+        for entry in incoming {
+            for exit in &outgoing {
+                let label = match (entry.label.as_str(), exit.label.as_str()) {
+                    ("", label) | (label, "") => label.to_owned(),
+                    (a, b) => format!("{a}<br/>{b}"),
+                };
+                transitions.push(Transition { from: entry.from.clone(), to: exit.to.clone(), label });
             }
         }
     }
+    transitions.shrink_to_fit();
+    let by_id: HashMap<&str, &State> = diagram.states.iter().map(|state| (state.id.as_str(), state)).collect();
+    let referenced: HashSet<_> = transitions
+        .iter()
+        .flat_map(|t| [t.from.as_str(), t.to.as_str()])
+        .filter(|id| is_hidden_composite_marker(by_id.get(id).copied()))
+        .collect();
     Diagram {
         states: diagram
             .states
@@ -173,7 +160,9 @@ pub fn visible(diagram: &Diagram) -> Diagram {
             .cloned()
             .collect(),
         transitions,
-        ..diagram.clone()
+        direction: diagram.direction,
+        notes: diagram.notes.clone(),
+        composites: diagram.composites.clone(),
     }
 }
 

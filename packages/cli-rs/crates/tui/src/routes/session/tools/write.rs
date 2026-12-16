@@ -55,7 +55,8 @@ impl Write {
         });
         let path = path.unwrap_or_default();
         let content = opencode_ui::tool_info::WriteInput(props.input).content().text();
-        let shown = fingerprint(&(content, path, props.metadata.get("diagnostics")));
+        let errors = diagnostics::Visible::read(props.metadata.get("diagnostics"), path);
+        let shown = fingerprint(&(content, path, &errors));
         if self.shown.get() == Some(shown) {
             return;
         }
@@ -69,7 +70,7 @@ impl Write {
         self.paints.keep(move |theme| {
             numbered.fg(theme.text.muted);
         });
-        if let Some(errors) = diagnostics::view(cx, &props.metadata, path, &self.paints) {
+        if let Some(errors) = errors.view(cx, &self.paints) {
             children.add(&errors);
         }
         self.block.show_children(true);

@@ -133,18 +133,25 @@ pub fn insert_skill(prompt: &Inner, id: &str) {
 pub fn restore(prompt: &Inner) {
     prompt.textarea.clear_extmarks();
     prompt.parts.clear();
-    let info = prompt.prompt.borrow().clone();
+    // Collect positions only: pasted bodies and attachment data stay in the draft. Release
+    // the borrow before entering the widget, which can call back into the editor.
+    let info = prompt.prompt.borrow();
+    let mut marks = Vec::new();
     for kind in Kind::ALL {
-        let list = info.get(kind.key()).and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(list) = info.get(kind.key()).and_then(Value::as_array) else { continue };
         for (index, part) in list.iter().enumerate() {
             let mention = &part[kind.range()];
             if mention["text"].as_str().is_none_or(str::is_empty) {
                 continue;
             }
             let offset = |key: &str| mention[key].as_f64().unwrap_or_default() as u32;
-            let id = prompt.textarea.add_extmark(offset("start")..offset("end"), options(prompt, kind));
-            prompt.parts.marks.borrow_mut().push((id, kind, index));
+            marks.push((kind, index, offset("start")..offset("end")));
         }
+    }
+    drop(info);
+    for (kind, index, range) in marks {
+        let id = prompt.textarea.add_extmark(range, options(prompt, kind));
+        prompt.parts.marks.borrow_mut().push((id, kind, index));
     }
 }
 

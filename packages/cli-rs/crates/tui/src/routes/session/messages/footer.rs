@@ -422,36 +422,27 @@ pub fn tokens_per_second(messages: &[SessionMessageInfo], index: Option<usize>, 
     {
         return Some(tokens.output * 1000.0 / elapsed);
     }
-    let steps = turn_steps(messages, index, legacy);
-    let durations: Vec<f64> = steps
-        .iter()
-        .filter_map(|step| {
-            let start = step.time.first_token.unwrap_or(step.time.created);
-            step.time.streamed.map(|streamed| (streamed - start).max(0.0))
-        })
-        .collect();
-    if steps.is_empty() || durations.len() != steps.len() {
-        return None;
-    }
-    let output: f64 =
-        steps.iter().map(|step| step.tokens.as_ref().map_or(0.0, |tokens| tokens.output + tokens.reasoning)).sum();
-    let total: f64 = durations.iter().sum();
-    if output <= 0.0 || total <= 0.0 {
-        return None;
-    }
-    Some(output / (total / 1000.0))
-}
-
-fn turn_steps(messages: &[SessionMessageInfo], index: Option<usize>, legacy: bool) -> Vec<&SessionMessageAssistant> {
     let end = index.map_or(messages.len(), |index| index + 1);
     let start = input_index(messages, end, legacy).map_or(0, |input| input + 1);
-    messages[start.min(end)..end]
+    // Match f64::sum's initial value and the journal order for each sum.
+    let zero = std::iter::empty::<f64>().sum::<f64>();
+    let (output, total) = messages[start.min(end)..end]
         .iter()
         .filter_map(|item| match item {
             SessionMessageInfo::Assistant(step) => Some(step),
             _ => None,
         })
-        .collect()
+        .try_fold((zero, zero), |(output, total), step| {
+            let start = step.time.first_token.unwrap_or(step.time.created);
+            // An unfinished step invalidates throughput for the whole turn.
+            let duration = (step.time.streamed? - start).max(0.0);
+            let tokens = step.tokens.as_ref().map_or(0.0, |tokens| tokens.output + tokens.reasoning);
+            Some((output + tokens, total + duration))
+        })?;
+    if output <= 0.0 || total <= 0.0 {
+        return None;
+    }
+    Some(output / (total / 1000.0))
 }
 
 /// The turn's prompt before `end`: the nearest input in legacy sessions, else the first input

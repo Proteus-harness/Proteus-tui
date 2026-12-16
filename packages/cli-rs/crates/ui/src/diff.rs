@@ -251,62 +251,62 @@ pub struct AddedChunk {
 /// `splitAddedPatch`: a patch that only adds one whole file, in chunks of `size` lines, each with the file headers
 /// and its own `@@` line. `None` for any other patch.
 pub fn split_added(patch: &str, size: usize) -> Option<Vec<AddedChunk>> {
-    let header = patch.split_inclusive('\n').scan(0, |offset, line| {
-        let start = *offset;
-        *offset += line.len();
-        Some((start, line))
-    });
-    let (start, line) = header.into_iter().find(|(_, line)| line.starts_with("@@ -0,0 +1,"))?;
-    let count: usize = line["@@ -0,0 +1,".len()..].split_once(" @@")?.0.parse().ok()?;
-    let body = &patch[start + line.len()..];
-    let mut lines: Vec<&str> = body.strip_suffix('\n').unwrap_or(body).split('\n').collect();
-    let marker = lines.last().is_some_and(|line| line.starts_with("\\ No newline at end of file")).then(|| lines.pop());
-    if lines.len() != count || lines.iter().any(|line| !line.starts_with('+')) {
-        return None;
-    }
-    let prefix = &patch[..start];
-    let chunks = lines.chunks(size).enumerate().map(|(index, slice)| {
-        let first = index * size;
-        let end = match marker.flatten() {
-            Some(marker) if first + size >= count => format!("\n{marker}"),
-            _ => String::new(),
-        };
-        AddedChunk {
-            patch: format!("{prefix}@@ -0,0 +{},{} @@\n{}{end}", first + 1, slice.len(), slice.join("\n")),
-            rows: slice.len(),
-        }
-    });
-    Some(chunks.collect())
+    Some(added_file(patch)?.chunks(size).collect())
 }
 
 /// Whether [`Chunked::new`] takes `patch`: it adds one whole file of more than 3,000 lines.
 pub fn chunks(patch: &str) -> bool {
-    added_lines(patch).is_some_and(|lines| lines > CHUNKED_MIN_LINES)
+    chunked_file(patch).is_some()
+}
+
+fn chunked_file(patch: &str) -> Option<AddedFile<'_>> {
+    added_file(patch).filter(|file| file.lines > CHUNKED_MIN_LINES)
 }
 
 /// The lines of the file `patch` adds, when [`split_added`] takes it, counted without splitting it; `None` for any
 /// other patch.
 pub fn added_lines(patch: &str) -> Option<usize> {
-    let mut offset = 0;
-    let (start, line) = patch.split_inclusive('\n').find_map(|line| {
-        let start = offset;
-        offset += line.len();
-        line.starts_with("@@ -0,0 +1,").then_some((start, line))
-    })?;
-    let count: usize = line["@@ -0,0 +1,".len()..].split_once(" @@")?.0.parse().ok()?;
-    let body = &patch[start + line.len()..];
-    let mut lines = body.strip_suffix('\n').unwrap_or(body).split('\n').peekable();
-    let mut added = 0;
-    while let Some(line) = lines.next() {
-        if lines.peek().is_none() && line.starts_with("\\ No newline at end of file") {
-            break;
-        }
-        if !line.starts_with('+') {
-            return None;
-        }
-        added += 1;
+    Some(added_file(patch)?.lines)
+}
+
+struct AddedFile<'a> {
+    prefix: &'a str,
+    body: &'a str,
+    lines: usize,
+}
+
+/// Validate the whole addition before allocating chunks or replacing a visible diff.
+fn added_file(patch: &str) -> Option<AddedFile<'_>> {
+    let (start, tag) = patch.match_indices("@@ -0,0 +1,").find(|&(i, _)| i == 0 || patch.as_bytes()[i - 1] == b'\n')?;
+    let (header, body) = patch[start + tag.len()..].split_once('\n')?;
+    let lines = header.split_once(" @@")?.0.parse().ok()?;
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let mut rows = body.split('\n');
+    for _ in 0..lines {
+        rows.next()?.strip_prefix('+')?;
     }
-    (added == count).then_some(count)
+    if let Some(last) = rows.next()
+        && (!last.starts_with("\\ No newline at end of file") || rows.next().is_some())
+    {
+        return None;
+    }
+    Some(AddedFile { prefix: &patch[..start], body, lines })
+}
+
+impl<'a> AddedFile<'a> {
+    fn chunks(self, size: usize) -> impl Iterator<Item = AddedChunk> + 'a {
+        let Self { prefix, body, lines } = self;
+        let mut cuts = body.match_indices('\n');
+        let mut start = 0;
+        (0..lines).step_by(size).map(move |first| {
+            let rows = size.min(lines - first);
+            // Keep an optional no-newline marker on the last chunk only.
+            let end = if first + rows == lines { body.len() } else { cuts.nth(rows - 1).expect("validated rows").0 };
+            let text = &body[start..end];
+            start = end + 1;
+            AddedChunk { patch: format!("{prefix}@@ -0,0 +{},{rows} @@\n{text}", first + 1), rows }
+        })
+    }
 }
 
 /// Virtualizes added files over 3,000 lines in unwrapped 128-row chunks. Unmounted chunks reserve their full height;
@@ -355,19 +355,15 @@ impl Chunked {
     /// Shows `patch` instead, in the same root, when it adds one file of more than 3,000 lines; `false`, changing
     /// nothing, for any other patch.
     pub fn set_patch(&self, patch: &str) -> bool {
-        if !chunks(patch) {
-            return false;
-        }
-        let Some(chunks) = split_added(patch, CHUNK_LINES) else { return false };
-        let lines: usize = chunks.iter().map(|chunk| chunk.rows).sum();
+        let Some(file) = chunked_file(patch) else { return false };
         crate::grammars::register();
         self.gutter.set(DiffGutter {
             padding_left: 1 + self.gutter_padding,
-            min_digits: Some(lines.to_string().len() as u32),
+            min_digits: Some(file.lines.to_string().len() as u32),
         });
         self.root.clear();
-        let chunks: Vec<(View, String)> = chunks
-            .into_iter()
+        let chunks: Vec<(View, String)> = file
+            .chunks(CHUNK_LINES)
             .map(|chunk| {
                 let slot = View::new(&self.app).height(chunk.rows as u32).shrink(0.0);
                 self.root.add(&slot);

@@ -1174,29 +1174,14 @@ fn build(tui: &Tui, cx: &Rc<DialogCx>, key: String, owner: Owner, panel: abi::Pa
         false => content.clone(),
     };
     let fit_screen = panel.fit_screen;
-    let step = |delta: f64, page: bool| {
-        let (scroll, app) = (scroll.clone(), app.clone());
-        move |_: Option<&str>, _: Option<&opentui::input::KeyEvent>| {
-            let rows = if page { f64::from(max_rows(&app, fit_screen)) } else { 1.0 };
-            scroll.scroll_by(0.0, delta * rows);
-        }
-    };
-    let (top, bottom) = (scroll.clone(), scroll.clone());
     if fitted {
-        cx.layer(KeymapLayer::new(vec![
-            TuiCommand::inline("up,k", step(-1.0, false)).group("Dialog"),
-            TuiCommand::inline("down,j", step(1.0, false)).group("Dialog"),
-            TuiCommand::inline("pageup", step(-1.0, true)).group("Dialog"),
-            TuiCommand::inline("pagedown", step(1.0, true)).group("Dialog"),
-            TuiCommand::inline("home", move |_, _| {
-                top.scroll_to(0.0, 0.0);
-            })
-            .group("Dialog"),
-            TuiCommand::inline("end", move |_, _| {
-                bottom.scroll_to(0.0, f64::MAX);
-            })
-            .group("Dialog"),
-        ]));
+        let app = app.clone();
+        let [up, down, previous, next] =
+            crate::dialogs::scroll_steps(&scroll, ["up,k", "down,j"], "Dialog", move || {
+                f64::from(max_rows(&app, fit_screen))
+            });
+        let [home, end] = crate::dialogs::scroll_edges(&scroll, "Dialog");
+        cx.layer(KeymapLayer::new(vec![up, down, previous, next, home, end]));
     }
     let fit = Rc::new(RefCell::new((fitted && panel.height.is_none()).then(|| Fit {
         scroll: scroll.clone(),

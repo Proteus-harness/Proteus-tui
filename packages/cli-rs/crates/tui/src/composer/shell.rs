@@ -1,6 +1,6 @@
 //! Shell tab and its output dialog.
 
-use super::{Inner, Page, Row, RowState, Tab, window};
+use super::{Inner, Page, Row, RowState, Tab};
 use opencode_api::generated::{LocationQueryInput, SessionMessageShellStatus, ShellRemoveInput};
 use opencode_store::Shell;
 
@@ -14,6 +14,14 @@ pub(super) struct State {
 }
 
 impl State {
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        super::window(self.entries.len(), self.offset)
+    }
+
+    pub(super) fn point(&mut self, slot: usize) -> super::Hit {
+        super::point(self.visible_rows(), slot, &mut self.selected)
+    }
+
     fn settle(&mut self) {
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
@@ -96,27 +104,12 @@ fn open(inner: &Inner, tui: &Tui) {
     }
 }
 
-pub(super) fn hover(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
-    let changed = {
-        let mut state = inner.shell.borrow_mut();
-        let range = window(&state.entries, state.offset);
-        let index = range.start + slot;
-        index < range.end && std::mem::replace(&mut state.selected, index) != index
-    };
-    if changed {
-        inner.redraw_later(tui);
-    }
-}
-
 pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
     {
         let mut state = inner.shell.borrow_mut();
-        let range = window(&state.entries, state.offset);
-        let index = range.start + slot;
-        if index >= range.end {
+        if state.point(slot) == super::Hit::Outside {
             return;
         }
-        state.selected = index;
     }
     tui.app.defer(bind!(inner, |inner, _| {
         if let Some(tui) = inner.tui.upgrade() {
@@ -126,23 +119,23 @@ pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
 }
 
 pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
-    let (entries, selected, offset) = {
-        let state = inner.shell.borrow();
-        (state.entries.clone(), state.selected, state.offset)
-    };
-    let empty = entries.is_empty().then(|| " No shell commands".to_owned());
-    let rows = window(&entries, offset)
+    let state = inner.shell.borrow();
+    let empty = state.entries.is_empty().then(|| " No shell commands".to_owned());
+    let rows = state
+        .visible_rows()
         .map(|index| {
-            let command = entries[index].info.command.split('\n').next().unwrap_or_default();
+            let command = state.entries[index].info.command.split('\n').next().unwrap_or_default();
             Row {
-                state: if index == selected { RowState::Focused } else { RowState::Base },
+                state: if index == state.selected { RowState::Focused } else { RowState::Base },
                 text: command.to_owned(),
                 status: None,
                 clickable: true,
             }
         })
         .collect();
-    let hints = if entries.get(selected).is_none() {
+    let has_selection = state.entries.get(state.selected).is_some();
+    drop(state);
+    let hints = if !has_selection {
         Vec::new()
     } else {
         vec![

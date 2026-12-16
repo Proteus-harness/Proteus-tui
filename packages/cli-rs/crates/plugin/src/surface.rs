@@ -18,7 +18,7 @@ use crate::image::Picture;
 use crate::interact::{self, Owner};
 use crate::limits;
 use crate::node::{Act, abi_mode};
-use crate::reconcile::{Env, Refused, Tree};
+use crate::reconcile::{Env, Measure, Measures, Refused, Tree, measure};
 use crate::{Claimed, Host, SlotInput, behave, slot};
 
 /// Runs a view or a canvas draw as one call of the plugin, named for its report, for the mount `Owner` stands for:
@@ -59,28 +59,17 @@ pub(crate) type Commands = Rc<dyn Fn(&Weak<()>) -> Vec<opencode_ui::keymap::TuiC
 /// another, also one opened again under the same key.
 static CONTENT: AtomicU64 = AtomicU64::new(1);
 
-/// The handle the next content gets, for a view in a library, which numbers its content from it.
-#[allow(dead_code)]
-pub(crate) fn next_content() -> u64 {
-    CONTENT.load(Ordering::Relaxed)
+/// Stage content on this view. Surface and claim mounts draw from the same handle sequence.
+pub(crate) fn give_content(given: &RefCell<ContentMap>, bytes: Vec<u8>) -> ContentRef {
+    let handle = ContentRef(CONTENT.fetch_add(1, Ordering::Relaxed));
+    drop(given.borrow_mut().insert(handle, Arc::from(bytes)));
+    handle
 }
 
-/// A handle for content a view in process gives.
-pub(crate) fn new_content() -> ContentRef {
-    ContentRef(CONTENT.fetch_add(1, Ordering::Relaxed))
-}
-
-/// A new mount's generation, never given twice: a library keeps a memo table by it, for surfaces and claimed parts
-/// alike.
+/// A new generation for each surface and claimed-part mount.
 pub(crate) fn generation() -> u64 {
     static GENERATION: AtomicU64 = AtomicU64::new(1);
     GENERATION.fetch_add(1, Ordering::Relaxed)
-}
-
-/// A library numbered `count` handles from [`next_content`]: none is given again.
-#[allow(dead_code)]
-pub(crate) fn took_content(from: u64, count: u64) {
-    CONTENT.fetch_max(from.saturating_add(count), Ordering::Relaxed);
 }
 
 /// A surface as the host mounts it: its name, where it shows, and whether its view reads the palette.
@@ -93,118 +82,11 @@ pub(crate) struct Place {
     pub notify: Vec<v2::Notify>,
 }
 
-/// Runs a surface's view for one mount, on either carrier.
-pub(crate) trait Viewer {
-    /// One call of the view: its tree, or `None` when the call failed, which failed the plugin.
-    fn view(&self, host: &dyn Host, viewing: Viewing<'_>) -> Option<Viewed>;
-    /// Whether the surface has a draw, which its canvases call.
-    fn draws(&self) -> bool {
-        false
-    }
-    /// One call of the draw for `canvas` of `mount` at `frame` ([`canvas::Draw`]): `None` when the plugin did not
-    /// run, else the list's bytes, or `None` to keep the list.
-    fn draw(
-        &self,
-        _host: &dyn Host,
-        _owner: &Rc<Owner>,
-        _mount: &v2::MountId,
-        _canvas: &str,
-        _frame: v2::Frame,
-    ) -> Option<Option<canvas::Drawn>> {
-        None
-    }
-    /// The mount ended; `focused` names its node that had the focus then.
-    fn forget(&self, _host: &dyn Host, _mount: &v2::MountId, _focused: Option<String>) {}
-    /// Frame `frame`'s geometry is final, and it laid the mount out: a carrier that pushes layout reads to its
-    /// plugin pushes what changed now.
-    fn laid_out(&self, _mount: &v2::MountId, _frame: u64) {}
-    /// A slot's first view before a solve shows a placeholder and waits for the room the solve gives it: the surface
-    /// views again after its first solve, also when the room equals the terminal's size that stood in.
-    fn waits_for_room(&self) -> bool {
-        false
-    }
-}
-
-/// What a view is given: the mount and its input, the mount's memo table in the host, and where the content it gives
-/// and releases goes.
-pub(crate) struct Viewing<'a> {
-    pub mount: &'a v2::MountId,
-    /// What the mount holds of the input: a view in process runs as its call, so its reads are the mount's.
-    pub owner: &'a Rc<Owner>,
-    pub input: &'a v2::SurfaceInput,
-    pub memo: &'a mut v2::Memo,
-    pub give: &'a mut dyn FnMut(ContentRef, Vec<u8>),
-    pub release: &'a mut dyn FnMut(ContentRef),
-    /// The keyed nodes the mount's tree holds at a key and under it, which a [`Node::Keep`] of the key holds again.
-    #[allow(dead_code)]
-    pub kept: &'a dyn Fn(&str) -> usize,
-    /// The height a solve laid the mount's root out at, 0 included; `None` before the first, when the input's size is
-    /// the screen's stand-in.
-    #[allow(dead_code)]
-    pub laid: Option<u16>,
-}
-
-/// What a view returned.
-pub(crate) struct Viewed {
-    /// `None` from a carrier whose plugin answers later (the pipe's): nothing new, and the mount keeps its tree.
-    pub node: Option<Node>,
-    /// The values the memo table of a library holds after the view; `None` for a table in the host.
-    pub memo: Option<usize>,
-    /// The node stands in for the plugin's first tree, which it has not given yet (the pipe's placeholder).
-    pub stand_in: bool,
-}
-
-/// A view in process: the plugin's own function, as one call of it, on the mount's memo table in the host; and the
-/// surface's draw, if it has one.
-pub(crate) struct Linked {
-    view: v2::ViewFn,
-    draw: Option<v2::DrawFn>,
-    call: Call,
-}
-
-impl Linked {
-    pub fn new(view: v2::ViewFn, draw: Option<v2::DrawFn>, call: Call) -> Self {
-        Self { view, draw, call }
-    }
-}
-
-impl Viewer for Linked {
-    fn view(&self, host: &dyn Host, viewing: Viewing<'_>) -> Option<Viewed> {
-        let Viewing { mount, owner, input, memo, give, release, .. } = viewing;
-        let mut node = None;
-        let called = (self.call)("view", host, owner, &mut |read| {
-            let mut content = |bytes: Vec<u8>| {
-                let handle = new_content();
-                give(handle, bytes);
-                handle
-            };
-            node = Some((self.view)(&mut v2::View::new(read, input, mount, memo, &mut content, release)));
-        });
-        called.then_some(())?;
-        Some(Viewed { node: Some(node?), memo: None, stand_in: false })
-    }
-
-    fn draws(&self) -> bool {
-        self.draw.is_some()
-    }
-
-    fn draw(
-        &self,
-        host: &dyn Host,
-        owner: &Rc<Owner>,
-        mount: &v2::MountId,
-        canvas: &str,
-        frame: v2::Frame,
-    ) -> Option<Option<canvas::Drawn>> {
-        let draw = self.draw.as_ref()?;
-        let (mut ran, mut list) = (false, None);
-        // A call that panicked set no list; one that was refused did not run.
-        (self.call)("draw", host, owner, &mut |read| {
-            ran = true;
-            list = draw(&mut v2::Draw { read, mount, canvas, frame });
-        });
-        ran.then(|| list.map(|list| Ok(list.into_bytes())))
-    }
+/// Built-in callbacks shared by the mounts of this surface. Both run through the owner's call boundary.
+pub(crate) struct Renderer {
+    pub view: v2::ViewFn,
+    pub draw: Option<v2::DrawFn>,
+    pub call: Call,
 }
 
 /// What the mounts of 2.0 surfaces hold now, counted per thread and per plugin outside any mount.
@@ -270,7 +152,7 @@ pub(crate) struct Surface {
     owner: Weak<dyn Host>,
     /// The plugin's ID, which its canvases' lists are charged to.
     plugin: Rc<str>,
-    viewer: Rc<dyn Viewer>,
+    renderer: Rc<Renderer>,
     /// How its canvases call the surface's draw.
     drawer: std::cell::OnceCell<Rc<canvas::Drawer>>,
     fail: Fail,
@@ -306,8 +188,6 @@ pub(crate) struct Surface {
     revision: Cell<Option<u64>>,
     /// The input the view last got, refilled for the next.
     viewed: RefCell<v2::SurfaceInput>,
-    /// What the content the mount holds costs, read once a handle.
-    measures: crate::reconcile::Measures,
     /// A view waits for the next frame's rows, with what changed for it ([`Surface::draw_next_frame`]).
     deferred: RefCell<Option<abi::Changed>>,
     images: Pictures,
@@ -572,33 +452,20 @@ fn decoded_into(
 
 /// What one call of the view returned and asked for; the host takes it only with its tree.
 struct Called {
-    /// `None` when the carrier's plugin answers later: nothing new.
-    node: Option<Node>,
-    staged: Staged,
+    node: Node,
+    staged: ContentMap,
     memo: v2::Memo,
-    /// The values a library's own table holds after the call; `None` when the table is `memo`.
-    remote: Option<usize>,
-    /// [`Viewed::stand_in`].
-    stand_in: bool,
 }
 
-/// The content a view gave, which goes with its tree when the host refuses it.
-#[derive(Default)]
-struct Staged {
-    given: HashMap<ContentRef, Arc<[u8]>>,
-}
+pub(crate) type ContentMap = HashMap<ContentRef, Arc<[u8]>>;
 
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) tree: Tree,
     memo: v2::Memo,
-    /// The memo values the ledger counts for the mount, in the host's table or the library's.
+    /// The memo entries charged to this mount, including while the view borrows its table.
     booked: i64,
-    /// The content the accepted views gave and did not release, each charged to the plugin.
-    content: HashMap<ContentRef, Arc<[u8]>>,
-    /// The content the accepted views gave past what the plugin may hold, and did not release: the host keeps none
-    /// of it, and a node that shows it is a placeholder.
-    dropped: HashSet<ContentRef>,
+    content: MountContent,
     /// The last accepted tree, keeps as they came.
     last: Option<Vec<Node>>,
     /// The last tree was refused, so the next view builds whole.
@@ -616,7 +483,7 @@ impl Surface {
         (key, path): (&str, &str),
         (slot_input, within): (&SlotInput, Option<crate::WeakSlot>),
         alive: Rc<()>,
-        viewer: Rc<dyn Viewer>,
+        renderer: Rc<Renderer>,
         fail: Fail,
         calls: behave::Calls,
         input: Rc<Input>,
@@ -639,7 +506,7 @@ impl Surface {
             owner: owner.clone(),
             images: Pictures::new(plugin.clone()),
             plugin,
-            viewer,
+            renderer,
             drawer: std::cell::OnceCell::new(),
             fail,
             path: path.to_owned(),
@@ -658,7 +525,6 @@ impl Surface {
             watch: RefCell::new(None),
             revision: Cell::new(host.local_revision()),
             viewed: RefCell::default(),
-            measures: crate::reconcile::Measures::default(),
             deferred: RefCell::new(None),
             pending: Cell::new(matches!(surface.at, v2::Place::Panel(_) | v2::Place::Overlay(_))),
             input: input.clone(),
@@ -668,7 +534,7 @@ impl Surface {
             handed: RefCell::default(),
         });
         book(&mounted.plugin, |ledger| ledger.mounts += 1);
-        if mounted.viewer.draws() {
+        if mounted.renderer.draw.is_some() {
             let (weak, fail) = (Rc::downgrade(&mounted), mounted.fail.clone());
             let drawer = canvas::Drawer {
                 owner: mounted.plugin.clone(),
@@ -742,13 +608,12 @@ impl Surface {
         mounted.root.on_resize(move |_, rect| {
             let Some(mounted) = weak.upgrade() else { return };
             // What `layout` named may have moved with it, also when it is first laid out.
-            let first = !mounted.laid.replace(true);
+            mounted.laid.set(true);
             behave::arm(&app);
             // Only a slot's root follows its content; a surface that fills its room follows every resize of it, as a
             // splitter drag gives.
             let latched = !mounted.fills && mounted.resized.get() >= 2;
-            let waits = first && !mounted.fills && mounted.viewer.waits_for_room();
-            if ((rect.width as u16, rect.height as u16) == mounted.seen.get() || latched) && !waits {
+            if (rect.width as u16, rect.height as u16) == mounted.seen.get() || latched {
                 return;
             }
             mounted.resized.set(mounted.resized.get() + 1);
@@ -784,13 +649,10 @@ impl Surface {
         self.draw_sized(host, changed);
     }
 
-    /// Settles a focus the mount's calls asked for before its tree held the node, with this view, the mount's next one
-    /// that gives a tree ([`Owner::settle_pending`]). A view that gives none (the pipe's, while the JS host builds the
-    /// revision) leaves it waiting; the last tree adopted again in a new theme ([`Surface::restyle`]) is no view.
-    /// `shows`: the view is the plugin's tree, not one standing in for it.
-    fn settle_pending(&self, host: &dyn Host, shows: bool) {
+    /// Only a successful view settles focus. Restyling the last tree is not a new view.
+    fn settle_pending(&self, host: &dyn Host) {
         if let Some(owner) = self.holder() {
-            owner.settle_pending(host, shows);
+            owner.settle_pending(host);
         }
     }
 
@@ -817,35 +679,30 @@ impl Surface {
                 let state = self.state.borrow();
                 state.last.is_none() || state.refused
             };
-            let Some(called) = self.call_view(host, &theme, full, changed) else {
+            let Some(Called { node, staged, mut memo }) = self.call_view(host, &theme, full, changed) else {
                 self.wipe();
                 return;
             };
-            let Some(node) = called.node else {
-                self.state.borrow_mut().memo = called.memo;
-                return;
-            };
-            let (mut memo, remote, shows) = (called.memo, called.remote, !called.stand_in);
             // A keep of the last tree's root keeps the mount as it is: nothing to adopt and no frame, when the pass
             // would change nothing: no node shows what the host reads again (a tool call's output), and the tree is in
             // the theme of the moment. The memo table stays as it is: the next view discards what this one staged.
-            if !full && called.staged.given.is_empty() && self.keeps_root(&node) && self.settled(&theme) {
+            if !full && staged.is_empty() && self.keeps_root(&node) && self.settled(&theme) {
                 let mut state = self.state.borrow_mut();
-                let size = remote.unwrap_or(memo.len()) as i64;
+                let size = memo.len() as i64;
                 book(&self.plugin, |ledger| ledger.memo_entries += size - state.booked);
                 (state.memo, state.booked) = (memo, size);
                 drop(state);
-                self.settle_pending(host, shows);
+                self.settle_pending(host);
                 return;
             }
-            let result = self.adopt(host, &theme, vec![node], &called.staged, full);
+            let result = self.adopt(host, &theme, vec![node], &staged, full);
             let mut state = self.state.borrow_mut();
             match result {
                 Ok(()) => {
                     if let Some(last) = &state.last {
                         memo.finish(last);
                     }
-                    let size = remote.unwrap_or(memo.len()) as i64;
+                    let size = memo.len() as i64;
                     book(&self.plugin, |ledger| ledger.memo_entries += size - state.booked);
                     (state.memo, state.booked, state.refused) = (memo, size, false);
                     drop(state);
@@ -855,13 +712,11 @@ impl Surface {
                         handed.clear();
                     }
                     drop(handed);
-                    self.settle_pending(host, shows);
+                    self.settle_pending(host);
                     return;
                 }
                 Err(refused) => {
-                    // Nothing of the refused call stays: the content it gave is dropped, its releases with it, and
-                    // the memo values go, as the next view builds whole (a library's own table too, as it is asked
-                    // for a whole tree).
+                    // Discard the refused tree's staged content and memo values before any full retry.
                     memo.clear();
                     book(&self.plugin, |ledger| ledger.memo_entries -= state.booked);
                     (state.memo, state.booked) = (memo, 0);
@@ -943,15 +798,15 @@ impl Surface {
         state.tree.take_drafts(&mut self.handed.borrow_mut());
         state.tree.clear(&self.root);
         state.last = None;
-        state.dropped.clear();
-        let (content, memo) = (std::mem::take(&mut state.content), std::mem::take(&mut state.booked));
+        state.content.dropped.clear();
+        let (content, memo) = (std::mem::take(&mut state.content.held), std::mem::take(&mut state.booked));
         state.memo.clear();
         self.release_content(&content);
         book(&self.plugin, |ledger| ledger.memo_entries -= memo);
     }
 
     /// Gives back what `content` held: the ledger's count and the plugin's charge.
-    fn release_content(&self, content: &HashMap<ContentRef, Arc<[u8]>>) {
+    fn release_content(&self, content: &ContentMap) {
         let bytes: u64 = content.values().map(|bytes| bytes.len() as u64).sum();
         limits::release(&self.plugin, limits::Kind::Content, bytes);
         book(&self.plugin, |ledger| {
@@ -967,7 +822,7 @@ impl Surface {
         match last {
             Some(last) if !self.palette => {
                 let theme = host.theme();
-                if let Err(refused) = self.adopt(host, &theme, last, &Staged::default(), false) {
+                if let Err(refused) = self.adopt(host, &theme, last, &ContentMap::default(), false) {
                     log::error!("surface {}: its last tree again: {refused}", self.id.surface);
                 }
             }
@@ -977,7 +832,7 @@ impl Surface {
 
     /// What the view returned and asked for; `None` when the call failed.
     fn call_view(&self, host: &dyn Host, theme: &Theme, full: bool, changed: &abi::Changed) -> Option<Called> {
-        // Only a surface that says it reads the palette gets it, on either carrier.
+        // Only a surface that says it reads the palette gets it.
         let palette = match self.palette {
             true => palette(&mut self.state.borrow_mut().palette, host, theme),
             false => v2::Palette::default(),
@@ -1013,9 +868,6 @@ impl Surface {
         // The view works on the mount's table; what it stages there the host keeps only with its tree.
         let mut memo = std::mem::take(&mut self.state.borrow_mut().memo);
         let given = RefCell::new(HashMap::new());
-        let mut give = |handle, bytes: Vec<u8>| {
-            given.borrow_mut().insert(handle, Arc::from(bytes));
-        };
         // A release is the plugin's word that it names the handle no more, so it holds also when the tree is
         // refused: the plugin forgot the handle either way.
         let mut release = |handle| {
@@ -1024,34 +876,29 @@ impl Surface {
                 return;
             }
             let mut state = self.state.borrow_mut();
-            state.dropped.remove(&handle);
             if let Some(bytes) = state.content.remove(&handle) {
                 drop(state);
                 self.release_content(&HashMap::from([(handle, bytes)]));
             }
         };
-        // Counted once, at the view's first keep.
-        let counts = std::cell::OnceCell::new();
-        let kept = |key: &str| self.state.borrow().tree.held_by(key, &counts);
-        let viewing = Viewing {
-            mount: &self.id,
-            owner: &owner,
-            input: &input,
-            memo: &mut memo,
-            give: &mut give,
-            release: &mut release,
-            kept: &kept,
-            // A hidden root takes no rows; its rect keeps the height of the last solve that showed it.
-            laid: self.laid.get().then(|| if self.root.is_visible() { self.root.rect().height as u16 } else { 0 }),
-        };
-        let viewed = self.viewer.view(host, viewing);
+        // Preserve the post-solve layout read before entering the plugin; its input is the size above.
+        if self.laid.get() && self.root.is_visible() {
+            let _ = self.root.rect();
+        }
+        let mut node = None;
+        let called = (self.renderer.call)("view", host, &owner, &mut |read| {
+            let mut content = |bytes| give_content(&given, bytes);
+            let mut view = v2::View::new(read, &input, &self.id, &mut memo, &mut content, &mut release);
+            node = Some((self.renderer.view)(&mut view));
+        });
+        let viewed = node.filter(|_| called);
         *self.viewed.borrow_mut() = input;
-        let Some(viewed) = viewed else {
+        let Some(node) = viewed else {
             self.state.borrow_mut().memo = memo;
             return None;
         };
-        let staged = Staged { given: given.take() };
-        Some(Called { node: viewed.node, staged, memo, remote: viewed.memo, stand_in: viewed.stand_in })
+        let staged = given.take();
+        Some(Called { node, staged, memo })
     }
 
     /// Adopts `nodes`, with the content `staged` gives, or refuses them and changes nothing.
@@ -1060,7 +907,7 @@ impl Surface {
         host: &dyn Host,
         theme: &Theme,
         mut nodes: Vec<Node>,
-        staged: &Staged,
+        staged: &ContentMap,
         full: bool,
     ) -> Result<(), Refused> {
         ADOPTED.set(ADOPTED.get() + 1);
@@ -1082,15 +929,13 @@ impl Surface {
         let focused =
             self.holder().map(|owner| owner.focused()).filter(|focused| focused.surface || focused.node.is_some());
         let mut state = self.state.borrow_mut();
-        let (admitted, over) = admit_content(&self.plugin, &staged.given);
-        let State { tree, content, last, dropped, .. } = &mut *state;
+        let State { tree, content, last, .. } = &mut *state;
+        let sources = content.stage(&self.plugin, staged);
         let restyled = !tree.styled_in(theme);
-        let unheld: HashSet<ContentRef> = dropped.union(&over).copied().collect();
         let mut result = Ok(());
         (self.host_time)(&mut || {
-            result = self.reconciling(host, theme, tree, content, staged, &unheld, full, |env, tree| {
-                tree.apply(env, &self.root, &nodes)
-            });
+            result =
+                self.reconciling(host, theme, tree, &sources, full, |env, tree| tree.apply(env, &self.root, &nodes));
         });
         let attempt = self.images.take_attempt();
         if let Err(refused) = result {
@@ -1126,19 +971,12 @@ impl Surface {
             self.root.visible(!tree.is_empty() && !tree.nodes.first().is_some_and(|root| root.node.is_hidden()));
         }
         *last = Some(tree.admitted(nodes));
-        for (handle, bytes) in &staged.given {
-            if over.contains(handle) {
-                dropped.insert(*handle);
-                continue;
-            }
+        sources.commit(|bytes| {
             book(&self.plugin, |ledger| {
                 ledger.content += 1;
-                ledger.content_bytes += bytes.len() as i64;
+                ledger.content_bytes += bytes;
             });
-            content.insert(*handle, bytes.clone());
-        }
-        limits::recharge(&self.plugin, limits::Kind::Content, 0, admitted);
-        self.measures.retain(|handle| content.contains_key(handle));
+        });
         drop(state);
         self.repaint(restyled);
         if let (Some(owner), Some(focused)) = (self.holder(), focused) {
@@ -1150,20 +988,25 @@ impl Surface {
 
     /// One call of the surface's draw for canvas `id` at `frame` ([`canvas::Draw`]).
     fn draw_canvas(&self, id: &str, frame: v2::Frame) -> Option<Option<canvas::Drawn>> {
-        self.viewer.draw(&*self.owner.upgrade()?, &self.holder()?, &self.id, id, frame)
+        let host = self.owner.upgrade()?;
+        let owner = self.holder()?;
+        let draw = self.renderer.draw.as_ref()?;
+        let (mut ran, mut list) = (false, None);
+        // A call that panicked set no list; one that was refused did not run.
+        (self.renderer.call)("draw", &*host, &owner, &mut |read| {
+            ran = true;
+            list = draw(&mut v2::Draw { read, mount: &self.id, canvas: id, frame });
+        });
+        ran.then(|| list.map(|list| Ok(list.into_bytes())))
     }
 
-    /// Calls `f` with what a reconcile of `tree` builds with: the content the mount holds and the view staged, and the
-    /// content it was given and could not hold (`unheld`).
-    #[allow(clippy::too_many_arguments)]
+    /// Reconcile a new tree or an existing list window against the same source rules.
     fn reconciling<R>(
         &self,
         host: &dyn Host,
         theme: &Theme,
         tree: &mut Tree,
-        content: &HashMap<ContentRef, Arc<[u8]>>,
-        staged: &Staged,
-        unheld: &HashSet<ContentRef>,
+        sources: &Admission<'_>,
         full: bool,
         f: impl FnOnce(&Env<'_>, &mut Tree) -> R,
     ) -> R {
@@ -1179,36 +1022,21 @@ impl Surface {
                 }
             }
         };
-        let held = |handle: &ContentRef| content.get(handle).or_else(|| staged.given.get(handle));
-        let source = |source: &Source| match source {
-            Source::Text(text) => Some(Rc::from(text.as_str())),
-            Source::Content(handle) => held(handle).map(|bytes| Rc::from(String::from_utf8_lossy(bytes).as_ref())),
-            Source::PartOutput(part) => part_output(host, part).map(|text| Rc::from(text.as_str())),
-        };
-        let measure = |source: &Source| match source {
-            Source::Content(handle) => held(handle).map(|bytes| self.measures.of(*handle, bytes)).unwrap_or_default(),
-            Source::Text(text) => crate::reconcile::measure(text),
-            Source::PartOutput(part) => {
-                part_output(host, part).map(|text| crate::reconcile::measure(&text)).unwrap_or_default()
-            }
-        };
         // An image is admitted and decoded once a source: nodes that show the same content share it.
         let image = |source: &Source| {
             let mount = self.weak() as Weak<dyn Shows>;
-            self.images.of(host.app(), source, |handle| held(handle).cloned(), mount)
+            self.images.of(host.app(), source, |handle| sources.bytes(handle).cloned(), mount)
         };
-        let has = |handle: ContentRef| held(&handle).is_some() || unheld.contains(&handle);
-        let dropped = |handle: ContentRef| unheld.contains(&handle);
         let owner = self.holder().map(|owner| Rc::downgrade(&owner));
         let env = Env {
             host,
             theme,
             act: &act,
             slot: &slot,
-            source: &source,
-            measure: &measure,
-            content: &has,
-            dropped: &dropped,
+            source: &|input| sources.text(host, input),
+            measure: &|input| sources.measure(host, input),
+            content: &|handle| sources.bytes(&handle).is_some() || sources.dropped(handle),
+            dropped: &|handle| sources.dropped(handle),
             image: &image,
             full,
             draw: self.drawer.get(),
@@ -1225,22 +1053,16 @@ impl Surface {
         let Some(host) = self.owner.upgrade() else { return false };
         let theme = host.theme();
         let mut state = self.state.borrow_mut();
-        let State { tree, content, dropped, .. } = &mut *state;
+        let State { tree, content, .. } = &mut *state;
         if !tree.has_lists() {
             return false;
         }
         let mut changed = false;
         (self.host_time)(&mut || {
-            changed = self.reconciling(
-                host.as_ref(),
-                &theme,
-                tree,
-                content,
-                &Staged::default(),
-                dropped,
-                false,
-                |env, tree| tree.resolve_lists(env),
-            );
+            let empty = ContentMap::default();
+            let sources = content.stage(&self.plugin, &empty);
+            changed =
+                self.reconciling(host.as_ref(), &theme, tree, &sources, false, |env, tree| tree.resolve_lists(env));
         });
         if changed {
             host.app().request_redraw();
@@ -1279,11 +1101,6 @@ impl Surface {
     /// What stands for the mount while it lives: what its route's commands and its scroll handler ask for ends with it.
     pub(crate) fn alive(&self) -> Weak<()> {
         Rc::downgrade(&self.alive)
-    }
-
-    /// Frame `frame`'s geometry is final and laid the mount out ([`Viewer::laid_out`]).
-    pub(crate) fn laid_out(&self, frame: u64) {
-        self.viewer.laid_out(&self.id, frame);
     }
 
     /// Whether a solve has laid its root out.
@@ -1337,9 +1154,9 @@ impl Drop for Surface {
     fn drop(&mut self) {
         // The plugin hears the mount end; a failed or disabled one's calls are refused and hear nothing.
         if let Some(host) = self.owner.upgrade() {
-            let focused = self.remounted.take().or_else(|| self.focused_node());
+            // Sample focus before notifying the host, as on remount.
+            let _focused = self.remounted.take().or_else(|| self.focused_node());
             self.tell_mount(&*host, false);
-            self.viewer.forget(&*host, &self.id, focused);
         }
         behave::detach(&self.app, self);
         if let Some(owner) = self.holder.get_mut().take() {
@@ -1352,7 +1169,7 @@ impl Drop for Surface {
         });
         self.images.release_all();
         let state = self.state.get_mut();
-        let (content, memo) = (std::mem::take(&mut state.content), state.booked);
+        let (content, memo) = (std::mem::take(&mut state.content.held), state.booked);
         self.release_content(&content);
         book(&self.plugin, |ledger| {
             ledger.mounts -= 1;
@@ -1521,19 +1338,82 @@ fn decode(app: &App, bytes: &[u8]) -> Picture {
     }
 }
 
-/// Which content of `staged` plugin `plugin` may hold beside what it holds, in the order the view gave it: the bytes
-/// admitted, and the handles past its share or the total, which the host does not keep.
-pub(crate) fn admit_content(plugin: &str, given: &HashMap<ContentRef, Arc<[u8]>>) -> (u64, HashSet<ContentRef>) {
-    let mut room = limits::room(plugin, limits::Kind::Content, 0);
-    let mut given: Vec<(&ContentRef, &Arc<[u8]>)> = given.iter().collect();
-    given.sort_by_key(|(handle, _)| handle.0);
-    let (mut admitted, mut over) = (0, HashSet::new());
-    for (handle, bytes) in given {
-        let size = bytes.len() as u64;
-        match room.checked_sub(size) {
-            Some(left) => (room, admitted) = (left, admitted + size),
-            None => drop(over.insert(*handle)),
+/// Both surfaces and claimed parts own their handles and their measurement cache until release.
+#[derive(Default)]
+pub(crate) struct MountContent {
+    pub(crate) held: ContentMap,
+    dropped: HashSet<ContentRef>,
+    measures: Measures,
+}
+
+/// A refusal drops the plan, not the mount's accepted content.
+pub(crate) struct Admission<'a> {
+    plugin: &'a str,
+    owner: &'a mut MountContent,
+    given: &'a ContentMap,
+    over: HashSet<ContentRef>,
+    admitted: u64,
+}
+
+impl MountContent {
+    pub(crate) fn remove(&mut self, handle: &ContentRef) -> Option<Arc<[u8]>> {
+        self.dropped.remove(handle);
+        self.held.remove(handle)
+    }
+
+    pub(crate) fn stage<'a>(&'a mut self, plugin: &'a str, given: &'a ContentMap) -> Admission<'a> {
+        // Plan in handle order, not hash order. A later, smaller item may still fit.
+        let mut room = if given.is_empty() { 0 } else { limits::room(plugin, limits::Kind::Content, 0) };
+        let mut ordered: Vec<_> = given.iter().collect();
+        ordered.sort_by_key(|(handle, _)| handle.0);
+        let (mut admitted, mut over) = (0, HashSet::new());
+        for (handle, bytes) in ordered {
+            let size = bytes.len() as u64;
+            match room.checked_sub(size) {
+                Some(left) => (room, admitted) = (left, admitted + size),
+                None => drop(over.insert(*handle)),
+            }
+        }
+        Admission { plugin, owner: self, given, over, admitted }
+    }
+}
+
+impl Admission<'_> {
+    pub(crate) fn bytes(&self, handle: &ContentRef) -> Option<&Arc<[u8]>> {
+        self.owner.held.get(handle).or_else(|| self.given.get(handle))
+    }
+
+    pub(crate) fn dropped(&self, handle: ContentRef) -> bool {
+        self.owner.dropped.contains(&handle) || self.over.contains(&handle)
+    }
+
+    pub(crate) fn text(&self, host: &dyn Host, source: &Source) -> Option<Rc<str>> {
+        match source {
+            Source::Text(text) => Some(Rc::from(text.as_str())),
+            Source::Content(id) => self.bytes(id).map(|bytes| Rc::from(String::from_utf8_lossy(bytes).as_ref())),
+            Source::PartOutput(part) => part_output(host, part).map(|text| Rc::from(text.as_str())),
         }
     }
-    (admitted, over)
+
+    pub(crate) fn measure(&self, host: &dyn Host, source: &Source) -> Measure {
+        match source {
+            Source::Content(id) => self.bytes(id).map(|bytes| self.owner.measures.of(*id, bytes)).unwrap_or_default(),
+            Source::Text(text) => measure(text),
+            Source::PartOutput(part) => part_output(host, part).as_deref().map(measure).unwrap_or_default(),
+        }
+    }
+
+    /// Only an accepted tree commits its handles. Each owner keeps its own ledger.
+    pub(crate) fn commit(self, mut book: impl FnMut(i64)) {
+        for (handle, bytes) in self.given {
+            if self.over.contains(handle) {
+                self.owner.dropped.insert(*handle);
+                continue;
+            }
+            book(bytes.len() as i64);
+            self.owner.held.insert(*handle, bytes.clone());
+        }
+        limits::recharge(self.plugin, limits::Kind::Content, 0, self.admitted);
+        self.owner.measures.retain(|handle| self.owner.held.contains_key(handle));
+    }
 }

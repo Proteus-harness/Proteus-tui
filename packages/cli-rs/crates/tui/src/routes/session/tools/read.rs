@@ -1,20 +1,21 @@
 //! File-read status and loaded paths.
 
-use super::dispatch::{Inline, Props, Status, finite, format_path, number};
-use super::generic::Disclosure;
+use super::dispatch::{Props, Status, format_path};
+use super::generic::Generic;
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
+use opencode_ui::tool_info::ToolKind;
 
 pub struct Read {
     root: View,
-    inline: Disclosure,
+    inline: Generic,
     loaded: View,
     shown: RefCell<Option<Vec<String>>>,
 }
 
 impl Read {
     pub fn new(cx: &Context<'_>) -> Self {
-        let inline = Disclosure::new(cx);
+        let inline = Generic::for_kind(cx, ToolKind::Read);
         let loaded = View::new(cx.app).column();
         let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(&loaded);
         Self { root, inline, loaded, shown: RefCell::default() }
@@ -24,46 +25,13 @@ impl Read {
         &self.root
     }
 
-    pub fn restyle(&self, _cx: &Context<'_>) {
-        self.inline.restyle();
+    pub fn restyle(&self, cx: &Context<'_>) {
+        self.inline.restyle(cx);
         self.shown.take();
     }
 
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
-        let path = props.input.any_path().or_else(|| props.input.get("file_path").non_empty());
-        let input = opencode_ui::tool_info::ReadInput(props.input);
-        let proteus = props.part.name == "read_file";
-        let label = if proteus { "read_file" } else { "Read" };
-        let mut text = format!("{label} {}", format_path(cx, path));
-        let start = props.input.get("start_line").value().or_else(|| input.offset().value());
-        if start.is_some() || input.limit().value().is_some() {
-            let offset = finite(start).unwrap_or(1.0);
-            text.push_str(&format!(":{}-", number(offset)));
-            if input.limit().truthy() {
-                let limit = finite(input.limit().value()).unwrap_or(0.0);
-                text.push_str(&number(offset + limit - 1.0));
-            }
-        }
-        let icon = match props.status() {
-            Status::Error => "✗",
-            Status::Unknown => "·",
-            _ if proteus => "✓",
-            _ => "→",
-        };
-        self.inline.set(
-            cx,
-            props,
-            Inline {
-                spinner: props.status() == Status::Running && path.is_some(),
-                text,
-                ..Inline::new(
-                    props,
-                    icon,
-                    if proteus { "Чтение файла…" } else { "Reading file…" },
-                    path.is_some() || !matches!(props.status(), Status::Running | Status::Streaming),
-                )
-            },
-        );
+        self.inline.update(cx, props);
 
         let loaded: Vec<String> = match props.metadata.get("loaded") {
             Some(Value::Array(items)) if props.status() == Status::Completed => {

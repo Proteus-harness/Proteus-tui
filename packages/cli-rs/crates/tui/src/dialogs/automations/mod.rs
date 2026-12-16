@@ -18,7 +18,7 @@ use opencode_util::time::{self, Zone};
 use crate::dialogs::execute::{self, guttered};
 use crate::dialogs::session_list::{basename, dialog_theme};
 use crate::prelude::*;
-use crate::routes::session::messages::shell::{collapse_command, collapse_tail, collapse_tool_output};
+use crate::routes::session::shell_output::{collapse_command, collapse_tail, collapse_tool_output};
 use format::{Offered, Tone};
 
 /// The dialog's key, for the list and the open automation alike.
@@ -786,23 +786,13 @@ impl Automations {
         };
         let foot = footer(cx, FooterProps { secondary: group(true), primary: group(false), ..FooterProps::default() });
 
-        let scroll_by = |rows: f64| {
-            let scroll = scroll.clone();
-            move |_: Option<&str>, _: Option<&KeyEvent>| {
-                scroll.scroll_by(0.0, rows);
-            }
-        };
         let mut commands: Vec<TuiCommand> = keys
             .into_iter()
             .map(|(key, title, run, _, _)| TuiCommand::inline(key, move |_, _| run()).title(title).group("Dialog"))
             .collect();
-        commands.extend([
-            TuiCommand::inline("escape", move |_, _| back()).title("Back").group("Dialog"),
-            TuiCommand::inline("up", scroll_by(-1.0)).group("Dialog"),
-            TuiCommand::inline("down", scroll_by(1.0)).group("Dialog"),
-            TuiCommand::inline("pageup", scroll_by(-10.0)).group("Dialog"),
-            TuiCommand::inline("pagedown", scroll_by(10.0)).group("Dialog"),
-        ]);
+        let escape = TuiCommand::inline("escape", move |_, _| back()).title("Back").group("Dialog");
+        let [up, down, previous, next] = super::scroll_steps(&scroll, ["up", "down"], "Dialog", || 10.0);
+        commands.extend([escape, up, down, previous, next]);
         cx.layer(KeymapLayer::new(commands));
         self.follow_resize(cx);
         layout_view(cx, &head, &View::new(app).child(&scroll), Some(&foot), DIALOG_INSET, 1)

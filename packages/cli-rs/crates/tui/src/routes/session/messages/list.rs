@@ -158,6 +158,8 @@ struct Model {
     /// The rows, oldest first. Shared, so rows update from them while the model is not borrowed.
     specs: Rc<Vec<Spec>>,
     weights: Vec<usize>,
+    /// Store flush used by the last full projection. Content-only patches do not advance it.
+    projected_at: Option<u64>,
     /// Each visible message's key and [`shape`] at the last render, by position.
     shapes: Vec<(MessageKey, u64)>,
     /// The visible messages have no idle marker (`legacy`), at the last render.
@@ -221,10 +223,25 @@ struct Look {
     keys: (u64, Rc<Keys>),
 }
 
+/// A window move borrows the committed projection through its existing shared handle. A full render
+/// owns the replacement until the widgets have been updated, with the model not borrowed.
+enum Rows {
+    Current(Rc<Vec<Spec>>),
+    New { specs: Vec<Spec>, weights: Vec<usize>, revision: u64 },
+}
+
+impl Rows {
+    fn specs(&self) -> &[Spec] {
+        match self {
+            Self::Current(specs) => specs,
+            Self::New { specs, .. } => specs,
+        }
+    }
+}
+
 /// A render's outcome, worked out from the model and the store before any widget is touched.
 struct Plan {
-    specs: Vec<Spec>,
-    weights: Vec<usize>,
+    rows: Rows,
     legacy: bool,
     /// The mounted rows, as a range of `specs`.
     window: Range<usize>,
@@ -482,7 +499,10 @@ impl Transcript {
 
     pub fn sync(&self, tui: &Tui, session: &SessionID, changes: &Changes) {
         if self.0.model.borrow().session.as_ref() != Some(session) {
-            self.0.model.borrow_mut().session = Some(session.clone());
+            let mut model = self.0.model.borrow_mut();
+            model.session = Some(session.clone());
+            model.projected_at = None;
+            drop(model);
             *self.0.groups.expanded.borrow_mut() = tui.tabs.expanded_groups(&session.0);
             self.0.toggles.0.borrow_mut().clear();
             self.clear_find_pinned(tui);
@@ -593,9 +613,16 @@ impl Transcript {
 
     /// Searchable transcript parts across all loaded rows (mounted and unmounted) in transcript order.
     pub fn find_parts(&self, tui: &Tui) -> Vec<FindPart> {
-        let Some(session) = self.session() else { return Vec::new() };
+        let mut parts = Vec::new();
+        self.visit_find_parts(tui, |key, text, markdown| parts.push(FindPart { key, text: text.to_owned(), markdown }));
+        parts
+    }
+
+    /// The callback runs inside the store read. No parser, plugin or mounting calls here.
+    pub(in crate::routes::session) fn visit_find_parts(&self, tui: &Tui, visit: impl FnMut(FindPartKey, &str, bool)) {
+        let Some(session) = self.session() else { return };
         let specs = self.0.model.borrow().specs.clone();
-        tui.data.read(|state| find::find_parts(&specs, Visible::of(state, &session).lookup))
+        tui.data.read(|state| find::visit_parts(&specs, Visible::of(state, &session).lookup, visit))
     }
 
     /// Refreshes Find highlights on mounted searchable rows (`User`, `TextPart`, `Compaction`).
@@ -606,32 +633,13 @@ impl Transcript {
     /// Mounts `BACKFILL_CHUNK` rows on each side of the row owning `key`, unless already mounted.
     pub fn mount_find_row(&self, tui: &Tui, key: &FindPartKey) -> bool {
         self.clear_resize_pin();
-        let inner = &self.0;
-        let Some(session) = self.session() else { return false };
-        let Some(msg_key) = tui.data.read(|state| state.transcript(&session)?.key(&key.message_id)) else {
-            return false;
-        };
-        let target = match key.part {
-            FindPartId::Message => RowKey::Message(msg_key),
-            FindPartId::Text(ordinal) => RowKey::Part(msg_key, Part::Text(ordinal)),
-        };
-        let window = {
-            let model = inner.model.borrow();
-            let Some(index) = model.specs.iter().position(|spec| spec.key() == target) else { return false };
-            let start = model.window_start();
-            let mounted = start <= index && index < model.window_end();
-            (!mounted).then(|| {
-                let start = grouping::rows_before(&model.weights, index, BACKFILL_CHUNK);
-                let end = grouping::rows_after(&model.weights, index, BACKFILL_CHUNK);
-                let start = if start == 0 { Start::Top } else { Start::Row(model.specs[start].key()) };
-                (start, (end < model.specs.len()).then_some(End::Index(end)))
-            })
-        };
-        if let Some((start, end)) = window {
-            inner.scroll.sticky(false);
-            inner.show(tui, start, end);
-        }
-        true
+        let Some(target) = self.find_key(tui, key) else { return false };
+        self.jump_to(tui, |spec| spec.key() == target)
+    }
+
+    fn find_key(&self, tui: &Tui, key: &FindPartKey) -> Option<RowKey> {
+        let session = self.session()?;
+        tui.data.read(|state| RowKey::find(state.transcript(&session)?, key))
     }
 
     /// Ensures every row in `keys` is mounted (in `rows` or in `find_pinned`) and updated with
@@ -644,15 +652,7 @@ impl Transcript {
         let Some(session) = self.session() else { return };
         let wanted: HashSet<RowKey> = tui.data.read(|state| {
             let Some(transcript) = state.transcript(&session) else { return HashSet::new() };
-            keys.iter()
-                .filter_map(|key| {
-                    let msg_key = transcript.key(&key.message_id)?;
-                    Some(match key.part {
-                        FindPartId::Message => RowKey::Message(msg_key),
-                        FindPartId::Text(ordinal) => RowKey::Part(msg_key, Part::Text(ordinal)),
-                    })
-                })
-                .collect()
+            keys.iter().filter_map(|key| RowKey::find(transcript, key)).collect()
         });
         *self.0.find_pinned_keys.borrow_mut() = wanted.clone();
         // Drop any previously pinned rows no longer needed for this query.
@@ -715,12 +715,7 @@ impl Transcript {
 
     /// Screen rect of the mounted row for `key`, if currently mounted.
     pub fn find_row_rect(&self, tui: &Tui, key: &FindPartKey) -> Option<Rect> {
-        let session = self.session()?;
-        let msg_key = tui.data.read(|state| state.transcript(&session)?.key(&key.message_id))?;
-        let target = match key.part {
-            FindPartId::Message => RowKey::Message(msg_key),
-            FindPartId::Text(ordinal) => RowKey::Part(msg_key, Part::Text(ordinal)),
-        };
+        let target = self.find_key(tui, key)?;
         self.0.rows.borrow().get(&target).map(|row| row.wrapper.rect())
     }
 
@@ -798,30 +793,28 @@ impl Transcript {
         self.clear_resize_pin();
         let inner = &self.0;
         // Use the store's rows even if the next sync has yet to paint them.
-        inner.render(tui, |_| false);
+        inner.render_window(tui, |_| false);
         let Some(session) = self.session() else { return false };
         let Some(key) = tui.data.read(|state| state.transcript(&session)?.key(id)) else { return false };
-        let window = {
-            let model = inner.model.borrow();
-            let index = model.specs.iter().position(|spec| {
-                let mut shows = false;
-                spec.messages(&mut |message| shows |= message == key);
-                shows
-            });
-            let Some(index) = index else { return false };
-            let start = model.window_start();
-            let mounted = start <= index && index < model.window_end();
-            (!mounted).then(|| {
-                let start = grouping::rows_before(&model.weights, index, BACKFILL_CHUNK);
-                let end = grouping::rows_after(&model.weights, index, BACKFILL_CHUNK);
-                let start = if start == 0 { Start::Top } else { Start::Row(model.specs[start].key()) };
-                (start, (end < model.specs.len()).then_some(End::Index(end)))
-            })
+        self.jump_to(tui, |spec| {
+            let mut shows = false;
+            spec.messages(&mut |message| shows |= message == key);
+            shows
+        })
+    }
+
+    /// Leave a mounted row alone. Only a jump outside the current window releases sticky scrolling.
+    fn jump_to(&self, tui: &Tui, matches: impl FnMut(&Spec) -> bool) -> bool {
+        let (start, end) = {
+            let model = self.0.model.borrow();
+            let Some(index) = model.specs.iter().position(matches) else { return false };
+            if model.window_start() <= index && index < model.window_end() {
+                return true;
+            }
+            model.around(index)
         };
-        if let Some((start, end)) = window {
-            inner.scroll.sticky(false);
-            inner.show(tui, start, end);
-        }
+        self.0.scroll.sticky(false);
+        self.0.show(tui, start, end);
         true
     }
 
@@ -941,16 +934,11 @@ impl Transcript {
     pub fn mount_around(&self, tui: &Tui, anchor: &ScrollAnchor) -> bool {
         self.clear_resize_pin();
         // Use the store's rows even if the next sync has yet to paint them.
-        self.0.render(tui, |_| false);
+        self.0.render_window(tui, |_| false);
         let Some(key) = self.row(tui, anchor) else { return false };
         let window = {
             let model = self.0.model.borrow();
-            model.specs.iter().position(|spec| spec.key() == key).map(|index| {
-                let start = grouping::rows_before(&model.weights, index, BACKFILL_CHUNK);
-                let end = grouping::rows_after(&model.weights, index, BACKFILL_CHUNK);
-                let start = if start == 0 { Start::Top } else { Start::Row(model.specs[start].key()) };
-                (start, (end < model.specs.len()).then_some(End::Index(end)))
-            })
+            model.specs.iter().position(|spec| spec.key() == key).map(|index| model.around(index))
         };
         let Some((start, end)) = window else { return false };
         self.0.show(tui, start, end);
@@ -1001,6 +989,15 @@ impl Transcript {
 }
 
 impl Model {
+    /// Find, message jumps and tab restoration center on the same weighted interval. Only restoration
+    /// must also center a row that is already mounted.
+    fn around(&self, index: usize) -> (Start, Option<End>) {
+        let start = grouping::rows_before(&self.weights, index, BACKFILL_CHUNK);
+        let end = grouping::rows_after(&self.weights, index, BACKFILL_CHUNK);
+        let start = if start == 0 { Start::Top } else { Start::Row(self.specs[start].key()) };
+        (start, (end < self.specs.len()).then_some(End::Index(end)))
+    }
+
     fn window_start(&self) -> usize {
         window_start(&self.start, &self.specs, &self.weights)
     }
@@ -1061,7 +1058,11 @@ impl Model {
         groups: &grouping::Settings,
         toggles: &Toggles,
         layout: (f32, u64),
+        revision: u64,
     ) -> Plan {
+        if self.projected_at == Some(revision) {
+            return self.window(Rows::Current(self.specs.clone()), self.legacy, layout);
+        }
         let lookup = visible.lookup;
         // Queued prompts belong to the dock rather than the transcript.
         let queued: HashSet<MessageKey> =
@@ -1084,8 +1085,17 @@ impl Model {
         }));
         let weights: Vec<usize> =
             specs.iter().map(|spec| groups.weight(spec, self.settings.hide_thinking, &lookup)).collect();
-        let start = window_start(&self.start, &specs, &weights);
-        let window = start..window_end(self.end.map(|end| end.index(&specs)), start, specs.len());
+        self.window(Rows::New { specs, weights, revision }, legacy(lookup.visible), layout)
+    }
+
+    fn window(&self, rows: Rows, legacy: bool, layout: (f32, u64)) -> Plan {
+        let specs = rows.specs();
+        let weights = match &rows {
+            Rows::Current(_) => &self.weights,
+            Rows::New { weights, .. } => weights,
+        };
+        let start = window_start(&self.start, specs, weights);
+        let window = start..window_end(self.end.map(|end| end.index(specs)), start, specs.len());
         let wanted: HashSet<RowKey> = specs[window.clone()].iter().map(Spec::key).collect();
         // Rows mounting above the first mounted one would push the reader's rows down; the next layout scrolls by
         // what they add (`pinAbove`).
@@ -1094,17 +1104,28 @@ impl Model {
         let dropped = self.dropped.filter(|(frame, _)| *frame == layout.1).map_or(0.0, |(_, height)| height);
         let pin = (above && !self.pin.as_ref().is_some_and(|pin| pin.live(layout.1)))
             .then_some(Pin { height: layout.0 - dropped, frame: layout.1 });
-        Plan { specs, weights, legacy: legacy(lookup.visible), window, wanted, pin }
+        Plan { rows, legacy, window, wanted, pin }
     }
 
     /// Takes `plan` as the transcript's rows, with `mounted` as the scroll box's children.
     fn commit(&mut self, plan: Plan, mounted: Vec<RowKey>, lookup: Messages<'_>) {
-        self.shapes.clear();
-        self.shapes.extend(lookup.visible.iter().enumerate().map(|(at, message)| (lookup.key_at(at), shape(message))));
+        if let Rows::New { specs, weights, revision } = plan.rows {
+            self.shapes.clear();
+            self.shapes
+                .extend(lookup.visible.iter().enumerate().map(|(at, message)| (lookup.key_at(at), shape(message))));
+            // Reuse the specs' box unless a row update still holds it.
+            match Rc::get_mut(&mut self.specs) {
+                Some(current) => *current = specs,
+                None => self.specs = Rc::new(specs),
+            }
+            self.weights = weights;
+            self.legacy = plan.legacy;
+            self.projected_at = Some(revision);
+        }
         let refs = &mut self.refs;
         refs.values_mut().for_each(Vec::clear);
         for index in plan.window.clone() {
-            plan.specs[index].messages(&mut |message| {
+            self.specs[index].messages(&mut |message| {
                 let indices = refs.entry(message).or_default();
                 if indices.last() != Some(&index) {
                     indices.push(index);
@@ -1118,13 +1139,8 @@ impl Model {
         // The end follows its last row from now on; a window that reaches the newest row follows new ones.
         let end = plan.window.end;
         self.end =
-            self.end.filter(|_| end > 0 && end < plan.specs.len()).map(|_| End::After(plan.specs[end - 1].key(), end));
-        // The specs' box is reused unless a row update still holds it.
-        match Rc::get_mut(&mut self.specs) {
-            Some(specs) => *specs = plan.specs,
-            None => self.specs = Rc::new(plan.specs),
-        }
-        (self.legacy, self.weights, self.mounted) = (plan.legacy, plan.weights, mounted);
+            self.end.filter(|_| end > 0 && end < self.specs.len()).map(|_| End::After(self.specs[end - 1].key(), end));
+        self.mounted = mounted;
         self.revision += 1;
     }
 }
@@ -1638,15 +1654,29 @@ impl Inner {
         }
     }
 
+    /// A store sync or a local change (settings, group disclosure, tool claims) can change row structure
+    /// even without a new store flush. Only a window move can reuse the last projection.
     fn render(&self, tui: &Tui, changed: impl Fn(MessageKey) -> bool) {
+        self.model.borrow_mut().projected_at = None;
+        self.render_window(tui, changed);
+    }
+
+    fn render_window(&self, tui: &Tui, changed: impl Fn(MessageKey) -> bool) {
         let Some(session) = self.model.borrow().session.clone() else { return };
         let (paint, keys) = self.look(tui);
         let find = self.find.borrow().snapshot();
         let layout = (self.scroll.content_view().rect().height, tui.app.frame_number());
         let stops = tui.data.read(|state| {
             let visible = Visible::of(state, &session);
-            self.model.borrow_mut().detached = state.has_newer_messages(&session);
-            let plan = self.model.borrow().plan(state, &visible, &self.groups, &self.toggles, layout);
+            let detached = state.has_newer_messages(&session);
+            let plan = {
+                let mut model = self.model.borrow_mut();
+                if model.detached != detached {
+                    model.detached = detached;
+                    model.projected_at = None;
+                }
+                model.plan(state, &visible, &self.groups, &self.toggles, layout, tui.data.revision())
+            };
             let mut mounted = std::mem::take(&mut self.model.borrow_mut().mounted);
             let cx = self.context(tui, state, &visible, (&paint, &keys), plan.legacy, find.as_ref());
             self.apply(&cx, &plan, changed, &mut mounted);
@@ -1695,7 +1725,8 @@ impl Inner {
             crate::features::release::dropped(cx.app, dropped_count);
         }
         mounted.retain(|key| plan.wanted.contains(key));
-        let window = &plan.specs[plan.window.clone()];
+        let specs = plan.rows.specs();
+        let window = &specs[plan.window.clone()];
         for spec in window {
             let key = spec.key();
             let mut touched = false;
@@ -1721,13 +1752,13 @@ impl Inner {
             }
         }
         if !pinned.is_empty() {
-            let valid: HashSet<RowKey> = plan.specs.iter().map(Spec::key).collect();
+            let valid: HashSet<RowKey> = specs.iter().map(Spec::key).collect();
             let before = pinned.len();
             pinned.retain(|key, _| valid.contains(key));
             if before > pinned.len() {
                 crate::features::release::dropped(cx.app, before - pinned.len());
             }
-            for spec in &plan.specs {
+            for spec in specs {
                 if let Some(row) = pinned.get(&spec.key()) {
                     let mut touched = false;
                     spec.messages(&mut |message| touched = touched || changed(message));
@@ -1998,7 +2029,7 @@ impl Inner {
         let mut model = self.model.borrow_mut();
         (model.start, model.end) = (start, end);
         drop(model);
-        self.render(tui, |_| false);
+        self.render_window(tui, |_| false);
     }
 
     /// Mounts [`BACKFILL_CHUNK`] more rows past the window's end (`down`) or before its start, and drops the rows more
@@ -2076,7 +2107,7 @@ impl Inner {
                     return;
                 };
                 inner.model.borrow_mut().end = Some(end);
-                inner.render(&tui, |_| false);
+                inner.render_window(&tui, |_| false);
                 inner.dropped(&tui, height);
             }),
         );
@@ -2601,6 +2632,14 @@ pub enum RowKey {
 }
 
 impl RowKey {
+    fn find(transcript: &opencode_store::Transcript, key: &FindPartKey) -> Option<Self> {
+        let message = transcript.key(&key.message_id)?;
+        Some(match key.part {
+            FindPartId::Message => Self::Message(message),
+            FindPartId::Text(ordinal) => Self::Part(message, Part::Text(ordinal)),
+        })
+    }
+
     /// The message the row shows, or starts with.
     fn message(self) -> Option<MessageKey> {
         match self {
@@ -3176,6 +3215,40 @@ mod tests {
         for change in changes {
             assert_ne!(edit(change), base);
         }
+    }
+
+    #[test]
+    fn a_window_move_reindexes_rows_without_reusing_another_page() {
+        let state = State::default();
+        let session: SessionID = "ses_window".into();
+        let list = messages(serde_json::Value::Array(
+            (0..160)
+                .map(|i| json!({ "id": format!("msg_{i}"), "type": "user", "text": "ok", "time": { "created": i } }))
+                .collect(),
+        ));
+        let lookup = Messages::of(&list);
+        let visible = Visible { session: &session, info: None, all: &list, lookup };
+        let groups = grouping::Settings::new(&Default::default());
+        let toggles = Toggles::default();
+        let plan = |model: &Model, revision| model.plan(&state, &visible, &groups, &toggles, (40., 1), revision);
+        let mut model = Model::default();
+        let first = plan(&model, 0);
+        let keys = |plan: &Plan| plan.rows.specs()[plan.window.clone()].iter().map(Spec::key).collect();
+        let tail = keys(&first);
+        model.commit(first, tail, lookup);
+        assert!(model.refs.contains_key(&MessageKey(159)));
+        (model.start, model.end) = model.around(0);
+        let moved = plan(&model, 0);
+        assert!(matches!(&moved.rows, Rows::Current(rows) if Rc::ptr_eq(rows, &model.specs)));
+        let head = keys(&moved);
+        model.commit(moved, head, lookup);
+        assert_eq!(model.refs.get(&MessageKey(0)).unwrap(), &[0]);
+        assert!(!model.refs.contains_key(&MessageKey(159)));
+        assert_eq!(model.window_end(), BACKFILL_CHUNK);
+        let next = Visible::of(&state, &session);
+        let empty = model.plan(&state, &next, &groups, &toggles, (40., 2), 1);
+        assert!(empty.rows.specs().is_empty());
+        assert_eq!(empty.window, 0..0);
     }
 
     #[test]

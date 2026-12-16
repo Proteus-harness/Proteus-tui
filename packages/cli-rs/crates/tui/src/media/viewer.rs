@@ -528,8 +528,8 @@ impl Viewer {
     /// Shows `items`, the gallery as read so far, around the current item, which goes on playing or staying zoomed.
     /// Until the scan ends, a gallery without the current item waits.
     pub(crate) fn update_items(&self, tui: &Tui, items: Vec<MediaItem>, scanning: bool) {
-        let source = media_source(&self.current());
-        if let Some(index) = items.iter().position(|item| media_source(item) == source) {
+        let (items, index) = super::model::selection(items, Some(&self.current()));
+        if let Some(index) = index {
             *self.items.borrow_mut() = items;
             self.index.set(index);
         }

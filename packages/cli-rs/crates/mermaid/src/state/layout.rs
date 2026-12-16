@@ -766,19 +766,15 @@ fn finalize(diagram: &Diagram, mut layout: Layout, budget: &mut i64) -> Result<L
     Ok(layout)
 }
 
-fn note_box(note: &Note, index: usize, left: i32, top: i32, size: &Size) -> NoteBox {
-    NoteBox {
-        id: format!("{}-note-{index}", note.target),
-        bounds: Bounds::rect(left, top, size.width, size.height),
-        note: note.clone(),
-        lines: size.lines.clone(),
-        connector: None,
-    }
-}
+type NotePlacement = (Bounds, NoteSide, NoteConnector);
 
-fn find_connector(search: &SearchSpace, note: &NoteBox, target: &Bounds, budget: &mut i64) -> Option<NoteConnector> {
-    let b = &note.bounds;
-    let right = note.note.side == NoteSide::Right;
+fn find_connector(
+    search: &SearchSpace,
+    b: &Bounds,
+    right: bool,
+    target: &Bounds,
+    budget: &mut i64,
+) -> Option<NoteConnector> {
     let connector_y = (b.top + 1).max(target.center_y.min(b.top + b.height - 2));
     let end = Point { x: if right { b.left - 1 } else { b.left + b.width }, y: connector_y };
     let goal = Point { x: end.x + if right { -1 } else { 1 }, y: end.y };
@@ -801,12 +797,11 @@ fn find_connector(search: &SearchSpace, note: &NoteBox, target: &Bounds, budget:
         return None;
     }
     for &start in starts.iter().filter(|&&p| is_free(p)) {
-        for points in [
-            vec![start, Point { x: start.x, y: goal.y }, goal, end],
-            vec![start, Point { x: goal.x, y: start.y }, goal, end],
-        ] {
+        for points in
+            [[start, Point { x: start.x, y: goal.y }, goal, end], [start, Point { x: goal.x, y: start.y }, goal, end]]
+        {
             if orthogonal_path_points(&points).into_iter().all(is_free) {
-                return Some(NoteConnector { connector_y, points });
+                return Some(NoteConnector { connector_y, points: points.to_vec() });
             }
         }
     }
@@ -831,37 +826,25 @@ fn place_notes(diagram: &Diagram, layout: &mut Layout, plans: &[RenderPlan], bud
             .filter(|(id, _)| !composite_ids.contains(id.as_str()))
             .map(|(id, b)| rect_claim(format!("state:{id}"), format!("state:{id}"), Role::Body, b)),
     );
-    let points = |path: &[(i32, i32)]| path.iter().map(|&(x, y)| Point { x, y }).collect::<Vec<_>>();
+    let route = |id: String, path: &[(i32, i32)]| {
+        let points = path.iter().map(|&(x, y)| Point { x, y }).collect::<Vec<_>>();
+        path_claim(id.clone(), id, Role::Route, &points)
+    };
     let mut reserved = note_space.add(plans.iter().enumerate().flat_map(|(i, plan)| {
         let n = plan.path.len();
         [
-            path_claim(
-                format!("transition-terminal:{i}:source"),
-                format!("transition-terminal:{i}:source"),
-                Role::Route,
-                &points(&plan.path[..2.min(n)]),
-            ),
-            path_claim(
-                format!("transition-terminal:{i}:target"),
-                format!("transition-terminal:{i}:target"),
-                Role::Route,
-                &points(&plan.path[n.saturating_sub(2)..]),
-            ),
+            route(format!("transition-terminal:{i}:source"), &plan.path[..2.min(n)]),
+            route(format!("transition-terminal:{i}:target"), &plan.path[n.saturating_sub(2)..]),
         ]
     }));
     let mut space = reserved.add(plans.iter().enumerate().flat_map(|(i, plan)| {
-        let mut claims =
-            vec![path_claim(format!("transition:{i}"), format!("transition:{i}"), Role::Route, &points(&plan.path))];
-        if let Some(label) = &plan.label {
+        let path = route(format!("transition:{i}"), &plan.path);
+        let label = plan.label.as_ref().map(|label| {
+            let id = format!("transition-label:{i}");
             let w = label.lines.iter().map(|l| width(l)).max().unwrap_or(0);
-            claims.push(rect_claim(
-                format!("transition-label:{i}"),
-                format!("transition-label:{i}"),
-                Role::Label,
-                &Bounds::rect(label.x, label.y, w, label.lines.len() as i32),
-            ));
-        }
-        claims
+            rect_claim(id.clone(), id, Role::Label, &Bounds::rect(label.x, label.y, w, label.lines.len() as i32))
+        });
+        std::iter::once(path).chain(label)
     }));
     let body_policy = Policy { contacts: Vec::new(), clearance: ClearancePolicy::All(Clearance { x: 1, y: 1 }) };
     let mut placed: Vec<NoteBox> = Vec::new();
@@ -871,43 +854,43 @@ fn place_notes(diagram: &Diagram, layout: &mut Layout, plans: &[RenderPlan], bud
         let right = note.side == NoteSide::Right;
         let base_left = if right { target.left + target.width + 4 } else { target.left - size.width - 4 };
         let base_top = target.center_y - size.height.div_euclid(2);
-        let mut tops = vec![base_top, target.top - size.height - 2, target.top + target.height + 2];
-        for distance in 0..12 {
-            tops.extend([base_top - distance - 1, base_top + distance + 1]);
-        }
-        let candidates: Vec<NoteBox> = (0..5)
-            .flat_map(|outward| {
-                let left = base_left + if right { 1 } else { -1 } * outward * (size.width + 2);
-                tops.iter().map(move |&top| (left, top)).collect::<Vec<_>>()
-            })
-            .map(|(left, top)| note_box(note, index, left, top, &size))
-            .collect();
+        let tops = [base_top, target.top - size.height - 2, target.top + target.height + 2]
+            .into_iter()
+            .chain((1..=12).flat_map(|d| [base_top - d, base_top + d]));
+        let positions = (0..5).flat_map(|outward| {
+            let left = base_left + if right { 1 } else { -1 } * outward * (size.width + 2);
+            tops.clone().map(move |top| Bounds::rect(left, top, size.width, size.height))
+        });
         let owner = format!("note:{index}");
-        let find = |candidate_space: &SpatialIndex, limit: usize, budget: &mut i64| -> Option<NoteBox> {
+        let find = |candidate_space: &SpatialIndex, limit: usize, budget: &mut i64| {
             let search = search_space(candidate_space, |role| if role == Role::Label { 1 } else { 0 });
-            for bound in candidates.iter().take(limit) {
-                if bound.bounds.left < 0 {
+            for b in positions.clone().take(limit) {
+                if b.left < 0
+                    || !candidate_space
+                        .is_free(&rect_claim(format!("{owner}:body"), owner.clone(), Role::Body, &b), &body_policy)
+                {
                     continue;
                 }
-                if !candidate_space.is_free(
-                    &rect_claim(format!("{owner}:body"), owner.clone(), Role::Body, &bound.bounds),
-                    &body_policy,
-                ) {
-                    continue;
-                }
-                if let Some(connector) = find_connector(&search, bound, &target, budget) {
-                    return Some(NoteBox { connector: Some(connector), ..bound.clone() });
+                if let Some(connector) = find_connector(&search, &b, right, &target, budget) {
+                    return Some((b, note.side, connector));
                 }
             }
             None
         };
-        let placement = match find(&space, 1, budget)
+        let (bounds, side, connector) = match find(&space, 1, budget)
             .or_else(|| find(&note_space, 1, budget))
             .or_else(|| find(&space, MAX_STRICT_NOTE_PLACEMENTS, budget))
-            .or_else(|| find(&reserved, candidates.len(), budget))
+            .or_else(|| find(&reserved, usize::MAX, budget))
         {
             Some(placement) => placement,
             None => outside_placement(&note_space, note, index, &target, &size)?,
+        };
+        let placement = NoteBox {
+            id: format!("{}-note-{index}", note.target),
+            bounds,
+            note: Note { side, ..note.clone() },
+            lines: size.lines,
+            connector: Some(connector),
         };
         let claims = [
             rect_claim(format!("{owner}:body"), owner.clone(), Role::Body, &placement.bounds),
@@ -915,12 +898,12 @@ fn place_notes(diagram: &Diagram, layout: &mut Layout, plans: &[RenderPlan], bud
                 format!("{owner}:connector"),
                 owner.clone(),
                 Role::Boundary,
-                &placement.connector.as_ref().map(|c| c.points.clone()).unwrap_or_default(),
+                placement.connector.as_ref().map_or(&[][..], |c| c.points.as_slice()),
             ),
         ];
-        note_space = note_space.add(claims.clone());
-        reserved = reserved.add(claims.clone());
-        space = space.add(claims);
+        note_space = note_space.with_claims(claims.clone());
+        reserved = reserved.with_claims(claims.clone());
+        space = space.with_claims(claims);
         placed.push(placement);
     }
     layout.notes = placed;
@@ -933,13 +916,14 @@ fn outside_placement(
     index: usize,
     target: &Bounds,
     size: &Size,
-) -> Result<NoteBox, String> {
+) -> Result<NotePlacement, String> {
     let search = search_space(space, |_| 0);
     let top = search.max_y + 4;
     let owner = format!("note:{index}:outside");
     let body_policy = Policy { contacts: Vec::new(), clearance: ClearancePolicy::All(Clearance { x: 1, y: 1 }) };
-    let fits = |bound: &NoteBox, points: &[Point]| {
-        space.is_free(&rect_claim(format!("{owner}:body"), owner.clone(), Role::Body, &bound.bounds), &body_policy)
+    let at = |left, top| Bounds::rect(left, top, size.width, size.height);
+    let fits = |bound: &Bounds, points: &[Point]| {
+        space.is_free(&rect_claim(format!("{owner}:body"), owner.clone(), Role::Body, bound), &body_policy)
             && space.is_free(
                 &path_claim(format!("{owner}:connector"), owner.clone(), Role::Boundary, points),
                 &Policy::default(),
@@ -947,79 +931,69 @@ fn outside_placement(
     };
     let other = if note.side == NoteSide::Left { NoteSide::Right } else { NoteSide::Left };
     for side in [note.side, other] {
-        let sided = Note { side, ..note.clone() };
         let left_side = side == NoteSide::Left;
-        let aligned = note_box(
-            &sided,
-            index,
+        let ab = at(
             if left_side { search.min_x - size.width - 4 } else { search.max_x + 4 },
             target.center_y - size.height.div_euclid(2),
-            size,
         );
-        let ab = aligned.bounds;
         let note_x = if left_side { ab.left + ab.width } else { ab.left - 1 };
         let connector_y = (ab.top + 1).max(target.center_y.min(ab.top + ab.height - 2));
         let target_x = if left_side { target.left - 1 } else { target.left + target.width };
-        let points = vec![Point { x: target_x, y: target.center_y }, Point { x: note_x, y: connector_y }];
-        if fits(&aligned, &points) {
-            return Ok(NoteBox { connector: Some(NoteConnector { connector_y, points }), ..aligned });
+        let points = [Point { x: target_x, y: target.center_y }, Point { x: note_x, y: connector_y }];
+        if fits(&ab, &points) {
+            return Ok((ab, side, NoteConnector { connector_y, points: points.to_vec() }));
         }
         let rail_x = if left_side { search.min_x - 2 } else { search.max_x + 2 };
-        let bound = note_box(&sided, index, if left_side { rail_x - size.width - 2 } else { rail_x + 3 }, top, size);
-        let bb = bound.bounds;
-        let note_x = if left_side { bb.left + bb.width } else { bb.left - 1 };
-        let connector_y = bb.top + 1;
-        let side_x = if left_side { target.left - 1 } else { target.left + target.width };
-        let mut escapes: Vec<Vec<Point>> = [target.top, target.center_y, target.top + target.height - 1]
-            .into_iter()
-            .map(|y| vec![Point { x: side_x, y }, Point { x: rail_x, y }])
-            .collect();
-        escapes.push(vec![Point { x: target.center_x, y: target.top - 1 }, Point { x: rail_x, y: target.top - 1 }]);
-        escapes.push(vec![
+        let b = at(if left_side { rail_x - size.width - 2 } else { rail_x + 3 }, top);
+        let note_x = if left_side { b.left + b.width } else { b.left - 1 };
+        let connector_y = b.top + 1;
+        for start in [
+            Point { x: target_x, y: target.top },
+            Point { x: target_x, y: target.center_y },
+            Point { x: target_x, y: target.top + target.height - 1 },
+            Point { x: target.center_x, y: target.top - 1 },
             Point { x: target.center_x, y: target.top + target.height },
-            Point { x: rail_x, y: target.top + target.height },
-        ]);
-        for escape in escapes {
-            let mut points = escape;
-            points.extend([Point { x: rail_x, y: connector_y }, Point { x: note_x, y: connector_y }]);
-            if fits(&bound, &points) {
-                return Ok(NoteBox { connector: Some(NoteConnector { connector_y, points }), ..bound });
+        ] {
+            let points = [
+                start,
+                Point { x: rail_x, y: start.y },
+                Point { x: rail_x, y: connector_y },
+                Point { x: note_x, y: connector_y },
+            ];
+            if fits(&b, &points) {
+                return Ok((b, side, NoteConnector { connector_y, points: points.to_vec() }));
             }
         }
     }
     for below in [true, false] {
         let rail_y = if below { search.max_y + 2 } else { search.min_y - 2 };
         let left_side = note.side == NoteSide::Left;
-        let bound = note_box(
-            note,
-            index,
+        let b = at(
             if left_side { search.min_x - size.width - 4 } else { search.max_x + 4 },
             if below { rail_y + 2 } else { rail_y - size.height - 2 },
-            size,
         );
-        let bb = bound.bounds;
-        let note_x = if left_side { bb.left + bb.width } else { bb.left - 1 };
-        let connector_y = bb.top + 1;
+        let note_x = if left_side { b.left + b.width } else { b.left - 1 };
+        let connector_y = b.top + 1;
         let target_y = if below { target.top + target.height } else { target.top - 1 };
-        let mut escapes: Vec<Vec<Point>> = [target.left, target.center_x, target.left + target.width - 1]
-            .into_iter()
-            .map(|x| vec![Point { x, y: target_y }, Point { x, y: rail_y }])
-            .collect();
-        escapes.push(vec![
-            Point { x: target.left, y: target_y },
-            Point { x: target.left - 1, y: target_y },
-            Point { x: target.left - 1, y: rail_y },
-        ]);
-        escapes.push(vec![
-            Point { x: target.left + target.width - 1, y: target_y },
-            Point { x: target.left + target.width, y: target_y },
-            Point { x: target.left + target.width, y: rail_y },
-        ]);
-        for escape in escapes {
-            let mut points = escape;
-            points.extend([Point { x: note_x, y: rail_y }, Point { x: note_x, y: connector_y }]);
-            if fits(&bound, &points) {
-                return Ok(NoteBox { connector: Some(NoteConnector { connector_y, points }), ..bound });
+        let right = target.left + target.width - 1;
+        for (x, turn) in [
+            (target.left, target.left),
+            (target.center_x, target.center_x),
+            (right, right),
+            (target.left, target.left - 1),
+            (right, right + 1),
+        ] {
+            let mut points = vec![Point { x, y: target_y }];
+            if x != turn {
+                points.push(Point { x: turn, y: target_y });
+            }
+            points.extend([
+                Point { x: turn, y: rail_y },
+                Point { x: note_x, y: rail_y },
+                Point { x: note_x, y: connector_y },
+            ]);
+            if fits(&b, &points) {
+                return Ok((b, note.side, NoteConnector { connector_y, points }));
             }
         }
     }

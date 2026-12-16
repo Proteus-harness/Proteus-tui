@@ -116,15 +116,6 @@ thread_local! {
     static WAITING: RefCell<Option<Box<dyn Fn()>>> = RefCell::default();
 }
 
-/// Forgets this thread's last hash of the tree `target`: the next [`Artifact::tree`] of it reads every file, however
-/// its entries' metadata stayed.
-#[cfg(script)]
-pub(crate) fn forget(target: &Path) {
-    if let Ok(path) = std::fs::canonicalize(target) {
-        TREES.with(|trees| trees.borrow_mut().remove(&path));
-    }
-}
-
 /// The bytes of plugin files this thread read to hash them so far.
 #[doc(hidden)]
 pub fn hashed() -> u64 {
@@ -332,13 +323,6 @@ impl<R: Read, W: std::io::Write> Read for Tee<'_, R, W> {
         self.1.write_all(&buffer[..read])?;
         Ok(read)
     }
-}
-
-/// The SHA-256 in hex of the file at `path`, counted in [`hashed`].
-#[cfg(script)]
-pub(crate) fn digest_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    sha256(&mut file).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// The SHA-256 in hex of what `reader` holds, refused past [`LIMIT`].

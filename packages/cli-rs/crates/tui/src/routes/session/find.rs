@@ -60,6 +60,19 @@ pub struct FindMatch {
 pub struct FindList(Vec<(FindPartKey, usize)>);
 
 impl FindList {
+    pub(super) fn from_counts(counts: impl IntoIterator<Item = (FindPartKey, usize)>) -> Self {
+        // Do not collect in place: a cold plan can hold an entire transcript of zero-hit entries.
+        let mut matches = Vec::new();
+        let mut total = 0;
+        for (key, count) in counts {
+            if count > 0 {
+                total += count;
+                matches.push((key, total));
+            }
+        }
+        Self(matches)
+    }
+
     pub fn total(&self) -> usize {
         self.0.last().map_or(0, |(_, end)| *end)
     }
@@ -106,6 +119,12 @@ impl PartialEq for FindPattern {
 
 impl Eq for FindPattern {}
 
+impl FindPattern {
+    pub(super) fn count(&self, text: &str) -> usize {
+        self.regex.find_iter(text).count()
+    }
+}
+
 /// Plain, case-insensitive text; surrounding whitespace in the query is ignored.
 pub fn find_pattern(query: &str) -> Option<FindPattern> {
     let trimmed = query.trim();
@@ -138,17 +157,19 @@ pub fn find_ranges(text: &str, pattern: Option<&FindPattern>) -> Vec<FindRange> 
 /// reasoning or tool output.
 pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
     let mut parts = Vec::new();
+    visit_parts(specs, lookup, |key, text, markdown| parts.push(FindPart { key, text: text.to_owned(), markdown }));
+    parts
+}
+
+/// Visit the source in place. Only a caller that needs to keep a part past the store read must copy it.
+pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl FnMut(FindPartKey, &str, bool)) {
     for spec in specs {
         match spec {
             Spec::Message(key) => {
                 let Some(message) = lookup.get(*key) else { continue };
                 match message {
                     SessionMessageInfo::User(user) if !user.text.is_empty() => {
-                        parts.push(FindPart {
-                            key: FindPartKey::message(&user.id.0),
-                            text: user.text.clone(),
-                            markdown: false,
-                        });
+                        visit(FindPartKey::message(&user.id.0), &user.text, false);
                     }
                     SessionMessageInfo::Compaction(compaction) => {
                         let text = match compaction {
@@ -159,11 +180,7 @@ pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
                             _ => "",
                         };
                         if !text.is_empty() {
-                            parts.push(FindPart {
-                                key: FindPartKey::message(message.id()),
-                                text: text.to_owned(),
-                                markdown: true,
-                            });
+                            visit(FindPartKey::message(message.id()), text, true);
                         }
                     }
                     _ => {}
@@ -174,17 +191,12 @@ pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
                 let Some(SessionMessageAssistantContentItem::Text(text)) = part.resolve(assistant) else { continue };
                 let trimmed = text.text.trim();
                 if !trimmed.is_empty() {
-                    parts.push(FindPart {
-                        key: FindPartKey::text(&assistant.id.0, *ordinal),
-                        text: trimmed.to_owned(),
-                        markdown: true,
-                    });
+                    visit(FindPartKey::text(&assistant.id.0, *ordinal), trimmed, true);
                 }
             }
             _ => {}
         }
     }
-    parts
 }
 
 /// Each part's matches, counted by `count_part` over its rendered text model.
@@ -194,13 +206,10 @@ pub fn find_matches(
     mut count_part: impl FnMut(&FindPart, &FindPattern) -> usize,
 ) -> FindList {
     let Some(pattern) = pattern else { return FindList::default() };
-    let mut total = 0;
-    let parts = parts.iter().filter_map(|part| {
+    FindList::from_counts(parts.iter().filter_map(|part| {
         let count = count_part(part, pattern);
-        total += count;
-        (count > 0).then(|| (part.key.clone(), total))
-    });
-    FindList(parts.collect())
+        (count > 0).then(|| (part.key.clone(), count))
+    }))
 }
 
 /// Splits spans at `ranges` (byte offsets into their joined text) and paints each covered piece
@@ -212,50 +221,7 @@ pub fn paint_spans(
     current: Option<usize>,
     theme: &Theme,
 ) -> Vec<Span<'static>> {
-    if ranges.is_empty() {
-        return spans;
-    }
-    let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
-    let mut offset = 0usize;
-    for span in spans {
-        let start = offset;
-        let len = span.content.len();
-        offset += len;
-        let covering: Vec<(usize, FindRange)> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, range)| range.start < offset && range.end > start)
-            .map(|(index, range)| (index, *range))
-            .collect();
-        if covering.is_empty() {
-            out.push(span);
-            continue;
-        }
-        let mut pos = start;
-        for (index, range) in covering {
-            let cut_start = range.start.max(start);
-            let cut_end = range.end.min(offset);
-            if cut_start > pos {
-                out.push(slice_span(&span, pos - start, cut_start - start));
-            }
-            if cut_end > cut_start {
-                let mut piece = slice_span(&span, cut_start - start, cut_end - start);
-                let occurrence = first_occurrence + index;
-                if current == Some(occurrence) {
-                    piece.style.fg = Some(theme.find.text.current);
-                    piece.style.bg = Some(theme.find.background.current);
-                } else {
-                    piece.style.bg = Some(theme.find.background.r#match);
-                }
-                out.push(piece);
-            }
-            pos = cut_end;
-        }
-        if pos < offset {
-            out.push(slice_span(&span, pos - start, len));
-        }
-    }
-    out
+    paint_ranges(spans, ranges, first_occurrence, current, theme, |span| span)
 }
 
 /// Splits `InlineSpan`s at `ranges` and paints covered pieces, preserving links, click targets,
@@ -267,60 +233,71 @@ pub fn paint_inline_spans(
     current: Option<usize>,
     theme: &Theme,
 ) -> Vec<InlineSpan> {
+    paint_ranges(spans, ranges, first_occurrence, current, theme, |inline| &mut inline.span)
+}
+
+fn paint_ranges<T: Clone>(
+    spans: Vec<T>,
+    ranges: &[FindRange],
+    first_occurrence: usize,
+    current: Option<usize>,
+    theme: &Theme,
+    text: impl Fn(&mut T) -> &mut Span<'static>,
+) -> Vec<T> {
     if ranges.is_empty() {
         return spans;
     }
+    // find_ranges produces ordered, non-overlapping matches. Keep the original indices
+    // across span boundaries, and keep accepting hand-built lists in caller order.
+    let ordered = ranges.is_sorted_by_key(|range| range.start);
+    let mut remaining = ranges.iter().enumerate().peekable();
     let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
     let mut offset = 0usize;
-    for span in spans {
+    for mut span in spans {
         let start = offset;
-        let len = span.span.content.len();
-        offset += len;
-        let covering: Vec<(usize, FindRange)> = ranges
-            .iter()
-            .enumerate()
+        offset += text(&mut span).content.len();
+        while remaining.next_if(|(_, range)| range.end <= start).is_some() {}
+        let mut covering = remaining
+            .clone()
+            .take_while(|(_, range)| !ordered || range.start < offset)
             .filter(|(_, range)| range.start < offset && range.end > start)
-            .map(|(index, range)| (index, *range))
-            .collect();
-        if covering.is_empty() {
+            .peekable();
+        if covering.peek().is_none() {
             out.push(span);
             continue;
         }
+        // Clone only the style, link and inline metadata, never the whole source text per piece.
+        let content = std::mem::take(&mut text(&mut span).content);
+        let slice = |from: usize, to: usize| {
+            let mut piece = span.clone();
+            text(&mut piece).content = content[from - start..to - start].to_owned().into();
+            piece
+        };
         let mut pos = start;
         for (index, range) in covering {
             let cut_start = range.start.max(start);
             let cut_end = range.end.min(offset);
             if cut_start > pos {
-                out.push(slice_inline_span(&span, pos - start, cut_start - start));
+                out.push(slice(pos, cut_start));
             }
             if cut_end > cut_start {
-                let mut piece = slice_inline_span(&span, cut_start - start, cut_end - start);
-                let occurrence = first_occurrence + index;
-                if current == Some(occurrence) {
-                    piece.span.style.fg = Some(theme.find.text.current);
-                    piece.span.style.bg = Some(theme.find.background.current);
+                let mut piece = slice(cut_start, cut_end);
+                let style = &mut text(&mut piece).style;
+                if current == Some(first_occurrence + index) {
+                    style.fg = Some(theme.find.text.current);
+                    style.bg = Some(theme.find.background.current);
                 } else {
-                    piece.span.style.bg = Some(theme.find.background.r#match);
+                    style.bg = Some(theme.find.background.r#match);
                 }
                 out.push(piece);
             }
             pos = cut_end;
         }
         if pos < offset {
-            out.push(slice_inline_span(&span, pos - start, len));
+            out.push(slice(pos, offset));
         }
     }
     out
-}
-
-fn slice_span(span: &Span<'static>, start: usize, end: usize) -> Span<'static> {
-    Span { content: span.content[start..end].to_owned().into(), style: span.style, link: span.link.clone() }
-}
-
-fn slice_inline_span(span: &InlineSpan, start: usize, end: usize) -> InlineSpan {
-    let mut piece = span.clone();
-    piece.span = slice_span(&span.span, start, end);
-    piece
 }
 
 /// Visual row (0-based) from the top of a word-wrapped text widget showing `byte_offset`.
@@ -538,6 +515,25 @@ mod tests {
         );
         assert_eq!(current[1].style.fg, Some(theme.find.text.current));
         assert_eq!(current[1].style.bg, Some(theme.find.background.current));
+    }
+
+    #[test]
+    fn paints_inline_matches_across_links_without_losing_click_targets() {
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let mut link = InlineSpan::from(Span::raw("βγ").link("https://example.org"));
+        link.target = Some("session".to_owned());
+        link.code = true;
+        let spans = vec![InlineSpan::from(Span::raw("αβ")), link];
+        let ranges = find_ranges("αββγ", find_pattern("ββ").as_ref());
+        let painted = paint_inline_spans(spans, &ranges, 3, Some(3), &theme);
+        let text: Vec<&str> = painted.iter().map(|piece| piece.span.content.as_ref()).collect();
+        assert_eq!(text, ["α", "β", "β", "γ"]);
+        for (index, piece) in painted.iter().enumerate() {
+            assert_eq!(piece.span.style.bg, matches!(index, 1 | 2).then_some(theme.find.background.current));
+            assert_eq!(piece.span.link.is_some(), index >= 2);
+            assert_eq!(piece.target.as_deref(), (index >= 2).then_some("session"));
+            assert_eq!(piece.code, index >= 2);
+        }
     }
 
     #[test]

@@ -219,33 +219,20 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
     draw();
     cx.keep_scroll(&scroll);
 
-    let scroll_by = |rows: f64| {
-        let scroll = scroll.clone();
-        move |_: Option<&str>, _: Option<&KeyEvent>| {
-            scroll.scroll_by(0.0, rows);
-        }
-    };
     let copy_command = |kind: Copied| {
         let copy = copy.clone();
         move |_: Option<&str>, _: Option<&KeyEvent>| copy(kind)
     };
-    let (top, bottom) = (scroll.clone(), scroll.clone());
-    let page_rows = f64::from(max_height);
+    let [up, down, previous, next] =
+        super::scroll_steps(&scroll, ["up", "down"], "Execute", move || f64::from(max_height));
+    let [home, end] = super::scroll_edges(&scroll, "Execute");
     cx.layer(KeymapLayer::new(vec![
-        TuiCommand::inline("up", scroll_by(-1.0)).title("Scroll up").group("Execute"),
-        TuiCommand::inline("down", scroll_by(1.0)).title("Scroll down").group("Execute"),
-        TuiCommand::inline("pageup", scroll_by(-page_rows)).title("Previous page").group("Execute"),
-        TuiCommand::inline("pagedown", scroll_by(page_rows)).title("Next page").group("Execute"),
-        TuiCommand::inline("home", move |_, _| {
-            top.scroll_to(0.0, 0.0);
-        })
-        .title("Scroll to code")
-        .group("Execute"),
-        TuiCommand::inline("end", move |_, _| {
-            bottom.scroll_to(0.0, f64::MAX);
-        })
-        .title("Scroll to output")
-        .group("Execute"),
+        up.title("Scroll up"),
+        down.title("Scroll down"),
+        previous.title("Previous page"),
+        next.title("Next page"),
+        home.title("Scroll to code"),
+        end.title("Scroll to output"),
         TuiCommand::inline("c", copy_command(Copied::Code))
             .title(format!("Copy {}", label.to_lowercase()))
             .group("Execute"),

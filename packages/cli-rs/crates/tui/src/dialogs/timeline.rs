@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 
 use opencode_api::error::Error;
-use opencode_api::generated::MessageListInputType;
+use opencode_api::generated::{MessageListInputType, SessionInboxInfo, SessionMessageID};
 use opencode_store::Window;
 use opencode_util::time::Zone;
 
@@ -92,7 +92,7 @@ pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tu
             (prompts(state.messages(session)), cursor)
         }
         // The prompts in the inbox come after every listed one, as their rows at the tail do.
-        false => (prompts(&history::pending_rows(state, session)), Some(None)),
+        false => (pending_prompts(state.pending(session)), Some(None)),
     });
     let listing = LISTING.with(|newest| newest.replace(newest.get() + 1) + 1);
     let Some(cursor) = cursor else { return then(tui, loaded) };
@@ -140,12 +140,24 @@ pub(crate) fn prompts(messages: &[SessionMessageInfo]) -> Vec<Prompt> {
     messages
         .iter()
         .filter_map(|message| match message {
-            SessionMessageInfo::User(user) => {
-                Some((user.id.0.clone(), user.text.replace('\n', " "), user.time.created))
-            }
+            SessionMessageInfo::User(user) => Some(prompt_title(&user.id, &user.text, user.time.created)),
             _ => None,
         })
         .collect()
+}
+
+fn pending_prompts(items: &[SessionInboxInfo]) -> Vec<Prompt> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            SessionInboxInfo::User(user) => Some(prompt_title(&user.id, &user.payload.text, user.time.created)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn prompt_title(id: &SessionMessageID, text: &str, created: f64) -> Prompt {
+    (id.0.clone(), text.replace('\n', " "), created)
 }
 
 /// `Locale.time`: `toLocaleTimeString(undefined, { timeStyle: "short" })` in en-US. Bun's ICU puts a plain space

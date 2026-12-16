@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use opencode_ui::tool_info::{ToolInput, ToolKind, tool_display_content, tool_metadata};
 use unicode_width::UnicodeWidthStr;
 
-use super::{edit, execute, generic, inline, patch, question, read, shell, subagent, todo, write};
+use super::{edit, execute, generic, patch, question, read, shell, subagent, todo, write};
 use crate::dialogs::open::truncate_file_path;
 use crate::prelude::*;
 use crate::routes::session::messages::images::{Images, tool_images};
@@ -132,20 +132,15 @@ impl Tool {
             self.body.clear();
             let body: Box<dyn ToolView> = match display {
                 ToolKind::Shell => Box::new(shell::Shell::new(cx)),
-                ToolKind::Glob => inline::row(cx, inline::glob),
                 ToolKind::Read => Box::new(read::Read::new(cx)),
-                ToolKind::Grep => inline::row(cx, inline::grep),
                 ToolKind::Write => Box::new(write::Write::new(cx)),
                 ToolKind::Edit => Box::new(edit::Edit::new(cx)),
-                ToolKind::WebFetch => inline::row(cx, inline::webfetch),
-                ToolKind::WebSearch => inline::row(cx, inline::websearch),
                 ToolKind::Subagent => Box::new(subagent::Subagent::new(cx)),
                 ToolKind::Execute => Box::new(execute::Execute::new(cx)),
                 ToolKind::Patch => Box::new(patch::Patch::new(cx)),
                 ToolKind::Todo => Box::new(todo::Todo::new(cx)),
                 ToolKind::Question => Box::new(question::Question::new(cx)),
-                ToolKind::Skill => inline::row(cx, inline::skill),
-                _ => Box::new(generic::Generic::new(cx)),
+                _ => Box::new(generic::Generic::for_kind(cx, display)),
             };
             self.body.add(body.root());
             *view = Some((display, body));
@@ -670,6 +665,64 @@ impl InlineInner {
         if let Some(error) = error {
             self.error.add(&Text::new(&self.app, error).fg(self.theme.get().text.feedback.error.base));
         }
+    }
+}
+
+/// A read-only transcript list. Each tool decides whether an empty result is a list or a summary.
+pub(super) struct ResultList<T> {
+    pub(super) root: View,
+    inline: InlineTool,
+    block: BlockTool,
+    shown: RefCell<Option<Vec<T>>>,
+}
+
+impl<T: PartialEq> ResultList<T> {
+    pub(super) fn new(cx: &Context<'_>) -> Self {
+        let inline = InlineTool::new(cx);
+        let block = BlockTool::new(cx);
+        let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(block.root());
+        Self { root, inline, block, shown: RefCell::default() }
+    }
+
+    pub(super) fn restyle(&self) {
+        self.inline.restyle();
+        self.block.restyle();
+        self.shown.take();
+    }
+
+    pub(super) fn summary(&self, summary: Inline) {
+        self.inline.root().visible(true);
+        self.block.root().visible(false);
+        self.inline.set(summary);
+    }
+
+    pub(super) fn show(
+        &self,
+        cx: &Context<'_>,
+        props: &Props<'_>,
+        title: &str,
+        rows: Vec<T>,
+        render: impl FnOnce(&[T]) -> View,
+    ) {
+        self.inline.root().visible(false);
+        self.block.root().visible(true);
+        // The header can change with width, permission or error even if the rows are unchanged.
+        self.block.set(Block {
+            header: Header::Title(title.to_owned()),
+            spinner: false,
+            permission: props.permission,
+            error: props.error().map(str::to_owned),
+            clickable: false,
+            width: content_width(cx),
+        });
+        if self.shown.borrow().as_ref() == Some(&rows) {
+            return;
+        }
+        let children = self.block.children();
+        children.clear();
+        children.add(&render(&rows));
+        self.block.show_children(true);
+        *self.shown.borrow_mut() = Some(rows);
     }
 }
 

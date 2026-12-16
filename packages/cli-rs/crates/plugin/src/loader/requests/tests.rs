@@ -24,10 +24,6 @@ impl Answers for Cancelled {
         true
     }
 
-    fn running(&self) -> bool {
-        true
-    }
-
     fn owner(&self) -> Weak<dyn Host> {
         self.host.clone().unwrap_or_else(|| Weak::<TestHost>::new())
     }

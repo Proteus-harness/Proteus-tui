@@ -163,42 +163,6 @@ pub struct Router {
     holds: Cell<u64>,
     /// After the reserved chord, the focus where the plugins' layers stop holding until it moves.
     suspended: Cell<Option<Option<u32>>>,
-    /// The key the listeners hear now, and the listeners that heard it so far ([`Router::listened`]).
-    listened: RefCell<Option<(KeyEvent, Vec<usize>)>>,
-    /// Other holds of the input, the JS host's (`pipe::Scripts`): a paste waits behind what they keep, the reserved
-    /// chord ends them, and a key they put back skips the listeners that heard it.
-    others: RefCell<Vec<Weak<dyn InputHold>>>,
-}
-
-/// A hold of the input beside the router's own ([`Router::add_hold`]).
-pub(crate) trait InputHold {
-    /// Takes `text` behind the input it holds: whether it did.
-    fn paste(&self, text: &str) -> bool;
-    /// The reserved chord: what it holds goes, and an answer after it puts nothing back.
-    fn escape(&self);
-    /// Which listeners heard the key it puts back now, which it skips.
-    fn heard(&self) -> Heard;
-}
-
-/// The listeners of every key that heard a key already, by the address of their handler.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum Heard {
-    #[default]
-    Nobody,
-    /// Every one: the key passed them all before (a key a command declined).
-    All,
-    Some(Vec<usize>),
-}
-
-impl Heard {
-    fn has(&self, listener: usize) -> bool {
-        match self {
-            Heard::Nobody => false,
-            Heard::All => true,
-            Heard::Some(heard) => heard.contains(&listener),
-        }
-    }
 }
 
 /// What the input registrations hold now, read from the registries the host routes by (`ledger`, 4.14).
@@ -689,19 +653,10 @@ impl Owner {
         }
     }
 
-    /// Settles the focus that waits ([`Owner::focus`]) with the mount's next view, `tree`: the view after the call
-    /// that asked for it on a linked carrier, the next revision over the pipe. If that view holds the node, the node
-    /// takes the focus, under [`Owner::focus`]'s refusals; if not, the focus is dropped. A resize, a theme or another
-    /// mount's view that comes later never applies it. A focus the user moved meanwhile, a click or the host's own, is
-    /// dropped too: the user's choice stands. `shows`: the view is the plugin's tree, not the pipe's stand-in before
-    /// its first.
-    pub(crate) fn settle_pending(&self, host: &dyn Host, shows: bool) {
-        // The plugin's tree is here, and the focus it asked for settles now: input that waits for it goes on, after
-        // (its waiters go after the turn). The pipe's stand-in before the first tree is no answer.
-        if shows {
-            self.viewed.set(true);
-            self.focused_now(true);
-        }
+    /// Settle a pending focus on the mount's next view only. A missing node or a newer focus wins.
+    pub(crate) fn settle_pending(&self, host: &dyn Host) {
+        self.viewed.set(true);
+        self.focused_now(true);
         let Some(Pending { id, from }) = self.pending.borrow_mut().take() else { return };
         if !self.has(&id) {
             log::warn!("plugin {}: {id:?} is not a node of its mount's next view", self.plugin);
@@ -820,8 +775,6 @@ impl Router {
         }
         *self.host.borrow_mut() = Some(weak.clone());
         let keyed = weak.clone();
-        // Below the JS host's hold (`pipe::Scripts`, at the top): a key it holds reaches no listener until it is put
-        // back, and then once.
         let disposer = host.keymap().keymap().intercept_key(i32::MAX - 1, false, move |context| {
             let Some(host) = keyed.upgrade() else { return };
             let Some(router) = host.router() else { return };
@@ -853,19 +806,15 @@ impl Router {
         });
     }
 
-    /// What the intercept does with a key: whether it is taken.
-    fn intercept(&self, host: &dyn Host, event: &KeyEvent) -> bool {
-        if !self.replaying.get() && self.held(Input::Key(*event)) {
-            return true;
-        }
+    /// Snapshot matching listeners before calling them: highest priority first, newest first among equals.
+    fn matching(&self, host: &dyn Host, accepts: impl Fn(&Layer) -> bool) -> Vec<(i32, usize, Rc<Owner>, Deliver)> {
         let current = host.keymap().mode();
-        // Listeners by priority, the newest first among equals.
-        let mut listeners: Vec<(i32, usize, Rc<Owner>, Deliver)> = self
+        let mut listeners: Vec<_> = self
             .listeners
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(_, listener)| listener.layer.any)
+            .filter(|(_, listener)| accepts(&listener.layer))
             .filter_map(|(index, listener)| {
                 let owner = listener.owner.upgrade()?;
                 let mode = owner.mode_key(listener.layer.mode.as_deref());
@@ -874,40 +823,22 @@ impl Router {
             })
             .collect();
         listeners.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        // A key put back resumes below the listeners that heard it, so none acts on one key twice.
-        let heard = self
-            .others
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|other| other.heard())
-            .find(|heard| *heard != Heard::Nobody);
-        let heard = heard.unwrap_or_default();
+        listeners
+    }
+
+    /// What the intercept does with a key: whether it is taken.
+    fn intercept(&self, host: &dyn Host, event: &KeyEvent) -> bool {
+        if !self.replaying.get() && self.held(Input::Key(*event)) {
+            return true;
+        }
+        let listeners = self.matching(host, |layer| layer.any);
         let escape = event.code == KeyCode::Escape && event.modifiers.without_locks().is_empty();
         let (key, text) = key_of(event);
         let key = Event::Key(input::Key { bind: None, key, text });
-        let mut visited = match &heard {
-            Heard::Some(heard) => heard.clone(),
-            _ => Vec::new(),
-        };
-        let previous = self.listened.take();
-        let mut taken = false;
-        for (_, _, owner, deliver) in listeners {
-            let address = Rc::as_ptr(&deliver).cast::<()>() as usize;
-            if heard.has(address) {
-                continue;
-            }
-            visited.push(address);
-            *self.listened.borrow_mut() = Some((*event, visited.clone()));
-            // A dialog surface's listener hears escape and does not take it: it closes the dialog as the host's own.
-            if delivered(&deliver, host, &owner, &key) == Handled::Consume && !(escape && owner.dialog.get().is_some())
-            {
-                taken = true;
-                break;
-            }
-        }
-        *self.listened.borrow_mut() = previous;
-        taken
+        listeners.into_iter().any(|(_, _, owner, deliver)| {
+            // A dialog surface hears Escape but leaves it to the host to close the dialog.
+            delivered(&deliver, host, &owner, &key) == Handled::Consume && !(escape && owner.dialog.get().is_some())
+        })
     }
 
     /// The reserved chord: every plugin mode ends, what a hold kept is dropped, as a terminal's interrupt drops
@@ -927,8 +858,6 @@ impl Router {
         if let Some(timer) = timer {
             host.app().cancel_timer(timer);
         }
-        let others: Vec<_> = self.others.borrow().iter().filter_map(Weak::upgrade).collect();
-        others.iter().for_each(|other| other.escape());
         self.suspended.set(Some(focused(host.app())));
     }
 
@@ -1043,41 +972,22 @@ impl Router {
     /// and in the plugins' surfaces before the host, as in TS, and elsewhere only once no host widget took it
     /// (`Pasted::Elsewhere`), since OpenTUI routes a paste to the focused widget before anything else.
     pub fn paste(&self, host: &dyn Host, text: &str, at: Pasted) -> bool {
-        // Behind a hold, it waits for the keys before it; behind the JS host's too.
+        // A paste waits for the keys held before it.
         if !self.replaying.get() && self.held(Input::Paste(text.to_owned())) {
-            return true;
-        }
-        let others: Vec<_> = self.others.borrow().iter().filter_map(Weak::upgrade).collect();
-        if others.iter().any(|other| other.paste(text)) {
             return true;
         }
         if at == Pasted::Elsewhere && self.offered(host) {
             return false;
         }
-        let current = host.keymap().mode();
-        // By priority, the newest first among equals, as the listeners of keys.
-        let mut listeners: Vec<(i32, usize, Rc<Owner>, Deliver)> = self
-            .listeners
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(_, listener)| {
-                listener.layer.paste
-                    && match (at, &listener.layer.scope) {
-                        (_, LayerScope::Global) => true,
-                        (Pasted::Composer, scope) => *scope == LayerScope::Composer,
-                        (Pasted::Surface, scope) => *scope != LayerScope::Composer,
-                        (Pasted::Elsewhere, _) => false,
-                    }
-            })
-            .filter_map(|(index, listener)| {
-                let owner = listener.owner.upgrade()?;
-                let mode = owner.mode_key(listener.layer.mode.as_deref());
-                (owner.holds(&listener.layer.scope) && mode == current)
-                    .then(|| (listener.layer.priority, index, owner, listener.deliver.clone()))
-            })
-            .collect();
-        listeners.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let listeners = self.matching(host, |layer| {
+            layer.paste
+                && match (at, &layer.scope) {
+                    (_, LayerScope::Global) => true,
+                    (Pasted::Composer, scope) => *scope == LayerScope::Composer,
+                    (Pasted::Surface, scope) => *scope != LayerScope::Composer,
+                    (Pasted::Elsewhere, _) => false,
+                }
+        });
         let event = Event::Paste { text: text.to_owned() };
         let taken = listeners
             .into_iter()

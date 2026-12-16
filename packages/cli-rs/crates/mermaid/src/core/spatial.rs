@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use indexmap::IndexMap;
-
 use super::geometry::{Bounds, Point, orthogonal_path_points};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,23 +109,25 @@ impl SpatialIndex {
     }
 
     pub fn add(&self, claims: impl IntoIterator<Item = Claim>) -> SpatialIndex {
-        let claims = claims.into_iter().map(|mut claim| {
-            claim.spans.sort();
-            claim
-        });
-        self.overlay(&SpatialIndex { claims: claims.collect() })
+        self.clone().with_claims(claims)
     }
 
     /// Claims of both, sorted by ID; a later claim replaces one with the same ID.
     pub fn overlay(&self, other: &SpatialIndex) -> SpatialIndex {
-        let mut claims: IndexMap<String, Claim> =
-            self.claims.iter().map(|claim| (claim.id.clone(), claim.clone())).collect();
-        for claim in &other.claims {
-            claims.insert(claim.id.clone(), claim.clone());
-        }
-        let mut claims: Vec<Claim> = claims.into_values().collect();
-        claims.sort_by(|a, b| a.id.cmp(&b.id));
-        SpatialIndex { claims }
+        self.add(other.claims.iter().cloned())
+    }
+
+    pub(crate) fn with_claims(mut self, claims: impl IntoIterator<Item = Claim>) -> Self {
+        self.claims.extend(claims.into_iter().map(|mut claim| {
+            claim.spans.sort();
+            claim
+        }));
+        // A stable sort preserves reverse arrival order within each ID. Keep its newest claim.
+        self.claims.reverse();
+        self.claims.sort_by(|a, b| a.id.cmp(&b.id));
+        self.claims.dedup_by(|a, b| a.id == b.id);
+        self.claims.shrink_to_fit();
+        self
     }
 
     pub fn is_free(&self, moving: &Claim, policy: &Policy) -> bool {

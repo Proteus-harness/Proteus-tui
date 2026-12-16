@@ -2,68 +2,42 @@
 
 use opencode_ui::tool_info::{Todo as Item, TodoInput, TodoStatus, todo_marker};
 
-use super::dispatch::{Block, BlockTool, Header, Inline, InlineTool, Props, Status, content_width};
+use super::dispatch::{Inline, Props, ResultList, Status};
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
 
-pub struct Todo {
-    root: View,
-    inline: InlineTool,
-    block: BlockTool,
-    shown: RefCell<Option<Vec<Item>>>,
-}
+pub struct Todo(ResultList<Item>);
 
 impl Todo {
     pub fn new(cx: &Context<'_>) -> Self {
-        let inline = InlineTool::new(cx);
-        let block = BlockTool::new(cx);
-        let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(block.root());
-        Self { root, inline, block, shown: RefCell::default() }
+        Self(ResultList::new(cx))
     }
 
     pub fn root(&self) -> &View {
-        &self.root
+        &self.0.root
     }
 
     pub fn restyle(&self, _cx: &Context<'_>) {
-        self.inline.restyle();
-        self.block.restyle();
-        self.shown.take();
+        self.0.restyle();
     }
 
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
         let status = props.status();
-        let todos = TodoInput(props.input).items();
-        let listed = status == Status::Completed && !todos.is_empty();
-        self.inline.root().visible(!listed);
-        self.block.root().visible(listed);
-        if !listed {
-            self.inline.set(Inline {
+        let todos = (status == Status::Completed).then(|| TodoInput(props.input).items());
+        let Some(todos) = todos.filter(|todos| !todos.is_empty()) else {
+            self.0.summary(Inline {
                 text: if status == Status::Error { "Todo update failed" } else { "Cleared todos" }.to_owned(),
                 ..Inline::new(props, "⚙", "Updating todos…", matches!(status, Status::Completed | Status::Error))
             });
             return;
-        }
-        self.block.set(Block {
-            header: Header::Title("# Todos".to_owned()),
-            spinner: false,
-            permission: props.permission,
-            error: None,
-            clickable: false,
-            width: content_width(cx),
+        };
+        self.0.show(cx, props, "# Todos", todos, |todos| {
+            let list = View::new(cx.app).column();
+            for todo in todos {
+                list.add(&item(cx.app, cx.theme, todo));
+            }
+            list
         });
-        if self.shown.borrow().as_ref() == Some(&todos) {
-            return;
-        }
-        let children = self.block.children();
-        children.clear();
-        let list = View::new(cx.app).column();
-        for todo in &todos {
-            list.add(&item(cx.app, cx.theme, todo));
-        }
-        children.add(&list);
-        self.block.show_children(true);
-        *self.shown.borrow_mut() = Some(todos);
     }
 }
 

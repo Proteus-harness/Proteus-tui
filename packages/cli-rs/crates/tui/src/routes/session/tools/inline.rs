@@ -1,39 +1,33 @@
-use super::dispatch::{Inline, Props, ToolView, finite, format_path, number};
-use super::generic::Disclosure;
+use super::dispatch::{Inline, Props, Status, finite, format_path, number};
 use crate::routes::session::messages::list::Context;
 use opencode_ui::tool_info::{SearchInput, SkillInput, WebFetchInput, WebSearchInput, web_search_provider_name};
-use opentui::prelude::View;
 
-type Line = fn(&Context<'_>, &Props<'_>) -> Inline;
-
-pub(super) fn row(cx: &Context<'_>, line: Line) -> Box<dyn ToolView> {
-    Box::new(Row(Disclosure::new(cx), line))
-}
-
-struct Row(Disclosure, Line);
-
-impl ToolView for Row {
-    fn root(&self) -> &View {
-        self.0.root()
-    }
-    fn restyle(&self, _: &Context<'_>) {
-        self.0.restyle();
-    }
-    fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
-        let mut inline = (self.1)(cx, props);
-        if matches!(props.part.name.as_str(), "web_fetch" | "web_search") {
-            inline.icon = if props.error().is_some() { "✗" } else { "✓" };
-            inline.pending = props.part.name.clone();
-            inline.text = format!(
-                "{} {}",
-                props.part.name,
-                props.input.get(if props.part.name == "web_fetch" { "url" } else { "query" }).text()
-            );
+pub(super) fn read(cx: &Context<'_>, props: &Props<'_>) -> Inline {
+    let path = props.input.any_path().or_else(|| props.input.get("file_path").non_empty());
+    let input = opencode_ui::tool_info::ReadInput(props.input);
+    let proteus = props.part.name == "read_file";
+    let label = if proteus { "read_file" } else { "Read" };
+    let mut text = format!("{label} {}", format_path(cx, path));
+    let start = props.input.get("start_line").value().or_else(|| input.offset().value());
+    if start.is_some() || input.limit().value().is_some() {
+        let offset = finite(start).unwrap_or(1.0);
+        text.push_str(&format!(":{}-", number(offset)));
+        if input.limit().truthy() {
+            let limit = finite(input.limit().value()).unwrap_or(0.0);
+            text.push_str(&number(offset + limit - 1.0));
         }
-        if !matches!(props.status(), super::dispatch::Status::Running | super::dispatch::Status::Streaming) {
-            inline.complete = true;
-        }
-        self.0.set(cx, props, inline);
+    }
+    let icon = match props.status() {
+        Status::Error => "✗",
+        Status::Unknown => "·",
+        _ if proteus => "✓",
+        _ => "→",
+    };
+
+    Inline {
+        spinner: props.status() == Status::Running && path.is_some(),
+        text,
+        ..Inline::new(props, icon, if proteus { "Чтение файла…" } else { "Reading file…" }, path.is_some())
     }
 }
 
@@ -61,26 +55,32 @@ pub(super) fn grep(cx: &Context<'_>, props: &Props<'_>) -> Inline {
     search(cx, props, "Grep", "Searching content…", matches)
 }
 
+fn proteus_web(props: &Props<'_>, field: &str) -> Inline {
+    let name = &props.part.name;
+    let icon = if props.error().is_some() { "✗" } else { "✓" };
+    Inline { text: format!("{name} {field}"), ..Inline::new(props, icon, name, !field.is_empty()) }
+}
+
 pub(super) fn webfetch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
-    let url = WebFetchInput(props.input).url().str();
-    Inline {
-        text: format!("WebFetch {}", url.unwrap_or_default()),
-        ..Inline::new(props, "%", "Fetching from the web…", url.is_some_and(|url| !url.is_empty()))
+    let url = WebFetchInput(props.input).url().text();
+    if props.part.name == "web_fetch" {
+        return proteus_web(props, url);
     }
+    Inline { text: format!("WebFetch {url}"), ..Inline::new(props, "%", "Fetching from the web…", !url.is_empty()) }
 }
 
 pub(super) fn websearch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
-    let query = WebSearchInput(props.input).query().str();
+    let query = WebSearchInput(props.input).query().text();
+    if props.part.name == "web_search" {
+        return proteus_web(props, query);
+    }
     // `<Show when={stringValue(metadata.provider)}>`: an empty name is no provider.
     let provider = props.metadata.get("provider").filter(|value| value.as_str().is_some_and(|value| !value.is_empty()));
     let label = match provider {
         Some(provider) => format!("Web Search via {}", web_search_provider_name(provider)),
         None => "Web Search".to_owned(),
     };
-    Inline {
-        text: format!("{label} \"{}\"", query.unwrap_or_default()),
-        ..Inline::new(props, "◈", "Searching web…", query.is_some_and(|query| !query.is_empty()))
-    }
+    Inline { text: format!("{label} \"{query}\""), ..Inline::new(props, "◈", "Searching web…", !query.is_empty()) }
 }
 
 pub(super) fn skill(_cx: &Context<'_>, props: &Props<'_>) -> Inline {

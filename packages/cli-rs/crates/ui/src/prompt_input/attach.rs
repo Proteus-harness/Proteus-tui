@@ -178,27 +178,24 @@ pub fn label(files: &[Value], uri: &str, name: Option<&str>) -> Result<String, S
 /// The prompt's inline images, each image pasted twice under one label shown once (`deduplicatePromptImages`,
 /// then the `data:image/` filter of `imageAttachments`): `(uri, mention text)`.
 pub fn images(prompt: &Value) -> Vec<(String, Option<String>)> {
-    let files = prompt["files"].as_array().cloned().unwrap_or_default();
+    let Some(files) = prompt["files"].as_array() else { return Vec::new() };
     let mut seen = Vec::new();
     files
         .iter()
-        .filter(|file| {
-            let uri = file["uri"].as_str().unwrap_or_default();
-            let mention = file["mention"]["text"].as_str().filter(|text| !text.is_empty());
-            let Some(mention) = mention.filter(|_| files.len() >= 2 && uri.starts_with("data:image/")) else {
-                return true;
-            };
-            let key = (file["name"].clone(), file["description"].clone(), mention.to_owned(), uri.to_owned());
-            if seen.contains(&key) {
-                return false;
-            }
-            seen.push(key);
-            true
-        })
         .filter_map(|file| {
             let uri = file["uri"].as_str()?;
-            uri.starts_with("data:image/")
-                .then(|| (uri.to_owned(), file["mention"]["text"].as_str().map(str::to_owned)))
+            if !uri.starts_with("data:image/") {
+                return None;
+            }
+            let mention = file["mention"]["text"].as_str();
+            if let Some(label) = mention.filter(|label| files.len() >= 2 && !label.is_empty()) {
+                let key = (&file["name"], &file["description"], label, uri);
+                if seen.contains(&key) {
+                    return None;
+                }
+                seen.push(key);
+            }
+            Some((uri.to_owned(), mention.map(str::to_owned)))
         })
         .collect()
 }

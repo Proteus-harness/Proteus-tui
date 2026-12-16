@@ -373,7 +373,7 @@ impl Definition {
     }
 
     /// Marks an external plugin loaded from `target`; `error` reports its failure while it is active.
-    #[cfg_attr(not(script), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn external(mut self, target: impl Into<String>, error: ErrorFn) -> Self {
         self.target = Some(target.into());
         self.error = Some(error);
@@ -381,7 +381,7 @@ impl Definition {
     }
 
     /// Names the build of an external plugin.
-    #[cfg_attr(not(script), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn digest(mut self, digest: u64) -> Self {
         self.digest = Some(format!("{digest:016x}"));
         self
@@ -689,15 +689,14 @@ pub(crate) fn linked(id: impl Into<String>, run: LinkedSetup, external: bool) ->
                     })
                     .collect()
             });
-            let viewer: Rc<dyn surface::Viewer> =
-                Rc::new(surface::Linked::new(surface.view.clone(), surface.draw.clone(), call));
+            let renderer = Rc::new(surface::Renderer { view: surface.view.clone(), draw: surface.draw.clone(), call });
             let place = surface::Place {
                 name: surface.name.clone(),
                 at: surface.place.clone(),
                 palette: surface.palette,
                 notify: surface.notify.clone(),
             };
-            setup.surface(place, viewer, commands, fail, calls, &scope.owners, input);
+            setup.surface(place, renderer, commands, fail, calls, &scope.owners, input);
         }
         for claim in api.claims() {
             let called = scope.clone();
@@ -709,7 +708,7 @@ pub(crate) fn linked(id: impl Into<String>, run: LinkedSetup, external: bool) ->
                     (Some(()), false) => claim::Called::Returned,
                 }
             });
-            setup.renderer_claim(claim.into(), Rc::new(claim::Linked::new(claim.view.clone(), call)), &scope.owners);
+            setup.renderer_claim(claim.into(), claim.view.clone(), call, &scope.owners);
         }
         // Disposal removes the plugin's commands, runs its dispose callbacks, then drops its replies and wakes.
         setup.on_dispose(move || scope.dispose(&mut api));
@@ -812,15 +811,10 @@ struct Scope {
     external: bool,
 }
 
-/// A linked plugin's replies and cancels, on the pipe's path ([`loader::requests::reply_to`]), so that a mount's close
-/// cancels its requests the same way on both.
+/// A linked plugin's replies and cancellations follow its mount's lifetime.
 impl loader::requests::Answers for Scope {
     fn live(&self) -> bool {
         !self.activation.disposed()
-    }
-
-    fn running(&self) -> bool {
-        !self.activation.disposed() && self.failure.borrow().is_none()
     }
 
     fn owner(&self) -> Weak<dyn Host> {
@@ -1811,11 +1805,6 @@ impl Undo {
         self.0.into_iter().rev().for_each(|(key, json)| host.storage_restore(&key, json.as_deref()));
     }
 
-    /// How many writes it holds.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
     /// Puts back the writes after the first `kept`, the last first, and forgets them.
     pub(crate) fn restore_after(&mut self, host: &dyn Host, kept: usize) {
         Undo(self.0.split_off(kept.min(self.0.len()))).restore(host);
@@ -2221,7 +2210,7 @@ impl Setup<'_> {
     pub(crate) fn surface(
         &mut self,
         surface: surface::Place,
-        viewer: Rc<dyn surface::Viewer>,
+        renderer: Rc<surface::Renderer>,
         commands: surface::Commands,
         fail: surface::Fail,
         calls: behave::Calls,
@@ -2247,7 +2236,7 @@ impl Setup<'_> {
                 keys,
                 slot,
                 alive,
-                viewer.clone(),
+                renderer.clone(),
                 fail.clone(),
                 calls.clone(),
                 input.clone(),
@@ -2315,10 +2304,15 @@ impl Setup<'_> {
         }
     }
 
-    /// Registers a renderer claim, on either path: a tool's calls go to the transcript's tool rows, a fence language to
-    /// the Markdown code-block renderers. `viewer` runs its view, as `owners`' activation; each part it draws is drawn
-    /// again when that activation is woken or a handler of the plugin ran.
-    pub(crate) fn renderer_claim(&mut self, entry: abi::claim::Entry, viewer: Rc<dyn claim::Viewer>, owners: &Owners) {
+    /// Tool claims draw transcript rows, fence claims draw Markdown blocks. Both run under the plugin's
+    /// activation and redraw when it wakes or a handler runs.
+    fn renderer_claim(
+        &mut self,
+        entry: abi::claim::Entry,
+        view: abi::claim::ClaimFn,
+        call: claim::Call,
+        owners: &Owners,
+    ) {
         let target = entry.target.clone();
         // What its parts hold is the plugin's, and the host's work for them its host time, as a surface's.
         let (monitor, slot) = (self.monitor.clone(), self.monitor.slot(&self.artifact()));
@@ -2327,7 +2321,8 @@ impl Setup<'_> {
             entry,
             Rc::downgrade(self.host),
             (Rc::from(self.id), host_time),
-            viewer,
+            view,
+            call,
             owners.input.clone(),
             owners.activation.clone(),
         );

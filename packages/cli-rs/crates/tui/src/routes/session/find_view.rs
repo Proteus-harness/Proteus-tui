@@ -11,8 +11,8 @@ use opentui::syntax::SyntaxTheme;
 use opentui::widget::{CodeBlock, InlineContext, InlineSpan, Input, Markdown, MarkdownColors, WeakWidget};
 
 use super::find::{
-    FindList, FindMatch, FindPart, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, find_matches, find_pattern,
-    find_ranges, paint_inline_spans, paint_spans, wrapped_row,
+    FindList, FindMatch, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, find_pattern, find_ranges,
+    paint_inline_spans, paint_spans, wrapped_row,
 };
 use super::messages::list::{Context, Transcript};
 use super::scroll::{self, after_layout};
@@ -33,6 +33,19 @@ struct ShownEntry {
     hyperlinks: bool,
     has_claimed: bool,
     count: usize,
+}
+
+impl ShownEntry {
+    fn matches(&self, pattern: &FindPattern, text: u64, conceal: bool, links: bool) -> bool {
+        self.pattern_key == pattern.key && (self.text, self.conceal, self.hyperlinks) == (text, conceal, links)
+    }
+}
+
+/// Sparse transcript order. Cold Markdown alone needs a copy for parsing outside the store read.
+/// An unresolved entry without source needs a real plugin mount to settle the count.
+enum PartCount {
+    Known(usize),
+    Pending { text: u64, source: Option<String> },
 }
 
 struct CachedBlock {
@@ -496,28 +509,38 @@ impl FindInner {
         })
     }
 
-    /// Ensures `parsed_cache` holds the parsed blocks for `part` and returns whether any
-    /// plugin-claimed code block in `part` matches `pattern`, plus the non-claimed match count.
+    fn cached_count(
+        &self,
+        key: &FindPartKey,
+        text: u64,
+        pattern: &FindPattern,
+        conceal: bool,
+        links: bool,
+    ) -> Option<(bool, usize)> {
+        self.parsed_cache
+            .borrow()
+            .get(key)
+            .filter(|entry| (entry.text, entry.conceal, entry.hyperlinks) == (text, conceal, links))
+            .map(|entry| scan_cached_blocks(&entry.blocks, pattern))
+    }
+
+    /// Parse after the store read, before mounting any dynamic code blocks.
+    #[allow(clippy::too_many_arguments)]
     fn inspect_unmounted(
         &self,
         tui: &Tui,
-        part: &FindPart,
+        key: &FindPartKey,
+        source: &str,
         text: u64,
         pattern: &FindPattern,
         conceal: bool,
         links: bool,
     ) -> (bool, usize) {
-        let hit = {
-            let cache = self.parsed_cache.borrow();
-            cache
-                .get(&part.key)
-                .filter(|entry| entry.text == text && entry.conceal == conceal && entry.hyperlinks == links)
-                .map(|entry| scan_cached_blocks(&entry.blocks, pattern))
-        };
-        if let Some(result) = hit {
+        // A repeated transcript anchor may have filled the cache earlier in this pass.
+        if let Some(result) = self.cached_count(key, text, pattern, conceal, links) {
             return result;
         }
-        let parsed = self.parse_markdown(tui, &part.text, conceal);
+        let parsed = self.parse_markdown(tui, source, conceal);
         let renderers = self.transcript.renderers();
         let sized = parsed.blocks.iter().any(|block| match block {
             ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => true,
@@ -540,8 +563,8 @@ impl FindInner {
             })
             .collect();
         let result = scan_cached_blocks(&blocks, pattern);
-        let entry = CachedBlocks { text, linked: linked(&part.text), sized, conceal, hyperlinks: links, blocks };
-        self.parsed_cache.borrow_mut().insert(part.key.clone(), entry);
+        let entry = CachedBlocks { text, linked: linked(source), sized, conceal, hyperlinks: links, blocks };
+        self.parsed_cache.borrow_mut().insert(key.clone(), entry);
         result
     }
 
@@ -593,62 +616,56 @@ impl FindInner {
         let links = hyperlinks(&tui.app);
         let next_list = match pattern.as_ref() {
             Some(pattern) => {
-                let parts = self.transcript.find_parts(tui);
-                // Find any Markdown parts with a plugin-claimed fence whose code matches `pattern`:
-                // mount only those rare parts for real so their plugins decide without throwaway probes.
+                let mut plan = Vec::new();
+                self.transcript.visit_find_parts(tui, |key, source, markdown| {
+                    let count = if !markdown {
+                        PartCount::Known(pattern.count(source))
+                    } else {
+                        let text = digest(source);
+                        let shown = self.shown.borrow();
+                        if let Some(entry) = shown
+                            .get(&key)
+                            .filter(|entry| !entry.has_claimed && entry.matches(pattern, text, conceal, links))
+                        {
+                            PartCount::Known(entry.count)
+                        } else {
+                            match self.cached_count(&key, text, pattern, conceal, links) {
+                                Some((false, count)) => PartCount::Known(count),
+                                Some((true, _)) => PartCount::Pending { text, source: None },
+                                None => PartCount::Pending { text, source: Some(source.to_owned()) },
+                            }
+                        }
+                    };
+                    if !matches!(count, PartCount::Known(0)) {
+                        plan.push((key, count));
+                    }
+                });
+
                 let mut pinned = Vec::new();
-                let mut counts: Vec<Option<usize>> = Vec::with_capacity(parts.len());
-                for part in &parts {
-                    if !part.markdown {
-                        counts.push(Some(find_ranges(&part.text, Some(pattern)).len()));
+                for (key, count) in &mut plan {
+                    let PartCount::Pending { text, source } = count else { continue };
+                    if let Some(source) = source.take()
+                        && let (false, n) = self.inspect_unmounted(tui, key, &source, *text, pattern, conceal, links)
+                    {
+                        *count = PartCount::Known(n);
                         continue;
                     }
-                    let text = digest(&part.text);
-                    let shown = self
-                        .shown
-                        .borrow()
-                        .get(&part.key)
-                        .filter(|entry| {
-                            !entry.has_claimed
-                                && entry.pattern_key == pattern.key
-                                && entry.text == text
-                                && entry.conceal == conceal
-                                && entry.hyperlinks == links
-                        })
-                        .map(|entry| entry.count);
-                    if let Some(count) = shown {
-                        counts.push(Some(count));
-                        continue;
-                    }
-                    let (has_claimed_match, unmounted_count) =
-                        self.inspect_unmounted(tui, part, text, pattern, conceal, links);
-                    if has_claimed_match {
-                        pinned.push(part.key.clone());
-                        counts.push(None);
-                        continue;
-                    }
-                    counts.push(Some(unmounted_count));
+                    pinned.push(key.clone());
                 }
                 self.pinning.set(true);
                 self.transcript.pin_find_rows(tui, &pinned);
                 self.pinning.set(false);
-                let mut index = 0usize;
-                find_matches(&parts, Some(pattern), |part, _| {
-                    let count = counts[index].unwrap_or_else(|| {
-                        self.shown
-                            .borrow()
-                            .get(&part.key)
-                            .filter(|entry| {
-                                entry.pattern_key == pattern.key
-                                    && entry.text == digest(&part.text)
-                                    && entry.conceal == conceal
-                                    && entry.hyperlinks == links
-                            })
-                            .map_or(0, |entry| entry.count)
-                    });
-                    index += 1;
-                    count
-                })
+                let shown = self.shown.borrow();
+                FindList::from_counts(plan.into_iter().map(|(key, count)| {
+                    let n = match count {
+                        PartCount::Known(n) => n,
+                        PartCount::Pending { text, .. } => shown
+                            .get(&key)
+                            .filter(|entry| entry.matches(pattern, text, conceal, links))
+                            .map_or(0, |entry| entry.count),
+                    };
+                    (key, n)
+                }))
             }
             None => {
                 self.transcript.clear_find_pinned(tui);
@@ -742,10 +759,7 @@ impl FindInner {
         let mut shown = self.shown.borrow_mut();
         let before = shown
             .get(&key)
-            .filter(|entry| {
-                entry.pattern_key == pattern.key
-                    && (entry.text, entry.conceal, entry.hyperlinks) == (text, conceal, links)
-            })
+            .filter(|entry| entry.matches(pattern, text, conceal, links))
             .map(|entry| (entry.has_claimed, entry.count));
         if before == Some((has_claimed, count)) {
             return;
@@ -753,10 +767,7 @@ impl FindInner {
         // A part first counted mounted that the last recompute counted unmounted, to the same total, changes nothing.
         let agrees = before.is_none()
             && !has_claimed
-            && self.parsed_cache.borrow().get(&key).is_some_and(|entry| {
-                (entry.text, entry.conceal, entry.hyperlinks) == (text, conceal, links)
-                    && scan_cached_blocks(&entry.blocks, pattern) == (false, count)
-            });
+            && self.cached_count(&key, text, pattern, conceal, links) == Some((false, count));
         shown.insert(
             key,
             ShownEntry {
@@ -1354,7 +1365,7 @@ fn scan_cached_blocks(blocks: &[CachedBlock], pattern: &FindPattern) -> (bool, u
     let mut has_claimed_match = false;
     let mut total = 0usize;
     for block in blocks {
-        let count = find_ranges(&block.text, Some(pattern)).len();
+        let count = pattern.count(&block.text);
         if block.claimed && count > 0 {
             has_claimed_match = true;
         }
@@ -1389,12 +1400,12 @@ fn prepare_pass(inner: &mut FindMarkdownInner, parsed: &ParsedMarkdown, pattern:
     for block in &parsed.blocks {
         match block {
             ShownBlock::Prose { top_index, text } => {
-                let count = find_ranges(text, Some(pattern)).len();
+                let count = pattern.count(text);
                 inner.prose_plan.push_back((*top_index, cursor));
                 cursor += count;
             }
             ShownBlock::TableCell { top_index, row, total_rows, text } => {
-                let count = find_ranges(text, Some(pattern)).len();
+                let count = pattern.count(text);
                 inner.table_plan.push_back((*top_index, *row, *total_rows, cursor));
                 cursor += count;
             }
@@ -1408,7 +1419,7 @@ fn prepare_pass(inner: &mut FindMarkdownInner, parsed: &ParsedMarkdown, pattern:
                 code_index += 1;
                 inner.code_plan.push_back(cursor);
                 if !drawn {
-                    cursor += find_ranges(text, Some(pattern)).len();
+                    cursor += pattern.count(text);
                 }
             }
         }

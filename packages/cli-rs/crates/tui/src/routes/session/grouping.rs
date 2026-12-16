@@ -11,7 +11,7 @@ use opencode_api::generated::{
 };
 use opencode_local::cli_config::{Grouping, Info, Verbosity};
 use opencode_ui::motion::Spinner;
-use opencode_ui::tool_info::{ToolKind, canonical_tool_name, tool_metadata};
+use opencode_ui::tool_info::{ExecuteStatus, ToolKind, canonical_tool_name, execute_call_refs, tool_metadata};
 use opentui::widget::Markdown;
 
 use opencode_store::MessageKey;
@@ -58,6 +58,34 @@ pub struct Group {
 }
 
 impl Group {
+    fn new(kind: Kind) -> Self {
+        Self { kind, children: Vec::new(), size: 0, completed: false, pending: Vec::new() }
+    }
+
+    fn push(&mut self, spec: Spec, path: &[Kind]) {
+        self.size += 1;
+        let Some((&kind, rest)) = path.split_first() else {
+            self.children.push(Node::Entry(spec));
+            return;
+        };
+        if let Some(Node::Group(previous)) = self.children.last_mut()
+            && previous.kind == kind
+        {
+            previous.push(spec, rest);
+        } else {
+            let mut child = Self::new(kind);
+            child.push(spec, rest);
+            self.children.push(Node::Group(child));
+        }
+    }
+
+    fn finish(mut self, closed: bool, index: Messages<'_>) -> Spec {
+        self.completed = closed
+            || (self.kind == Kind::Reasoning
+                && self.children.iter().all(|child| matches!(child, Node::Entry(spec) if reasoning_done(spec, index))));
+        Spec::Group(self)
+    }
+
     /// `groupID`: the first leaf's message and part, the kind, and the nesting level.
     pub fn id(&self, level: usize) -> Option<GroupId> {
         let (message, part) = first_ref(&self.children)?;
@@ -227,28 +255,21 @@ pub fn rows_after(weights: &[usize], start: usize, budget: usize) -> usize {
 }
 
 pub fn project(rows: Vec<Spec>, index: Messages<'_>, verbosity: Verbosity) -> Vec<Spec> {
-    let mut nodes: Vec<(Node, bool)> = Vec::new();
+    let mut out = Vec::new();
+    let mut open: Option<Group> = None;
     for spec in rows {
         let (path, closes) = path(&spec, index, verbosity);
-        append(&mut nodes, spec, path, closes);
-    }
-    let count = nodes.len();
-    let mut out = Vec::with_capacity(count);
-    let mut nodes = nodes.into_iter().peekable();
-    while let Some((node, _)) = nodes.next() {
-        match node {
-            Node::Entry(spec) => out.push(spec),
-            Node::Group(mut group) => {
-                let next = nodes.peek();
-                group.completed = next.is_some_and(|(next, closes)| matches!(next, Node::Group(_)) || *closes)
-                    || (group.kind == Kind::Reasoning
-                        && group
-                            .children
-                            .iter()
-                            .all(|child| matches!(child, Node::Entry(spec) if reasoning_done(spec, index))));
-                out.push(Spec::Group(group));
-            }
+        if let Some(group) = open.take_if(|group| path.first() != Some(&group.kind)) {
+            // A following group closes the previous one; a plain row may leave it open.
+            out.push(group.finish(closes || !path.is_empty(), index));
         }
+        match path.split_first() {
+            Some((&kind, rest)) => open.get_or_insert_with(|| Group::new(kind)).push(spec, rest),
+            None => out.push(spec),
+        }
+    }
+    if let Some(group) = open {
+        out.push(group.finish(false, index));
     }
     out
 }
@@ -273,40 +294,6 @@ pub fn partition_pending(specs: &mut [Spec], pending: &HashSet<&str>, index: Mes
         }
         group.pending = group.entries().into_iter().filter(|spec| blocked(spec)).cloned().collect();
     }
-}
-
-fn append(nodes: &mut Vec<(Node, bool)>, spec: Spec, path: &[Kind], closes: bool) {
-    let Some((&kind, rest)) = path.split_first() else {
-        nodes.push((Node::Entry(spec), closes));
-        return;
-    };
-    if let Some((Node::Group(previous), _)) = nodes.last_mut()
-        && previous.kind == kind
-    {
-        previous.size += 1;
-        append_child(&mut previous.children, spec, rest);
-        return;
-    }
-    let mut children = Vec::new();
-    append_child(&mut children, spec, rest);
-    nodes.push((Node::Group(Group { kind, children, size: 1, completed: false, pending: Vec::new() }), closes));
-}
-
-fn append_child(nodes: &mut Vec<Node>, spec: Spec, path: &[Kind]) {
-    let Some((&kind, rest)) = path.split_first() else {
-        nodes.push(Node::Entry(spec));
-        return;
-    };
-    if let Some(Node::Group(previous)) = nodes.last_mut()
-        && previous.kind == kind
-    {
-        previous.size += 1;
-        append_child(&mut previous.children, spec, rest);
-        return;
-    }
-    let mut children = Vec::new();
-    append_child(&mut children, spec, rest);
-    nodes.push(Node::Group(Group { kind, children, size: 1, completed: false, pending: Vec::new() }));
 }
 
 /// A row's grouping path (`partPath`, `messagePath`) and whether it closes the group before it.
@@ -467,11 +454,15 @@ pub fn activity_summary(items: &[Activity<'_>], instructions: usize, closed: boo
             Activity::Tool(tool) => {
                 let kind = ToolKind::of(&tool.name);
                 if kind == ToolKind::Execute {
-                    let calls = execute_calls(tool);
-                    for call in &calls {
-                        add(if ToolKind::of(call) == ToolKind::Read { "read" } else { "tool" });
+                    let metadata = tool_metadata(&tool.state);
+                    let mut finished = false;
+                    for call in execute_call_refs(metadata.get("toolCalls")) {
+                        if call.status != ExecuteStatus::Running {
+                            finished = true;
+                            add(if ToolKind::of(call.tool) == ToolKind::Read { "read" } else { "tool" });
+                        }
                     }
-                    if calls.is_empty() && !active {
+                    if !finished && !active {
                         add("tool");
                     }
                     continue;
@@ -514,19 +505,6 @@ fn busy_label(item: &Activity<'_>) -> String {
         _ => "Running",
     };
     format!("{verb} {noun}…")
-}
-
-/// The finished nested calls of a code-mode `execute` (`executeCalls`, without the running ones).
-fn execute_calls(tool: &SessionMessageAssistantTool) -> Vec<String> {
-    let metadata = tool_metadata(&tool.state);
-    let Some(calls) = metadata.get("toolCalls").and_then(|calls| calls.as_array()) else { return Vec::new() };
-    calls
-        .iter()
-        .filter_map(|call| {
-            let tool = call.get("tool")?.as_str()?;
-            matches!(call.get("status")?.as_str()?, "completed" | "error" | "interrupted").then(|| tool.to_owned())
-        })
-        .collect()
 }
 
 /// The cells before a group header's icon.

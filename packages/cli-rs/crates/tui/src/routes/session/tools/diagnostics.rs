@@ -1,5 +1,7 @@
 //! LSP error rows for file writes and edits.
 
+use std::hash::{Hash, Hasher};
+
 use indexmap::IndexMap;
 use opencode_ui::theme::Paints;
 use opentui::prelude::*;
@@ -16,12 +18,29 @@ pub struct Diagnostic {
 
 /// `parseDiagnostics`: the first three errors (severity 1) the tool's metadata lists for `path`.
 pub fn parse(diagnostics: Option<&Value>, path: &str) -> Vec<Diagnostic> {
-    let Some(Value::Array(items)) = diagnostics.and_then(Value::as_object).and_then(|files| files.get(path)) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
+    Visible::read(diagnostics, path).owned()
+}
+
+/// The errors as lines of error text, or `None` when there are none; `paints` restyles them.
+pub fn view(cx: &Context<'_>, metadata: &IndexMap<String, Value>, path: &str, paints: &Paints) -> Option<View> {
+    Visible::read(metadata.get("diagnostics"), path).view(cx, paints)
+}
+
+/// The displayed prefix, borrowed for one update. Neither card caches the workspace report.
+pub(super) struct Visible<'a>([Option<(f64, f64, &'a str)>; 3]);
+
+impl Hash for Visible<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.map(|row| row.map(|(line, col, message)| (line.to_bits(), col.to_bits(), message))).hash(state);
+    }
+}
+
+impl<'a> Visible<'a> {
+    pub(super) fn read(diagnostics: Option<&'a Value>, path: &str) -> Self {
+        let Some(Value::Array(items)) = diagnostics.and_then(Value::as_object).and_then(|files| files.get(path)) else {
+            return Self([None; 3]);
+        };
+        let mut errors = items.iter().filter_map(|item| {
             let item = item.as_object()?;
             let start = item
                 .get("range")
@@ -34,33 +53,37 @@ pub fn parse(diagnostics: Option<&Value>, path: &str) -> Vec<Diagnostic> {
             if !error || message.is_empty() {
                 return None;
             }
-            Some(Diagnostic { line: finite("line")?, character: finite("character")?, message: message.to_owned() })
-        })
-        .take(3)
-        .collect()
-}
-
-/// The errors as lines of error text, or `None` when there are none; `paints` restyles them.
-pub fn view(cx: &Context<'_>, metadata: &IndexMap<String, Value>, path: &str, paints: &Paints) -> Option<View> {
-    let errors = parse(metadata.get("diagnostics"), path);
-    if errors.is_empty() {
-        return None;
-    }
-    let column = View::new(cx.app).column();
-    for error in errors {
-        let line = format!(
-            "Error [{}:{}] {}",
-            super::dispatch::number(error.line + 1.0),
-            super::dispatch::number(error.character + 1.0),
-            error.message
-        );
-        let text = Text::new(cx.app, line);
-        column.add(&text);
-        paints.add(cx.theme, move |theme| {
-            text.fg(theme.text.feedback.error.base);
+            Some((finite("line")?, finite("character")?, message))
         });
+        Self(std::array::from_fn(|_| errors.next()))
     }
-    Some(column)
+
+    pub(super) fn owned(&self) -> Vec<Diagnostic> {
+        self.0
+            .into_iter()
+            .flatten()
+            .map(|(line, character, message)| Diagnostic { line, character, message: message.to_owned() })
+            .collect()
+    }
+
+    pub(super) fn view(&self, cx: &Context<'_>, paints: &Paints) -> Option<View> {
+        self.0[0]?;
+        let column = View::new(cx.app).column();
+        for (line, character, message) in self.0.into_iter().flatten() {
+            let line = format!(
+                "Error [{}:{}] {}",
+                super::dispatch::number(line + 1.0),
+                super::dispatch::number(character + 1.0),
+                message
+            );
+            let text = Text::new(cx.app, line);
+            column.add(&text);
+            paints.add(cx.theme, move |theme| {
+                text.fg(theme.text.feedback.error.base);
+            });
+        }
+        Some(column)
+    }
 }
 
 #[cfg(test)]

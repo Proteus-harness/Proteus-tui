@@ -39,6 +39,16 @@ def header_hash(header):
     return value
 
 
+def matches_member(open_member, name, path):
+    if not path.is_file():
+        return False
+    with open_member(name) as src, path.open("rb") as current:
+        for block in iter(lambda: src.read(128 * 1024), b""):
+            if current.read(len(block)) != block:
+                return False
+        return not current.read(1)
+
+
 def prepare(target, archive, dest, *, cache_dir=None, offline=False):
     platform_name, expected = RELEASES[target]
     filename = f"opentui-native-v{VERSION}-{platform_name}.zip"
@@ -63,8 +73,14 @@ def prepare(target, archive, dest, *, cache_dir=None, offline=False):
             staged.write_bytes(raw)
             staged.replace(cached)
     with ZipFile(BytesIO(raw)) as files:
-        if header_hash(files.read("opentui.h")) != HEADER_FNV:
+        header = files.read("opentui.h")
+        if header_hash(header) != HEADER_FNV:
             raise SystemExit("OpenTUI header mismatch")
+
+        def open_member(name):
+            # The checked bytes are also the installation input.
+            return BytesIO(header) if name == "opentui.h" else files.open(name)
+
         names = [name for name in files.namelist() if re.fullmatch(
             r"(?:LICENSE|COPYING|NOTICE|AUTHORS|PATENTS)[A-Za-z0-9._-]*|[A-Za-z0-9._-]+-SOURCE\.md", name)]
         if "LICENSE" not in names:
@@ -72,19 +88,22 @@ def prepare(target, archive, dest, *, cache_dir=None, offline=False):
         # Read only the named files. A second invocation checks the existing
         # destination and refuses to replace any different installation.
         selected = {"opentui.h": "opentui.h", static: static, **{f"licenses/{n}": n for n in names}}
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
-            staged = Path(temp) / "native"
-            (staged / "licenses").mkdir(parents=True)
-            for path, name in selected.items():
-                with files.open(name) as src, (staged / path).open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-            if dest.exists():
-                for path in selected:
-                    if not (dest / path).is_file() or (dest / path).read_bytes() != (staged / path).read_bytes():
-                        raise SystemExit(f"Conflicting installation in {dest}. Choose a fresh --dest.")
-            else:
-                staged.rename(dest)
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                staged = Path(temp) / "native"
+                (staged / "licenses").mkdir(parents=True)
+                for path, name in selected.items():
+                    with open_member(name) as src, (staged / path).open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                # Another preparation may have completed during extraction.
+                if not dest.exists():
+                    staged.rename(dest)
+                    return dest
+        # On reuse compare the archive directly, without a temporary second install.
+        for path, name in selected.items():
+            if not matches_member(open_member, name, dest / path):
+                raise SystemExit(f"Conflicting installation in {dest}. Choose a fresh --dest.")
     return dest
 
 

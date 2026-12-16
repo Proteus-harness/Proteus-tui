@@ -69,25 +69,23 @@ fn select(inner: &Rc<Inner>, tui: &Tui) {
     }
 }
 
-pub(super) fn hover(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
-    let changed = {
-        let mut state = inner.terminals.borrow_mut();
-        let rows = (state.entries.len() + 1).min(super::ROWS);
-        slot < rows && state.selected.replace(slot) != Some(slot)
-    };
-    if changed {
-        inner.redraw_later(tui);
+impl State {
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        // Fixed first page, including the trailing "+ New terminal" action when it fits.
+        super::window(self.entries.len() + 1, 0)
+    }
+
+    pub(super) fn point(&mut self, slot: usize) -> super::Hit {
+        super::point(self.visible_rows(), slot, &mut self.selected)
     }
 }
 
 pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
     {
         let mut state = inner.terminals.borrow_mut();
-        let rows = (state.entries.len() + 1).min(super::ROWS);
-        if slot >= rows {
+        if state.point(slot) == super::Hit::Outside {
             return;
         }
-        state.selected = Some(slot);
     }
     tui.app.defer(bind!(inner, |inner, _| {
         if let Some(tui) = inner.tui.upgrade() {
@@ -97,16 +95,13 @@ pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
 }
 
 pub(super) fn page(inner: &Rc<Inner>, _tui: &Tui) -> Page {
-    let (entries, visible, selected) = {
-        let state = inner.terminals.borrow();
-        (state.entries.clone(), state.visible.clone(), state.selected)
-    };
-    // The list does not scroll with the selection; it shows the first five rows.
-    let rows = (0..(entries.len() + 1).min(super::ROWS))
+    let state = inner.terminals.borrow();
+    let rows = state
+        .visible_rows()
         .map(|index| {
-            let terminal = entries.get(index);
-            let current = terminal.is_some_and(|terminal| Some(&terminal.id.0) == visible.as_ref());
-            let state = if Some(index) == selected {
+            let terminal = state.entries.get(index);
+            let current = terminal.is_some_and(|terminal| Some(&terminal.id.0) == state.visible.as_ref());
+            let state = if Some(index) == state.selected {
                 RowState::Focused
             } else if current {
                 RowState::Selected

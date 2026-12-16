@@ -4,7 +4,7 @@ use opentui::widget::DiffView;
 
 use super::diagnostics;
 use super::dispatch::{Block, BlockTool, Header, Props, Status, content_width, fingerprint, format_path};
-use super::patch::{diff_layout, parse_files};
+use super::patch::{Changes, diff_layout};
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
 
@@ -20,7 +20,7 @@ struct Shown {
     path: String,
     view: DiffView,
     wrap: WrapMode,
-    diagnostics: Option<Value>,
+    diagnostics: Vec<diagnostics::Diagnostic>,
     input_path: String,
 }
 
@@ -41,7 +41,7 @@ impl Edit {
     pub fn update(&self, cx: &Context<'_>, props: &Props<'_>) {
         let input_path = props.input.path().str();
         // `parseApplyPatchFiles(...)[0]`: the first complete file.
-        let file = parse_files(props.metadata.get("files")).into_iter().next();
+        let file = Changes::Patch.files(props.metadata.get("files")).next();
         let path = file.as_ref().map(|file| file.relative_path).or(input_path);
         let header = if file.is_some() || input_path.is_some_and(|path| !path.is_empty()) {
             Header::Path { label: "← Edit".to_owned(), value: format_path(cx, path) }
@@ -63,13 +63,15 @@ impl Edit {
             return;
         };
         let (view, wrap) = diff_layout(cx, content_width(cx));
+        let input_path = input_path.unwrap_or_default();
+        let errors = diagnostics::Visible::read(props.metadata.get("diagnostics"), input_path);
         let shown = Shown {
             patch: fingerprint(&file.patch),
             path: file.relative_path.to_owned(),
             view,
             wrap,
-            diagnostics: props.metadata.get("diagnostics").cloned(),
-            input_path: input_path.unwrap_or_default().to_owned(),
+            diagnostics: errors.owned(),
+            input_path: input_path.to_owned(),
         };
         if self.shown.borrow().as_ref() == Some(&shown) {
             return;
@@ -89,7 +91,7 @@ impl Edit {
             &self.paints,
         );
         children.add(&View::new(cx.app).padding_edge(Edge::Left, 1).padding_edge(Edge::Right, 1).child(&diff));
-        if let Some(errors) = diagnostics::view(cx, &props.metadata, &shown.input_path, &self.paints) {
+        if let Some(errors) = errors.view(cx, &self.paints) {
             children.add(&errors);
         }
         self.block.show_children(true);

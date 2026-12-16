@@ -135,7 +135,7 @@ pub fn user_media(user: &SessionMessageUser) -> Vec<MediaItem> {
                 PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
                 _ => None,
             };
-            let uri = crate::routes::session::messages::images::attachment_uri(file);
+            let uri = attachment_uri(file);
             item(format!("{}:file:{index}", user.id.0), &file.mime, uri, file.name.clone(), source)
         })
         .collect()
@@ -202,26 +202,48 @@ fn saved_image(text: &str) -> Option<&str> {
     })
 }
 
-/// `deduplicateVisibleImages` over a user message's files, with each file's index among them.
+/// Where an attachment's bytes are: its `media:` ref, as a read with refs leaves a stored file, else its inline bytes
+/// as a `data:` URI.
+pub(crate) fn attachment_uri(file: &PromptFileAttachment) -> String {
+    match media_hash(&file.data.0) {
+        Some(_) => file.data.0.clone(),
+        None => format!("data:{};base64,{}", file.mime, file.data.0),
+    }
+}
+
+/// `deduplicateVisibleImages` over a user message's files, with each file's original index.
 pub fn visible_files(files: &[PromptFileAttachment]) -> impl Iterator<Item = (usize, &PromptFileAttachment)> {
-    let mut seen: Vec<(String, &str)> = Vec::new();
-    files.iter().enumerate().filter(move |(_, file)| {
-        let inline = matches!(file.source, PromptFileSource::Inline(_));
-        let Some(mention) = file.mention.as_ref().map(|mention| mention.text.as_str()).filter(|text| !text.is_empty())
-        else {
-            return true;
-        };
-        if !file.mime.starts_with("image/") || !inline {
-            return true;
-        }
-        let metadata = serde_json::to_string(&(&file.mime, &file.name, &file.description, mention)).unwrap_or_default();
-        let key = (metadata, file.data.0.as_str());
-        if seen.contains(&key) {
-            return false;
-        }
-        seen.push(key);
-        true
-    })
+    AttachmentDisplay::Gallery.files(files)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AttachmentDisplay {
+    Gallery,
+    Images,
+}
+
+impl AttachmentDisplay {
+    pub(crate) fn files(self, files: &[PromptFileAttachment]) -> impl Iterator<Item = (usize, &PromptFileAttachment)> {
+        let mut seen = Vec::new();
+        files.iter().enumerate().filter(move |(_, file)| {
+            if !file.mime.starts_with("image/") {
+                return matches!(self, Self::Gallery);
+            }
+            let Some(mention) = &file.mention else { return true };
+            // The older image strip also deduplicates empty mentions; the gallery does not.
+            if !matches!(file.source, PromptFileSource::Inline(_))
+                || (mention.text.is_empty() && matches!(self, Self::Gallery))
+            {
+                return true;
+            }
+            let key = (&file.mime, &file.name, &file.description, &mention.text, &file.data.0);
+            if seen.contains(&key) {
+                return false;
+            }
+            seen.push(key);
+            true
+        })
+    }
 }
 
 fn item(id: String, mime: &str, uri: String, name: Option<String>, source: Option<String>) -> Option<MediaItem> {
@@ -615,24 +637,25 @@ pub fn file_url(file: &str) -> String {
 
 /// `viewerMedia`: each file once, at its first appearance, and where `item`'s file sits, or the last item without one.
 pub fn viewer_media(items: &[MediaItem], item: Option<&MediaItem>) -> (Vec<MediaItem>, usize) {
-    let mut seen: Vec<std::sync::Arc<str>> = Vec::new();
-    let unique: Vec<MediaItem> = items
-        .iter()
-        .filter(|entry| {
-            let key = media_source(entry);
-            if seen.contains(&key) {
-                return false;
-            }
-            seen.push(key);
-            true
-        })
-        .cloned()
-        .collect();
+    let (items, index) = selection(items.to_vec(), item);
+    (items, index.unwrap_or(0))
+}
+
+/// Only the caller knows if a missing item means "wait for a page", "show the
+/// last file" or "keep the current viewer". Compute its position while deduplicating.
+pub(super) fn selection(mut items: Vec<MediaItem>, item: Option<&MediaItem>) -> (Vec<MediaItem>, Option<usize>) {
+    if items.is_empty() {
+        return (items, None);
+    }
+    let mut sources = indexmap::IndexSet::new();
+    items.retain(|entry| sources.insert(media_source(entry)));
     let index = match item {
-        Some(item) => seen.iter().position(|key| *key == media_source(item)).unwrap_or(0),
-        None => unique.len().saturating_sub(1),
+        Some(item) => sources.get_index_of(&media_source(item)),
+        None => sources.len().checked_sub(1),
     };
-    (unique, index)
+    // The viewer can outlive a page with many references to just one file.
+    items.shrink_to_fit();
+    (items, index)
 }
 
 /// `mediaName`: the file name without the path a pasted file carries as its name, or the kind. A backslash

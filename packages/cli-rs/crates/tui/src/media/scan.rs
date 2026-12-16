@@ -137,9 +137,12 @@ impl Scan {
                 && !live.iter().any(|(known, _)| known == id)
                 && !self.groups.iter().any(|(met, _)| met == id)
         };
-        let rows = history::pending_rows(state, &self.session).into_iter().rev().filter(|row| unseen(row.id()));
-        let pending: Vec<(String, Vec<MediaItem>)> = rows
-            .filter(|_| self.boundary.is_none())
+        let pending: Vec<(String, Vec<MediaItem>)> = state
+            .pending(&self.session)
+            .iter()
+            .rev()
+            .filter(|item| self.boundary.is_none() && unseen(item.id()))
+            .filter_map(opencode_store::inbox::row)
             .map(|row| (row.id().to_owned(), model::message_media(&row, location.as_ref(), tui.startup.args.local)))
             .collect();
         arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), &pending, &live)
@@ -216,17 +219,12 @@ pub fn open_gallery(tui: &Rc<Tui>, session: &SessionID, item: Option<&MediaItem>
     }) {
         return viewer::open(tui, vec![item.clone()], 0, viewer::Playback::default());
     }
-    let gallery = gallery(tui, session);
-    if gallery.is_empty() || !holds(&gallery, item) {
+    let (items, index) = model::selection(gallery(tui, session), item);
+    let Some(index) = index else {
         return start(tui, session, Some(item.cloned()));
-    }
+    };
     start(tui, session, None);
-    let (items, index) = model::viewer_media(&gallery, item);
     open_viewer(tui, session, items, index);
-}
-
-fn holds(gallery: &[MediaItem], item: Option<&MediaItem>) -> bool {
-    item.is_none_or(|item| gallery.iter().any(|known| model::media_source(known) == model::media_source(item)))
 }
 
 fn open_viewer(tui: &Rc<Tui>, session: &SessionID, items: Vec<MediaItem>, index: usize) {
@@ -480,8 +478,7 @@ fn merge(tui: &Rc<Tui>, session: &SessionID, result: Result<Page, Error>) {
 fn show(tui: &Rc<Tui>, session: &SessionID) {
     let viewer = tui.media.viewer.borrow().clone();
     if let Some(viewer) = viewer.filter(|viewer| viewer.follows(session)) {
-        let (items, _) = model::viewer_media(&gallery(tui, session), None);
-        return viewer.update_items(tui, items, reading(tui, session));
+        return viewer.update_items(tui, gallery(tui, session), reading(tui, session));
     }
     let mut scans = tui.media.scans.borrow_mut();
     let Some(scan) = scans.iter_mut().find(|scan| scan.session == *session && scan.open.is_some()) else { return };
@@ -495,18 +492,17 @@ fn show(tui: &Rc<Tui>, session: &SessionID) {
     if !matches!(&*tui.route(), Route::Session { id } if id == session) {
         return;
     }
-    let gallery = gallery(tui, session);
-    let found = holds(&gallery, target.as_ref());
-    if (gallery.is_empty() || !found) && reading(tui, session) {
+    let (items, index) = model::selection(gallery(tui, session), target.as_ref());
+    if index.is_none() && reading(tui, session) {
         return;
     }
     for scan in tui.media.scans.borrow_mut().iter_mut().filter(|scan| scan.session == *session) {
         scan.open = None;
     }
-    if gallery.is_empty() {
+    if items.is_empty() {
         return tui.toasts.show(ToastOptions::new(Variant::Info, "No media in this session"));
     }
-    let (items, index) = model::viewer_media(&gallery, target.as_ref().filter(|_| found));
+    let index = index.unwrap_or(items.len() - 1);
     open_viewer(tui, session, items, index);
 }
 
@@ -595,6 +591,22 @@ mod tests {
         let inline = MediaItem { uri: "data:image/png;base64,iVBORw0KGgo=".into(), ..image("msg_1:file:0") };
         let compact = super::compact(&"ses:a".into(), MediaItem { id: "msg_2:file:0".into(), ..inline.clone() });
         assert_eq!(viewer_media(&[inline, compact], None).0.len(), 1);
+    }
+
+    #[test]
+    fn gallery_selection_distinguishes_waiting_from_last_and_public_fallback() {
+        let first = image("a");
+        let last = image("b");
+        let duplicate = MediaItem { id: "later".into(), ..first.clone() };
+        let files = [first.clone(), last.clone(), duplicate.clone()];
+        let missing = image("c");
+        let (items, index) = super::model::selection(files.to_vec(), Some(&duplicate));
+        assert_eq!(items, [first, last]);
+        assert_eq!(index, Some(0));
+        assert_eq!(super::model::selection(files.to_vec(), None).1, Some(1));
+        assert_eq!(super::model::selection(files.to_vec(), Some(&missing)).1, None);
+        assert_eq!(viewer_media(&files, Some(&missing)).1, 0);
+        assert_eq!(super::model::selection(Vec::new(), None).1, None);
     }
 
     /// A staged revert hides its message and those fed before it, by position: `msg_5` sorts after `msg_1` and stays.
