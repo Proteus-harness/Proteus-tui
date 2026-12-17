@@ -65,7 +65,7 @@ pub(crate) struct Session {
     pub(crate) status: Option<SessionStatus>,
     /// The family this session keys, as its root or as the furthest known ancestor while the root is not loaded:
     /// every session of it, this one included once loaded. Empty when it keys none.
-    pub(crate) family: Vec<SessionID>,
+    family: Vec<SessionID>,
     /// The loaded messages; `None` until read or written.
     pub(crate) transcript: Option<Transcript>,
     /// The cursor of the next older page, while older pages remain.
@@ -386,9 +386,14 @@ pub(crate) enum Outcome<'a> {
 }
 
 impl State {
+    /// Loaded records in store order, without building a sorted list.
+    pub fn loaded_sessions(&self) -> impl Iterator<Item = &SessionInfo> {
+        self.sessions.iter().filter_map(|session| session.info.as_ref())
+    }
+
     /// Loaded sessions, most recently updated first.
     pub fn sessions(&self) -> Vec<&SessionInfo> {
-        let mut sessions: Vec<_> = self.sessions.iter().filter_map(|session| session.info.as_ref()).collect();
+        let mut sessions: Vec<_> = self.loaded_sessions().collect();
         sessions.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
         sessions
     }
@@ -604,7 +609,7 @@ impl State {
         session.anchored = Anchor::None;
         session.loading = false;
         if let Some(transcript) = &mut session.transcript {
-            transcript.retain(|item| self.outbox.contains(item.id()));
+            transcript.retain_ids(&self.outbox);
             if transcript.items().is_empty() {
                 session.transcript = None;
             }
@@ -624,13 +629,15 @@ impl State {
     pub(crate) fn evict(&mut self, id: &SessionID) {
         let key = self.sessions.entry(id);
         let root = self.root_key(key);
-        let mut members = vec![root, key];
-        // A family lists only sessions with info, so each has a record.
-        members.extend(self.sessions[root].family.iter().filter_map(|member| self.sessions.key(member)));
-        for (index, key) in members.iter().enumerate() {
-            if !members[..index].contains(key) {
-                self.evict_session(*key);
-            }
+        let mut members = vec![root];
+        if key != root {
+            members.push(key);
+        }
+        // The family already keeps each ID once. Skip only the root and requested session we put first.
+        let family = self.sessions[root].family.iter().filter_map(|member| self.sessions.key(member));
+        members.extend(family.filter(|&member| member != root && member != key));
+        for key in members {
+            self.evict_session(key);
         }
     }
 
@@ -1051,6 +1058,82 @@ mod tests {
 
     fn id(n: usize) -> SessionID {
         SessionID(format!("ses_{n}"))
+    }
+
+    fn remember_member(state: &mut State, member: usize, parent: Option<usize>) {
+        state.remember(SessionInfo { id: id(member), parent_id: parent.map(id), ..Default::default() });
+    }
+
+    fn hold_transcript(state: &mut State, member: usize) {
+        let message = serde_json::from_value(serde_json::json!({
+            "id": format!("msg_{member}"), "type": "user", "text": "synthetic", "time": { "created": 0 }
+        }))
+        .unwrap();
+        state.insert_message(&id(member), message);
+        assert_eq!(state.messages(&id(member)).len(), 1);
+    }
+
+    /// Children may arrive before their parents. Merging the tentative family and repeatedly remembering a child
+    /// leave IDs unique and ordered. The explicitly requested session still precedes the rest of its family.
+    #[test]
+    fn family_eviction_orders_root_then_requested_then_known_children() {
+        let mut state = State::default();
+        for (member, parent) in [(3, Some(2)), (1, Some(0)), (2, Some(0)), (0, None), (3, Some(2)), (4, None)] {
+            remember_member(&mut state, member, parent);
+        }
+        assert_eq!(state.family(&id(0)), [1, 3, 2, 0].map(id));
+        for member in 0..5 {
+            hold_transcript(&mut state, member);
+        }
+        state.evict(&id(2));
+        assert_eq!([0, 2, 1, 3].map(|member| state.incarnation(&id(member))), [1, 2, 3, 4]);
+        assert!((0..4).all(|member| state.messages(&id(member)).is_empty()));
+        assert_eq!(state.messages(&id(4)).len(), 1);
+        assert_eq!(state.family(&id(0)), [1, 3, 2, 0].map(id));
+    }
+
+    /// If a malformed parent cycle leaves the requested session and its resolved root outside the root's
+    /// family index, eviction still visits them (in that order) without touching any unrelated session.
+    #[test]
+    fn family_eviction_keeps_unlisted_root_and_target() {
+        let mut state = State::default();
+        remember_member(&mut state, 0, Some(1));
+        remember_member(&mut state, 1, Some(0));
+        remember_member(&mut state, 2, None);
+        assert_eq!(state.root(&id(0)), id(1).as_str());
+        assert!(state.family(&id(0)).is_empty());
+        for member in 0..3 {
+            hold_transcript(&mut state, member);
+        }
+        state.evict(&id(0));
+        assert_eq!([1, 0, 2].map(|member| state.incarnation(&id(member))), [1, 2, 0]);
+        assert!(state.messages(&id(0)).is_empty() && state.messages(&id(1)).is_empty());
+        assert_eq!(state.messages(&id(2)).len(), 1);
+    }
+
+    /// Older finished windows expire in processing order, even across a wide family. Eviction never changes
+    /// the family or metadata, and leaves only the latest 512 ended windows with an incarnation.
+    #[test]
+    fn family_eviction_preserves_recent_window_incarnations() {
+        let mut state = State::default();
+        const MEMBERS: usize = 801;
+        const REQUESTED: usize = 400;
+        for member in 1..MEMBERS {
+            remember_member(&mut state, member, Some(0));
+        }
+        remember_member(&mut state, 0, None);
+        for member in 0..MEMBERS {
+            hold_transcript(&mut state, member);
+        }
+        state.evict(&id(REQUESTED));
+        let order = [0, REQUESTED].into_iter().chain((1..MEMBERS).filter(|&member| member != REQUESTED));
+        for (index, member) in order.enumerate() {
+            let incarnation = if index < MEMBERS - 512 { 0 } else { (index + 1) as u64 };
+            assert_eq!(state.incarnation(&id(member)), incarnation, "member {member}");
+            assert!(state.messages(&id(member)).is_empty());
+            assert!(state.session(&id(member)).is_some());
+        }
+        assert_eq!(state.family(&id(0)).len(), MEMBERS);
     }
 
     /// The store remembers the newest 512 deletions, and the records of sessions it forgot go to new sessions.

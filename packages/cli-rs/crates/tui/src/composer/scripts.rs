@@ -77,10 +77,9 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
         }
         return;
     }
-    let running = state.running.clone();
     state.entries = tui.data.read(|data| {
         let messages = data.messages(&inner.session);
-        running
+        state.running
             .iter()
             .map(|job| Entry { id: job.id().to_owned(), label: label(messages, job), started: job.time_started() })
             .collect()

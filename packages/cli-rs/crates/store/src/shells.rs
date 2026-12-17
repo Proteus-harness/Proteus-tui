@@ -50,7 +50,7 @@ impl State {
 
     pub(crate) fn on_shell_created(&mut self, info: &ShellInfo, location: &Location) {
         let shell = Shell { info: info.clone(), location: location.clone() };
-        self.record_shell(location, &info.id, Some(shell.clone()));
+        self.record_shell(location, &info.id, Some(&shell));
         self.location_mut(location, SHELLS).shell.get_or_insert_default().insert(info.id.clone(), shell);
     }
 
@@ -70,9 +70,9 @@ impl State {
     }
 
     /// Adds a create (`Some`) or an exit to the overlay of the location's shell read in flight, if any.
-    fn record_shell(&mut self, location: &Location, id: &ShellID, change: Option<Shell>) {
+    fn record_shell(&mut self, location: &Location, id: &ShellID, change: Option<&Shell>) {
         if let Some(read) = self.locations.get_mut(location).and_then(|data| data.shell_read.as_mut()) {
-            read.record(&id.0, change);
+            read.record(&id.0, change.cloned());
         }
     }
 
@@ -99,10 +99,7 @@ impl State {
         let mut shells: IndexMap<ShellID, Shell> = response
             .data
             .into_iter()
-            .map(|info| {
-                let info = from_list(info);
-                (info.id.clone(), Shell { info, location: at.clone() })
-            })
+            .map(|info| (info.id.clone(), Shell { info, location: at.clone() }))
             .collect();
         let changes = read.into_changes();
         let overflowed = changes.is_none();
@@ -129,20 +126,3 @@ impl State {
 /// Shells created or exited during an in-flight read. An overflowed overlay still publishes the list and triggers
 /// another read.
 pub(crate) type ShellRead = Overlay<Shell>;
-
-/// The list read's shell type has the same fields as the event's.
-pub(crate) fn from_list(info: ShellInfo) -> ShellInfo {
-    ShellInfo {
-        id: info.id,
-        status: info.status,
-        command: info.command,
-        cwd: info.cwd,
-        shell: info.shell,
-        file: info.file,
-        pid: info.pid,
-        exit: info.exit,
-        signal: info.signal,
-        metadata: info.metadata,
-        time: info.time,
-    }
-}

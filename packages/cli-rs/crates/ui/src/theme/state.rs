@@ -103,26 +103,16 @@ pub struct ThemeState {
 impl ThemeState {
     pub fn new(options: ThemeStateOptions) -> Self {
         let lock = options.mode.and_then(ModeSetting::lock);
-        let mut mode = lock.or(options.terminal).unwrap_or(options.fallback);
+        let terminal = options.terminal;
         let palette = options.palette.filter(TerminalColors::usable);
         // The terminal's reported mode wins over the cached palette's background (#62248).
-        if let Some(palette) = &palette {
-            mode = lock.or(options.terminal).or_else(|| terminal_mode(palette)).unwrap_or(mode);
-        }
-        let catalog = Catalog::default();
-        let current = catalog.load("opencode", mode).expect("the built-in opencode theme loads");
-        let mut state = Self {
-            catalog,
-            mode,
-            lock,
-            active: options.name.filter(|name| !name.is_empty()).unwrap_or_else(|| "opencode".to_owned()),
-            terminal: options.terminal,
-            palette,
-            current,
-            effects: Vec::new(),
-            error: None,
-        };
-        state.apply_palette();
+        let mode = lock.or(terminal).or_else(|| palette.as_ref().and_then(terminal_mode)).unwrap_or(options.fallback);
+        let mut catalog = Catalog::default();
+        catalog.refresh_system(palette.as_ref(), mode);
+        let mut active = options.name.filter(|name| !name.is_empty()).unwrap_or_else(|| "opencode".to_owned());
+        let mut error = None;
+        let current = catalog.load_active(mode, &mut active, &mut error);
+        let mut state = Self { catalog, mode, lock, active, terminal, palette, current, effects: Vec::new(), error };
         state.refresh_palette();
         state
     }
@@ -135,7 +125,7 @@ impl ThemeState {
     /// The configured theme name, which may differ from the loaded one until a failed theme falls back. The old name
     /// `opencode2` reads as `opencode`.
     pub fn selected(&self) -> &str {
-        self.alias(&self.active)
+        self.catalog.alias(&self.active)
     }
 
     /// The mode the current theme resolved in.
@@ -158,25 +148,17 @@ impl ThemeState {
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.catalog.has(self.alias(name))
+        self.catalog.known(name).is_some()
     }
 
     /// Switches to `name` and persists it; false when no such theme exists.
     pub fn set(&mut self, requested: &str) -> bool {
-        if !self.has(requested) {
-            return false;
-        }
-        let name = self.alias(requested).to_owned();
-        self.active = name.clone();
+        let Some(name) = self.catalog.known(requested) else { return false };
+        self.active = name.to_owned();
         self.refresh_palette();
-        self.effects.push(Effect::PersistName(name));
+        self.effects.push(Effect::PersistName(name.to_owned()));
         self.reload();
         true
-    }
-
-    /// `opencode2` was the new theme's name before it became `opencode`; a custom theme of that name keeps it.
-    fn alias<'a>(&self, name: &'a str) -> &'a str {
-        if name == "opencode2" && !self.catalog.has(name) { "opencode" } else { name }
     }
 
     /// Locks `mode` (the current mode when `None`); false when the theme does not support it.
@@ -293,8 +275,7 @@ impl ThemeState {
 
     /// Regenerates `system` from the palette for the current mode.
     fn apply_palette(&mut self) {
-        let source = self.palette.as_ref().map(|palette| generate_system(palette, self.mode));
-        self.catalog.set_system(source);
+        self.catalog.refresh_system(self.palette.as_ref(), self.mode);
         self.reload();
     }
 
@@ -304,20 +285,43 @@ impl ThemeState {
         }
     }
 
-    /// Loads the active theme, falling back to `opencode` with a [`ThemeError`] when it fails.
     fn reload(&mut self) {
-        let name = if self.has(&self.active) { self.alias(&self.active).to_owned() } else { "opencode".to_owned() };
-        match self.catalog.load(&name, self.mode) {
-            Ok(loaded) => self.current = loaded,
-            Err(message) => {
-                self.error = Some(ThemeError { name, message });
-                self.active = "opencode".to_owned();
-                // If a custom `opencode` theme fails to load, fall back to the bundled one.
-                self.current = self.catalog.load("opencode", self.mode).unwrap_or_else(|message| {
-                    log::warn!("custom theme opencode: {message}; using the built-in opencode theme");
-                    Catalog::default().load("opencode", self.mode).expect("the built-in opencode theme loads")
-                });
-            }
+        self.current = self.catalog.load_active(self.mode, &mut self.active, &mut self.error);
+    }
+}
+
+impl Catalog {
+    /// `opencode2` was the new theme's name before it became `opencode`; a custom theme of that name keeps it.
+    fn alias<'a>(&self, name: &'a str) -> &'a str {
+        if name == "opencode2" && !self.has(name) { "opencode" } else { name }
+    }
+
+    fn known<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let name = self.alias(name);
+        self.has(name).then_some(name)
+    }
+
+    fn refresh_system(&mut self, palette: Option<&TerminalColors>, mode: ThemeMode) {
+        self.set_system(palette.map(|colors| generate_system(colors, mode)));
+    }
+
+    /// Startup and reload use the same fallback. An undiscovered name stays selected until discovery;
+    /// only a failed document resets it. A successful load leaves any unreported error alone.
+    fn load_active(&self, mode: ThemeMode, active: &mut String, error: &mut Option<ThemeError>) -> super::Loaded {
+        let name = self.known(active).unwrap_or("opencode");
+        let failure = match self.load(name, mode) {
+            Ok(loaded) => return loaded,
+            Err(message) => error.insert(ThemeError { name: name.to_owned(), message }),
+        };
+        *active = "opencode".to_owned();
+        let builtin = |message: &str| {
+            log::warn!("custom theme opencode: {message}; using the built-in opencode theme");
+            Catalog::default().load("opencode", mode).expect("the built-in opencode theme loads")
+        };
+        if failure.name == "opencode" {
+            builtin(&failure.message)
+        } else {
+            self.load("opencode", mode).unwrap_or_else(|message| builtin(&message))
         }
     }
 }

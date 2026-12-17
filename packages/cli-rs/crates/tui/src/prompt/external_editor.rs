@@ -68,9 +68,8 @@ fn working_directory(tui: &Tui, prompt: &Inner) -> PathBuf {
 /// cursor offset of a byte index of `content`.
 pub fn realign(content: &str, prompt: &Value, offset: impl Fn(usize) -> u32) -> Value {
     const KEYS: [&str; 3] = ["files", "agents", "skills"];
-    let lists: Vec<Option<&Vec<Value>>> = KEYS.iter().map(|key| prompt.get(*key).and_then(Value::as_array)).collect();
-    let parts: Vec<&Value> = lists.iter().flatten().flat_map(|list| list.iter()).collect();
-    let mentions: Vec<Option<Mention>> = parts.iter().map(|part| mention(part)).collect();
+    let lists = KEYS.map(|key| prompt.get(key).and_then(Value::as_array));
+    let mentions: Vec<Option<Mention>> = lists.iter().flatten().flat_map(|list| list.iter().map(mention)).collect();
     let aligned = realign_mentions(content, &mentions, offset);
 
     let mut next = json!({ "text": content });
@@ -82,7 +81,7 @@ pub fn realign(content: &str, prompt: &Value, offset: impl Fn(usize) -> u32) -> 
             .filter_map(|part| {
                 let at = index;
                 index += 1;
-                if mention(part).is_none() {
+                if mentions[at].is_none() {
                     return Some(part.clone());
                 }
                 let mention = aligned[at].as_ref()?;

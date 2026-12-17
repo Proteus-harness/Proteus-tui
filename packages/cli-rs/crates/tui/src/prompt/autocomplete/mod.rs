@@ -1004,7 +1004,7 @@ impl State {
                 .child(&Text::new(app, truncate_middle(shown, content)).fg(fg).shrink(0.0).wrap(WrapMode::None));
             if !confirm {
                 if let Some(description) = &item.description {
-                    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let description = opencode_ui::locale::single_line(description);
                     row.child(
                         &Text::new(app, format!(" {description}"))
                             .fg(muted)

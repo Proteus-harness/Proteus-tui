@@ -28,6 +28,10 @@ pub struct Payload(pub(crate) Kind, pub(crate) usize);
 pub(crate) enum Kind {
     Hot(Hot, String),
     Event(V2Event),
+    // Only edits accepted by a head read become shared. The batch still owns
+    // one reference until its post-flush signal listeners have been checked.
+    Retained(Arc<V2Event>),
+    Moving,
 }
 
 impl From<V2Event> for Payload {
@@ -90,8 +94,21 @@ impl Payload {
         }
         match &mut self.0 {
             Kind::Event(event) => Some(event),
-            Kind::Hot(..) => None,
+            Kind::Retained(event) => Some(Arc::make_mut(event)),
+            Kind::Hot(..) | Kind::Moving => None,
         }
+    }
+
+    /// Retain a decoded edit without copying its payload.
+    pub(crate) fn share_edit(&mut self) -> &Arc<V2Event> {
+        if !matches!(self.0, Kind::Retained(_)) {
+            let Kind::Event(event) = std::mem::replace(&mut self.0, Kind::Moving) else {
+                unreachable!("retaining requires a decoded event");
+            };
+            self.0 = Kind::Retained(Arc::new(event));
+        }
+        let Kind::Retained(event) = &self.0 else { unreachable!("edit was retained") };
+        event
     }
 
     /// The streaming delta it holds, decoded in place; `None` for any other event.
@@ -149,69 +166,73 @@ impl Hot {
 }
 
 impl State {
-    /// Applies `payloads`, adjacent JSON of `hot`, through views that borrow their strings. Adjacent deltas of one part
-    /// join in `text` first, as the connection's batches join decoded ones.
+    /// Applies adjacent JSON of `hot` through views that borrow their strings. Adjacent
+    /// deltas of one part join in `text` first, as the connection joins decoded ones.
     pub(crate) fn apply_borrowed(&mut self, hot: Hot, payloads: &[Payload], text: &mut String) {
-        let mut at = 0;
-        while at < payloads.len() {
-            // Each decodes, as [`Payload::read`] checked; one that did not would be skipped.
-            at += self.apply_run(hot, &payloads[at..], text).max(1);
+        match hot {
+            Hot::Text => self.apply_fragments(
+                views::<SessionTextDeltaView>(payloads).map(|view| view.map(|view| view.data)),
+                text,
+                StreamPart::Text,
+            ),
+            Hot::Reasoning => self.apply_fragments(
+                views::<SessionReasoningDeltaView>(payloads).map(|view| view.map(|view| view.data)),
+                text,
+                StreamPart::Reasoning,
+            ),
+            Hot::ToolInput => apply_runs(
+                views::<SessionToolInputDeltaView>(payloads).map(|view| view.map(|view| view.data)),
+                text,
+                |first, next| {
+                    (&next.session_id, &next.assistant_message_id, &next.id)
+                        == (&first.session_id, &first.assistant_message_id, &first.id)
+                },
+                |view| &view.delta,
+                |first, delta| {
+                    self.apply_delta(Delta::ToolInput {
+                        session: &first.session_id,
+                        message: &first.assistant_message_id,
+                        tool: &first.id,
+                        delta,
+                    });
+                },
+            ),
+            Hot::Compaction => {
+                for SessionCompactionDeltaView { data, .. } in views(payloads).flatten() {
+                    self.apply_delta(Delta::Compaction { session: &data.session_id, text: &data.text });
+                }
+            }
         }
     }
 
-    /// Applies the delta at the start of `payloads` with the deltas right after it that continue its part; how many it
-    /// applied.
-    fn apply_run(&mut self, hot: Hot, payloads: &[Payload], text: &mut String) -> usize {
-        match hot {
-            Hot::Text => {
-                let mut views = views::<SessionTextDeltaView>(payloads).map(|view| view.data);
-                let Some(first) = views.next() else { return 0 };
-                let rest = views.take_while(|next| same_text(&first, next));
-                let (count, delta) = join(&first.delta, rest, text, |next| &next.delta);
-                let (session, message) = (&first.session_id, &first.assistant_message_id);
-                self.apply_delta(Delta::Fragment { session, message, part: StreamPart::Text(first.ordinal), delta });
-                count
-            }
-            Hot::Reasoning => {
-                let mut views = views::<SessionReasoningDeltaView>(payloads).map(|view| view.data);
-                let Some(first) = views.next() else { return 0 };
-                let rest = views.take_while(|next| same_text(&first, next));
-                let (count, delta) = join(&first.delta, rest, text, |next| &next.delta);
-                let (session, message) = (&first.session_id, &first.assistant_message_id);
+    fn apply_fragments<'a>(
+        &mut self,
+        views: impl Iterator<Item = Option<SessionTextDeltaDataView<'a>>>,
+        text: &mut String,
+        part: impl Fn(i64) -> StreamPart,
+    ) {
+        apply_runs(
+            views,
+            text,
+            same_text,
+            |view| &view.delta,
+            |first, delta| {
                 self.apply_delta(Delta::Fragment {
-                    session,
-                    message,
-                    part: StreamPart::Reasoning(first.ordinal),
+                    session: &first.session_id,
+                    message: &first.assistant_message_id,
+                    part: part(first.ordinal),
                     delta,
                 });
-                count
-            }
-            Hot::ToolInput => {
-                let mut views = views::<SessionToolInputDeltaView>(payloads).map(|view| view.data);
-                let Some(first) = views.next() else { return 0 };
-                let rest = views.take_while(|next| {
-                    (&next.session_id, &next.assistant_message_id, &next.id)
-                        == (&first.session_id, &first.assistant_message_id, &first.id)
-                });
-                let (count, delta) = join(&first.delta, rest, text, |next| &next.delta);
-                let (session, message) = (&first.session_id, &first.assistant_message_id);
-                self.apply_delta(Delta::ToolInput { session, message, tool: &first.id, delta });
-                count
-            }
-            Hot::Compaction => {
-                let Some(SessionCompactionDeltaView { data, .. }) = views(payloads).next() else { return 0 };
-                self.apply_delta(Delta::Compaction { session: &data.session_id, text: &data.text });
-                1
-            }
-        }
+            },
+        );
     }
 }
 
-/// The views of the JSON payloads at the start of `payloads`, up to the first that does not decode.
-fn views<'a, V: Deserialize<'a>>(payloads: &'a [Payload]) -> impl Iterator<Item = V> {
-    payloads.iter().map_while(|payload| match &payload.0 {
+/// Decode each view once, retaining an unreadable slot as a boundary.
+fn views<'a, V: Deserialize<'a>>(payloads: &'a [Payload]) -> impl Iterator<Item = Option<V>> {
+    payloads.iter().map(|payload| match &payload.0 {
         Kind::Hot(_, json) => serde_json::from_str(json).ok(),
-        Kind::Event(_) => None,
+        Kind::Event(_) | Kind::Retained(_) | Kind::Moving => None,
     })
 }
 
@@ -221,21 +242,27 @@ fn same_text(first: &SessionTextDeltaDataView, next: &SessionTextDeltaDataView) 
         == (&first.session_id, &first.assistant_message_id, first.ordinal)
 }
 
-/// The delta `first` with the deltas of `rest` joined to it, in `text` when there are any, and how many deltas it is.
-fn join<'t, V>(
-    first: &'t str,
-    rest: impl Iterator<Item = V>,
-    text: &'t mut String,
-    delta: impl Fn(&V) -> &str,
-) -> (usize, &'t str) {
-    text.clear();
-    let mut count = 1;
-    for next in rest {
-        if count == 1 {
-            text.push_str(first);
+/// Join consecutive views of the same part, leaving the next run's first view decoded.
+fn apply_runs<V>(
+    views: impl Iterator<Item = Option<V>>,
+    text: &mut String,
+    same: impl Fn(&V, &V) -> bool,
+    fragment: impl Fn(&V) -> &str,
+    mut apply: impl FnMut(&V, &str),
+) {
+    let mut views = views.peekable();
+    while let Some(view) = views.next() {
+        let Some(first) = view else { continue };
+        text.clear();
+        let first_text = fragment(&first);
+        let mut joined = false;
+        while let Some(next) = views.next_if(|next| next.as_ref().is_some_and(|next| same(&first, next))).flatten() {
+            if !joined {
+                text.push_str(first_text);
+                joined = true;
+            }
+            text.push_str(fragment(&next));
         }
-        text.push_str(delta(&next));
-        count += 1;
+        apply(&first, if joined { text.as_str() } else { first_text });
     }
-    (count, if count == 1 { first } else { text })
 }

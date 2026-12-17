@@ -177,38 +177,17 @@ impl Context<'_> {
         self.indexes.get(id).copied()
     }
 
-    fn indexes_of<'b>(&self, ids: impl IntoIterator<Item = &'b String>) -> Vec<usize> {
-        ids.into_iter().filter_map(|id| self.index(id)).collect()
+    fn indexes_of<'a>(&'a self, ids: &'a [String]) -> impl Iterator<Item = usize> + 'a {
+        ids.iter().filter_map(|id| self.index(id))
     }
 
-    fn step_height(&self, step: &Step, centers: &[i32]) -> i32 {
-        match step {
-            Step::Note(note) => note_lines(&note.label).len() as i32 + 2,
-            Step::Activation { .. } => 0,
-            Step::Fragment(_) => 2,
-            Step::Message(message) => {
-                let lines = label_lines(&message_text(message));
-                if let (Some(from), Some(to)) = (self.index(&message.from), self.index(&message.to))
-                    && inline_label(message, &lines, centers[from], centers[to], self.compact).is_some()
-                {
-                    return 2;
-                }
-                lines.len() as i32 + if message.from == message.to { 3 } else { 2 }
-            }
-        }
+    fn span(&self, ids: &[String]) -> Option<(usize, usize)> {
+        let mut indexes = self.indexes_of(ids);
+        let first = indexes.next()?;
+        Some(indexes.fold((first, first), |(lo, hi), i| (lo.min(i), hi.max(i))))
     }
 
-    fn step_indexes(&self, step: &Step) -> Vec<usize> {
-        match step {
-            Step::Message(message) => self.indexes_of([&message.from, &message.to]),
-            Step::Note(note) => self.indexes_of(&note.over),
-            _ => Vec::new(),
-        }
-    }
-
-    fn note_x(&self, note: &Note, indexes: &[usize], centers: &[i32], note_width: i32) -> i32 {
-        let low = *indexes.iter().min().unwrap_or(&0);
-        let high = *indexes.iter().max().unwrap_or(&0);
+    fn note_x(&self, note: &Note, (low, high): (usize, usize), centers: &[i32], note_width: i32) -> i32 {
         let center = (centers[low] + centers[high]).div_euclid(2);
         match note.side {
             Some(NoteSide::Left) => center - note_width - 2,
@@ -217,11 +196,15 @@ impl Context<'_> {
         }
     }
 
-    fn step_content(&self, step: &Step, centers: &[i32]) -> Option<HBounds> {
+    fn step_content(&self, step: &Step, centers: &[i32], range: Option<&Range>) -> Option<HBounds> {
+        let outside = |lo, hi| range.is_some_and(|r| lo < r.start || hi > r.end);
         match step {
             Step::Message(message) => {
                 let from = self.index(&message.from)?;
                 let to = self.index(&message.to)?;
+                if outside(from.min(to), from.max(to)) {
+                    return None;
+                }
                 let (from_x, to_x) = (centers[from], centers[to]);
                 if from == to {
                     return Some(HBounds { left: from_x, right: from_x + self_loop_width(message) });
@@ -232,12 +215,12 @@ impl Context<'_> {
                 Some(HBounds { left: left.min(label_left), right: right.max(label_left + message_width(message) - 1) })
             }
             Step::Note(note) => {
-                let indexes = self.indexes_of(&note.over);
-                if indexes.is_empty() {
+                let span = self.span(&note.over)?;
+                if outside(span.0, span.1) {
                     return None;
                 }
                 let note_width = lines_width(&note_lines(&note.label));
-                let left = self.note_x(note, &indexes, centers, note_width);
+                let left = self.note_x(note, span, centers, note_width);
                 Some(HBounds { left, right: left + note_width - 1 })
             }
             _ => None,
@@ -257,55 +240,37 @@ fn group_ranges<'a>(context: &Context<'a>) -> Vec<Range<'a>> {
         .groups
         .iter()
         .filter_map(|group| {
-            let indexes = context.indexes_of(&group.participant_ids);
-            Some(Range { group, start: *indexes.iter().min()?, end: *indexes.iter().max()? })
+            let (start, end) = context.span(&group.participant_ids)?;
+            Some(Range { group, start, end })
         })
         .collect()
 }
 
-fn group_bounds(context: &Context, centers: &[i32], ranges: &[Range]) -> Vec<GroupPlacement> {
-    ranges
-        .iter()
-        .map(|range| {
-            let mut left = centers[range.start];
-            let mut right = centers[range.end];
-            let participants = &context.diagram.participants[range.start..=range.end];
-            for (participant, center) in participants.iter().zip(&centers[range.start..=range.end]) {
-                let header = header_width(&participant.label, context.compact);
-                let start = center - header.div_euclid(2);
-                left = left.min(start);
-                right = right.max(start + header - 1);
-            }
-            for step in &context.diagram.steps {
-                let indexes = context.step_indexes(step);
-                if indexes.is_empty() || !indexes.iter().all(|&index| index >= range.start && index <= range.end) {
-                    continue;
-                }
-                if let Some(bounds) = context.step_content(step, centers) {
-                    left = left.min(bounds.left);
-                    right = right.max(bounds.right);
-                }
-            }
-            let label = if range.group.label.is_empty() { String::new() } else { format!(" {} ", range.group.label) };
-            let mut left = left - GROUP_HORIZONTAL_PADDING;
-            let mut right = right + GROUP_HORIZONTAL_PADDING;
-            let extra = 0.max(width(&label) + 4 - (right - left + 1));
-            left -= extra.div_euclid(2);
-            right += extra - extra.div_euclid(2);
-            GroupPlacement { label, left, right }
-        })
-        .collect()
+impl Range<'_> {
+    fn placement(&self, context: &Context, centers: &[i32]) -> GroupPlacement {
+        let HBounds { left, right } = content_bounds(context, centers, Some(self));
+        let label = if self.group.label.is_empty() { String::new() } else { format!(" {} ", self.group.label) };
+        let mut left = left - GROUP_HORIZONTAL_PADDING;
+        let mut right = right + GROUP_HORIZONTAL_PADDING;
+        let extra = 0.max(width(&label) + 4 - (right - left + 1));
+        left -= extra.div_euclid(2);
+        right += extra - extra.div_euclid(2);
+        GroupPlacement { label, left, right }
+    }
 }
 
-fn content_bounds(context: &Context, centers: &[i32]) -> HBounds {
-    let mut bounds = HBounds { left: 0, right: 0 };
-    for (index, participant) in context.diagram.participants.iter().enumerate() {
+fn content_bounds(context: &Context, centers: &[i32], range: Option<&Range>) -> HBounds {
+    let (start, end, mut bounds) = match range {
+        Some(r) => (r.start, r.end + 1, HBounds { left: centers[r.start], right: centers[r.end] }),
+        None => (0, centers.len(), HBounds { left: 0, right: 0 }),
+    };
+    for (participant, center) in context.diagram.participants[start..end].iter().zip(&centers[start..end]) {
         let header = header_width(&participant.label, context.compact);
-        let start = centers[index] - header.div_euclid(2);
-        bounds.expand(start, start + header - 1);
+        let left = center - header.div_euclid(2);
+        bounds.expand(left, left + header - 1);
     }
     for step in &context.diagram.steps {
-        if let Some(content) = context.step_content(step, centers) {
+        if let Some(content) = context.step_content(step, centers, range) {
             bounds.expand(content.left, content.right);
         }
     }
@@ -325,7 +290,7 @@ fn fragment_frames(context: &Context, centers: &[i32]) -> IndexMap<usize, HBound
     let mut active: Vec<(usize, HBounds)> = Vec::new();
     for (index, step) in context.diagram.steps.iter().enumerate() {
         let Step::Fragment(fragment) = step else {
-            if let Some(content) = context.step_content(step, centers) {
+            if let Some(content) = context.step_content(step, centers, None) {
                 for frame in &mut active {
                     frame.1.expand(content.left - 1, content.right + 1);
                 }
@@ -388,22 +353,20 @@ fn participant_centers(context: &Context, min_gap: i32) -> Vec<i32> {
     }
     for step in &context.diagram.steps {
         let Step::Note(note) = step else { continue };
-        let indexes = context.indexes_of(&note.over);
+        let mut indexes = context.indexes_of(&note.over);
         let need = lines_width(&note_lines(&note.label)) + 4;
-        if indexes.len() == 1
-            && let Some(side) = note.side
-        {
-            let gap = if side == NoteSide::Left { indexes[0] as i64 - 1 } else { indexes[0] as i64 };
-            if gap >= 0 && (gap as usize) < gaps.len() {
-                gaps[gap as usize] = gaps[gap as usize].max(need);
-            }
-            continue;
+        let gap = match (indexes.next(), indexes.next(), indexes.next()) {
+            (Some(i), None, _) => match note.side {
+                Some(NoteSide::Left) => i.checked_sub(1),
+                Some(NoteSide::Right) => Some(i),
+                None => None,
+            },
+            (Some(a), Some(b), None) if a.abs_diff(b) == 1 => Some(a.min(b)),
+            _ => None,
+        };
+        if let Some(value) = gap.and_then(|i| gaps.get_mut(i)) {
+            *value = (*value).max(need);
         }
-        if indexes.len() != 2 || indexes[0].abs_diff(indexes[1]) != 1 {
-            continue;
-        }
-        let gap = indexes[0].min(indexes[1]);
-        gaps[gap] = gaps[gap].max(need);
     }
     let first = participants.first().map_or("", |participant| participant.label.as_str());
     let mut centers = vec![1.max(header_width(first, compact).div_euclid(2))];
@@ -413,23 +376,23 @@ fn participant_centers(context: &Context, min_gap: i32) -> Vec<i32> {
     centers
 }
 
-fn separate_groups(context: &Context, centers: &[i32], ranges: &[Range]) -> Vec<i32> {
-    let mut adjusted = centers.to_vec();
+fn separate_groups(context: &Context, adjusted: &mut [i32], ranges: &[Range]) {
     let participants = &context.diagram.participants;
     for boundary in 0..adjusted.len().saturating_sub(1) {
-        let groups = group_bounds(context, &adjusted, ranges);
         let left_width = header_width(&participants[boundary].label, context.compact);
         let right_width = header_width(&participants[boundary + 1].label, context.compact);
         let mut left_right = adjusted[boundary] - left_width.div_euclid(2) + left_width - 1;
         let mut right_left = adjusted[boundary + 1] - right_width.div_euclid(2);
         let mut borders = false;
-        for (index, range) in ranges.iter().enumerate() {
+        // A shift moves only the suffix. Measure a group against the current
+        // centers at each of its own two borders, never at unrelated gaps.
+        for range in ranges {
             if range.end == boundary {
-                left_right = left_right.max(groups[index].right);
+                left_right = left_right.max(range.placement(context, adjusted).right);
                 borders = true;
             }
             if range.start == boundary + 1 {
-                right_left = right_left.min(groups[index].left);
+                right_left = right_left.min(range.placement(context, adjusted).left);
                 borders = true;
             }
         }
@@ -444,7 +407,6 @@ fn separate_groups(context: &Context, centers: &[i32], ranges: &[Range]) -> Vec<
             *center += shift;
         }
     }
-    adjusted
 }
 
 pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
@@ -466,7 +428,8 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
     };
     let ranges = group_ranges(&context);
     let mut centers = participant_centers(&context, DEFAULT_MIN_PARTICIPANT_GAP);
-    centers = separate_groups(&context, &centers, &ranges);
+    separate_groups(&context, &mut centers, &ranges);
+    let group_bounds = |centers: &[i32]| ranges.iter().map(|r| r.placement(&context, centers)).collect::<Vec<_>>();
     let fragments_of = |frames: &IndexMap<usize, HBounds>| {
         let mut result = HBounds { left: 0, right: 0 };
         for bounds in frames.values() {
@@ -474,15 +437,17 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
         }
         result
     };
-    let mut groups = group_bounds(&context, &centers, &ranges);
-    let mut content = content_bounds(&context, &centers);
+    let mut groups = group_bounds(&centers);
+    let mut content = content_bounds(&context, &centers, None);
     let mut frames = fragment_frames(&context, &centers);
     let mut fragments = fragments_of(&frames);
     let overflow = groups.iter().map(|group| group.left).fold(0, i32::min).min(content.left).min(fragments.left).min(0);
     if overflow < 0 {
-        centers = centers.iter().map(|center| center - overflow).collect();
-        groups = group_bounds(&context, &centers, &ranges);
-        content = content_bounds(&context, &centers);
+        for center in &mut centers {
+            *center -= overflow;
+        }
+        groups = group_bounds(&centers);
+        content = content_bounds(&context, &centers, None);
         frames = fragment_frames(&context, &centers);
         fragments = fragments_of(&frames);
     }
@@ -496,9 +461,6 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
     let width = (content.right + 1)
         .max(groups.iter().map(|group| group.right + 1).max().unwrap_or(i32::MIN))
         .max(fragments.right + 1);
-    let base_height = step_start + diagram.steps.iter().map(|step| context.step_height(step, &centers)).sum::<i32>();
-    let height = if has_groups { 5.max(base_height + 1) } else { 3.max(base_height) };
-    let lifeline_end = if has_groups { height - 2 } else { height - 1 };
     let participants = diagram
         .participants
         .iter()
@@ -518,39 +480,34 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
 
     let mut steps: Vec<StepPlacement> = Vec::new();
     let mut activations: Vec<Activation> = Vec::new();
-    let mut active_by: IndexMap<String, Vec<i32>> = IndexMap::new();
-    let mut last_event: HashMap<String, i32> = HashMap::new();
-    let open = |active_by: &mut IndexMap<String, Vec<i32>>, participant: &str, y: i32| {
-        active_by.entry(participant.to_string()).or_default().push(y);
-    };
-    let close =
-        |active_by: &mut IndexMap<String, Vec<i32>>, activations: &mut Vec<Activation>, participant: &str, y: i32| {
-            let opened = active_by.get_mut(participant).and_then(Vec::pop);
-            let (Some(start), Some(index)) = (opened, context.index(participant)) else { return };
+    let mut active_by: IndexMap<usize, Vec<i32>> = IndexMap::new();
+    let mut last_event: HashMap<usize, i32> = HashMap::new();
+    let mut mark = |index: usize, active: bool, y: i32| {
+        if active {
+            active_by.entry(index).or_default().push(y);
+        } else if let Some(start) = active_by.get_mut(&index).and_then(Vec::pop) {
             activations.push(Activation { center: centers[index], start, end: y });
-        };
+        }
+    };
     let mut step_y = step_start;
+    let mut reserved = 0;
     let mut active_frames: Vec<(HBounds, i32)> = Vec::new();
     for (step_index, step) in diagram.steps.iter().enumerate() {
-        if let Step::Activation { participant, active } = step {
-            let event = last_event.get(participant).copied().unwrap_or(step_y).min(lifeline_end);
-            if *active {
-                open(&mut active_by, participant, event);
-            } else {
-                close(&mut active_by, &mut activations, participant, event);
+        let message = match step {
+            Step::Activation { participant, active } => {
+                if let Some(index) = context.index(participant) {
+                    mark(index, *active, last_event.get(&index).copied().unwrap_or(step_y));
+                }
+                continue;
             }
-            continue;
-        }
-        let step_height = context.step_height(step, &centers);
-        match step {
             Step::Note(note) => {
-                let indexes = context.indexes_of(&note.over);
-                if !indexes.is_empty() {
-                    let lines = note_lines(&note.label);
-                    let x = context.note_x(note, &indexes, &centers, lines_width(&lines));
+                let lines = note_lines(&note.label);
+                let height = lines.len() as i32 + 2;
+                if let Some(span) = context.span(&note.over) {
+                    let x = context.note_x(note, span, &centers, lines_width(&lines));
                     steps.push(StepPlacement::Note { lines, x, y: step_y + 1 });
                 }
-                step_y += step_height;
+                step_y += height;
                 continue;
             }
             Step::Fragment(fragment) => {
@@ -578,27 +535,23 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
                         walls_before,
                     });
                 }
-                step_y += step_height;
+                step_y += 2;
                 continue;
             }
-            Step::Activation { .. } => continue,
-            Step::Message(_) => {}
-        }
-        let Step::Message(message) = step else { continue };
-        let (Some(from), Some(to)) = (context.index(&message.from), context.index(&message.to)) else { continue };
+            Step::Message(message) => message,
+        };
         let lines = label_lines(&message_text(message));
-        if from == to {
+        let (Some(from), Some(to)) = (context.index(&message.from), context.index(&message.to)) else {
+            // Unknown endpoints count towards canvas height, but do not move later steps.
+            reserved += lines.len() as i32 + if message.from == message.to { 3 } else { 2 };
+            continue;
+        };
+        let event = if from == to {
             let center = centers[from];
             let bottom = step_y + lines.len() as i32 + 1;
             let right = center + self_loop_width_for(&lines);
             steps.push(StepPlacement::SelfMessage { message, label_lines: lines, center, right, top: step_y, bottom });
-            if let Some(participant) = &message.activate {
-                open(&mut active_by, participant, bottom);
-            }
-            if let Some(participant) = &message.deactivate {
-                close(&mut active_by, &mut activations, participant, bottom);
-            }
-            last_event.insert(message.from.clone(), bottom);
+            bottom
         } else {
             let (from_x, to_x) = (centers[from], centers[to]);
             let direction = if to_x > from_x { 1 } else { -1 };
@@ -621,22 +574,32 @@ pub fn plan(diagram: &Diagram, compact: bool) -> Plan<'_> {
                 direction,
                 inline_label: inline,
             });
-            if let Some(participant) = &message.activate {
-                open(&mut active_by, participant, arrow_y);
-            }
-            if let Some(participant) = &message.deactivate {
-                close(&mut active_by, &mut activations, participant, arrow_y);
-            }
-            last_event.insert(message.from.clone(), arrow_y);
-            last_event.insert(message.to.clone(), arrow_y);
+            arrow_y
+        };
+        if let Some(index) = message.activate.as_deref().and_then(|id| context.index(id)) {
+            mark(index, true, event);
         }
-        step_y += step_height;
+        if let Some(index) = message.deactivate.as_deref().and_then(|id| context.index(id)) {
+            mark(index, false, event);
+        }
+        last_event.insert(from, event);
+        if from != to {
+            last_event.insert(to, event);
+        }
+        step_y = event + 2;
     }
-    let participants_open: Vec<String> = active_by.keys().cloned().collect();
-    for participant in participants_open {
-        while active_by.get(&participant).is_some_and(|active| !active.is_empty()) {
-            close(&mut active_by, &mut activations, &participant, lifeline_end);
+    let base_height = step_y + reserved;
+    let height = if has_groups { 5.max(base_height + 1) } else { 3.max(base_height) };
+    let lifeline_end = if has_groups { height - 2 } else { height - 1 };
+    for (index, starts) in active_by {
+        for start in starts.into_iter().rev() {
+            activations.push(Activation { center: centers[index], start, end: lifeline_end });
         }
+    }
+    // Only now is the last row known, including for trailing activation directives.
+    for activation in &mut activations {
+        activation.start = activation.start.min(lifeline_end);
+        activation.end = activation.end.min(lifeline_end);
     }
     Plan {
         width,

@@ -24,9 +24,28 @@ struct Props {
     count: usize,
     /// The loaded messages stop short of the tail: `count` is the least the revert takes back.
     more: bool,
-    files: Vec<FileDiffInfo>,
+    files: Vec<FileCaption>,
     redo: Option<String>,
     width: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct FileCaption {
+    file: String,
+    additions: i64,
+    deletions: i64,
+    status: &'static str,
+}
+
+impl From<&FileDiffInfo> for FileCaption {
+    fn from(file: &FileDiffInfo) -> Self {
+        Self {
+            file: file.file.clone(),
+            additions: file.additions,
+            deletions: file.deletions,
+            status: status_label(&file.status),
+        }
+    }
 }
 
 impl Banner {
@@ -98,7 +117,13 @@ impl Banner {
         let count = messages.iter().position(|message| message.id() == boundary).map_or(0, |start| {
             messages[start..].iter().filter(|message| matches!(message, SessionMessageInfo::User(_))).count()
         });
-        let props = Props { count, more, files: files.to_vec(), redo: redo.map(str::to_owned), width };
+        let props = Props {
+            count,
+            more,
+            files: files.iter().map(FileCaption::from).collect(),
+            redo: redo.map(str::to_owned),
+            width,
+        };
         self.0.root.visible(true);
         if self.0.rendered.borrow().as_ref() == Some(&props) {
             return;
@@ -136,7 +161,7 @@ impl Inner {
                     .row()
                     .gap(1)
                     .shrink(0.0)
-                    .child(&Text::new(app, status_label(&file.status)).fg(muted))
+                    .child(&Text::new(app, file.status).fg(muted))
                     .child(&Text::new(app, path).fg(theme.text.base).wrap(WrapMode::None));
                 if let Some(added) = added {
                     row.add(&Text::new(app, added).fg(theme.diff.text.added));

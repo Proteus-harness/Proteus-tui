@@ -333,7 +333,7 @@ impl Viewer {
     }
 
     pub fn patch_files(&self) -> Vec<usize> {
-        tree::ordered_files(&tree::flatten(&self.tree, None))
+        tree::project(&self.tree, None, |_, _, node, _| node.file)
     }
 
     pub fn tree_width(&self) -> i64 {
@@ -366,11 +366,15 @@ impl Viewer {
 
     /// The files the cards show: every file in tree order, or the one file of the single view.
     pub fn visible(&self, read: &dyn Read) -> Vec<usize> {
-        let files = self.patch_files();
-        if !self.single {
-            return files;
+        if self.single {
+            self.single_file(read).into_iter().collect()
+        } else {
+            self.patch_files()
         }
-        self.selected.or_else(|| self.current_file(read)).or(files.first().copied()).into_iter().collect()
+    }
+
+    fn single_file(&self, read: &dyn Read) -> Option<usize> {
+        self.selected.or_else(|| self.current_file(read)).or_else(|| tree::first_file(&self.tree))
     }
 
     /// `currentPatchFileIndex`: the last card that starts at or above the first row under the view's top, in the last
@@ -542,7 +546,7 @@ impl Viewer {
     fn toggle_single(&mut self, host: &dyn Host) {
         self.forget(host);
         if !self.single {
-            let file = self.current_file(host).or(self.selected).or(self.patch_files().first().copied());
+            let file = self.current_file(host).or(self.selected).or_else(|| tree::first_file(&self.tree));
             if let Some(file) = file {
                 self.select_file(file);
             }
@@ -609,22 +613,21 @@ impl Viewer {
     }
 
     pub fn follow_tree(&mut self, host: &dyn Host) {
-        let rows = tree::flatten(&self.tree, Some(&self.expanded));
         let selected = self.tree_selected(host);
-        let row = rows.iter().position(|row| row.file.is_some() && row.file == selected);
-        let mark = (row, rows.len());
+        let (hit, count) = tree::follow_mark(&self.tree, &self.expanded, selected);
+        let mark = (hit.map(|(row, _)| row), count);
         if std::mem::replace(&mut self.tree_mark, mark) == mark {
             return;
         }
-        if let Some(row) = row {
-            let node = tree::row_id(&rows[row]);
+        if let Some((_, id)) = hit {
+            let node = tree::node_id(id);
             let target = Target::node(self.surface(), TREE);
             host.scroll(target, Scroll::To { node, align: ScrollAlign::Nearest { inset: 0 } });
         }
     }
 
     pub fn tree_selected(&self, read: &dyn Read) -> Option<usize> {
-        self.selected.or_else(|| self.single.then(|| self.visible(read).first().copied()).flatten())
+        if self.single { self.single_file(read) } else { self.selected }
     }
 
     pub fn open_menu(&mut self, host: &dyn Host, file: usize, x: u16, y: u16) {

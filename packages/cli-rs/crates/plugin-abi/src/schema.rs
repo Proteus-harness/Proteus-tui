@@ -24,7 +24,7 @@ macro_rules! object {
         let _ = |value: &$ty| {
             let $ty { $($required: _,)* $($optional: _,)* } = value;
         };
-        object(&[$((stringify!($required), $rs)),*], &[$((stringify!($optional), $os)),*], None, $description)
+        object([$((stringify!($required), $rs)),*], [$((stringify!($optional), $os)),*], None, $description)
     }};
 }
 
@@ -44,8 +44,8 @@ macro_rules! tagged {
         let mut variants: Vec<Value> = Vec::new();
         $($(
             variants.push(object(
-                &[$((stringify!($frequired), $frs)),*],
-                &[$((stringify!($foptional), $fos)),*],
+                [$((stringify!($frequired), $frs)),*],
+                [$((stringify!($foptional), $fos)),*],
                 Some(&kebab(stringify!($flat))),
                 "",
             ));
@@ -53,15 +53,15 @@ macro_rules! tagged {
         $(
             $(#[$meta])*
             variants.push(object(
-                &[$((stringify!($required), $rs)),*],
-                &[$((stringify!($optional), $os)),*],
+                [$((stringify!($required), $rs)),*],
+                [$((stringify!($optional), $os)),*],
                 Some(&kebab(stringify!($variant))),
                 "",
             ));
         )*
         // A variant of one value, whose fields sit beside the tag.
         $($(
-            variants.push(json!({ "allOf": [$inner, object(&[], &[], Some(&kebab(stringify!($new))), "")] }));
+            variants.push(json!({ "allOf": [$inner, object([], [], Some(&kebab(stringify!($new))), "")] }));
         )*)?
         described(json!({ "oneOf": variants }), $description)
     }};
@@ -75,8 +75,9 @@ macro_rules! external {
         };
         let variants: Vec<Value> = vec![$({
             let name = kebab(stringify!($variant));
-            let properties: serde_json::Map<String, Value> = [(name.clone(), $schema)].into_iter().collect();
-            json!({ "type": "object", "properties": properties, "required": [name], "additionalProperties": false })
+            let mut variant = object([(name.as_str(), $schema)], [], None, "");
+            variant["additionalProperties"] = Value::Bool(false);
+            variant
         }),*];
         described(json!({ "oneOf": variants }), $description)
     }};
@@ -228,8 +229,8 @@ pub fn schema() -> Value {
         ("Cause", unit!(Cause { First, Resized, Version, Animate })),
         ("Duration", {
             let mut duration = object(
-                &[("secs", uint64()), ("nanos", json!({ "type": "integer", "minimum": 0, "maximum": 999_999_999 }))],
-                &[],
+                [("secs", uint64()), ("nanos", json!({ "type": "integer", "minimum": 0, "maximum": 999_999_999 }))],
+                [],
                 None,
                 "A span of time in whole seconds and nanoseconds, as serde writes `std::time::Duration`, which \
                      refuses a field it does not know.",
@@ -431,7 +432,7 @@ pub fn schema() -> Value {
     ];
     let defs: serde_json::Map<String, Value> =
         defs.into_iter().chain(wire::definitions()).map(|(name, schema)| (name.to_owned(), schema)).collect();
-    json!({
+    let mut schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": format!("opencode plugin ABI {}.{}", crate::ABI_MAJOR, crate::ABI_MINOR),
         "description": "Generated from opencode_plugin_abi by `examples/schema.rs`; do not edit. Normative for every \
@@ -444,24 +445,33 @@ pub fn schema() -> Value {
                         `packages/protocol/openapi.json`, relative to this file.",
         "x-abi": { "major": crate::ABI_MAJOR, "minor": crate::ABI_MINOR, "features": crate::FEATURES },
         "x-messages": wire::messages(),
-        "$defs": defs,
-    })
+        "$defs": {},
+    });
+    schema["$defs"] = Value::Object(defs);
+    schema
 }
 
-fn object(required: &[(&str, Value)], optional: &[(&str, Value)], tag: Option<&str>, description: &str) -> Value {
-    let mut properties: serde_json::Map<String, Value> =
-        required.iter().chain(optional).map(|(name, schema)| ((*name).to_owned(), schema.clone())).collect();
+fn object<const R: usize, const O: usize>(
+    required: [(&str, Value); R],
+    optional: [(&str, Value); O],
+    tag: Option<&str>,
+    description: &str,
+) -> Value {
     let mut names: Vec<&str> = required.iter().map(|(name, _)| *name).collect();
+    let mut properties: serde_json::Map<String, Value> =
+        required.into_iter().chain(optional).map(|(name, schema)| (name.to_owned(), schema)).collect();
     if let Some(tag) = tag {
         properties.insert("type".to_owned(), json!({ "const": tag }));
         names.insert(0, "type");
     }
-    let mut object = json!({ "type": "object", "properties": properties, "required": names });
+    let mut object = json!({ "type": "object", "properties": {}, "required": names });
+    object["properties"] = Value::Object(properties);
     if !description.is_empty() {
         object["description"] = json!(description);
     }
     object
 }
+
 
 fn strings<T: Serialize>(variants: &[T]) -> Value {
     let values: Vec<Value> = variants.iter().map(|variant| serde_json::to_value(variant).unwrap_or_default()).collect();

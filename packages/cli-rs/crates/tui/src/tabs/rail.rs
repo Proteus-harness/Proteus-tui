@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
 use super::paint::{
-    FADE_WIDTH, MarkerFade, draw_chars, fade, feedback, hold, indicator, paint_pulse, spinner_fps, step, take_width,
+    FADE_WIDTH, TabIndicator, draw_chars, fade, feedback, hold, indicator, paint_pulse, spinner_fps, step, take_width,
 };
 use super::pulse::{self, Pulse};
 use super::{Status, Unread};
@@ -79,8 +79,8 @@ pub struct Rail {
     /// The last painted rows, for hit tests: `(y, height, session)`; the add row is `None`.
     rows: RefCell<Vec<(i32, i32, Option<String>)>>,
     pulses: RefCell<HashMap<(String, u8), Pulse>>,
-    fades: RefCell<HashMap<String, MarkerFade>>,
-    spins: RefCell<HashMap<String, u64>>,
+    indicators: RefCell<HashMap<String, TabIndicator>>,
+    spin_ticks: Cell<u64>,
     /// The rail's ticks while a spinner shows and while a pulse moves.
     spin: RefCell<Option<AnimationTick>>,
     pulse: RefCell<Option<AnimationTick>>,
@@ -112,8 +112,8 @@ pub fn new(app: &App, tui: Weak<Tui>) -> Custom<Rail> {
             scroll: Cell::new(0),
             rows: RefCell::default(),
             pulses: RefCell::default(),
-            fades: RefCell::default(),
-            spins: RefCell::default(),
+            indicators: RefCell::default(),
+            spin_ticks: Cell::default(),
             spin: RefCell::default(),
             pulse: RefCell::default(),
             marquee: Marquee::default(),
@@ -156,8 +156,7 @@ pub fn leave(app: &App, rail: &Custom<Rail>, tooltip: &Custom<Tooltip>) {
 pub fn forget(app: &App, rail: &Custom<Rail>, tooltip: &Custom<Tooltip>) {
     rail.update(|rail| {
         rail.pulses.borrow_mut().clear();
-        rail.fades.borrow_mut().clear();
-        rail.spins.borrow_mut().clear();
+        rail.indicators.borrow_mut().clear();
         rail.marquee.reset(app);
         rail.hovered = None;
         rail.scroll.set(0);
@@ -182,11 +181,11 @@ pub fn sync_tooltip(tui: &Tui) {
 }
 
 pub fn fading(rail: &Custom<Rail>, now: std::time::Instant) -> bool {
-    rail.with(|rail| rail.fades.borrow().values().any(|marker| marker.moving(now)))
+    rail.with(|rail| rail.indicators.borrow().values().any(|marker| marker.moving(now)))
 }
 
 pub fn observe(rail: &Custom<Rail>, tui: &Tui) {
-    rail.with(|rail| super::observe_markers(&rail.fades, tui));
+    rail.with(|rail| super::observe_markers(&rail.indicators, tui));
 }
 
 /// What one tab shows, before it is drawn.
@@ -435,9 +434,8 @@ impl Component for Rail {
         let add_highlighted = new_tab || self.add_hovered;
         let mut rows = Vec::new();
         let mut pulses = self.pulses.borrow_mut();
-        let mut markers = self.fades.borrow_mut();
-        let mut spins = self.spins.borrow_mut();
-        let mut spinning = Vec::new();
+        let mut markers = self.indicators.borrow_mut();
+        let mut spin = false;
         let now = tui.app.now();
 
         let mut titles = HashMap::new();
@@ -477,15 +475,13 @@ impl Component for Rail {
             };
             let label = (index + 1).to_string();
             let unread_glyph = feedback.unwrap_or(unread_color);
-            let marker = markers.entry(session.to_owned()).or_insert_with(|| MarkerFade::new(&status, unread_glyph));
+            let marker = markers.entry(session.to_owned()).or_insert_with(|| TabIndicator::new(&status, unread_glyph));
             marker.set(&status, unread_glyph, animations, now);
             let faded = marker.color(&status, pulse_bg, theme.text.base, now);
             // `TabIndicator` mounts a `<spinner>` while the tab runs with animations on and no numbers.
             let spinner = runs && animations && !numbers;
-            let step = if spinner { *spins.entry(session.to_owned()).or_insert(0) } else { 0 };
-            if spinner {
-                spinning.push(session.to_owned());
-            }
+            spin |= spinner;
+            let step = marker.frame(spinner, self.spin_ticks.get());
             let glyph_text = |idle: &str| {
                 let (glyph, unread) = indicator(&status, &label, idle, numbers, animations, faded.is_some(), step);
                 (glyph.to_owned(), unread)
@@ -701,16 +697,15 @@ impl Component for Rail {
                 && items.iter().any(|item| item.tab.session_id == *session)
                 && (!matches!(slot, 2 | 3) || last == Some(session.as_str()))
         });
-        spins.retain(|session, _| spinning.contains(session));
-        let (live, spin) = (pulses.values().any(Pulse::live), !spins.is_empty());
-        drop((pulses, spins));
+        let live = pulses.values().any(Pulse::live);
+        drop(pulses);
         // Both tick only while the rail is drawn. The compact rail has no pulses: its spinners tick 12.5 frames a
         // second. The clock shares the full rail's frames: 20 a second while a tab runs.
         hold(&self.spin, spin, || {
             tui.frame.rail.on_animation_tick(
                 spinner_fps(),
                 bind!(tui.weak(), |tui, _, tick: Tick| {
-                    tui.frame.rail.with(|rail| step(&rail.spins, tick.ticks));
+                    tui.frame.rail.with(|rail| step(&rail.spin_ticks, tick.ticks));
                 }),
             )
         });

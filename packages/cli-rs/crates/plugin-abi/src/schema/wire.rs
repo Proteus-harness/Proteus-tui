@@ -121,7 +121,7 @@ pub(super) fn definitions() -> Vec<(&'static str, Value)> {
             let _ = |value: &ClaimTarget| match value {
                 ClaimTarget::Tool(_) | ClaimTarget::Fence(_) => (),
             };
-            let target = |tag: &str| object(&[("name", string())], &[], Some(tag), "");
+            let target = |tag: &str| object([("name", string())], [], Some(tag), "");
             described(json!({ "oneOf": [target("tool"), target("fence")] }), "What a claim draws.")
         }),
         (
@@ -160,7 +160,7 @@ pub(super) fn definitions() -> Vec<(&'static str, Value)> {
             let _ = |value: &RenderFence| {
                 let RenderFence { fence: _, index: _ } = value;
             };
-            let index = object(&[], &[("index", nullable(uint64()))], None, "");
+            let index = object([], [("index", nullable(uint64()))], None, "");
             described(json!({ "allOf": [reference("Fence"), index] }), "A fence, with the index of its render.")
         }),
         (
@@ -511,9 +511,9 @@ pub(super) fn definitions() -> Vec<(&'static str, Value)> {
                 | OverlayAnchor::Edge(_)
                 | OverlayAnchor::Surface { surface: _, edge: _ } => (),
             };
-            let point = object(&[("x", uint16()), ("y", uint16())], &[], None, "");
-            let node = object(&[("node", string())], &[], None, "");
-            let surface = object(&[("surface", string()), ("edge", reference("ScreenEdge"))], &[], None, "");
+            let point = object([("x", uint16()), ("y", uint16())], [], None, "");
+            let node = object([("node", string())], [], None, "");
+            let surface = object([("surface", string()), ("edge", reference("ScreenEdge"))], [], None, "");
             described(
                 json!({ "oneOf": [
                     single("point", point), single("node", node), single("edge", reference("ScreenEdge")),
@@ -576,9 +576,9 @@ pub(super) fn definitions() -> Vec<(&'static str, Value)> {
             };
             described(
                 json!({ "oneOf": [
-                    object(&[], &[], Some("keep"), ""),
-                    object(&[], &[], Some("hide"), ""),
-                    object(&[("node", reference("RenderNode"))], &[], Some("show"), ""),
+                    object([], [], Some("keep"), ""),
+                    object([], [], Some("hide"), ""),
+                    object([("node", reference("RenderNode"))], [], Some("show"), ""),
                 ] }),
                 "What a `render` and a `render-route` request answer.",
             )

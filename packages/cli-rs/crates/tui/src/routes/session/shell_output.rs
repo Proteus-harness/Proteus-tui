@@ -112,14 +112,31 @@ impl Output {
     pub(crate) fn finish(&mut self, (chunks, cursor, skipped): Pages) -> Finished {
         let changed = !chunks.is_empty() || skipped && !self.truncated;
         for chunk in chunks {
-            let next = strip_ansi_sequences(&format!("{}{chunk}", self.text));
-            let tail = text_boundary::tail(&next, LIMIT);
-            self.text = if tail.len() < next.len() {
+            // The retained tail has already been stripped: a new page cannot continue an escape from it.
+            let chunk = strip_ansi_sequences(&chunk);
+            let units = chunk.encode_utf16().take(LIMIT + 1).count();
+            if units > LIMIT {
                 self.truncated = true;
-                tail.to_owned()
+                self.text = text_boundary::tail(&chunk, LIMIT).to_owned();
+                continue;
+            }
+            let retained = text_boundary::tail(&self.text, LIMIT - units);
+            if retained.len() < self.text.len() {
+                self.truncated = true;
+                let mut text = String::with_capacity(retained.len() + chunk.len());
+                text.push_str(retained);
+                text.push_str(&chunk);
+                self.text = text;
             } else {
-                next
-            };
+                let capacity = self.text.capacity();
+                let needed = self.text.len() + chunk.len();
+                if needed > capacity {
+                    // Grow amortized, without reserving past the maximum UTF-8 bytes in the UTF-16 budget.
+                    let target = needed.max((capacity * 2).min(LIMIT * 3));
+                    self.text.reserve_exact(target - self.text.len());
+                }
+                self.text.push_str(&chunk);
+            }
         }
         self.truncated |= skipped;
         self.cursor = cursor;
@@ -183,17 +200,17 @@ pub(crate) fn collapse_tool_output(output: &str, max_lines: usize, max_chars: us
 }
 
 pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize) -> (String, bool, usize) {
-    let mut visible: Vec<char> = Vec::new();
+    let mut last = 0;
     let mut lines = 1;
     let mut width = 0;
-    let mut overflow = false;
-    for character in input.chars() {
+    let mut overflow = None;
+    for (at, character) in input.char_indices() {
         if character == '\n' {
             if lines >= max_lines {
-                overflow = true;
+                overflow = Some(at);
                 break;
             }
-            visible.push(character);
+            last = at;
             lines += 1;
             width = 0;
             continue;
@@ -201,22 +218,21 @@ pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize)
         let next = character.width().unwrap_or(0);
         if width + next > line_width {
             if lines >= max_lines {
-                overflow = true;
+                overflow = Some(at);
                 break;
             }
             lines += 1;
             width = 0;
         }
-        visible.push(character);
+        last = at;
         width += next;
     }
-    if !overflow {
+    let Some(end) = overflow else {
         return (input.to_owned(), false, lines);
-    }
-    if width >= line_width {
-        visible.pop();
-    }
-    let mut text: String = visible.into_iter().collect();
+    };
+    let cut = if width >= line_width { last } else { end };
+    let mut text = String::with_capacity(cut + '…'.len_utf8());
+    text.push_str(&input[..cut]);
     text.push('…');
     (text, true, lines)
 }
@@ -272,5 +288,38 @@ mod tests {
         output.finish((vec!["😀".into(), rest.clone()], 1, false));
         assert!(output.truncated);
         assert_eq!(output.text, rest);
+    }
+
+    #[test]
+    fn pages_preserve_reference_sanitizing_clipping_and_cursor() {
+        let mut output = Output::default();
+        let mut text = String::new();
+        let mut clipped = false;
+        let pages = [
+            vec!["😀\x1b[".to_owned(), "31mabc\u{9d}unfinished".to_owned(), "\x07tail\x1b".to_owned()],
+            vec!["word".repeat(LIMIT / 4), "\u{90}\x1b\\é".to_owned()],
+            vec!["€".repeat(LIMIT + 1)],
+            vec![],
+            vec!["\u{9b}31mend😀".to_owned()],
+        ];
+        for (i, chunks) in pages.into_iter().enumerate() {
+            let skipped = i == 3;
+            let changed = !chunks.is_empty() || skipped && !clipped;
+            for chunk in &chunks {
+                let next = strip_ansi_sequences(&format!("{text}{chunk}"));
+                let retained = text_boundary::tail(&next, LIMIT);
+                clipped |= retained.len() < next.len();
+                text = retained.to_owned();
+            }
+            clipped |= skipped;
+            output.reading = Reading::ThenDrain;
+            let cursor = (i * 17) as i64;
+            let finished = output.finish((chunks, cursor, skipped));
+            assert_eq!(output.text, text);
+            assert_eq!(output.truncated, clipped);
+            assert_eq!(output.cursor, cursor);
+            assert_eq!(finished.changed, changed);
+            assert!(finished.again && output.reading == Reading::Idle);
+        }
     }
 }

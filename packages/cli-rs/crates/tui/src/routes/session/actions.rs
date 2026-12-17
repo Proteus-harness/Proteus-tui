@@ -426,19 +426,12 @@ fn take_back_resolved(tui: &Tui, session: SessionID, id: SessionMessageID, promp
 /// The text `messages.copy` copies from `message`: a reply's text, maybe empty, or a completed compaction's summary.
 pub(super) fn reply(message: &SessionMessageInfo) -> Option<String> {
     match message {
-        SessionMessageInfo::Assistant(assistant) => Some(
-            assistant
-                .content
-                .iter()
-                .filter_map(|item| match item {
-                    SessionMessageAssistantContentItem::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .to_owned(),
-        ),
+        SessionMessageInfo::Assistant(assistant) => Some(join_reply(
+            assistant.content.iter().filter_map(|item| match item {
+                SessionMessageAssistantContentItem::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            }),
+        )),
         SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(compaction))
             if !compaction.summary.trim().is_empty() =>
         {
@@ -446,6 +439,24 @@ pub(super) fn reply(message: &SessionMessageInfo) -> Option<String> {
         }
         _ => None,
     }
+}
+
+// Trim at the borrowed edges, retaining the exact separators and whitespace between nonblank parts.
+fn join_reply<'a>(mut parts: impl DoubleEndedIterator<Item = &'a str> + Clone) -> String {
+    let Some(first) = parts.find(|part| !part.trim().is_empty()) else { return String::new() };
+    let first = first.trim_start();
+    let Some(last) = parts.rfind(|part| !part.trim().is_empty()) else { return first.trim_end().to_owned() };
+    let last = last.trim_end();
+    let capacity = parts.clone().fold(first.len() + last.len() + 1, |sum, part| sum + part.len() + 1);
+    let mut text = String::with_capacity(capacity);
+    text.push_str(first);
+    for part in parts {
+        text.push('\n');
+        text.push_str(part);
+    }
+    text.push('\n');
+    text.push_str(last);
+    text
 }
 
 /// Append the restored input to the composer or, when unmounted, to its saved draft.
@@ -468,8 +479,9 @@ pub(crate) fn append_prompt(tui: &Tui, session: &SessionID, prompt: Value, redoa
     if redoable {
         drafts.record(session, text, prompt["text"].as_str().unwrap_or_default());
     }
-    let prompt = match &before {
-        Some(before) => append(before, prompt, opencode_ui::prompt_input::parse::measure(&tui.app, text)),
+    let end = before.as_ref().map_or(0, |_| opencode_ui::prompt_input::parse::measure(&tui.app, text));
+    let prompt = match before {
+        Some(before) => append(before, prompt, end),
         None => prompt,
     };
     if let Some(inner) = mounted {
@@ -550,21 +562,27 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
 
 /// Join prompts with a blank line and shift mention ranges by the preceding cursor offset. The result opens in normal
 /// mode.
-fn append(prompt: &Value, following: Value, end: u32) -> Value {
+fn append(mut prompt: Value, mut following: Value, end: u32) -> Value {
     let text =
         prompt["text"].as_str().filter(|text| !text.is_empty()).map_or_else(String::new, |text| format!("{text}\n\n"));
     let offset = if text.is_empty() { 0 } else { end + 2 };
     let mut merged = serde_json::json!({ "text": format!("{text}{}", following["text"].as_str().unwrap_or_default()) });
     for (key, range) in [("files", "mention"), ("agents", "mention"), ("skills", "mention"), ("pasted", "source")] {
-        let before = prompt[key].as_array().cloned().unwrap_or_default();
-        let after = following[key].as_array().cloned().unwrap_or_default().into_iter().map(|mut part| {
-            for edge in ["start", "end"] {
-                if let Some(at) = part[range][edge].as_f64() {
-                    part[range][edge] = (at as u64 + u64::from(offset)).into();
+        let before = prompt.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+        let after = following
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut part| {
+                for edge in ["start", "end"] {
+                    if let Some(at) = part[range][edge].as_f64() {
+                        part[range][edge] = (at as u64 + u64::from(offset)).into();
+                    }
                 }
-            }
-            part
-        });
+                part
+            });
         merged[key] = Value::Array(before.into_iter().chain(after).collect());
     }
     merged
@@ -574,9 +592,12 @@ fn append(prompt: &Value, following: Value, end: u32) -> Value {
 /// as string indexes (UTF-16 units) and the TUI as cells, which differ after a tab or a wide character. A range that
 /// does not cover its text in cells but does as string indexes becomes cells.
 pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
-    let units: Vec<u16> = prompt["text"].as_str().unwrap_or_default().encode_utf16().collect();
-    let cells =
-        |index: usize| opencode_ui::prompt_input::parse::measure(app, &String::from_utf16_lossy(&units[..index]));
+    // Keep the same JSON slot and move its String while editing the other fields.
+    let source = match prompt.get_mut("text") {
+        Some(Value::String(text)) => Some(std::mem::take(text)),
+        _ => None,
+    };
+    let mut units = None;
     for key in ["files", "agents", "skills"] {
         let Some(list) = prompt.get_mut(key).and_then(Value::as_array_mut) else { continue };
         for part in list {
@@ -587,8 +608,14 @@ pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
                 continue;
             };
             let (start, end) = (start as usize, end as usize);
+            if text.is_empty() || start > end {
+                continue;
+            }
+            let units: &Vec<u16> = units.get_or_insert_with(|| source.as_deref().unwrap_or_default().encode_utf16().collect());
+            let cells =
+                |index: usize| opencode_ui::prompt_input::parse::measure(app, &String::from_utf16_lossy(&units[..index]));
             let needle: Vec<u16> = text.encode_utf16().collect();
-            if needle.is_empty() || start > end || end > units.len() || units[start..end] != needle[..] {
+            if end > units.len() || units[start..end] != needle[..] {
                 continue;
             }
             let found = (0..=units.len() - needle.len())
@@ -600,6 +627,9 @@ pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
             part["mention"]["start"] = start.into();
             part["mention"]["end"] = end.into();
         }
+    }
+    if let Some(source) = source {
+        prompt["text"] = Value::String(source);
     }
     prompt
 }
@@ -715,7 +745,7 @@ fn written(write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Option<
     String::from_utf8(out).ok()
 }
 
-/// Writes each message as it is formatted, so the transcript is never held as text more than once.
+/// Writes fields directly into the destination, including large tool output.
 fn markdown(transcript: &Value, thinking: bool, tools: bool, out: &mut dyn Write) -> std::io::Result<()> {
     let info = &transcript["info"];
     let title =
@@ -728,64 +758,102 @@ fn markdown(transcript: &Value, thinking: bool, tools: bool, out: &mut dyn Write
         time("created"),
         time("updated"),
     )?;
-    let messages = transcript["messages"].as_array().into_iter().flatten();
-    for (index, body) in messages.filter_map(|message| message_markdown(message, thinking, tools)).enumerate() {
-        if index > 0 {
-            out.write_all(b"\n\n---\n\n")?;
-        }
-        out.write_all(body.as_bytes())?;
+    let mut has_message = false;
+    for message in transcript["messages"].as_array().into_iter().flatten() {
+        write_message_markdown(out, &mut has_message, message, thinking, tools)?;
     }
     out.write_all(b"\n")
 }
 
-fn message_markdown(message: &Value, thinking: bool, tools: bool) -> Option<String> {
-    let text = |key: &str| message[key].as_str().unwrap_or_default();
-    match text("type") {
-        "user" => Some(format!("## User\n\n{}", text("text"))),
-        "shell" => Some(format!(
-            "## Shell\n\n```\n$ {}\n{}\n```",
-            text("command"),
-            message["output"]["output"].as_str().unwrap_or_default(),
-        )),
-        "assistant" => {
-            let mut body = String::new();
-            for item in message["content"].as_array()? {
-                let prefix = if body.is_empty() { "## Assistant\n\n" } else { "\n\n" };
-                let text = item["text"].as_str().unwrap_or_default();
+fn text_value(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn message_heading(out: &mut dyn Write, has_message: &mut bool, title: &str) -> std::io::Result<()> {
+    if *has_message {
+        out.write_all(b"\n\n---\n\n")?;
+    }
+    *has_message = true;
+    write!(out, "## {title}\n\n")
+}
+
+fn write_message_markdown(
+    out: &mut dyn Write,
+    has_message: &mut bool,
+    message: &Value,
+    thinking: bool,
+    tools: bool,
+) -> std::io::Result<()> {
+    match message["type"].as_str() {
+        Some("user") => {
+            message_heading(out, has_message, "User")?;
+            out.write_all(text_value(&message["text"]).as_bytes())
+        }
+        Some("shell") => {
+            message_heading(out, has_message, "Shell")?;
+            write!(
+                out,
+                "```\n$ {}\n{}\n```",
+                text_value(&message["command"]),
+                text_value(&message["output"]["output"]),
+            )
+        }
+        Some("assistant") => {
+            let mut visible = message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| match item["type"].as_str() {
+                    Some("text") => true,
+                    Some("reasoning") => thinking,
+                    _ => tools,
+                })
+                .peekable();
+            if visible.peek().is_none() {
+                return Ok(());
+            }
+            message_heading(out, has_message, "Assistant")?;
+            for (index, item) in visible.enumerate() {
+                if index != 0 {
+                    out.write_all(b"\n\n")?;
+                }
                 match item["type"].as_str() {
-                    Some("text") => body.extend([prefix, text]),
-                    Some("reasoning") if thinking => body.extend([prefix, "_Thinking:_\n\n", text]),
-                    Some("reasoning") => {}
-                    _ if tools => push_tool_markdown(&mut body, item, prefix),
-                    _ => {}
+                    Some("text") => out.write_all(text_value(&item["text"]).as_bytes())?,
+                    Some("reasoning") => write!(out, "_Thinking:_\n\n{}", text_value(&item["text"]))?,
+                    _ => write_tool_markdown(out, item)?,
                 }
             }
-            (!body.is_empty()).then_some(body)
+            Ok(())
         }
-        _ => None,
+        _ => Ok(()),
     }
 }
 
-fn push_tool_markdown(out: &mut String, item: &Value, prefix: &str) {
-    use std::{borrow::Cow, fmt::Write as _};
+fn write_tool_markdown(out: &mut dyn Write, item: &Value) -> std::io::Result<()> {
     let state = &item["state"];
-    let input = match state.get("input") {
-        None => Cow::Borrowed("undefined"),
-        Some(Value::String(input)) => Cow::Borrowed(input.as_str()),
-        Some(input) => Cow::Owned(serde_json::to_string_pretty(input).unwrap_or_default()),
-    };
-    let name = item["name"].as_str().unwrap_or_default();
-    write!(out, "{prefix}**Tool: {name}**\n\n**Input:**\n```json\n{input}\n```\n\n").unwrap();
+    write!(out, "**Tool: {}**\n\n**Input:**\n```json\n", text_value(&item["name"]))?;
+    match state.get("input") {
+        Some(Value::String(input)) => out.write_all(input.as_bytes())?,
+        Some(input) => serde_json::to_writer_pretty(&mut *out, input)?,
+        None => out.write_all(b"undefined")?,
+    }
+    out.write_all(b"\n```\n\n")?;
     match state["status"].as_str() {
-        Some("error") => out.push_str(state["error"]["message"].as_str().unwrap_or_default()),
-        Some("streaming" | "running") => {}
-        _ => out.extend(state["content"].as_array().into_iter().flatten().enumerate().flat_map(|(index, entry)| {
-            let text = match entry["type"].as_str() {
-                Some("text") => entry["text"].as_str(),
-                _ => entry["name"].as_str().or_else(|| entry["uri"].as_str()),
-            };
-            [if index == 0 { "" } else { "\n" }, text.unwrap_or_default()]
-        })),
+        Some("error") => out.write_all(text_value(&state["error"]["message"]).as_bytes()),
+        Some("streaming" | "running") => Ok(()),
+        _ => {
+            for (index, entry) in state["content"].as_array().into_iter().flatten().enumerate() {
+                if index != 0 {
+                    out.write_all(b"\n")?;
+                }
+                let text = match entry["type"].as_str() {
+                    Some("text") => text_value(&entry["text"]),
+                    _ => entry["name"].as_str().or_else(|| entry["uri"].as_str()).unwrap_or_default(),
+                };
+                out.write_all(text.as_bytes())?;
+            }
+            Ok(())
+        }
     }
 }
 

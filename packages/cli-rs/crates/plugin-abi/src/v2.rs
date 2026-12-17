@@ -672,7 +672,7 @@ impl View<'_> {
         build: impl FnOnce(&mut Self) -> Node,
     ) -> Node {
         let key = key.into();
-        if let Some((_, inner)) = self.memo.building.last_mut() {
+        if let Some(inner) = self.memo.building.last_mut() {
             inner.push(key.clone());
         }
         if !self.memo.used.insert(key.clone()) {
@@ -689,11 +689,12 @@ impl View<'_> {
             self.memo.hits.push(key.clone());
             return Node::Keep { key };
         }
-        self.memo.building.push((key.clone(), Vec::new()));
+        self.memo.building.push(Vec::new());
         let node = build(self).with_id(key.clone());
-        let (_, inner) = self.memo.building.pop().unwrap_or_default();
+        let inner = self.memo.building.pop().unwrap_or_default();
         if node.id() == Some(key.as_str()) && !matches!(node, Node::Keep { .. }) {
-            self.memo.staged.insert(key, Entry { value: Box::new(value), print: print(&node), inner });
+            let entry = Entry { value: Box::new(value), inner };
+            self.memo.staged.insert(key, StagedEntry { entry, print: print(&node) });
         }
         node
     }
@@ -705,19 +706,23 @@ impl View<'_> {
 pub struct Memo {
     entries: HashMap<String, Entry>,
     /// What the running view built, and the keys it kept.
-    staged: HashMap<String, Entry>,
+    staged: HashMap<String, StagedEntry>,
     hits: Vec<String>,
     used: HashSet<String>,
-    /// The memos building now, innermost last, each with the keys memoized inside it.
-    building: Vec<(String, Vec<String>)>,
+    /// Child keys of the memos building now, innermost frame last.
+    building: Vec<Vec<String>>,
 }
 
 struct Entry {
     value: Box<dyn Any>,
-    /// A fingerprint of the node built from the value.
-    print: u64,
     /// The keys memoized inside it: they stay while it is kept.
     inner: Vec<String>,
+}
+
+struct StagedEntry {
+    entry: Entry,
+    /// Checks that the accepted tree still holds the node we built.
+    print: u64,
 }
 
 impl Memo {
@@ -734,7 +739,7 @@ impl Memo {
         }
         fn walk<'a>(
             nodes: &'a [Node],
-            staged: &HashMap<String, Entry>,
+            staged: &HashMap<String, StagedEntry>,
             keeps: &mut HashSet<&'a str>,
             built: &mut HashMap<&'a str, &'a Node>,
         ) {
@@ -767,9 +772,9 @@ impl Memo {
                 entries.insert(key, entry);
             }
         }
-        for (key, entry) in self.staged.drain() {
-            if built.get(key.as_str()).is_some_and(|node| print(node) == entry.print) {
-                entries.insert(key, entry);
+        for (key, candidate) in self.staged.drain() {
+            if built.get(key.as_str()).is_some_and(|node| print(node) == candidate.print) {
+                entries.insert(key, candidate.entry);
             }
         }
         self.entries = entries;
@@ -1231,6 +1236,32 @@ mod tests {
         assert_eq!(view(&mut memo, false, day(1)), Node::Keep { key: "day".into() });
         let Node::Box { children, .. } = view(&mut memo, false, day(2)) else { panic!() };
         assert_eq!(children[0], Node::Keep { key: "commit".into() }, "the inner memo was dropped with its kept parent");
+    }
+
+    #[test]
+    fn a_rejected_outer_build_leaves_only_the_accepted_child_values() {
+        let card = |cx: &mut View<'_>, outer: u32, inner: u32| {
+            cx.memo("outer", outer, |cx| {
+                let nested = cx.memo("child", inner, |_| Node::text([Span::new("nested")]));
+                Node::column(vec![nested])
+            })
+        };
+        let mut memo = Memo::default();
+        view(&mut memo, false, |cx| card(cx, 1, 1));
+        let input = SurfaceInput::default();
+        let mount = MountId { surface: "s".into(), key: "k".into(), generation: 1 };
+        {
+            let mut content = |_: Vec<u8>| ContentRef(0);
+            let mut release = |_: ContentRef| {};
+            let mut cx = View::new(&NoRead, &input, &mount, &mut memo, &mut content, &mut release);
+            assert!(matches!(card(&mut cx, 2, 2), Node::Box { .. }));
+        }
+        memo.discard();
+        let rebuilt = view(&mut memo, false, |cx| card(cx, 2, 1));
+        let Node::Box { children, .. } = rebuilt else { panic!() };
+        assert_eq!(children, vec![Node::Keep { key: "child".into() }]);
+        assert_eq!(memo.len(), 2);
+        assert_eq!(view(&mut memo, false, |cx| card(cx, 2, 2)), Node::Keep { key: "outer".into() });
     }
 
     #[test]

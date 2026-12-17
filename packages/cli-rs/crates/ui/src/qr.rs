@@ -39,7 +39,8 @@ pub fn encode(text: &str) -> Option<Grid> {
     });
     let codewords = add_error_correction(&data_codewords(bytes, version), version);
     draw_codewords(&mut modules, &reserved, &codewords);
-    let candidates: Vec<Grid> = (0..8)
+    // min_by_key keeps the first mask on ties, without storing all eight grids.
+    (0..8)
         .map(|index| {
             let mut masked: Grid = modules
                 .iter()
@@ -51,10 +52,7 @@ pub fn encode(text: &str) -> Option<Grid> {
             draw_format(index, size, &mut |x, y, dark| masked[y][x] = dark);
             masked
         })
-        .collect();
-    let scores: Vec<i64> = candidates.iter().map(penalty).collect();
-    let best = (0..8).min_by_key(|&i| (scores[i], i))?;
-    candidates.into_iter().nth(best)
+        .min_by_key(penalty)
 }
 
 /// `renderUnicodeCompact(text, { border })`: two modules per character with half blocks. Light modules draw as
@@ -67,25 +65,23 @@ pub fn render_unicode_compact(text: &str, border: usize) -> String {
             && (border..border + modules.len()).contains(&y)
             && modules[y - border][x - border]
     };
-    (0..size.div_ceil(2))
-        .map(|line| {
-            (0..size)
-                .map(|x| {
-                    let top = dark(x, line * 2);
-                    // The symbol has an odd number of rows, so the last line's missing bottom half shows the
-                    // terminal background.
-                    let bottom = line * 2 + 1 >= size || dark(x, line * 2 + 1);
-                    match (top, bottom) {
-                        (true, true) => ' ',
-                        (true, false) => '\u{2584}',
-                        (false, true) => '\u{2580}',
-                        (false, false) => '\u{2588}',
-                    }
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut output = String::new();
+    for y in (0..size).step_by(2) {
+        if y != 0 {
+            output.push('\n');
+        }
+        for x in 0..size {
+            // A missing lower half shows the terminal background.
+            let bottom = y + 1 >= size || dark(x, y + 1);
+            output.push(match (dark(x, y), bottom) {
+                (true, true) => ' ',
+                (true, false) => '\u{2584}',
+                (false, true) => '\u{2580}',
+                (false, false) => '\u{2588}',
+            });
+        }
+    }
+    output
 }
 
 fn draw_function_patterns(version: usize, size: usize, set: &mut dyn FnMut(usize, usize, bool)) {
@@ -176,23 +172,22 @@ fn bch(data: u32, degree: u32, generator: u32) -> u32 {
 
 fn data_codewords(bytes: &[u8], version: usize) -> Vec<u8> {
     let capacity = data_capacity(version);
-    let mut bits: Vec<u8> = Vec::new();
-    let append = |bits: &mut Vec<u8>, value: usize, length: usize| {
-        for i in (0..length).rev() {
-            bits.push(((value >> i) & 1) as u8);
-        }
-    };
-    append(&mut bits, 0b0100, 4);
-    append(&mut bits, bytes.len(), if version < 10 { 8 } else { 16 });
-    for &byte in bytes {
-        append(&mut bits, byte as usize, 8);
+    // Byte mode (0100) and the 8/16-bit length leave a half-byte offset.
+    // The capacity check therefore always leaves room for the 4-bit terminator.
+    let mut data = Vec::with_capacity(capacity);
+    let len = bytes.len();
+    if version < 10 {
+        data.push(0x40 | (len >> 4) as u8);
+    } else {
+        data.push(0x40 | (len >> 12) as u8);
+        data.push((len >> 4) as u8);
     }
-    let terminator = 4.min(capacity * 8 - bits.len());
-    append(&mut bits, 0, terminator);
-    let pad = (8 - bits.len() % 8) % 8;
-    append(&mut bits, 0, pad);
-    let mut data: Vec<u8> =
-        bits.chunks(8).map(|chunk| chunk.iter().fold(0u8, |byte, &bit| (byte << 1) | bit)).collect();
+    let mut previous = len as u8;
+    for &byte in bytes {
+        data.push((previous << 4) | (byte >> 4));
+        previous = byte;
+    }
+    data.push(previous << 4);
     let filled = data.len();
     data.extend((0..capacity - filled).map(|i| if i % 2 == 0 { 0xec } else { 0x11 }));
     data
@@ -249,8 +244,9 @@ fn draw_codewords(modules: &mut Grid, reserved: &Grid, codewords: &[u8]) {
 
 fn penalty(modules: &Grid) -> i64 {
     let size = modules.len();
-    let columns: Grid = (0..size).map(|x| modules.iter().map(|row| row[x]).collect()).collect();
-    let lines: i64 = modules.iter().chain(columns.iter()).map(|line| line_penalty(line)).sum();
+    let lines: i64 = (0..size)
+        .map(|i| line_penalty(modules[i].iter().copied()) + line_penalty(modules.iter().map(|row| row[i])))
+        .sum();
     // Each 2x2 block of one colour, found from its bottom-right module.
     let boxes = (1..size)
         .flat_map(|y| (1..size).map(move |x| (x, y)))
@@ -268,7 +264,7 @@ fn penalty(modules: &Grid) -> i64 {
 
 // Scores runs of five or more same-coloured modules, and 1:1:3:1:1 finder-like patterns with 4 light modules on a
 // side.
-fn line_penalty(line: &[bool]) -> i64 {
+fn line_penalty(line: impl ExactSizeIterator<Item = bool>) -> i64 {
     let size = line.len();
     let mut history = [0usize; 7];
     let push = |history: &mut [usize; 7], length: usize| {
@@ -285,7 +281,7 @@ fn line_penalty(line: &[bool]) -> i64 {
     let mut result = 0;
     let mut color = false;
     let mut run = 0;
-    for &dark in line {
+    for dark in line {
         if dark == color {
             run += 1;
             if run == 5 {

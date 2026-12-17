@@ -27,17 +27,7 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
     with_prompts(tui, &session.clone(), move |tui, prompts| {
         let options: Vec<_> = prompts
             .into_iter()
-            .rev()
-            .map(|(id, title, created)| {
-                let (session, on_move) = (session.clone(), on_move.clone());
-                SelectOption::new(title, id.clone()).footer(time(created)).on_select(bind!(tui, |tui, _| open(
-                    &tui,
-                    session.clone(),
-                    id.clone(),
-                    on_move.clone(),
-                    false
-                )))
-            })
+            .map(|(id, title, created)| SelectOption::new(title, id).footer(time(created)))
             .collect();
         // The page of a prompt still loading when the Timeline closes moves nothing.
         let (data, closed) = (tui.data.clone(), session.clone());
@@ -49,6 +39,14 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
 
                 props.search_in_title = true;
                 props.title_placeholder = Some("Search timeline".to_owned());
+                let (session, move_after_pick) = (session.clone(), on_move.clone());
+                props.on_select = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<String>| open(
+                    &tui,
+                    session.clone(),
+                    option.value.clone(),
+                    move_after_pick.clone(),
+                    false
+                ))));
                 props.on_move = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<String>| on_move(
                     &tui,
                     option.value.clone()
@@ -82,14 +80,14 @@ fn open(tui: &Tui, session: SessionID, message: String, on_move: OnMove, jump: b
     crate::dialogs::message::show(tui, session, message);
 }
 
-/// Calls `then` with the prompts of `session`, oldest first: at once from the loaded messages when they reach the
+/// Calls `then` with the prompts of `session`, newest first: at once from the loaded messages when they reach the
 /// first one, or once the server has listed the older ones; every one from the server when the loaded messages do
 /// not reach the newest.
 pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tui, Vec<Prompt>) + 'static) {
     let (loaded, cursor) = tui.data.read(|state| match history::reaches_tail(state, session) {
         true => {
             let cursor = state.older_messages(session).map(|(cursor, asc)| Some((cursor.to_owned(), asc)));
-            (prompts(state.messages(session)), cursor)
+            (newest_prompts(state.messages(session)), cursor)
         }
         // The prompts in the inbox come after every listed one, as their rows at the tail do.
         false => (pending_prompts(state.pending(session)), Some(None)),
@@ -116,39 +114,37 @@ pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tu
     );
 }
 
-/// The prompts the server lists before `cursor` (`State::older_messages`), or all of them without one, oldest first,
-/// then `loaded`.
+/// Append older server prompts to `loaded`, both newest first. Without a cursor this lists the whole stored session.
 pub(crate) async fn older_prompts(
     pages: &impl Pages,
     session: &SessionID,
     cursor: Option<(String, bool)>,
-    loaded: Vec<Prompt>,
+    mut loaded: Vec<Prompt>,
 ) -> Result<Vec<Prompt>, Error> {
-    let mut older = Vec::new();
     history::older(pages, session, cursor, Some(MessageListInputType::User), |page| {
-        older.extend(prompts(&page));
+        loaded.extend(page.iter().filter_map(message_prompt));
         ControlFlow::<()>::Continue(())
     })
     .await?;
-    older.reverse();
-    older.extend(loaded);
-    Ok(older)
+    Ok(loaded)
 }
 
-/// The user messages, in their order, as [`Prompt`]s.
-pub(crate) fn prompts(messages: &[SessionMessageInfo]) -> Vec<Prompt> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            SessionMessageInfo::User(user) => Some(prompt_title(&user.id, &user.text, user.time.created)),
-            _ => None,
-        })
-        .collect()
+/// The user messages as [`Prompt`]s, newest first.
+pub(crate) fn newest_prompts(messages: &[SessionMessageInfo]) -> Vec<Prompt> {
+    messages.iter().rev().filter_map(message_prompt).collect()
+}
+
+fn message_prompt(message: &SessionMessageInfo) -> Option<Prompt> {
+    match message {
+        SessionMessageInfo::User(user) => Some(prompt_title(&user.id, &user.text, user.time.created)),
+        _ => None,
+    }
 }
 
 fn pending_prompts(items: &[SessionInboxInfo]) -> Vec<Prompt> {
     items
         .iter()
+        .rev()
         .filter_map(|item| match item {
             SessionInboxInfo::User(user) => Some(prompt_title(&user.id, &user.payload.text, user.time.created)),
             _ => None,

@@ -451,24 +451,19 @@ impl Parser {
         for index in (0..self.subgraphs.len()).rev() {
             self.subgraphs[index].node_ids.retain(|id| !resolved.contains(id));
             let subgraph = &self.subgraphs[index];
-            let descendants = descendants_of(&self.subgraphs, &subgraph.id);
-            let mut members: HashSet<&str> = HashSet::new();
-            for candidate in &self.subgraphs {
-                if candidate.id != subgraph.id && !descendants.contains(&candidate.id) {
-                    continue;
+            let mut descendants = HashSet::new();
+            let mut members: HashSet<&String> = HashSet::new();
+            for (candidate, child) in super::member_groups(&self.subgraphs, &subgraph.id) {
+                if child {
+                    descendants.insert(&candidate.id);
                 }
-                for id in &candidate.node_ids {
-                    if *id == subgraph.id || descendants.contains(id) || resolved.contains(id) {
-                        continue;
-                    }
-                    members.insert(id);
-                }
+                members.extend(&candidate.node_ids);
             }
+            members.retain(|id| id.as_str() != subgraph.id && !descendants.contains(*id) && !resolved.contains(*id));
             let links_self_or_descendant = self.edges.iter().any(|edge| {
                 (edge.from == subgraph.id
-                    && (edge.to == subgraph.id || members.contains(edge.to.as_str()) || descendants.contains(&edge.to)))
-                    || (edge.to == subgraph.id
-                        && (members.contains(edge.from.as_str()) || descendants.contains(&edge.from)))
+                    && (edge.to == subgraph.id || members.contains(&edge.to) || descendants.contains(&edge.to)))
+                    || (edge.to == subgraph.id && (members.contains(&edge.from) || descendants.contains(&edge.from)))
             });
             let self_referenced =
                 self.referenced_in_open.get(&subgraph.id).is_some_and(|open| open.contains(&subgraph.id));
@@ -487,16 +482,4 @@ impl Parser {
             subgraph.node_ids.retain(|id| !resolved.contains(id));
         }
     }
-}
-
-fn descendants_of(subgraphs: &[Subgraph], id: &str) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for child in subgraphs {
-        if child.parent_id.as_deref() != Some(id) {
-            continue;
-        }
-        ids.insert(child.id.clone());
-        ids.extend(descendants_of(subgraphs, &child.id));
-    }
-    ids
 }

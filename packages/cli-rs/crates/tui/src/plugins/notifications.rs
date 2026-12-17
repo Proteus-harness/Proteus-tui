@@ -73,7 +73,6 @@ enum Action {
 
 #[derive(Default)]
 struct Tracker {
-    errored: HashSet<String>,
     terminal: HashSet<String>,
     forms: HashSet<String>,
     permissions: HashSet<String>,
@@ -117,7 +116,6 @@ impl Tracker {
             }
             V2Event::SessionExecutionStarted(event) => {
                 let id = &event.data.session_id.0;
-                self.errored.remove(id);
                 self.terminal.remove(id);
             }
             V2Event::SessionExecutionSucceeded(event) => {
@@ -135,17 +133,14 @@ impl Tracker {
                 if self.terminal.contains(id) {
                     return actions;
                 }
-                if !self.errored.insert(id.clone()) {
-                    self.ended(id, sessions, &mut actions);
-                    return actions;
-                }
+                // The failure is already terminal, even if a read for its notification unwinds.
+                self.terminal.insert(id.clone());
                 let error = &event.data.error;
                 if !matches!(error.r#type.as_str(), "provider.free-limit" | "provider.go-limit" | "provider.go-access")
                 {
                     actions.push(request(sessions, Some(id), error.message.clone(), SoundName::Error, None));
                     actions.push(Action::Toast { session: id.clone(), message: error.message.clone() });
                 }
-                self.ended(id, sessions, &mut actions);
             }
             _ => {}
         }
@@ -154,9 +149,6 @@ impl Tracker {
 
     fn ended(&mut self, id: &str, sessions: &impl Sessions, actions: &mut Vec<Action>) {
         if !self.terminal.insert(id.to_owned()) {
-            return;
-        }
-        if self.errored.remove(id) {
             return;
         }
         let sound = if sessions.parent(id).is_some() { SoundName::SubagentDone } else { SoundName::Done };
@@ -391,5 +383,34 @@ mod tests {
         );
         assert_eq!(actions.len(), 2, "{actions:?}");
         assert_eq!(actions[0], notified("Demo session", "boom", SoundName::Error, true));
+    }
+
+    #[test]
+    fn failed_notification_projection_does_not_allow_a_late_done() {
+        struct Unreadable;
+        impl Sessions for Unreadable {
+            fn title(&self, _: &str) -> Option<String> {
+                unreachable!("parent read unwinds first")
+            }
+
+            fn parent(&self, _: &str) -> Option<String> {
+                panic!("inert session read failed")
+            }
+
+            fn running_child(&self, _: &str) -> bool {
+                unreachable!("only success queries children")
+            }
+        }
+
+        let fake = Fake::new();
+        let mut tracker = Tracker::default();
+        let failure = failed("session", "unknown");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tracker.event(&failure, &Unreadable)));
+        assert!(result.is_err());
+        assert!(tracker.event(&execution("succeeded", "session"), &fake).is_empty());
+        assert!(tracker.event(&failure, &fake).is_empty());
+        assert!(tracker.event(&execution("interrupted", "session"), &fake).is_empty());
+        assert!(tracker.event(&execution("started", "session"), &fake).is_empty());
+        assert_eq!(tracker.event(&execution("succeeded", "session"), &fake), [done()]);
     }
 }

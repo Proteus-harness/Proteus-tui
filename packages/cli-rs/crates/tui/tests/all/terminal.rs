@@ -304,3 +304,29 @@ fn the_wheel_scrolls_the_terminal_history_across_output() {
     assert_eq!(row(&harness, 1), "", "the top of the history: the first, empty row");
     assert_eq!(last(&harness), "line 22");
 }
+
+#[test]
+fn resized_terminal_replaces_old_screen_and_recovers_from_invalid_checkpoint() {
+    use base64::Engine;
+    use opentui::widget::{Container, Widget};
+    let harness = mount(true, None);
+    // Mount the pane itself; this fixture does not enable the optional terminal command.
+    let pane = opencode_tui::terminal::pane::Pane::new(&harness.tui, "pty_1");
+    pane.root().absolute().width(100).height(30);
+    harness.app.root().add(pane.root());
+    harness.attach();
+    let deliver = harness.remotes.lock().unwrap()[0].deliver.clone();
+    deliver.try_send(Incoming::Binary(b"BEFORE-RESIZE".to_vec())).unwrap();
+    assert!(harness.wait(|harness| harness.app.render().text().contains("BEFORE-RESIZE")));
+    let changed = |checkpoint: &str| {
+        let message = json!({ "type": "resized", "cols": 80, "rows": 24, "generation": 4, "checkpoint": checkpoint });
+        deliver.try_send(Incoming::Text(message.to_string())).unwrap();
+    };
+    changed(&base64::engine::general_purpose::STANDARD.encode(b"AFTER-RESIZE"));
+    assert!(harness.wait(|harness| harness.app.render().text().contains("AFTER-RESIZE")));
+    assert!(!harness.app.render().text().contains("BEFORE-RESIZE"));
+    changed("QUJD!?==");
+    deliver.try_send(Incoming::Binary(b"AFTER-BAD-CHECKPOINT".to_vec())).unwrap();
+    assert!(harness.wait(|harness| harness.app.render().text().contains("AFTER-BAD-CHECKPOINT")));
+    assert!(!harness.app.render().text().contains("AFTER-RESIZE"));
+}

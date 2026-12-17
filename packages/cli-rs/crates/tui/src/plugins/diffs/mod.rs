@@ -207,14 +207,30 @@ impl Diffs {
         let Ok(held) = self.viewer.try_borrow() else { return false };
         let Some(viewer) = held.as_ref() else { return false };
         let rows = state.offset - state.viewport..state.offset + 2 * state.viewport;
-        let near: Vec<&viewer::File> = anchors
+        let mut unread = false;
+        let mut shown = self.shown.borrow_mut();
+        let mut count = 0;
+        // Keep all nearby anchors; a switch of source may preview them without laying them out again.
+        for file in anchors
             .iter()
             .filter(|anchor| rows.contains(&anchor.row))
             .filter_map(|anchor| viewer.files().get(viewer.file_of(&anchor.id)?))
-            .collect();
-        // All of them, as a switch of source may preview them without laying them out again.
-        let unread = near.iter().any(|file| viewer.previewed(file) && !viewer.previews.contains_key(&file.file));
-        *self.shown.borrow_mut() = near.into_iter().map(|file| file.file.clone()).collect();
+        {
+            unread = unread || (viewer.previewed(file) && !viewer.previews.contains_key(&file.file));
+            if let Some(previous) = shown.get_mut(count) {
+                if previous != &file.file {
+                    *previous = file.file.clone();
+                }
+            } else {
+                shown.push(file.file.clone());
+            }
+            count += 1;
+        }
+        shown.truncate(count);
+        // A smaller view should not keep a much larger list's allocation.
+        if shown.capacity() > count.saturating_mul(2) {
+            shown.shrink_to_fit();
+        }
         unread
     }
 

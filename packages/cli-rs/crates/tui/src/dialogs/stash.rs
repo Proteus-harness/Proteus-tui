@@ -26,9 +26,10 @@ pub fn show(tui: &Tui, on_select: OnSelect) {
                     let Some(tui) = list.tui.upgrade() else { return };
                     let (index, on_select) = (option.value, on_select.clone());
                     tui.app.defer(bind!(tui, |tui, _| {
-                        if let Some(entry) = tui.prompt.stash.list().get(index) {
+                        let entry = tui.prompt.stash.read(|entries| entries.get(index).cloned());
+                        if let Some(entry) = entry {
                             tui.prompt.stash.remove(&tui.app, index);
-                            on_select(entry);
+                            on_select(&entry);
                         }
                         tui.dialogs.clear();
                     }));
@@ -65,31 +66,29 @@ impl List {
         let key = tui.keymap.shortcut("stash.delete").unwrap_or_default();
         let now = crate::dialogs::session_list::now_ms();
         let deleting = self.to_delete.get();
-        let mut options: Vec<SelectOption<usize>> = tui
-            .prompt
-            .stash
-            .list()
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let text = entry["prompt"]["text"].as_str().unwrap_or_default();
-                let lines = text.matches('\n').count() + 1;
-                let title =
-                    if deleting == Some(index) { format!("Press {key} again to confirm") } else { preview(text) };
-                let mut option = SelectOption::new(title, index)
-                    .description(relative_time(entry["timestamp"].as_f64().unwrap_or(0.0), now));
-                if lines > 1 {
-                    option.footer = Some(format!("~{lines} lines"));
-                }
-                if deleting == Some(index) {
-                    option.bg = Some(theme.background.action.destructive.focused);
-                    option.fg = Some(theme.text.action.destructive.focused);
-                }
-                option
-            })
-            .collect();
-        options.reverse();
-        options
+        tui.prompt.stash.read(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, entry)| {
+                    let text = entry["prompt"]["text"].as_str().unwrap_or_default();
+                    let lines = text.matches('\n').count() + 1;
+                    let title =
+                        if deleting == Some(index) { format!("Press {key} again to confirm") } else { preview(text) };
+                    let mut option = SelectOption::new(title, index)
+                        .description(relative_time(entry["timestamp"].as_f64().unwrap_or(0.0), now));
+                    if lines > 1 {
+                        option.footer = Some(format!("~{lines} lines"));
+                    }
+                    if deleting == Some(index) {
+                        option.bg = Some(theme.background.action.destructive.focused);
+                        option.fg = Some(theme.text.action.destructive.focused);
+                    }
+                    option
+                })
+                .collect()
+        })
     }
 
     fn delete(self: &Rc<Self>, index: usize) {

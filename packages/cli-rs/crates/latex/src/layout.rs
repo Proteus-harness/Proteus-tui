@@ -189,11 +189,11 @@ fn layout_fraction(numerator: &Node, denominator: &Node, bar: bool, align: Optio
         Some(Align::Right) => width - numerator.width - 1,
         None => (width - numerator.width) / 2,
     };
-    overlay(&mut result, &numerator, numerator_x, 0);
+    overlay(&mut result, numerator_x, 0, numerator);
     if bar {
-        draw_horizontal(&mut result, numerator.height, 0, width, "─", &context.style);
+        draw_horizontal(&mut result, baseline, 0, width, "─", &context.style);
     }
-    overlay(&mut result, &denominator, (width - denominator.width) / 2, numerator.height + gap);
+    overlay(&mut result, (width - denominator.width) / 2, baseline + gap, denominator);
     result
 }
 
@@ -211,9 +211,9 @@ fn layout_root(body: &Node, index: Option<&Node>, context: &Context) -> Block {
     draw_horizontal(&mut result, top - 1, body_x, body.width, "─", style);
     let baseline = result.baseline;
     set_cell(&mut result, body_x - 2, baseline, "√", style);
-    overlay(&mut result, &body, body_x, top);
-    if let Some(index) = &index {
-        overlay(&mut result, index, 0, 0);
+    overlay(&mut result, body_x, top, body);
+    if let Some(index) = index {
+        overlay(&mut result, 0, 0, index);
     }
     result
 }
@@ -249,13 +249,14 @@ fn layout_scripts(base: &Node, superscript: Option<&Node>, subscript: Option<&No
     let script_width = superscript.as_ref().map_or(0, |s| s.width).max(subscript.as_ref().map_or(0, |s| s.width));
     let top = superscript.as_ref().map_or(0, |s| s.height);
     let bottom = subscript.as_ref().map_or(0, |s| s.height);
-    let mut result = blank(base.width + script_width, top + base.height + bottom, top + base.baseline);
-    overlay(&mut result, &base, 0, top);
-    if let Some(superscript) = &superscript {
-        overlay(&mut result, superscript, base.width, 0);
+    let (base_width, base_height) = (base.width, base.height);
+    let mut result = blank(base_width + script_width, top + base_height + bottom, top + base.baseline);
+    overlay(&mut result, 0, top, base);
+    if let Some(superscript) = superscript {
+        overlay(&mut result, base_width, 0, superscript);
     }
-    if let Some(subscript) = &subscript {
-        overlay(&mut result, subscript, base.width, top + base.height);
+    if let Some(subscript) = subscript {
+        overlay(&mut result, base_width, top + base_height, subscript);
     }
     result
 }
@@ -265,12 +266,13 @@ fn over_under(base: Block, over: Option<Block>, under: Option<Block>) -> Block {
     let over_height = over.as_ref().map_or(0, |b| b.height);
     let height = over_height + base.height + under.as_ref().map_or(0, |b| b.height);
     let mut result = blank(width, height, over_height + base.baseline);
-    if let Some(over) = &over {
-        overlay(&mut result, over, (width - over.width) / 2, 0);
+    if let Some(over) = over {
+        overlay(&mut result, (width - over.width) / 2, 0, over);
     }
-    overlay(&mut result, &base, (width - base.width) / 2, over_height);
-    if let Some(under) = &under {
-        overlay(&mut result, under, (width - under.width) / 2, over_height + base.height);
+    let under_y = over_height + base.height;
+    overlay(&mut result, (width - base.width) / 2, over_height, base);
+    if let Some(under) = under {
+        overlay(&mut result, (width - under.width) / 2, under_y, under);
     }
     result
 }
@@ -334,25 +336,23 @@ fn layout_matrix(rows: &[Vec<Node>], environment: Environment, columns: Option<&
     let mut result = blank(width, height, height / 2);
 
     let mut y = 0;
-    for (row_index, cells) in cell_rows.iter().enumerate() {
+    for (row_index, cells) in cell_rows.into_iter().enumerate() {
         let mut x = gaps[0];
-        for column in 0..column_count {
+        for (column, cell) in cells.into_iter().enumerate() {
             let column_width = column_widths[column];
-            if let Some(cell) = cells.get(column) {
-                let alignment =
-                    alignments.as_ref().and_then(|a| a.get(column).copied()).unwrap_or(match (environment, aligned) {
-                        (Environment::Cases, _) => 'l',
-                        (_, true) if column % 2 == 0 => 'r',
-                        (_, true) => 'l',
-                        _ => 'c',
-                    });
-                let cell_x = x + match alignment {
-                    'l' => 0,
-                    'r' => column_width - cell.width,
-                    _ => (column_width - cell.width) / 2,
-                };
-                overlay(&mut result, cell, cell_x, y + ascents[row_index] - cell.baseline);
-            }
+            let alignment =
+                alignments.as_ref().and_then(|a| a.get(column).copied()).unwrap_or(match (environment, aligned) {
+                    (Environment::Cases, _) => 'l',
+                    (_, true) if column % 2 == 0 => 'r',
+                    (_, true) => 'l',
+                    _ => 'c',
+                });
+            let cell_x = x + match alignment {
+                'l' => 0,
+                'r' => column_width - cell.width,
+                _ => (column_width - cell.width) / 2,
+            };
+            overlay(&mut result, cell_x, y + ascents[row_index] - cell.baseline, cell);
             x += column_width + gaps[column + 1];
         }
         y += row_heights[row_index];
@@ -383,7 +383,7 @@ fn layout_brace(body: &Node, over: bool, context: &Context) -> Block {
     let width = body.width.max(3);
     let mut result = blank(width, body.height + 1, body.baseline + i32::from(over));
     let y = if over { 0 } else { body.height };
-    overlay(&mut result, &body, (width - body.width) / 2, i32::from(over));
+    overlay(&mut result, (width - body.width) / 2, i32::from(over), body);
     let style = &context.style;
     draw_horizontal(&mut result, y, 0, width, "─", style);
     set_cell(&mut result, 0, y, if over { "╭" } else { "╰" }, style);
@@ -396,16 +396,18 @@ fn layout_accent(accent: Accent, body: &Node, context: &Context) -> Block {
     let body = layout_node(body, context);
     let style = &context.style;
     if accent == Accent::Underline {
-        let mut result = blank(body.width, body.height + 1, body.baseline);
-        overlay(&mut result, &body, 0, 0);
-        draw_horizontal(&mut result, body.height, 0, body.width, "─", style);
+        let (width, height) = (body.width, body.height);
+        let mut result = blank(width, height + 1, body.baseline);
+        overlay(&mut result, 0, 0, body);
+        draw_horizontal(&mut result, height, 0, width, "─", style);
         return result;
     }
 
-    let mut result = blank(body.width, body.height + 1, body.baseline + 1);
-    overlay(&mut result, &body, 0, 1);
+    let width = body.width;
+    let mut result = blank(width, body.height + 1, body.baseline + 1);
+    overlay(&mut result, 0, 1, body);
     let mark = match accent {
-        Accent::Hat | Accent::Widehat if body.width == 1 => "^",
+        Accent::Hat | Accent::Widehat if width == 1 => "^",
         Accent::Hat | Accent::Widehat => "⌢",
         Accent::Bar | Accent::Overline => "─",
         Accent::Vec => "→",
@@ -414,9 +416,9 @@ fn layout_accent(accent: Accent, body: &Node, context: &Context) -> Block {
         Accent::Ddot | Accent::Underline => "¨",
     };
     if matches!(accent, Accent::Bar | Accent::Overline) {
-        draw_horizontal(&mut result, 0, 0, body.width, mark, style);
+        draw_horizontal(&mut result, 0, 0, width, mark, style);
     } else {
-        set_cell(&mut result, ((body.width - cell_width(mark)) / 2).max(0), 0, mark, style);
+        set_cell(&mut result, ((width - cell_width(mark)) / 2).max(0), 0, mark, style);
     }
     result
 }
@@ -493,9 +495,10 @@ fn hpack(blocks: Vec<Block>) -> Block {
     let width = blocks.iter().map(|block| block.width).sum();
     let mut result = blank(width, ascent + descent + 1, ascent);
     let mut x = 0;
-    for block in &blocks {
-        overlay(&mut result, block, x, ascent - block.baseline);
-        x += block.width;
+    for block in blocks {
+        let width = block.width;
+        overlay(&mut result, x, ascent - block.baseline, block);
+        x += width;
     }
     result
 }
@@ -524,13 +527,15 @@ fn blank(width: i32, height: i32, baseline: i32) -> Block {
     Block { width, height, baseline: baseline.max(0), cells: vec![vec![None; width as usize]; height as usize] }
 }
 
-fn overlay(target: &mut Block, source: &Block, x: i32, y: i32) {
-    for (source_y, row) in source.cells.iter().enumerate() {
-        for (source_x, cell) in row.iter().enumerate() {
+// A child block is placed once. Its graphemes and styles become the
+// parent's cells without another copy at every layer of a formula.
+fn overlay(target: &mut Block, x: i32, y: i32, source: Block) {
+    for (source_y, row) in source.cells.into_iter().enumerate() {
+        for (source_x, cell) in row.into_iter().enumerate() {
             let Some(cell) = cell else { continue };
             let (cx, cy) = (x + source_x as i32, y + source_y as i32);
             if cx >= 0 && cy >= 0 && cx < target.width && cy < target.height {
-                target.cells[cy as usize][cx as usize] = Some(cell.clone());
+                target.cells[cy as usize][cx as usize] = Some(cell);
             }
         }
     }
@@ -771,3 +776,35 @@ const SCRIPT: &[(char, char)] = &[
 ];
 
 const FRAKTUR: &[(char, char)] = &[('C', 'ℭ'), ('H', 'ℌ'), ('I', 'ℑ'), ('R', 'ℜ'), ('Z', 'ℨ')];
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_transfers_cells_and_keeps_transparent_and_clipped_positions() {
+        let source_style = Style { color: Some("fixture blue".into()), bold: true, ..Style::default() };
+        let target_style = Style { italic: true, ..Style::default() };
+        BUDGET.set(Some(MAX_CELLS));
+        let mut source = blank(4, 2, 0);
+        let mut target = blank(2, 2, 0);
+        set_cell(&mut source, 0, 0, "left clip", &source_style);
+        set_cell(&mut source, 1, 0, "🦀", &source_style);
+        set_cell(&mut source, 3, 0, "right clip", &source_style);
+        set_cell(&mut source, 2, 1, "bottom clip", &source_style);
+        set_cell(&mut target, 0, 1, "overwritten", &target_style);
+        set_cell(&mut target, 1, 1, "retained under transparency", &target_style);
+        let source_cell = source.cells[0][1].as_ref().unwrap();
+        let text = source_cell.text.as_ptr();
+        let color = source_cell.style.color.as_ref().unwrap().as_ptr();
+        overlay(&mut target, -1, 1, source);
+        BUDGET.take().unwrap();
+        let cell = target.cells[1][0].as_ref().unwrap();
+        assert_eq!(cell.text, "🦀");
+        assert_eq!(cell.style, source_style);
+        assert_eq!(cell.text.as_ptr(), text);
+        assert_eq!(cell.style.color.as_ref().unwrap().as_ptr(), color);
+        assert_eq!(target.cells[1][1].as_ref().unwrap().text, "retained under transparency");
+        assert!(target.cells[0].iter().all(Option::is_none));
+    }
+}

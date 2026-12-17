@@ -128,7 +128,7 @@ pub fn realign_mentions(
     offset: impl Fn(usize) -> u32,
 ) -> Vec<Option<Mention>> {
     let mut aligned = vec![None; mentions.len()];
-    let mut groups: Vec<(String, Vec<(usize, &Mention)>)> = Vec::new();
+    let mut groups: Vec<(&str, Vec<(usize, &Mention)>)> = Vec::new();
     for (index, mention) in mentions.iter().enumerate() {
         let Some(mention) = mention else { continue };
         // An empty text occurs everywhere; such a mention stays as it is.
@@ -136,42 +136,47 @@ pub fn realign_mentions(
             aligned[index] = Some(mention.clone());
             continue;
         }
-        match groups.iter_mut().find(|(text, _)| *text == mention.text) {
+        let text = mention.text.as_str();
+        match groups.iter_mut().find(|(key, _)| *key == text) {
             Some((_, items)) => items.push((index, mention)),
-            None => groups.push((mention.text.clone(), vec![(index, mention)])),
+            None => groups.push((text, vec![(index, mention)])),
         }
     }
     let units = |text: &str| text.encode_utf16().count();
     groups.sort_by(|(left, _), (right, _)| {
         units(right).cmp(&units(left)).then_with(|| opencode_api_types::js::locale_compare(left, right))
     });
-    let mut protected: Vec<Candidate> = Vec::new();
-    for (text, items) in groups {
-        let candidates = occurrences(content, &text, &offset);
-        let available: Vec<Candidate> = candidates
-            .iter()
-            .copied()
-            .filter(|candidate| {
-                !protected.iter().any(|range| candidate.start < range.end && candidate.end > range.start)
-            })
-            .collect();
-        for (index, candidate) in assign(items, &available) {
-            aligned[index] = Some(Mention { start: candidate.offset, end: offset(candidate.end), text: text.clone() });
+    let mut protected: Vec<std::ops::Range<usize>> = Vec::new();
+    let group_count = groups.len();
+    for (group, (text, items)) in groups.into_iter().enumerate() {
+        // A later (shorter) group must respect every occurrence, even when
+        // an older group already blocked it. Peers in this group don't block one another.
+        let older = protected.len();
+        let available = content.match_indices(text).filter_map(|(start, matched)| {
+            let candidate = Candidate { start, end: start + matched.len(), offset: offset(start) };
+            let clear =
+                !protected[..older].iter().any(|range| candidate.start < range.end && candidate.end > range.start);
+            if group + 1 < group_count {
+                protected.push(candidate.start..candidate.end);
+            }
+            clear.then_some(candidate)
+        });
+        let mut place = |index: usize, candidate: Candidate| {
+            aligned[index] =
+                Some(Mention { start: candidate.offset, end: offset(candidate.end), text: text.to_owned() });
+        };
+        if let [(index, mention)] = items.as_slice() {
+            // The DP's sole matched pair is nearest; a tie takes the first.
+            if let Some(candidate) = available.min_by_key(|candidate| candidate.offset.abs_diff(mention.start)) {
+                place(*index, candidate);
+            }
+        } else {
+            for (index, candidate) in assign(items, &available.collect::<Vec<_>>()) {
+                place(index, candidate);
+            }
         }
-        protected.extend(candidates);
     }
     aligned
-}
-
-fn occurrences(content: &str, text: &str, offset: impl Fn(usize) -> u32) -> Vec<Candidate> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(at) = content[from..].find(text) {
-        let start = from + at;
-        found.push(Candidate { start, end: start + text.len(), offset: offset(start) });
-        from = start + text.len();
-    }
-    found
 }
 
 /// Pairs mentions with occurrences in order: the most pairs, then the least total distance from the old offsets
@@ -237,6 +242,25 @@ mod tests {
         assert_eq!(realign("@abc日日", &[at(0, 0, "@abc"), at(0, 0, "c日日")]), [at(0, 4, "@abc"), None]);
         // A mention without text stays.
         assert_eq!(realign("x @a", &[at(3, 3, ""), at(0, 2, "@a"), None]), [at(3, 3, ""), at(2, 4, "@a"), None]);
+    }
+
+    #[test]
+    fn single_mentions_keep_ties_and_blocked_groups_still_claim_occurrences() {
+        let at = |start, end, text: &str| Some(Mention { start, end, text: text.to_owned() });
+        let calls = std::cell::RefCell::new(Vec::new());
+        let offset = |index| {
+            calls.borrow_mut().push(index);
+            index as u32
+        };
+        let tie = realign_mentions("@x  @x", &[at(2, 2, "@x")], offset);
+        assert_eq!(tie, [at(0, 2, "@x")]);
+        assert_eq!(calls.take(), [0, 4, 2]);
+
+        // The middle group may not bind, but still claims its range against
+        // the last group, whose occurrence does not overlap the first.
+        let lower = realign_mentions("abcdeFG", &[at(5, 7, "FG"), at(3, 7, "deFG"), at(0, 5, "abcde")], offset);
+        assert_eq!(lower, [None, None, at(0, 5, "abcde")]);
+        assert_eq!(calls.take(), [0, 5, 3, 5]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Obtain OpenTUI's static library for Cargo. No package manager or JS host."""
 from argparse import ArgumentParser
+import errno
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -96,10 +97,15 @@ def prepare(target, archive, dest, *, cache_dir=None, offline=False):
                 for path, name in selected.items():
                     with open_member(name) as src, (staged / path).open("wb") as dst:
                         shutil.copyfileobj(src, dst)
-                # Another preparation may have completed during extraction.
                 if not dest.exists():
-                    staged.rename(dest)
-                    return dest
+                    try:
+                        staged.rename(dest)
+                        return dest
+                    except OSError as error:
+                        # A concurrent build may have won the rename. Verify its files below.
+                        if (error.errno not in (errno.EEXIST, errno.ENOTEMPTY)
+                                or dest.is_symlink() or not dest.is_dir()):
+                            raise
         # On reuse compare the archive directly, without a temporary second install.
         for path, name in selected.items():
             if not matches_member(open_member, name, dest / path):

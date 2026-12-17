@@ -24,7 +24,7 @@ const RECENT_LIMIT: usize = 8;
 
 thread_local! {
     /// Show the last recent-session result immediately on reopen.
-    static RECENT: RefCell<Vec<SessionInfo>> = const { RefCell::new(Vec::new()) };
+    static RECENT: RefCell<Rc<Vec<SessionInfo>>> = RefCell::default();
     static OPEN: RefCell<Weak<Open>> = const { RefCell::new(Weak::new()) };
 }
 
@@ -96,8 +96,8 @@ struct State {
     view: OpenView,
     filter: String,
     moved: bool,
-    /// `props.sessions`: the recent read.
-    sessions: Vec<SessionInfo>,
+    /// `props.sessions`: this dialog’s immutable recent snapshot.
+    sessions: Rc<Vec<SessionInfo>>,
     /// The recent read: `None` while loading, then whether it succeeded.
     recent: Option<bool>,
     /// The store's project read: `None` while loading, then whether it succeeded.
@@ -278,6 +278,7 @@ impl Open {
                         let sessions: Vec<SessionInfo> = tui.data.read(|store| {
                             response.data.into_iter().filter(|session| !store.is_missing(&session.id)).collect()
                         });
+                        let sessions = Rc::new(sessions);
                         RECENT.with(|recent| *recent.borrow_mut() = sessions.clone());
                         state.sessions = sessions;
                     }
@@ -505,21 +506,16 @@ impl Open {
             });
             // With an empty query the recents leave out open tabs, which the strip shows, unless a
             // background tab awaits input; typing searches every session.
-            let candidates: Vec<&SessionInfo> = sessions
-                .iter()
-                .copied()
-                .filter(|session| {
+            if state.filter.trim().is_empty() {
+                sessions.retain(|session| {
                     !tabs.contains(&session.id.0)
                         || (marks[&session.id].is_some() && current.as_deref() != Some(session.id.0.as_str()))
-                })
-                .collect();
-            let attention_count = candidates.iter().filter(|session| marks[&session.id].is_some()).count();
-            let recent: Vec<&SessionInfo> = if state.filter.trim().is_empty() {
-                candidates.into_iter().take(RECENT_LIMIT.max(attention_count)).collect()
-            } else {
-                sessions
-            };
-            recent
+                });
+                // The sorted attention rows still come first after filtering.
+                let attention_count = sessions.iter().take_while(|session| marks[&session.id].is_some()).count();
+                sessions.truncate(RECENT_LIMIT.max(attention_count));
+            }
+            sessions
                 .into_iter()
                 .map(|session| {
                     let label = session_label(session, store.project(&session.project_id));
@@ -548,35 +544,36 @@ impl Open {
 
         let active = crate::features::location::active(&tui);
         let current = active.directory.as_str();
-        let (projects, current_project) = tui.data.read(|store| {
-            let info = store.location(Some(&active)).and_then(|data| data.info.as_ref());
-            let projects: Vec<_> = store.projects().into_iter().cloned().collect();
-            (projects, info.map(|info| info.project.canonical.0.clone()))
-        });
-        let current_project = current_project.as_deref();
-        let mut canonicals = HashSet::new();
-        for project in projects
-            .iter()
-            .filter(|project| project.canonical.as_str() != "/")
-            .filter(|project| canonicals.insert(project.canonical.0.clone()))
-        {
-            let directory = project.canonical.as_str();
-            let title = project_name(Some(project)).unwrap_or_else(|| basename(directory).into());
-            let footer = abbreviate_home(directory, &home);
-            let git = project.vcs.as_ref().is_some_and(|vcs| vcs.as_str() == "git");
-            let width = content - title.width() as i64 - if git { 2 } else { 0 };
-            let mut option = SelectOption::new(
-                title,
-                Target::Project { directory: directory.to_owned(), project_id: git.then(|| project.id.clone()) },
-            )
-            .footer(format!("{}{}", truncate_file_path(&footer, width), if git { " →" } else { "" }))
-            .search_text(format!("{footer} {}", project_name(Some(project)).unwrap_or_default()))
-            .category("Projects");
-            if directory == current || Some(directory) == current_project {
-                option.gutter = Some(selected_mark(theme.text.formfield.selected));
+        tui.data.read(|store| {
+            let current_project = store
+                .location(Some(&active))
+                .and_then(|data| data.info.as_ref())
+                .map(|info| info.project.canonical.as_str());
+            let mut canonicals = HashSet::new();
+            for project in store.projects() {
+                let directory = project.canonical.as_str();
+                if directory == "/" || !canonicals.insert(directory) {
+                    continue;
+                }
+                let name = project_name(Some(project));
+                let footer = abbreviate_home(directory, &home);
+                let search = format!("{footer} {}", name.as_deref().unwrap_or_default());
+                let title = name.unwrap_or_else(|| basename(directory).into());
+                let git = project.vcs.as_ref().is_some_and(|vcs| vcs.as_str() == "git");
+                let width = content - title.width() as i64 - if git { 2 } else { 0 };
+                let mut option = SelectOption::new(
+                    title,
+                    Target::Project { directory: directory.to_owned(), project_id: git.then(|| project.id.clone()) },
+                )
+                .footer(format!("{}{}", truncate_file_path(&footer, width), if git { " →" } else { "" }))
+                .search_text(search)
+                .category("Projects");
+                if directory == current || Some(directory) == current_project {
+                    option.gutter = Some(selected_mark(theme.text.formfield.selected));
+                }
+                options.push(option);
             }
-            options.push(option);
-        }
+        });
         options
     }
 

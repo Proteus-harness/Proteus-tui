@@ -135,11 +135,14 @@ impl User {
         if self.color.replace(Some(color)) != Some(color) {
             self.root.border_color(color);
         }
-        let shown = Shown::of(message);
-        if self.rendered.borrow().as_ref() == Some(&shown) {
+        let shown = match self.rendered.borrow().as_ref() {
+            Some(shown) => shown.refresh(message),
+            None => Some(Shown::of(message)),
+        };
+        let Some(shown) = shown else {
             self.update_find(cx, message);
             return;
-        }
+        };
         let files = message.files.as_deref().unwrap_or_default();
         if cx.rich_media {
             self.images.update_media(cx, crate::media::model::user_media(message));
@@ -206,8 +209,11 @@ impl User {
             && let Some(range) = ranges.get(occurrence)
         {
             let widget = self.text.downgrade();
-            let text = message.text.clone();
             let offset = range.start;
+            // The row calculation may rewrap the whole matching line, but
+            // never needs the lines after it, even after a terminal resize.
+            let end = message.text[offset..].find('\n').map_or(message.text.len(), |next| offset + next);
+            let text = message.text[..end].to_owned();
             active.located(FindMatch { key, occurrence }, move || {
                 let widget = widget.upgrade()?;
                 let rect = widget.rect();
@@ -223,14 +229,78 @@ impl User {
 struct Shown(SessionMessageUser, Vec<u64>);
 
 impl Shown {
-    fn of(message: &SessionMessageUser) -> Self {
-        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        let files = message.files.as_deref().unwrap_or_default();
-        let hashes = files.iter().map(|file| BuildHasherDefault::<DefaultHasher>::default().hash_one(&file.data.0));
-        let bare = files.iter().map(|file| PromptFileAttachment { data: PromptBase64::default(), ..file.clone() });
-        let files = message.files.as_ref().map(|_| bare.collect());
-        Self(SessionMessageUser { files, ..message.clone() }, hashes.collect())
+    fn refresh(&self, message: &SessionMessageUser) -> Option<Self> {
+        if !self.same_descriptors(message) {
+            return Some(Self::of(message));
+        }
+        let mut fresh = Self::hashes(message);
+        for (index, (&saved, next)) in self.1.iter().zip(fresh.by_ref()).enumerate() {
+            if saved != next {
+                let hashes = self.1[..index].iter().copied().chain(std::iter::once(next)).chain(fresh).collect();
+                return Some(Self::with_hashes(message, hashes));
+            }
+        }
+        None
     }
+
+    fn same_descriptors(&self, message: &SessionMessageUser) -> bool {
+        let SessionMessageUser { id, metadata, time, text, files, agents, skills, r#type } = message;
+        let saved = &self.0;
+        if &saved.id != id || &saved.metadata != metadata || &saved.time != time || &saved.text != text
+            || &saved.agents != agents || &saved.skills != skills || &saved.r#type != r#type
+        {
+            return false;
+        }
+        match (&saved.files, files) {
+            (None, None) => true,
+            (Some(old), Some(new)) if old.len() == new.len() => old.iter().zip(new).all(|(old, new)| {
+                let PromptFileAttachment { data: _, mime, source, name, description, mention } = new;
+                &old.mime == mime && &old.source == source && &old.name == name
+                    && &old.description == description && &old.mention == mention
+            }),
+            _ => false,
+        }
+    }
+
+    fn hashes(message: &SessionMessageUser) -> impl Iterator<Item = u64> + '_ {
+        message.files.as_deref().unwrap_or_default().iter().map(|file| attachment_hash(&file.data))
+    }
+
+    fn of(message: &SessionMessageUser) -> Self {
+        Self::with_hashes(message, Self::hashes(message).collect())
+    }
+
+    fn with_hashes(message: &SessionMessageUser, hashes: Vec<u64>) -> Self {
+        let SessionMessageUser { id, metadata, time, text, files, agents, skills, r#type } = message;
+        let files = files.as_ref().map(|files| {
+            files.iter().map(|PromptFileAttachment { data: _, mime, source, name, description, mention }| {
+                PromptFileAttachment {
+                    data: PromptBase64::default(),
+                    mime: mime.clone(),
+                    source: source.clone(),
+                    name: name.clone(),
+                    description: description.clone(),
+                    mention: mention.clone(),
+                }
+            }).collect()
+        });
+        let message = SessionMessageUser {
+            id: id.clone(),
+            metadata: metadata.clone(),
+            time: time.clone(),
+            text: text.clone(),
+            files,
+            agents: agents.clone(),
+            skills: skills.clone(),
+            r#type: *r#type,
+        };
+        Self(message, hashes)
+    }
+}
+
+fn attachment_hash(data: &PromptBase64) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(&data.0)
 }
 
 /// The prompt as written, with its http(s) URLs as links, split like the web app's linked text.

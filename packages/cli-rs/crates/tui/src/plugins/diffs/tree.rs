@@ -43,26 +43,13 @@ pub type Expanded = BTreeSet<usize>;
 /// `buildFileTree`: directories before files, then by name, then by insertion.
 pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
     let mut tree = Tree::default();
-    let mut directories: Vec<(String, usize)> = Vec::new();
     for (file, path) in files.into_iter().enumerate() {
-        let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
-        let Some((name, parents)) = segments.split_last() else { continue };
+        let mut parts = path.split('/').filter(|segment| !segment.is_empty()).enumerate().peekable();
         let mut parent = None;
-        let mut directory = String::new();
-        for (depth, segment) in parents.iter().enumerate() {
-            if !directory.is_empty() {
-                directory.push('/');
-            }
-            directory.push_str(segment);
-            let existing = directories.iter().find(|(path, _)| *path == directory).map(|(_, id)| *id);
-            let id = existing.unwrap_or_else(|| {
-                let id = add(&mut tree, segment, parent, depth, Kind::Directory, None);
-                directories.push((directory.clone(), id));
-                id
-            });
-            parent = Some(id);
+        while let Some((depth, name)) = parts.next() {
+            let leaf = parts.peek().is_none().then_some(file);
+            parent = Some(add(&mut tree, name, parent, depth, leaf));
         }
-        add(&mut tree, name, parent, parents.len(), Kind::File, Some(file));
     }
     let order = |tree: &Tree, ids: &mut Vec<usize>| ids.sort_by(|left, right| compare(tree, *left, *right));
     let mut roots = std::mem::take(&mut tree.roots);
@@ -76,13 +63,28 @@ pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
     tree
 }
 
-fn add(tree: &mut Tree, name: &str, parent: Option<usize>, depth: usize, kind: Kind, file: Option<usize>) -> usize {
+fn add(tree: &mut Tree, name: &str, parent: Option<usize>, depth: usize, file: Option<usize>) -> usize {
+    // While building, each sibling list starts with directory IDs sorted by segment. Files always append,
+    // including duplicate paths. Final display order is still UTF-16 with insertion-order ties.
+    let siblings = parent.map_or(&tree.roots, |id| &tree.nodes[id].children);
+    let (kind, at) = if file.is_some() {
+        (Kind::File, siblings.len())
+    } else {
+        match siblings.binary_search_by(|&id| {
+            let node = &tree.nodes[id];
+            if node.kind == Kind::File { std::cmp::Ordering::Greater } else { node.name.as_str().cmp(name) }
+        }) {
+            Ok(at) => return siblings[at],
+            Err(at) => (Kind::Directory, at),
+        }
+    };
     let id = tree.nodes.len();
     tree.nodes.push(Node { id, name: name.to_owned(), parent, children: Vec::new(), depth, kind, file });
-    match parent {
-        Some(parent) => tree.nodes[parent].children.push(id),
-        None => tree.roots.push(id),
-    }
+    let siblings = match parent {
+        Some(parent) => &mut tree.nodes[parent].children,
+        None => &mut tree.roots,
+    };
+    siblings.insert(at, id);
     id
 }
 
@@ -94,35 +96,91 @@ fn compare(tree: &Tree, left: usize, right: usize) -> std::cmp::Ordering {
         .then(left.cmp(&right))
 }
 
-/// `flattenFileTree`: every row, or with `expanded` only the rows under expanded directories.
-pub fn flatten(tree: &Tree, expanded: Option<&Expanded>) -> Vec<Row> {
-    fn visit(tree: &Tree, expanded: Option<&Expanded>, id: usize, depth: usize, rows: &mut Vec<Row>) {
+/// Navigation consumes the same visible rows without materializing their labels.
+fn visit<T>(
+    tree: &Tree,
+    expanded: Option<&Expanded>,
+    mut row: impl FnMut(usize, usize, &Node, &[&str]) -> std::ops::ControlFlow<T>,
+) -> Option<T> {
+    let mut branch = tree.roots.iter();
+    let mut parents = Vec::new();
+    let mut names = Vec::new();
+    loop {
+        let Some(&id) = branch.next() else {
+            let Some(parent) = parents.pop() else { break };
+            branch = parent;
+            continue;
+        };
         let node = &tree.nodes[id];
+        let depth = parents.len();
         if node.kind == Kind::File {
-            rows.push(Row { id, depth, kind: Kind::File, name: node.name.clone(), file: node.file });
-            return;
+            if let std::ops::ControlFlow::Break(found) = row(id, depth, node, &[&node.name]) {
+                return Some(found);
+            }
+            continue;
         }
-        let mut chain = vec![node];
-        while let [only] = chain.last().map_or(&[][..], |last| last.children.as_slice())
+        names.clear();
+        names.push(node.name.as_str());
+        let mut last = node;
+        while let [only] = last.children.as_slice()
             && tree.nodes[*only].kind == Kind::Directory
         {
-            chain.push(&tree.nodes[*only]);
+            last = &tree.nodes[*only];
+            names.push(last.name.as_str());
         }
-        let names: Vec<&str> = chain.iter().map(|node| node.name.as_str()).collect();
-        rows.push(Row { id, depth, kind: Kind::Directory, name: names.join("/"), file: node.file });
-        if expanded.is_none_or(|expanded| expanded.contains(&id))
-            && let Some(last) = chain.last()
-        {
-            for &child in &last.children {
-                visit(tree, expanded, child, depth + 1, rows);
-            }
+        if let std::ops::ControlFlow::Break(found) = row(id, depth, node, &names) {
+            return Some(found);
+        }
+        if expanded.is_none_or(|expanded| expanded.contains(&id)) {
+            parents.push(branch);
+            branch = last.children.iter();
         }
     }
+    None
+}
+
+pub(super) fn project<T>(
+    tree: &Tree,
+    expanded: Option<&Expanded>,
+    mut row: impl FnMut(usize, usize, &Node, &[&str]) -> Option<T>,
+) -> Vec<T> {
     let mut rows = Vec::new();
-    for &root in &tree.roots {
-        visit(tree, expanded, root, 0, &mut rows);
-    }
+    visit(tree, expanded, |id, depth, node, names| {
+        rows.extend(row(id, depth, node, names));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
     rows
+}
+
+/// Find the first selected row and count the visible nodes in one traversal.
+pub(super) fn follow_mark(
+    tree: &Tree, expanded: &Expanded, selected: Option<usize>,
+) -> (Option<(usize, usize)>, usize) {
+    let mut hit = None;
+    let mut count = 0;
+    visit(tree, Some(expanded), |id, _, node, _| {
+        if hit.is_none() && selected.is_some() && node.file == selected {
+            hit = Some((count, id));
+        }
+        count += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    (hit, count)
+}
+
+/// First file in the same compact tree order as the cards.
+pub(super) fn first_file(tree: &Tree) -> Option<usize> {
+    visit(tree, None, |_, _, node, _| match node.file {
+        Some(file) => std::ops::ControlFlow::Break(file),
+        None => std::ops::ControlFlow::Continue(()),
+    })
+}
+
+/// `flattenFileTree`: every row, or with `expanded` only the rows under expanded directories.
+pub fn flatten(tree: &Tree, expanded: Option<&Expanded>) -> Vec<Row> {
+    project(tree, expanded, |id, depth, node, names| {
+        Some(Row { id, depth, kind: node.kind, name: names.join("/"), file: node.file })
+    })
 }
 
 /// The directories to expand so `file` shows (`fileTreeFileSelection`).
@@ -210,7 +268,11 @@ pub struct Pane<'a> {
 }
 
 pub fn row_id(row: &Row) -> String {
-    format!("t:{}", row.id)
+    node_id(row.id)
+}
+
+pub(super) fn node_id(id: usize) -> String {
+    format!("t:{id}")
 }
 
 /// What a row of the tree shows: a row that shows the same is kept ([`v2::View::memo`]), so a view at 1,000 files
@@ -363,6 +425,12 @@ fn row_node(id: String, line: &Line, surface: &'static str) -> v2::Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_subtrees_keep_their_own_files_and_duplicate_file_order() {
+        let tree = build(["/z//src/b", "a/src/b", "a/src/a", "a/src/b", "a/src", "///"]);
+        assert_eq!(ordered_files(&flatten(&tree, None)), [2, 1, 3, 4, 0]);
+    }
 
     #[test]
     fn directory_chains_drop_leading_segments() {

@@ -130,22 +130,23 @@ impl Scan {
 
     /// Its gallery, with the store's media for the loaded messages and the prompts waiting in the inbox.
     fn items(&self, tui: &Tui, state: &State) -> Vec<MediaItem> {
-        let live: Vec<(String, Vec<MediaItem>)> = loaded(tui, state, &self.session).collect();
+        let live: Vec<_> = loaded(tui, state, &self.session).collect();
+        let loaded = live.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
         let (queued, location) = (queued::queued_ids(state, &self.session), location(state, &self.session));
         let unseen = |id: &str| {
             !queued.contains(id)
-                && !live.iter().any(|(known, _)| known == id)
+                && !loaded.contains(id)
                 && !self.groups.iter().any(|(met, _)| met == id)
         };
-        let pending: Vec<(String, Vec<MediaItem>)> = state
+        let pending = state
             .pending(&self.session)
             .iter()
             .rev()
             .filter(|item| self.boundary.is_none() && unseen(item.id()))
             .filter_map(opencode_store::inbox::row)
-            .map(|row| (row.id().to_owned(), model::message_media(&row, location.as_ref(), tui.startup.args.local)))
+            .map(|row| model::message_media(&row, location.as_ref(), tui.startup.args.local))
             .collect();
-        arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), &pending, &live)
+        arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), pending, live, &loaded)
     }
 }
 
@@ -158,29 +159,34 @@ fn arrange(
     groups: &[Group],
     head: Option<&str>,
     boundary: Option<&str>,
-    pending: &[(String, Vec<MediaItem>)],
-    live: &[(String, Vec<MediaItem>)],
+    pending: Vec<Vec<MediaItem>>,
+    live: Vec<(&str, Vec<MediaItem>)>,
+    loaded: &HashSet<&str>,
 ) -> Vec<MediaItem> {
-    let loaded: HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
     let window = groups.iter().position(|(id, _)| loaded.contains(id.as_str()));
     let split = match window {
         Some(at) => at,
         None if head.is_some_and(|head| loaded.contains(head)) => 0,
         None => groups.len(),
     };
-    let shown: Vec<&Vec<MediaItem>> = match boundary {
+    let start = match boundary {
         Some(boundary) if loaded.contains(boundary) => {
-            live.iter().skip_while(|(id, _)| id != boundary).skip(1).map(|(_, items)| items).collect()
+            live.iter().position(|(id, _)| *id == boundary).map_or(live.len(), |index| index + 1)
         }
-        Some(_) if window.is_none() => Vec::new(),
-        _ => live.iter().map(|(_, items)| items).collect(),
+        Some(_) if window.is_none() => live.len(),
+        _ => 0,
     };
     let unloaded = |(id, _): &&Group| !loaded.contains(id.as_str());
-    let newer = groups[..split].iter().filter(unloaded).filter_map(|(_, items)| items.as_ref());
-    let older = groups[split..].iter().filter(unloaded).filter_map(|(_, items)| items.as_ref());
-    let newest_first: Vec<&Vec<MediaItem>> =
-        pending.iter().map(|(_, items)| items).chain(newer).chain(shown).chain(older).collect();
-    newest_first.into_iter().rev().flatten().cloned().collect()
+    let newer = groups[..split].iter().rev().filter(unloaded).filter_map(|(_, items)| items.as_ref());
+    let older = groups[split..].iter().rev().filter(unloaded).filter_map(|(_, items)| items.as_ref());
+    let shown = live.into_iter().skip(start).rev().flat_map(|(_, items)| items);
+    older
+        .flatten()
+        .cloned()
+        .chain(shown)
+        .chain(newer.flatten().cloned())
+        .chain(pending.into_iter().rev().flatten())
+        .collect()
 }
 
 /// Every image and video of `session`, in order, without the reverted and queued messages it hides: of its loaded
@@ -511,7 +517,7 @@ fn window(tui: &Tui, state: &State, session: &SessionID, limit: usize) -> Vec<Me
     let mut revert = Revert { boundary: boundary(state, session), held: Vec::new() };
     let mut kept = Vec::new();
     for (id, items) in loaded(tui, state, session) {
-        revert.feed((id, Some(items)), &mut kept);
+        revert.feed((id.to_owned(), Some(items)), &mut kept);
         if kept.len() == limit {
             break;
         }
@@ -527,7 +533,7 @@ fn loaded<'a>(
     tui: &'a Tui,
     state: &'a State,
     session: &SessionID,
-) -> impl Iterator<Item = (String, Vec<MediaItem>)> + 'a {
+) -> impl Iterator<Item = (&'a str, Vec<MediaItem>)> + 'a {
     let (location, hidden, local) = (location(state, session), hidden(state, session), tui.startup.args.local);
     let messages = state.messages(session).iter().rev().filter(move |message| !hidden.contains(message.id()));
     messages.map(move |message| {
@@ -537,7 +543,7 @@ fn loaded<'a>(
             let mentioned = super::mentioned(tui, &found);
             items.extend(model::reply_media(reply, location, &mentioned));
         }
-        (message.id().to_owned(), items)
+        (message.id(), items)
     })
 }
 
@@ -579,9 +585,11 @@ mod tests {
     /// after them, and a waiting prompt comes last.
     #[test]
     fn the_window_keeps_its_place_among_the_groups() {
-        let live = |id: &str| (id.to_owned(), vec![image(id)]);
+        let live = |id: &'static str| (id, vec![image(id)]);
         let groups = [("msg_1".to_owned(), Some(vec![image("msg_1")]))];
-        let items = super::arrange(&groups, Some("msg_3"), None, &[live("row")], &[live("msg_4"), live("msg_3")]);
+        let live = vec![live("msg_4"), live("msg_3")];
+        let loaded = live.iter().map(|(id, _)| *id).collect();
+        let items = super::arrange(&groups, Some("msg_3"), None, vec![vec![image("row")]], live, &loaded);
         assert_eq!(items.into_iter().map(|item| item.id).collect::<Vec<_>>(), ["msg_1", "msg_3", "msg_4", "row"]);
     }
 

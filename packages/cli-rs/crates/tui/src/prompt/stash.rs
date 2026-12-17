@@ -51,6 +51,10 @@ impl Stash {
         self.entries.borrow().clone()
     }
 
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&[Value]) -> R) -> R {
+        read(&self.entries.borrow())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.borrow().is_empty()
     }

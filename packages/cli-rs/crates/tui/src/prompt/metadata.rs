@@ -90,46 +90,31 @@ impl Catalog {
         self.models.iter().find(|info| info.provider_id.as_str() == provider && info.id == model)
     }
 
-    /// A default label is for display only. The submitted model still omits an unset level.
-    pub(super) fn effort(&self, choice: &Choice) -> Option<String> {
-        let model = self.info(&choice.provider_id, &choice.model_id)?;
-        model
-            .variants
-            .iter()
-            .any(|v| !v.id.is_empty() && v.id != "default")
-            .then(|| choice.variant.as_deref().unwrap_or("auto").to_owned())
-    }
-
-    pub fn labels(&self, choice: Option<&Choice>) -> (String, String) {
-        let Some(choice) = choice else { return ("Модель не выбрана".into(), "Proteus".into()) };
+    pub(super) fn model_display(&self, choice: Option<&Choice>) -> (String, String, Option<String>) {
+        let Some(choice) = choice else { return ("Модель не выбрана".into(), "Proteus".into(), None) };
         let provider = self
             .providers
             .iter()
             .find(|provider| provider.id.as_str() == choice.provider_id)
             .map_or_else(|| choice.provider_id.clone(), |provider| provider.name.clone());
-        let model = self
-            .info(&choice.provider_id, &choice.model_id)
-            .map_or_else(|| format!("{} (unavailable)", choice.model_id), |info| info.name.clone());
-        (model, provider)
+        let info = self.info(&choice.provider_id, &choice.model_id);
+        let model = info.map_or_else(|| format!("{} (unavailable)", choice.model_id), |info| info.name.clone());
+        // A default label is for display only. The submitted model still omits an unset level.
+        let variant = info
+            .filter(|info| info.variants.iter().any(|v| !v.id.is_empty() && v.id != "default"))
+            .map(|_| choice.variant.as_deref().unwrap_or("auto").to_owned());
+        (model, provider, variant)
     }
 
     pub fn color(&self, theme: &Theme, id: &str) -> Option<Color> {
-        let visible: Vec<_> = self.agents.iter().filter(|agent| !agent.hidden).collect();
-        let index = visible.iter().position(|agent| agent.id.as_str() == id);
+        let choice = self.agents.iter().filter(|agent| !agent.hidden).enumerate().find(|(_, agent)| agent.id.as_str() == id);
         if let Some(color) =
-            index.and_then(|index| visible[index].color.as_ref()).and_then(|color| Color::parse(color.as_str()))
+            choice.and_then(|(_, agent)| agent.color.as_ref()).and_then(|color| Color::parse(color.as_str()))
         {
             return Some(color);
         }
-        let step = 400;
-        let mut colors: Vec<Color> = Vec::new();
-        for scale in theme.categorical() {
-            let color = scale.step(step);
-            if !colors.contains(&color) {
-                colors.push(color);
-            }
-        }
-        (!colors.is_empty()).then(|| colors[index.unwrap_or(0) % colors.len()])
+        let colors = theme.agent_palette();
+        (!colors.is_empty()).then(|| colors[choice.map_or(0, |(index, _)| index) % colors.len()])
     }
 }
 

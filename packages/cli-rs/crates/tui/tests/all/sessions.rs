@@ -289,6 +289,22 @@ fn session_list_scope_and_search_match_typescript() {
 }
 
 #[test]
+fn session_list_uses_the_direct_result_for_a_session_id() {
+    let kit = Kit::new(Mode::List);
+    kit.open_list();
+    kit.wait_gone("Loading");
+    kit.app.type_text("ses_12345678901234567");
+    kit.app.advance(Duration::from_millis(200));
+    let screen = kit.wait_for("Short direct");
+    assert_eq!(screen.matches("Short direct").count(), 1, "{screen}");
+    kit.app.press("return");
+    assert!(kit.app.wait_until(WAIT, || matches!(
+        &*kit.tui.route(),
+        Route::Session { id } if id.0 == "ses_12345678901234567"
+    )));
+}
+
+#[test]
 fn open_dialog_matches_typescript() {
     let kit = Kit::new(Mode::Open);
     kit.app.press("ctrl+o");

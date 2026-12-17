@@ -12,6 +12,7 @@ use opentui::input::{Input, Parser};
 use opentui::widget::Widget;
 use protocol::{Envelope, Request};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -86,11 +87,12 @@ struct Call {
 fn serve(stream: TcpStream, proxy: &opentui::app::AppProxy, version: &str) {
     let Ok(mut socket) = tungstenite::accept(stream) else { return };
     loop {
-        let input = match socket.read() {
-            Ok(Message::Text(text)) => text.to_string(),
-            Ok(Message::Binary(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-            Ok(Message::Close(_)) | Err(_) => return,
-            Ok(_) => continue,
+        let Ok(frame) = socket.read() else { return };
+        let input = match &frame {
+            Message::Text(text) => Cow::Borrowed(text.as_str()),
+            Message::Binary(bytes) => String::from_utf8_lossy(bytes),
+            Message::Close(_) => return,
+            _ => continue,
         };
         if let Some(response) = respond(&input, proxy, version)
             && socket.send(Message::text(response.to_string())).is_err()
@@ -298,11 +300,21 @@ mod tests {
                     responses.push(serde_json::from_str::<Value>(&text).unwrap());
                 }
             }
+            // A binary frame still uses the same lossy UTF-8 decoding as before.
+            let mut binary = br#"{"jsonrpc":"2.0","id":"bad:"#.to_vec();
+            binary.push(0xff);
+            binary.extend_from_slice(br#"","method":"ui.state"}"#);
+            socket.send(Message::binary(binary)).unwrap();
+            let binary = socket.read().unwrap().into_text().unwrap();
             let _ = proxy.quit();
-            responses
+            (responses, serde_json::from_str::<Value>(&binary).unwrap())
         });
         app.clone().run().unwrap();
-        let responses = client.join().unwrap();
+        let (responses, binary) = client.join().unwrap();
+        assert_eq!(
+            binary,
+            json!({"jsonrpc": "2.0", "id": "bad:�", "result": {"focused": {"editor": true}, "elements": []}})
+        );
         let result = |id: u64| {
             let response = responses.iter().find(|response| response["id"] == id).unwrap_or_else(|| panic!("no {id}"));
             response.get("result").cloned().ok_or_else(|| response["error"]["message"].as_str().unwrap().to_owned())

@@ -59,12 +59,12 @@ pub type Sent = IndexMap<String, Record>;
 pub fn sync(tui: &Tui) {
     let reports = reports(&pending(tui));
     let mut sent = tui.attention.program.borrow_mut();
-    update(&mut sent, &reports, |record| tui.app.set_program_status(record.status()));
+    update(&mut sent, reports, |record| tui.app.set_program_status(record.status()));
 }
 
 pub fn clear(tui: &Tui) {
     let mut sent = tui.attention.program.borrow_mut();
-    send(&mut sent, ROOT, Record::clear(ROOT), |record| tui.app.set_program_status(record.status()));
+    send(&mut sent, ROOT.to_owned(), Record::clear(ROOT), |record| tui.app.set_program_status(record.status()));
 }
 
 /// The open tabs, then the viewed session, each once, that wait on the user or work.
@@ -106,28 +106,29 @@ fn title(tui: &Tui, id: &str) -> Option<String> {
 
 /// `createProgramStatus`'s effect: clears the records of sessions no longer pending, then sends each report that
 /// differs from the one sent. `send` says whether the terminal took the record.
-fn update(sent: &mut Sent, reports: &IndexMap<String, Record>, mut deliver: impl FnMut(&Record) -> bool) {
+fn update(sent: &mut Sent, reports: IndexMap<String, Record>, mut deliver: impl FnMut(&Record) -> bool) {
     let gone: Vec<String> =
         sent.keys().filter(|key| key.as_str() != ROOT && !reports.contains_key(*key)).cloned().collect();
     for key in gone {
-        send(sent, &key, Record::clear(&key), &mut deliver);
+        let clear = Record::clear(&key);
+        send(sent, key, clear, &mut deliver);
     }
     for (key, record) in reports {
-        if sent.get(key) != Some(record) {
-            send(sent, key, record.clone(), &mut deliver);
+        if sent.get(&key) != Some(&record) {
+            send(sent, key, record, &mut deliver);
         }
     }
 }
 
-fn send(sent: &mut Sent, key: &str, record: Record, deliver: impl FnOnce(&Record) -> bool) {
+fn send(sent: &mut Sent, key: String, record: Record, deliver: impl FnOnce(&Record) -> bool) {
     if !deliver(&record) {
         return;
     }
     if record.state == ProgramState::Clear {
-        sent.shift_remove(key);
+        sent.shift_remove(&key);
         return;
     }
-    sent.insert(key.to_owned(), record);
+    sent.insert(key, record);
 }
 
 pub fn reports(sessions: &[Pending]) -> IndexMap<String, Record> {
@@ -141,34 +142,23 @@ pub fn reports(sessions: &[Pending]) -> IndexMap<String, Record> {
 }
 
 fn root(sessions: &[Pending]) -> Record {
-    let blocked: Vec<&Pending> =
-        sessions.iter().filter(|session| matches!(session.state, PendingState::Blocked { .. })).collect();
-    let working = sessions.len() - blocked.len();
-    let summary = |state, message: String| Record {
-        state,
-        id: ROOT.to_owned(),
-        app: Some(APP_NAME),
-        title: None,
-        message: Some(message),
+    let summary = |state, message| Record { state, id: ROOT.to_owned(), app: Some(APP_NAME), title: None, message };
+    let mut blocked = sessions.iter().filter_map(|session| match session.state {
+        PendingState::Blocked { kind, .. } => Some((session, kind)),
+        PendingState::Working => None,
+    });
+    let Some((first, kind)) = blocked.next() else {
+        return match sessions {
+            [] => summary(ProgramState::Idle, None),
+            [one] => record(one, ROOT),
+            rows => summary(ProgramState::Working, Some(format!("{} sessions working", rows.len()))),
+        };
     };
-    match (blocked.as_slice(), working) {
-        ([one], _) => record(one, ROOT),
-        ([first, ..], _) => {
-            let kind = |session: &Pending| match session.state {
-                PendingState::Blocked { kind, .. } => Some(kind),
-                PendingState::Working => None,
-            };
-            let same = blocked.iter().all(|session| kind(session) == kind(first));
-            summary(
-                ProgramState::Blocked(kind(first).filter(|_| same)),
-                format!("{} sessions need input", blocked.len()),
-            )
-        }
-        ([], 1) => record(&sessions[0], ROOT),
-        ([], 0) => {
-            Record { state: ProgramState::Idle, id: ROOT.to_owned(), app: Some(APP_NAME), title: None, message: None }
-        }
-        ([], count) => summary(ProgramState::Working, format!("{count} sessions working")),
+    let (count, same) = blocked.fold((1, true), |(count, same), (_, next)| (count + 1, same && next == kind));
+    if count == 1 {
+        record(first, ROOT)
+    } else {
+        summary(ProgramState::Blocked(same.then_some(kind)), Some(format!("{count} sessions need input")))
     }
 }
 
@@ -275,6 +265,44 @@ mod tests {
         assert_eq!(Record::clear("ses_a").status().app, "");
         assert_eq!(all[2].id, "ses_4b2d2ff66c98b2a1");
         assert_eq!(all[2].message.as_deref(), Some("Permission needs input"));
+    }
+
+    #[test]
+    fn root_counts_sessions_before_normalized_keys_collide_and_retries_only_unsent_records() {
+        let duplicate_id = record_id("bad id");
+        let first = blocked("bad id", ProgramKind::Permission);
+        let second = blocked(&duplicate_id, ProgramKind::Question);
+        let initial = reports(&[first, second]);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].state, ProgramState::Blocked(None));
+        assert_eq!(initial[0].message.as_deref(), Some("2 sessions need input"));
+        assert_eq!(initial[1].state, ProgramState::Blocked(Some(ProgramKind::Question)));
+
+        let mut sent = Sent::new();
+        update(&mut sent, initial.clone(), |record| record.id == ROOT);
+        assert_eq!(sent.keys().map(String::as_str).collect::<Vec<_>>(), [ROOT]);
+        let mut delivered = Vec::new();
+        update(&mut sent, initial, |record| {
+            delivered.push(record.id.clone());
+            true
+        });
+        assert_eq!(delivered, [duplicate_id]);
+        let mut delivered = Vec::new();
+
+        let empty = reports(&[]);
+        update(&mut sent, empty.clone(), |record| {
+            delivered.push(record.state);
+            record.state != ProgramState::Clear
+        });
+        assert_eq!(delivered, [ProgramState::Clear, ProgramState::Idle]);
+        assert_eq!(sent.len(), 2);
+        delivered.clear();
+        update(&mut sent, empty, |record| {
+            delivered.push(record.state);
+            true
+        });
+        assert_eq!(delivered, [ProgramState::Clear]);
+        assert_eq!(sent.len(), 1);
     }
 
     #[test]

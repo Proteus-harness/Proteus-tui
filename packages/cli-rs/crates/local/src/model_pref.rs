@@ -25,8 +25,11 @@ impl Model {
         format!("{}/{}", self.provider_id, self.model_id)
     }
 
-    fn to_value(&self) -> Value {
-        serde_json::json!({ "providerID": self.provider_id, "modelID": self.model_id })
+    fn into_value(self) -> Value {
+        Value::Object(Map::from_iter([
+            ("providerID".into(), Value::String(self.provider_id)),
+            ("modelID".into(), Value::String(self.model_id)),
+        ]))
     }
 }
 
@@ -39,15 +42,9 @@ pub struct Preference {
     pub variant: IndexMap<String, String>,
 }
 
-/// Which of [`Preference`]'s fields a write replaces.
-#[derive(Clone, Copy, Default)]
-struct Fields {
-    recent: bool,
-    favorite: bool,
-    variant: bool,
+fn nonempty_pair(first: &str, second: &str) -> bool {
+    !first.is_empty() && !second.is_empty()
 }
-
-const ALL: Fields = Fields { recent: true, favorite: true, variant: true };
 
 fn models(value: Option<&Value>) -> Vec<Model> {
     let Some(items) = value.and_then(Value::as_array) else { return Vec::new() };
@@ -55,8 +52,9 @@ fn models(value: Option<&Value>) -> Vec<Model> {
         .iter()
         .filter_map(|item| {
             let item = item.as_object()?;
-            let text = |key: &str| item.get(key)?.as_str().filter(|s| !s.is_empty());
-            Some(Model::new(text("providerID")?, text("modelID")?))
+            let provider = item.get("providerID")?.as_str()?;
+            let model = item.get("modelID")?.as_str()?;
+            nonempty_pair(provider, model).then(|| Model::new(provider, model))
         })
         .collect()
 }
@@ -65,8 +63,8 @@ fn variants(value: Option<&Value>) -> IndexMap<String, String> {
     let Some(map) = value.and_then(Value::as_object) else { return IndexMap::new() };
     map.iter()
         .filter_map(|(key, item)| {
-            let item = item.as_str().filter(|s| !s.is_empty())?;
-            (!key.is_empty()).then(|| (key.clone(), item.to_string()))
+            let item = item.as_str()?;
+            nonempty_pair(key, item).then(|| (key.clone(), item.to_string()))
         })
         .collect()
 }
@@ -75,7 +73,7 @@ fn variants(value: Option<&Value>) -> IndexMap<String, String> {
 pub fn decode(value: Option<&Value>) -> Map<String, Value> {
     let mut document = value.and_then(Value::as_object).cloned().unwrap_or_default();
     let preference = preference(&document);
-    put(&mut document, &preference, ALL);
+    put(&mut document, preference);
     document
 }
 
@@ -87,20 +85,25 @@ fn preference(document: &Map<String, Value>) -> Preference {
     }
 }
 
-fn put(document: &mut Map<String, Value>, value: &Preference, fields: Fields) {
-    let list = |models: &[Model]| Value::Array(models.iter().map(Model::to_value).collect());
-    let map = |map: &IndexMap<String, String>| {
-        Value::Object(map.iter().map(|(key, item)| (key.clone(), Value::String(item.clone()))).collect())
+fn put(document: &mut Map<String, Value>, value: Preference) {
+    let list = |models: Vec<Model>| {
+        Value::Array(
+            models
+                .into_iter()
+                .filter(|model| nonempty_pair(&model.provider_id, &model.model_id))
+                .map(Model::into_value)
+                .collect(),
+        )
     };
-    if fields.recent {
-        document.insert("recent".into(), list(&value.recent));
-    }
-    if fields.favorite {
-        document.insert("favorite".into(), list(&value.favorite));
-    }
-    if fields.variant {
-        document.insert("variant".into(), map(&value.variant));
-    }
+    document.insert("recent".into(), list(value.recent));
+    document.insert("favorite".into(), list(value.favorite));
+    let variant = value
+        .variant
+        .into_iter()
+        .filter(|(key, item)| nonempty_pair(key, item))
+        .map(|(key, item)| (key, Value::String(item)))
+        .collect();
+    document.insert("variant".into(), Value::Object(variant));
 }
 
 /// `normalizeModelVariant`: `"default"` means none.
@@ -152,18 +155,12 @@ impl ModelPreferences {
     }
 
     pub fn add_recent(&self, model: &Model) -> Result<(), lock::Error> {
-        self.update(|current| {
-            let recent = recent_models(model, &current.recent);
-            (Preference { recent, ..Preference::default() }, Fields { recent: true, ..Fields::default() })
-        })
+        self.update(|current| current.recent = recent_models(model, &current.recent))
     }
 
     /// `setFavorite`.
     pub fn set_favorite(&self, model: &Model, enabled: bool) -> Result<(), lock::Error> {
-        self.update(|current| {
-            let favorite = favorite_models(model, &current.favorite, enabled);
-            (Preference { favorite, ..Preference::default() }, Fields { favorite: true, ..Fields::default() })
-        })
+        self.update(|current| current.favorite = favorite_models(model, &current.favorite, enabled))
     }
 
     /// `resolveVariant`.
@@ -175,10 +172,8 @@ impl ModelPreferences {
     /// `saveVariant`: `None` saves `"default"`.
     pub fn save_variant(&self, model: &Model, value: Option<&str>) -> Result<(), lock::Error> {
         self.update(|current| {
-            let mut variant = current.variant.clone();
             let next = normalize_variant(value).unwrap_or("default");
-            variant.insert(model.key(), next.to_string());
-            (Preference { variant, ..Preference::default() }, Fields { variant: true, ..Fields::default() })
+            current.variant.insert(model.key(), next.to_string());
         })
     }
 
@@ -194,19 +189,19 @@ impl ModelPreferences {
     }
 
     fn read(&self) -> Map<String, Value> {
-        let value = crate::read_lossy(&self.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        decode(value.as_ref())
+        match crate::read_lossy(&self.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+            Some(Value::Object(document)) => document,
+            _ => Map::new(),
+        }
     }
 
-    // `update(change)`: the patch replaces only the lists it names, sanitized again.
-    fn update(&self, change: impl FnOnce(&Preference) -> (Preference, Fields)) -> Result<(), lock::Error> {
+    fn update(&self, change: impl FnOnce(&mut Preference)) -> Result<(), lock::Error> {
         lock::with_lock(&self.locks, &self.file.to_string_lossy(), &self.lock, || {
             let mut document = self.read();
-            let (patch, fields) = change(&preference(&document));
-            // As TS `patch()`: an empty ID or variant is dropped rather than written.
-            let mut staged = Map::new();
-            put(&mut staged, &patch, ALL);
-            put(&mut document, &preference(&staged), fields);
+            let mut current = preference(&document);
+            change(&mut current);
+            // Keep unrelated keys and sanitize the final typed values before writing.
+            put(&mut document, current);
             write_json_atomic(&self.file, &Value::Object(document))
         })?
         .map_err(lock::Error::Io)

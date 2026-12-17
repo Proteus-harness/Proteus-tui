@@ -442,10 +442,9 @@ fn a_theme_switch_restyles_the_dock_the_composer_and_the_terminal_in_place() {
     );
 }
 
-/// The picker opens on the first tab with something running, Subagents before Shell (#64972).
+/// A busy shell is reported by the footer, but the bundled picker has no Shell tab.
 #[test]
-fn the_picker_opens_on_the_first_busy_tab() {
-    // No subagent runs, so a running shell takes the picker to its tab.
+fn the_picker_falls_back_to_subagents_when_shell_is_not_available() {
     let mut routes = vec![MemoryRoute::json("GET", "/api/session/active", 200, &json!({ "data": {} }))];
     routes.extend(self::routes());
     let harness = mount_routes(None, routes);
@@ -453,11 +452,12 @@ fn the_picker_opens_on_the_first_busy_tab() {
     assert!(harness.wait(|harness| harness.app.text().contains("1 shell")), "{}", harness.app.text());
     assert!(!harness.app.text().contains("subagent"));
     harness.tui.keymap.dispatch("session.child.first", None);
-    assert!(harness.wait(|harness| harness.app.text().contains("make watch")), "{}", harness.app.text());
+    assert!(harness.wait(|harness| harness.app.text().contains("Subagents")), "{}", harness.app.text());
+    assert!(!harness.app.text().contains("make watch"));
 }
 
 #[test]
-fn the_picker_opens_on_running_subagents_before_a_running_shell() {
+fn right_does_not_switch_from_subagents_to_an_unavailable_shell_tab() {
     let harness = mount_family();
     shell_started(&harness);
     assert!(harness.wait(|harness| harness.app.text().contains("3 subagents  1 shell")), "{}", harness.app.text());
@@ -465,7 +465,9 @@ fn the_picker_opens_on_running_subagents_before_a_running_shell() {
     assert!(harness.wait(|harness| harness.app.text().contains("Scan")), "{}", harness.app.text());
     assert!(!harness.app.text().contains("make watch"));
     harness.app.press("right");
-    assert!(harness.wait(|harness| harness.app.text().contains("make watch")), "{}", harness.app.text());
+    harness.app.advance(Duration::from_millis(1));
+    let screen = harness.app.text();
+    assert!(screen.contains("Scan") && !screen.contains("make watch"), "{screen}");
 }
 
 fn shell_started(harness: &Harness) {

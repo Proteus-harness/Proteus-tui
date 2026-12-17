@@ -267,26 +267,38 @@ impl Drop for FormPrompt {
 
 type Action = fn(&Rc<Inner>);
 
+fn single_choice(fields: &[&FormField]) -> bool {
+    match fields {
+        [FormField::Boolean(_)] => true,
+        [FormField::String(field)] => field.options.is_some(),
+        _ => false,
+    }
+}
+
 impl Inner {
     fn fields(&self) -> Vec<FormField> {
         visible_fields(&self.form.info.fields, &self.draft.borrow().answers)
     }
 
+    fn display_fields(&self) -> Vec<&FormField> {
+        visible_field_refs(&self.form.info.fields, &self.draft.borrow().answers)
+    }
+
     fn single(&self) -> bool {
-        let fields = self.fields();
-        match fields.as_slice() {
-            [FormField::Boolean(_)] => true,
-            [FormField::String(field)] => field.options.is_some(),
-            _ => false,
-        }
+        single_choice(&self.display_fields())
     }
 
     fn tabs(&self) -> usize {
-        if self.single() { 1 } else { self.fields().len() + 1 }
+        let fields = self.display_fields();
+        if single_choice(&fields) { 1 } else { fields.len() + 1 }
+    }
+
+    fn display_field(&self) -> Option<&FormField> {
+        self.display_fields().into_iter().nth(self.draft.borrow().tab)
     }
 
     fn field(&self) -> Option<FormField> {
-        self.fields().into_iter().nth(self.draft.borrow().tab)
+        self.display_field().cloned()
     }
 
     fn answer_field(&self) -> Option<FormField> {
@@ -301,7 +313,8 @@ impl Inner {
     }
 
     fn confirm(&self) -> bool {
-        !self.single() && self.draft.borrow().tab >= self.fields().len()
+        let fields = self.display_fields();
+        !single_choice(&fields) && self.draft.borrow().tab >= fields.len()
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -310,15 +323,18 @@ impl Inner {
         let draft = self.draft.borrow();
         if let (FormField::Multiselect(_), Some(FormValue::Array(items))) = (&field, draft.answers.get(key(&field))) {
             let custom = draft.custom.get(key(&field));
-            let extra: Vec<Row> = items
+            let extra: Vec<_> = items
                 .iter()
                 .filter(|item| {
-                    !configured.iter().any(|row| row.value == FormValue::String((*item).clone()))
-                        && Some(*item) != custom
+                    Some(*item) != custom
+                        && !configured.iter().any(|row| matches!(&row.value, FormValue::String(value) if value == *item))
                 })
-                .map(|item| Row { value: FormValue::String(item.clone()), label: item.clone(), description: None })
                 .collect();
-            configured.extend(extra);
+            configured.extend(extra.into_iter().map(|item| Row {
+                value: FormValue::String(item.clone()),
+                label: item.clone(),
+                description: None,
+            }));
         }
         configured
     }
@@ -1082,10 +1098,10 @@ impl Inner {
 
     fn view(self: &Rc<Self>, tui: &Tui, theme: &Theme) -> View {
         let app = &tui.app;
-        let fields = self.fields();
-        let single = self.single();
-        let confirm = self.confirm();
         let draft = self.draft.borrow().clone();
+        let fields = visible_field_refs(&self.form.info.fields, &draft.answers);
+        let single = single_choice(&fields);
+        let confirm = !single && draft.tab >= fields.len();
         let (width, height) = tui.app.size();
 
         let body = View::new(app)
@@ -1147,8 +1163,8 @@ impl Inner {
             }));
             body.add(&view);
         }
-        if !confirm && let Some(field) = self.answer_field() {
-            body.add(&self.field_view(tui, theme, &field, &draft));
+        if !confirm && let Some(field) = self.display_field().filter(|field| is_answer(field)) {
+            body.add(&self.field_view(tui, theme, field, &draft));
         }
         if confirm {
             body.add(&self.review_view(app, theme, &fields, &draft, width, height));
@@ -1164,7 +1180,7 @@ impl Inner {
             .child(&self.footer(app, theme, &draft, single, confirm, height))
     }
 
-    fn tabs_view(self: &Rc<Self>, app: &App, theme: &Theme, fields: &[FormField], tab: usize, confirm: bool) -> View {
+    fn tabs_view(self: &Rc<Self>, app: &App, theme: &Theme, fields: &[&FormField], tab: usize, confirm: bool) -> View {
         let row = View::new(app).row().padding_edge(Edge::Left, 1);
         let hover = self.tab_hover.get();
         let entries = fields
@@ -1300,7 +1316,7 @@ impl Inner {
         self: &Rc<Self>,
         app: &App,
         theme: &Theme,
-        fields: &[FormField],
+        fields: &[&FormField],
         draft: &Draft,
         width: u16,
         height: u16,
@@ -1308,7 +1324,7 @@ impl Inner {
         let content = View::new(app).column();
         let available = usize::from(width).saturating_sub(12).max(1);
         let mut lines = 0;
-        for field in fields {
+        for &field in fields {
             let name = format!("{}:", truncate(&label(field), 40));
             let (value, color) = if let FormField::External(_) = field {
                 let acknowledged = draft.answers.get(key(field)) == Some(&FormValue::Bool(true));

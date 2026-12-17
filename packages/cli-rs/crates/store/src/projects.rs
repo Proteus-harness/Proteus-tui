@@ -1,5 +1,5 @@
 //! Adopts sessions into their project when `worktree.resolved` supplies the repository root.
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 use opencode_api::generated::*;
 
@@ -58,21 +58,21 @@ impl State {
     /// project matches by the project's canonical directory; a session whose adopted project is not
     /// cached is read again instead.
     pub(crate) fn on_worktree_resolved(&mut self, data: &WorktreeResolvedData, effects: &mut Vec<Effect>) {
+        let adoption = Adoption::new(data);
         for (key, session) in self.sessions.entries_mut() {
             let Some(info) = &mut session.info else { continue };
-            let explicit = data.adopted.as_ref().is_some_and(|adopted| adopted.contains(&info.project_id));
-            let directory = if explicit {
-                self.projects.get(&info.project_id).map(|project| project.canonical.as_str())
-            } else {
-                Some(info.location.directory.as_str())
+            let Some(source) = adoption.source(&info.project_id.0) else { continue };
+            let directory = match source {
+                Source::Alias => self.projects.get(&info.project_id).map(|project| project.canonical.as_str()),
+                Source::Session => Some(info.location.directory.as_str()),
             };
             let Some(directory) = directory else {
                 session.reads[SessionRead::Info].invalidate();
                 effects.push(Effect::Session(session.id.clone()));
                 continue;
             };
-            let Some((project, subpath)) = adopt(&info.project_id.0, directory, data) else { continue };
-            info.project_id = ProjectID(project);
+            let Some(subpath) = adoption.subpath(&info.project_id.0, directory) else { continue };
+            info.project_id = data.project_id.clone();
             info.subpath = subpath.map(RelativePath);
             self.log.touch(session, key, Touched::INFO);
         }
@@ -82,26 +82,55 @@ impl State {
 /// `Worktree.adopt`: the project and subpath a session at `directory` takes when `event` resolves
 /// a repository, or `None` when the session stays where it is.
 pub fn adopt(project: &str, directory: &str, event: &WorktreeResolvedData) -> Option<(String, Option<String>)> {
-    let adopted = event.adopted.as_ref().is_some_and(|adopted| adopted.iter().any(|id| id.0 == project));
-    if project != event.previous.0 && project != GLOBAL_PROJECT && !adopted {
-        return None;
+    let adoption = Adoption::new(event);
+    adoption.source(project)?;
+    adoption.subpath(project, directory).map(|subpath| (event.project_id.0.clone(), subpath))
+}
+
+enum Source {
+    Alias,
+    Session,
+}
+
+/// The accepted event's normalized root is needed only if a session can move.
+struct Adoption<'a> {
+    event: &'a WorktreeResolvedData,
+    root: OnceCell<(String, Option<String>)>,
+}
+
+impl<'a> Adoption<'a> {
+    fn new(event: &'a WorktreeResolvedData) -> Self {
+        Self { event, root: OnceCell::new() }
     }
-    if project == event.project_id.0 {
-        return None;
+
+    fn source(&self, project: &str) -> Option<Source> {
+        if self.event.adopted.as_ref().is_some_and(|ids| ids.iter().any(|id| id.0 == project)) {
+            Some(Source::Alias)
+        } else {
+            (project == self.event.previous.0 || project == GLOBAL_PROJECT).then_some(Source::Session)
+        }
     }
-    let directory = normalize(directory);
-    let root = normalize(&event.directory.0);
-    let windows = is_windows_root(&root);
-    let key = if windows { directory.to_lowercase() } else { directory.clone() };
-    let parent = if windows { root.to_lowercase() } else { root.clone() };
-    if key != parent && !key.starts_with(&format!("{parent}/")) {
-        return None;
+
+    fn subpath(&self, project: &str, directory: &str) -> Option<Option<String>> {
+        if project == self.event.project_id.0 {
+            return None;
+        }
+        let (root, folded) = self.root.get_or_init(|| {
+            let root = normalize(&self.event.directory.0);
+            let folded = is_windows_root(&root).then(|| root.to_lowercase());
+            (root, folded)
+        });
+        let directory = normalize(directory);
+        let folded_directory = folded.as_ref().map(|_| directory.to_lowercase());
+        let key = folded_directory.as_deref().unwrap_or(&directory);
+        let parent = folded.as_deref().unwrap_or(root);
+        if key != parent && !key.strip_prefix(parent).is_some_and(|suffix| suffix.starts_with('/')) {
+            return None;
+        }
+        // Case folding can change byte length, so count matching path segments rather than slicing at the root's byte
+        // length.
+        Some((key != parent).then(|| directory.split('/').skip(root.split('/').count()).collect::<Vec<_>>().join("/")))
     }
-    // Case folding can change byte length, so count matching path segments rather than slicing at the root's byte
-    // length.
-    let subpath =
-        (key != parent).then(|| directory.split('/').skip(root.split('/').count()).collect::<Vec<_>>().join("/"));
-    Some((event.project_id.0.clone(), subpath))
 }
 
 /// Forward slashes, no empty or `.` segments, `..` applied.

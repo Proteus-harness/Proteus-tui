@@ -919,7 +919,8 @@ fn image_after(before: usize, bytes: Vec<u8>) -> Diffs {
     };
     let h = Diffs { harness: support::mount(100, 30, deps), memory, turns: Cell::new(0) };
     h.wait_for("/project");
-    h.tui.keymap.dispatch("diff.open", None);
+    // This tests the viewer lifecycle, not the bundled command allowlist.
+    h.tui.navigate(Route::Plugin { id: "opencode.diffs".into(), name: "diff".into() });
     h.wait_for(if before == 0 { "Working tree preview" } else { "f0000.rs" });
     h
 }
@@ -1064,7 +1065,8 @@ fn the_viewers_dialogs_end_with_it() {
 
 #[test]
 fn a_plugin_image_preview_is_bounded_and_keyed() {
-    let h = route(1, 4, 120, 30);
+    let h = mount_routes(Route::Home, routes(json!([])), 120, 30, false);
+    h.wait_for("/project");
     let setup = |setup: &mut opencode_plugin::abi::Setup| {
         let command = |name: &str| opencode_plugin::abi::Command::new(name);
         let images = |data: String| {

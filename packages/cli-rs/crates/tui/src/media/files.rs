@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
+use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -374,12 +375,18 @@ async fn download(
 /// `resolveImageSource`: the bytes an image view decodes: its own file, a data URI, or the bytes of a media ref or
 /// server file.
 pub async fn image_bytes(item: MediaItem, sources: Sources) -> Result<Vec<u8>, String> {
+    image_payload(item, sources).await.map(Vec::from)
+}
+
+// Feed the decoder the transport's existing buffer. Only callers of the
+// public Vec-returning API need ownership in that form.
+async fn image_payload(item: MediaItem, sources: Sources) -> Result<Bytes, String> {
     let item = resolve(item, &sources).await?;
     if let Some(file) = local_file(&item, sources.local_server).await {
-        return tokio::fs::read(file).await.map_err(|error| error.to_string());
+        return tokio::fs::read(file).await.map(Bytes::from).map_err(|error| error.to_string());
     }
     if item.uri.starts_with("data:") {
-        return data_uri(&item.uri).ok_or_else(|| "Invalid data URI".into());
+        return data_uri(&item.uri).map(Bytes::from).ok_or_else(|| "Invalid data URI".into());
     }
     if let Some(hash) = media_hash(&item.uri) {
         return read_media(&sources.client, hash).await;
@@ -392,7 +399,7 @@ pub async fn image_bytes(item: MediaItem, sources: Sources) -> Result<Vec<u8>, S
 /// megapixels, and a row of tiles scrolling in would otherwise decode all of them at once.
 pub async fn picture(item: MediaItem, sources: Sources, target: Option<(u32, u32)>) -> Result<Pixels, String> {
     static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let bytes = image_bytes(item, sources).await?;
+    let bytes = image_payload(item, sources).await?;
     let _turn = DECODING.acquire().await.map_err(|error| error.to_string())?;
     blocking(move || {
         let pixels = match target {
@@ -424,15 +431,15 @@ async fn local_file(item: &MediaItem, local_server: bool) -> Option<PathBuf> {
     exists(file).await
 }
 
-async fn read_media(client: &Client, hash: &str) -> Result<Vec<u8>, String> {
+async fn read_media(client: &Client, hash: &str) -> Result<Bytes, String> {
     let input = ExperimentalMediaGetInput { hash: MediaHash(hash.to_owned()) };
-    client.experimental_media_get(&input).await.map(|bytes| bytes.to_vec()).map_err(|error| error.to_string())
+    client.experimental_media_get(&input).await.map_err(|error| error.to_string())
 }
 
 /// `readServerFile`: a `file:` uri inside the item's Location, read through the server.
-async fn read_server_file(item: &MediaItem, client: &Client) -> Result<Vec<u8>, String> {
+async fn read_server_file(item: &MediaItem, client: &Client) -> Result<Bytes, String> {
     let input = server_file(item)?;
-    client.file_read(&input).await.map(|bytes| bytes.to_vec()).map_err(|error| error.to_string())
+    client.file_read(&input).await.map_err(|error| error.to_string())
 }
 
 /// The read of a `file:` uri inside the item's Location.

@@ -12,7 +12,7 @@ struct Search {
     lower: Vec<u16>,
     bitflags: u32,
     contains_space: bool,
-    spaces: Vec<Search>,
+    spaces: Vec<Vec<u16>>,
 }
 
 struct Prepared {
@@ -163,7 +163,7 @@ fn scan<P: Borrow<Prepared>, const N: usize>(
     }
     let search = prepare_search(search);
     let threshold = denormalize(threshold);
-    let mut heap = Heap::default();
+    let mut heap = Vec::new();
     let mut partial = vec![NEG; search.spaces.len()];
     let mut best = vec![NEG; search.spaces.len()];
     let mut scratch = Scratch::default();
@@ -177,8 +177,7 @@ fn scan<P: Borrow<Prepared>, const N: usize>(
         let mut results = [NEG; N];
         for (key, target) in prepared.iter().enumerate() {
             let Some(target) = *target else { continue };
-            let Some(result) = algorithm(&search, target, false, search.contains_space, &mut partial, &mut scratch)
-            else {
+            let Some(result) = algorithm(&search, target, &mut partial, &mut scratch) else {
                 continue;
             };
             results[key] = result;
@@ -224,16 +223,21 @@ fn scan<P: Borrow<Prepared>, const N: usize>(
         if total < threshold {
             continue;
         }
-        if heap.len < limit {
-            heap.add((total, index));
-        } else if total > heap.items[0].0 {
-            heap.items[0] = (total, index);
-            heap.sift();
+        if heap.len() < limit {
+            let leaf = heap.len();
+            heap.push((total, index));
+            sift(&mut heap, leaf);
+        } else if total > heap[0].0 {
+            heap[0] = (total, index);
+            sift(&mut heap, 0);
         }
     }
-    let mut out = vec![0; heap.items.len()];
-    for slot in (0..out.len()).rev() {
-        out[slot] = heap.poll().expect("one item per slot").1;
+    let mut out = vec![0; heap.len()];
+    for slot in out.iter_mut().rev() {
+        *slot = heap.swap_remove(0).1;
+        if !heap.is_empty() {
+            sift(&mut heap, 0);
+        }
     }
     out
 }
@@ -258,8 +262,12 @@ fn denormalize(score: f64) -> f64 {
     1.0 - (score.ln() / -2.0 + 1.0).powf(1.0 / 0.04307)
 }
 
-fn lower_info(text: &str) -> (Vec<u16>, u32, bool) {
-    let lower: Vec<u16> = remove_accents(text).to_lowercase().encode_utf16().collect();
+fn lowercase(folded: &str) -> Vec<u16> {
+    folded.to_lowercase().encode_utf16().collect()
+}
+
+fn lower_info(folded: &str) -> (Vec<u16>, u32, bool) {
+    let lower = lowercase(folded);
     let mut bitflags = 0u32;
     let mut space = false;
     for &code in &lower {
@@ -280,7 +288,7 @@ fn lower_info(text: &str) -> (Vec<u16>, u32, bool) {
 
 fn prepare_search(search: &str) -> Search {
     let search = search.trim_matches(is_whitespace);
-    let (lower, bitflags, contains_space) = lower_info(search);
+    let (lower, bitflags, contains_space) = lower_info(&remove_accents(search));
     let mut spaces = Vec::new();
     if contains_space {
         let mut seen: Vec<&str> = Vec::new();
@@ -289,15 +297,32 @@ fn prepare_search(search: &str) -> Search {
                 continue;
             }
             seen.push(word);
-            spaces.push(Search { lower: lower_info(word).0, bitflags: 0, contains_space: false, spaces: Vec::new() });
+            spaces.push(lowercase(&remove_accents(word)));
         }
     }
     Search { lower, bitflags, contains_space, spaces }
 }
 
 fn prepare(target: &str) -> Prepared {
-    let (lower, bitflags, _) = lower_info(target);
-    Prepared { lower, bitflags, next: next_beginnings(target) }
+    let folded = remove_accents(target);
+    let (lower, bitflags, _) = lower_info(&folded);
+
+    // Beginnings use UTF-16 positions before lowercasing. Each new boundary ends the previous run.
+    let mut next = Vec::with_capacity(lower.len());
+    let (mut was_upper, mut was_alnum) = (false, false);
+    let mut len = 0;
+    for (i, code) in folded.encode_utf16().enumerate() {
+        let upper = (65..=90).contains(&code);
+        let alnum = upper || (97..=122).contains(&code) || (48..=57).contains(&code);
+        if upper && !was_upper || !was_alnum || !alnum {
+            next.resize(i, i);
+        }
+        was_upper = upper;
+        was_alnum = alnum;
+        len = i + 1;
+    }
+    next.resize(len, len);
+    Prepared { lower, bitflags, next }
 }
 
 /// `remove_accents`: Latin letters decomposed, and the marks U+0300 to U+036F dropped.
@@ -313,35 +338,6 @@ fn remove_accents(text: &str) -> std::borrow::Cow<'_, str> {
         out
     });
     folded.into()
-}
-
-fn next_beginnings(target: &str) -> Vec<usize> {
-    let codes: Vec<u16> = remove_accents(target).encode_utf16().collect();
-    let mut beginnings = Vec::new();
-    let (mut was_upper, mut was_alnum) = (false, false);
-    for (i, &code) in codes.iter().enumerate() {
-        let upper = (65..=90).contains(&code);
-        let alnum = upper || (97..=122).contains(&code) || (48..=57).contains(&code);
-        if upper && !was_upper || !was_alnum || !alnum {
-            beginnings.push(i);
-        }
-        was_upper = upper;
-        was_alnum = alnum;
-    }
-    let len = codes.len();
-    let mut next = vec![0; len];
-    let mut last = beginnings.first().copied();
-    let mut last_i = 0;
-    for (i, slot) in next.iter_mut().enumerate() {
-        if last.is_some_and(|last| last > i) {
-            *slot = last.unwrap_or(len);
-        } else {
-            last_i += 1;
-            last = beginnings.get(last_i).copied();
-            *slot = last.unwrap_or(len);
-        }
-    }
-    next
 }
 
 fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
@@ -472,29 +468,12 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
     Some(score_of(best.as_slice()))
 }
 
-fn algorithm(
-    search: &Search,
-    target: &Prepared,
-    allow_spaces: bool,
-    partial_match: bool,
-    partial: &mut [f64],
-    scratch: &mut Scratch,
-) -> Option<f64> {
-    if !allow_spaces && search.contains_space {
-        return spaces(search, target, partial_match, partial, scratch);
+fn algorithm(search: &Search, target: &Prepared, partial: &mut [f64], scratch: &mut Scratch) -> Option<f64> {
+    if !search.contains_space {
+        return single(&search.lower, &target.lower, &target.next, &mut scratch.matched);
     }
-    single(&search.lower, &target.lower, &target.next, &mut scratch.matched)
-}
-
-// `algorithmSpaces`; only the score is kept. fuzzysort moves the target's beginnings past each matched word and
-// puts them back afterwards; here the moves go to a copy, made on the first one.
-fn spaces(
-    search: &Search,
-    target: &Prepared,
-    partial_match: bool,
-    partial: &mut [f64],
-    scratch: &mut Scratch,
-) -> Option<f64> {
+    // A word search combines partial matches across keys. Move the target's beginnings past
+    // contiguous words on a scratch copy, leaving prepared and cached targets intact.
     let Scratch { matched, moved } = scratch;
     let mut score = 0.0;
     let mut first_seen = 0usize;
@@ -504,13 +483,7 @@ fn spaces(
     for (i, word) in search.spaces.iter().enumerate() {
         partial[i] = NEG;
         let next = if copied { moved.as_slice() } else { target.next.as_slice() };
-        let result = single(&word.lower, &target.lower, next, matched);
-        let Some(result) = result else {
-            if partial_match {
-                continue;
-            }
-            return None;
-        };
+        let Some(result) = single(word, &target.lower, next, matched) else { continue };
         any = true;
         let indexes = &matched.best;
         if i != count - 1 && indexes.windows(2).all(|pair| pair[1] - pair[0] == 1) {
@@ -535,78 +508,36 @@ fn spaces(
         }
         first_seen = indexes[0];
     }
-    if partial_match && !any {
+    if !any {
         return None;
     }
     if let Some(whole) = single(&search.lower, &target.lower, &target.next, matched).filter(|whole| *whole > score) {
-        if partial_match {
-            partial.iter_mut().for_each(|slot| *slot = whole / count as f64);
-        }
+        partial.fill(whole / count as f64);
         return Some(whole);
     }
     Some(score)
 }
 
-// `fastpriorityqueue` as fuzzysort hacks it: a min-heap on the score, polled in this exact order.
-#[derive(Default)]
-struct Heap {
-    items: Vec<(f64, usize)>,
-    len: usize,
-}
-
-impl Heap {
-    fn add(&mut self, item: (f64, usize)) {
-        let mut a = self.len;
-        if self.items.len() <= self.len {
-            self.items.push(item);
-        }
-        self.len += 1;
-        while a > 0 {
-            let parent = (a - 1) >> 1;
-            if item.0 >= self.items[parent].0 {
-                break;
-            }
-            self.items[a] = self.items[parent];
-            a = parent;
-        }
-        self.items[a] = item;
+// Match fuzzysort's min-heap, including left-first children on ties.
+// A new leaf only rises. A replaced root first sinks to a leaf, then rises by the same rule.
+fn sift(heap: &mut [(f64, usize)], mut slot: usize) {
+    let item = heap[slot];
+    while slot < heap.len() / 2 {
+        let left = slot * 2 + 1;
+        let right = left + 1;
+        let child = if right < heap.len() && heap[right].0 < heap[left].0 { right } else { left };
+        heap[slot] = heap[child];
+        slot = child;
     }
-
-    fn poll(&mut self) -> Option<(f64, usize)> {
-        if self.len == 0 {
-            return None;
+    while slot > 0 {
+        let parent = (slot - 1) / 2;
+        if item.0 >= heap[parent].0 {
+            break;
         }
-        let top = self.items[0];
-        self.len -= 1;
-        self.items[0] = self.items[self.len];
-        self.sift();
-        Some(top)
+        heap[slot] = heap[parent];
+        slot = parent;
     }
-
-    fn sift(&mut self) {
-        let o = self.len;
-        let mut a = 0;
-        let v = self.items[0];
-        let mut c = 1;
-        while c < o {
-            let s = c + 1;
-            a = c;
-            if s < o && self.items[s].0 < self.items[c].0 {
-                a = s;
-            }
-            self.items[(a - 1) >> 1] = self.items[a];
-            c = 1 + (a << 1);
-        }
-        while a > 0 {
-            let f = (a - 1) >> 1;
-            if v.0 >= self.items[f].0 {
-                break;
-            }
-            self.items[a] = self.items[f];
-            a = f;
-        }
-        self.items[a] = v;
-    }
+    heap[slot] = item;
 }
 
 #[cfg(test)]

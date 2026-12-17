@@ -1,6 +1,6 @@
 //! Model picker for users without a connected provider.
 
-use opencode_api::generated::ModelInfoStatus;
+use opencode_api::generated::{ModelInfo, ModelInfoStatus};
 use opencode_local::model_pref::Model;
 use opencode_ui::fuzzy;
 use opencode_ui::select::{ActionRun, SelectAction};
@@ -60,23 +60,22 @@ fn options(
     marker: Color,
 ) -> Vec<SelectOption<Model>> {
     let favorite_now = local.favorite();
-    let all: Vec<SelectOption<Model>> = local.models(|models| {
-        models
-            .iter()
-            .filter(|model| !matches!(model.status, ModelInfoStatus::Deprecated) && is_free(model))
-            .map(|model| {
-                let value = Model::new(&model.provider_id.0, &model.id);
-                let mut option = SelectOption::new(model.name.clone(), value.clone());
-                if favorite_now.contains(&value) {
-                    option.footer = Some("*".to_owned());
-                    option.footer_fg = Some(marker);
-                }
-                option.detail = Some(model::detail(model, false));
-                option
-            })
-            .collect()
-    });
-    let favored = |option: &SelectOption<Model>| !favorites.contains(&option.value.key());
+    let Some(models) = local.model_snapshot() else { return Vec::new() };
+    // Score the accepted model list before building expensive view details.
+    let mut all: Vec<_> =
+        models.iter().filter(|model| !matches!(model.status, ModelInfoStatus::Deprecated) && is_free(model)).collect();
+    let option = |model: &ModelInfo| {
+        let value = Model::new(&model.provider_id.0, &model.id);
+        let favorite = favorite_now.contains(&value);
+        let mut option = SelectOption::new(model.name.clone(), value);
+        if favorite {
+            option.footer = Some("*".to_owned());
+            option.footer_fg = Some(marker);
+        }
+        option.detail = Some(model::detail(model, false));
+        option
+    };
+    let key = |model: &ModelInfo| Model::new(&model.provider_id.0, &model.id).key();
     let needle = query.trim();
     if !needle.is_empty() {
         let scores = vec![std::cell::Cell::new(0.0); all.len()];
@@ -84,19 +83,16 @@ fn options(
             scores[index].set(keys[0]);
             keys[0]
         };
-        let mut matches =
-            fuzzy::go_scored(needle, &all, |option| [Some(option.title.as_str())], record, 0.0, usize::MAX);
+        let mut matches = fuzzy::go_scored(needle, &all, |model| [Some(model.name.as_str())], record, 0.0, usize::MAX);
         // fuzzysort returns equal scores in heap order; keep the server's order, which is newest first.
         matches.sort_by(|&a, &b| scores[b].get().total_cmp(&scores[a].get()).then(a.cmp(&b)));
-        let mut found: Vec<SelectOption<Model>> = matches.into_iter().map(|index| all[index].clone()).collect();
-        found.sort_by_key(favored);
-        return found;
+        matches.sort_by_cached_key(|&index| !favorites.contains(&key(all[index])));
+        return matches.into_iter().map(|index| option(all[index])).collect();
     }
     // Favorites first, then most recently used, then the server's order.
-    let rank =
-        |option: &SelectOption<Model>| recent.iter().position(|key| *key == option.value.key()).unwrap_or(usize::MAX);
-    let mut sorted = all;
-    sorted.sort_by_key(rank);
-    sorted.sort_by_key(favored);
-    sorted
+    all.sort_by_cached_key(|model| {
+        let key = key(model);
+        (!favorites.contains(&key), recent.iter().position(|item| *item == key).unwrap_or(usize::MAX))
+    });
+    all.into_iter().map(option).collect()
 }

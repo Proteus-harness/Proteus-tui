@@ -21,7 +21,7 @@ struct Row {
     value: Model,
     provider_name: String,
     title: String,
-    category: Option<String>,
+    category: Category,
     favorite: bool,
     free: bool,
     /// A favorite when the dialog opened: first among search results (`prioritizeFavorites`).
@@ -36,6 +36,12 @@ struct Row {
     version: Option<String>,
 }
 
+enum Category {
+    None,
+    Provider,
+    Free,
+}
+
 impl Row {
     fn provider_id(&self) -> &str {
         &self.value.provider_id
@@ -43,6 +49,14 @@ impl Row {
 
     fn provider_name(&self) -> &str {
         &self.provider_name
+    }
+
+    fn category(&self) -> Option<&str> {
+        match self.category {
+            Category::None => None,
+            Category::Provider => Some(self.provider_name()),
+            Category::Free => Some("Free"),
+        }
     }
 }
 
@@ -58,8 +72,8 @@ struct Catalog {
     targets: fuzzy::Targets<4>,
     /// The rows' provider names and IDs, for the left side of a `provider/model` search.
     providers: fuzzy::Targets<2>,
-    /// The variant a search names for each model it lists, which Enter sets with the model.
-    picked: RefCell<Vec<(Model, String)>>,
+    /// Ranked row indices and the requested variant from the last variant search.
+    picked: RefCell<Option<(Box<[usize]>, String)>>,
     current: Option<Model>,
     /// The groups whose older versions show, by category; kept while the dialog is open.
     expanded: Rc<RefCell<HashSet<String>>>,
@@ -167,14 +181,7 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
                 }
                 return;
             }
-            let picked = catalog.borrow().as_ref().and_then(|catalog| {
-                catalog
-                    .picked
-                    .borrow()
-                    .iter()
-                    .find(|(model, _)| *model == option.value)
-                    .map(|(_, variant)| variant.clone())
-            });
+            let picked = catalog.borrow().as_ref().and_then(|catalog| catalog.picked_variant(&option.value));
             match picked {
                 Some(variant) => choose_variant(&local, &option.value, &variant),
                 None => choose(&local, &option.value),
@@ -247,41 +254,37 @@ impl Catalog {
         marker: Color,
     ) -> Self {
         let connected = local.connected();
-        let sections = connected && integration.is_none();
-        let favorites: Vec<Model> = if connected { favorites_at_open.to_vec() } else { Vec::new() };
         let favorite_now = local.favorite();
         let recents = local.recent();
         fn key(item: &Model) -> (&str, &str) {
             (item.provider_id.as_str(), item.model_id.as_str())
         }
-        let favorites_set: HashSet<(&str, &str)> = favorites.iter().map(key).collect();
         let favorite_now_set: HashSet<(&str, &str)> = favorite_now.iter().map(key).collect();
         let priority_set: HashSet<(&str, &str)> = favorites_at_open.iter().map(key).collect();
         let providers_by_id: HashMap<&str, &ProviderInfo> =
             providers.iter().map(|provider| (provider.id.0.as_str(), provider)).collect();
         let provider_of = |id: &str| providers_by_id.get(id).copied();
         let provider_name = |id: &str| provider_of(id).map_or_else(|| id.to_owned(), |provider| provider.name.clone());
-        let section = |items: &[Model], category: &str| -> Vec<SelectOption<Model>> {
-            if !sections {
-                return Vec::new();
-            }
-            let Some(index) = index else { return Vec::new() };
-            items
-                .iter()
-                .filter_map(|item| {
+        let (favorite_options, recent_options) = match index {
+            Some(index) if connected && integration.is_none() => {
+                let option = |item: &Model, category: &str| {
                     let model = index.get(&item.provider_id, &item.model_id)?;
                     let mut option = SelectOption::new(model.name.clone(), Model::new(&model.provider_id.0, &model.id))
                         .description(provider_name(&model.provider_id.0))
                         .category(category);
                     marked(&mut option, favorite_now_set.contains(&key(item)), marker);
                     Some(option)
-                })
-                .collect()
+                };
+                let favorites = favorites_at_open.iter().filter_map(|item| option(item, "Favorites")).collect();
+                let recents = recents
+                    .iter()
+                    .filter(|item| !priority_set.contains(&key(item)))
+                    .filter_map(|item| option(item, "Recent"))
+                    .collect();
+                (favorites, recents)
+            }
+            _ => (Vec::new(), Vec::new()),
         };
-        let favorite_options = section(&favorites, "Favorites");
-        let recent_items: Vec<Model> =
-            recents.iter().filter(|item| !favorites_set.contains(&key(item))).cloned().collect();
-        let recent_options = section(&recent_items, "Recent");
 
         // OpenCode's own free models get their own group at the end of the list instead of joining "OpenCode".
         let free_group =
@@ -301,12 +304,17 @@ impl Catalog {
             })
             .map(|model| {
                 let model_key = (model.provider_id.0.as_str(), model.id.as_str());
-                let name = provider_name(&model.provider_id.0);
                 Row {
                     value: Model::new(&model.provider_id.0, &model.id),
-                    provider_name: name.clone(),
+                    provider_name: provider_name(&model.provider_id.0),
                     title: model.name.clone(),
-                    category: connected.then(|| if free_group(model) { "Free".to_owned() } else { name }),
+                    category: if !connected {
+                        Category::None
+                    } else if free_group(model) {
+                        Category::Free
+                    } else {
+                        Category::Provider
+                    },
                     favorite: favorite_now_set.contains(&model_key),
                     free: is_free(model),
                     priority: priority_set.contains(&model_key),
@@ -329,7 +337,7 @@ impl Catalog {
         }
         let targets = fuzzy::Targets::new(&rows, |row| {
             let ids = [row.value.model_id.as_str(), row.provider_id()].map(Some);
-            [Some(row.title.as_str()), row.category.as_deref(), ids[0], ids[1]]
+            [Some(row.title.as_str()), row.category(), ids[0], ids[1]]
         });
         let providers = fuzzy::Targets::new(&rows, |row| [Some(row.provider_name()), Some(row.provider_id())]);
         Self {
@@ -364,18 +372,20 @@ impl Catalog {
             None => go(needle, &|_, total, index| keep(index, total)),
             Some((provider, model)) => {
                 let mut found = go(needle, &|keys, _, index| keep(index, keys[2]));
-                let of_provider: HashSet<usize> = match provider.trim() {
-                    "" => (0..self.rows.len()).collect(),
-                    provider => fuzzy::go_prepared(provider, &self.providers, |_, score, _| score, 0.0, usize::MAX)
-                        .into_iter()
-                        .collect(),
+                let providers = |name| {
+                    fuzzy::go_prepared(name, &self.providers, |_, score, _| score, 0.0, usize::MAX)
                 };
-                found.extend(match model.trim() {
-                    "" => of_provider.into_iter().collect(),
-                    model => go(model, &|keys, _, index| {
-                        keep(index, if of_provider.contains(&index) { keys[0].max(keys[2]) } else { 0.0 })
-                    }),
-                });
+                match (provider.trim(), model.trim()) {
+                    ("", "") => found.extend(0..self.rows.len()),
+                    (provider, "") => found.extend(providers(provider)),
+                    ("", model) => found.extend(go(model, &|keys, _, index| keep(index, keys[0].max(keys[2])))),
+                    (provider, model) => {
+                        let of_provider: HashSet<_> = providers(provider).into_iter().collect();
+                        found.extend(go(model, &|keys, _, index| {
+                            keep(index, if of_provider.contains(&index) { keys[0].max(keys[2]) } else { 0.0 })
+                        }));
+                    }
+                }
                 found.sort_unstable();
                 found.dedup();
                 found
@@ -393,20 +403,48 @@ impl Catalog {
         if words.len() < 2 {
             return None;
         }
-        words.iter().enumerate().find_map(|(at, word)| {
-            let rest = words.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, word)| *word);
-            let rest = rest.collect::<Vec<_>>().join(" ");
+        let word_bytes: usize = words.iter().map(|word| word.len()).sum();
+        let separators = words.len() - 2;
+        let mut rest = String::new();
+        for (at, word) in words.iter().enumerate() {
+            // There can be no acceptable search result if no displayed model offers this variant.
+            if !self.rows.iter().any(|row| row.variants.iter().any(|variant| variant.eq_ignore_ascii_case(word))) {
+                continue;
+            }
+            rest.clear();
+            rest.reserve_exact(word_bytes - word.len() + separators);
+            for (other, word) in words.iter().enumerate() {
+                if other != at {
+                    if !rest.is_empty() {
+                        rest.push(' ');
+                    }
+                    rest.push_str(word);
+                }
+            }
             let found: Vec<usize> = self
                 .search(&rest)
                 .into_iter()
                 .filter(|&index| self.rows[index].variants.iter().any(|variant| variant.eq_ignore_ascii_case(word)))
                 .collect();
-            (!found.is_empty()).then(|| (found, word.to_lowercase(), rest))
-        })
+            if !found.is_empty() {
+                return Some((found, word.to_lowercase(), rest));
+            }
+        }
+        None
+    }
+
+    fn picked_variant(&self, value: &Model) -> Option<String> {
+        let picked = self.picked.borrow();
+        let (rows, variant) = picked.as_ref()?;
+        rows.iter()
+            .map(|&index| &self.rows[index])
+            .filter(|row| row.value == *value)
+            .find_map(|row| row.variants.iter().find(|id| id.eq_ignore_ascii_case(variant)))
+            .cloned()
     }
 
     fn options(&self, query: &str) -> Vec<SelectOption<Model>> {
-        self.picked.borrow_mut().clear();
+        drop(self.picked.take());
         let needle = query.trim();
         if !needle.is_empty() {
             let (mut matches, variant, needle) = match self.variant_search(needle) {
@@ -419,30 +457,28 @@ impl Catalog {
                 let row = &self.rows[index];
                 (tier(row, &search), !row.priority, row.recent, index)
             });
-            return matches
-                .into_iter()
-                .map(|index| {
+            let options = matches
+                .iter()
+                .map(|&index| {
                     let row = &self.rows[index];
                     // Search results name the provider inline. Without a category, the trailing slot keeps the
                     // favorite marker instead of falling back to the provider name.
                     let mut option = SelectOption::new(row.title.clone(), row.value.clone());
                     option.description = Some(row.provider_name.clone());
                     marked(&mut option, row.favorite, self.marker);
-                    let named = variant
-                        .as_ref()
-                        .and_then(|variant| row.variants.iter().find(|id| id.eq_ignore_ascii_case(variant)).cloned());
-                    if let Some(named) = named {
-                        self.picked.borrow_mut().push((row.value.clone(), named));
-                    }
                     with_facts(&mut option, row);
                     option
                 })
                 .collect();
+            if let Some(variant) = variant {
+                drop(self.picked.replace(Some((matches.into_boxed_slice(), variant))));
+            }
+            return options;
         }
         let whitespace = !query.is_empty();
         let option = |row: &Row| {
             let mut option = SelectOption::new(row.title.clone(), row.value.clone());
-            option.category = row.category.clone();
+            option.category = row.category().map(str::to_owned);
             if whitespace {
                 option.search_description = Some(row.provider_name.clone());
                 option.search_footer = Some(if row.favorite { "*".to_owned() } else { String::new() });
@@ -452,13 +488,16 @@ impl Catalog {
             option
         };
         if !self.connected {
-            let mut rows: Vec<&Row> = self.rows.iter().collect();
-            rows.sort_by_key(|row| !row.priority);
-            return rows.into_iter().map(option).collect();
+            let mut options = Vec::with_capacity(self.rows.len());
+            options.extend(
+                self.rows.iter().filter(|row| row.priority)
+                    .chain(self.rows.iter().filter(|row| !row.priority))
+                    .map(option),
+            );
+            return options;
         }
         // A model under Favorites or Recent stays in its provider group too.
-        let (free, paid): (Vec<&Row>, Vec<&Row>) =
-            self.rows.iter().partition(|row| row.category.as_deref() == Some("Free"));
+        let free = |row: &&Row| row.category() == Some("Free");
         // A deprecated favorite has no row, and keeps its provider inline.
         let pinned = |mut option: SelectOption<Model>| {
             if let Some(row) = self.rows.iter().find(|row| row.value == option.value) {
@@ -466,14 +505,11 @@ impl Catalog {
             }
             option
         };
-        self.favorites
-            .iter()
-            .chain(&self.recents)
-            .cloned()
-            .map(pinned)
-            .chain(self.collapsed(paid, option))
-            .chain(self.collapsed(free, option))
-            .collect()
+        let mut options = self.favorites.iter().chain(&self.recents).cloned().map(pinned).collect();
+        self.append_collapsed(&mut options, self.rows.iter().filter(|row| !free(row)), &option);
+        self.append_collapsed(&mut options, self.rows.iter().filter(free), &option);
+        options.shrink_to_fit();
+        options
     }
 }
 
@@ -487,16 +523,21 @@ impl Catalog {
 
     /// Each group shows the newest version of a model and one muted `+N more` row at its end for the
     /// rest, until Enter on that row expands the group. The current, favorite and recent models always show.
-    fn collapsed(&self, rows: Vec<&Row>, option: impl Fn(&Row) -> SelectOption<Model>) -> Vec<SelectOption<Model>> {
+    fn append_collapsed<'a>(
+        &self,
+        options: &mut Vec<SelectOption<Model>>,
+        rows: impl Iterator<Item = &'a Row>,
+        option: &impl Fn(&Row) -> SelectOption<Model>,
+    ) {
         let mut newest = HashSet::new();
         let mut hidden = 0;
-        let mut options = Vec::new();
-        for (at, row) in rows.iter().enumerate() {
-            let category = row.category.clone().unwrap_or_default();
+        let mut rows = rows.peekable();
+        while let Some(row) = rows.next() {
+            let category = row.category().unwrap_or_default();
             let kept = row.favorite
                 || row.recent != usize::MAX
                 || self.current.as_ref() == Some(&row.value)
-                || self.expanded.borrow().contains(&category);
+                || self.expanded.borrow().contains(category);
             // Rows are newest first, so the first of a version group is its newest.
             let first = row.version.as_ref().is_none_or(|version| newest.insert((row.provider_id(), version)));
             if kept || first {
@@ -504,16 +545,15 @@ impl Catalog {
             } else {
                 hidden += 1;
             }
-            if hidden > 0 && rows.get(at + 1).is_none_or(|next| next.category != row.category) {
+            if hidden > 0 && rows.peek().is_none_or(|next| next.category() != row.category()) {
                 let title = format!("+{hidden} more");
-                let mut older = SelectOption::new(title.clone(), Model::new(&category, ""));
-                older.category = row.category.clone();
+                let mut older = SelectOption::new(title.clone(), Model::new(category, ""));
+                older.category = row.category().map(str::to_owned);
                 older.title_spans = Some(vec![(title, Some(self.muted))]);
                 options.push(older);
                 hidden = 0;
             }
         }
-        options
     }
 }
 
@@ -525,27 +565,41 @@ fn with_facts(option: &mut SelectOption<Model>, row: &Row) {
 /// `title` without its version numbers, so that `GPT-6.2 Sol` and `GPT-6.1 Sol` read the same while `gpt-oss-20b` and
 /// `gpt-oss-120b` do not: a number goes unless a letter or digit follows it.
 fn unversioned(title: &str) -> String {
-    let chars: Vec<char> = title.to_lowercase().chars().collect();
-    let mut kept = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if !chars[at].is_ascii_digit() {
-            kept.push(chars[at]);
-            at += 1;
+    let lower = title.to_lowercase();
+    let mut chars = lower.char_indices().peekable();
+    let mut name = String::new();
+    let mut separator = false;
+    let mut emit = |ch: char| {
+        if ch.is_alphanumeric() {
+            if separator && !name.is_empty() {
+                name.push(' ');
+            }
+            separator = false;
+            name.push(ch);
+        } else {
+            separator = true;
+        }
+    };
+    while let Some((start, ch)) = chars.next() {
+        if !ch.is_ascii_digit() {
+            emit(ch);
             continue;
         }
-        let start = at;
-        while chars
-            .get(at)
-            .is_some_and(|c| c.is_ascii_digit() || (*c == '.' && chars.get(at + 1).is_some_and(char::is_ascii_digit)))
-        {
-            at += 1;
+        let mut end = start + 1;
+        while let Some(&(at, next)) = chars.peek() {
+            if !next.is_ascii_digit()
+                && !(next == '.' && lower.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit))
+            {
+                break;
+            }
+            chars.next();
+            end = at + 1;
         }
-        if chars.get(at).is_some_and(|c| c.is_alphanumeric()) {
-            kept.extend(&chars[start..at]);
+        if chars.peek().is_some_and(|(_, next)| next.is_alphanumeric()) {
+            lower[start..end].chars().for_each(&mut emit);
         }
     }
-    kept.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+    name
 }
 
 /// The line of facts shown under the list for the highlighted model, each only when the model has it: the context window, the price in dollars per million input and output tokens (or `Free`),
@@ -664,17 +718,11 @@ pub fn show_after_sign_in(local: &Rc<Local>, integration: Option<String>) {
 /// `DialogModel`'s `select`: selects the model, then offers its variants unless the current one still applies.
 pub fn choose(local: &Rc<Local>, model: &Model) {
     local.set(model, true);
-    let variants = local.variants();
-    let current = local.variant();
-    if current.is_some_and(|current| variants.contains(&current)) {
-        local.dialogs.clear();
-        return;
-    }
-    if !variants.is_empty() {
+    if local.needs_variant_picker() {
         crate::dialogs::variant::show(local);
-        return;
+    } else {
+        local.dialogs.clear();
     }
-    local.dialogs.clear();
 }
 
 /// Selects `model` and `variant` in one step, without the variant dialog.
@@ -709,9 +757,9 @@ pub fn install(tui: &Rc<Tui>) {
         command("agent.cycle", |local| local.move_agent(1)).title("Agent cycle"),
         command("variant.cycle", |local| local.cycle_variant())
             .title("Следующий уровень рассуждений")
-            .palette_when(opentui::keymap::Condition::when(bind!(local, |local| !local.variants().is_empty()))),
+            .palette_when(opentui::keymap::Condition::when(bind!(local, |local| local.has_variants()))),
         command("variant.list", |local| {
-            if local.variants().is_empty() {
+            if !local.has_variants() {
                 local.toasts.show(
                     ToastOptions::new(Variant::Info, "У этой модели нет доступных уровней рассуждений.")
                         .title("Глубина рассуждений недоступна"),
@@ -721,7 +769,7 @@ pub fn install(tui: &Rc<Tui>) {
             crate::dialogs::variant::show(local);
         })
         .title("Глубина рассуждений")
-        .palette_when(opentui::keymap::Condition::when(bind!(local, |local| !local.variants().is_empty())))
+        .palette_when(opentui::keymap::Condition::when(bind!(local, |local| local.has_variants())))
         .slash(slash("effort", &["thinking", "variants"])),
         command("agent.cycle.reverse", |local| local.move_agent(-1)).title("Agent cycle reverse"),
     ];

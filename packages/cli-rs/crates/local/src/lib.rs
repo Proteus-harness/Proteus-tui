@@ -20,7 +20,7 @@ pub mod watch;
 
 /// Reads `file` as Node's `readFile(file, "utf8")` does: invalid UTF-8 becomes U+FFFD.
 pub(crate) fn read_lossy(file: &std::path::Path) -> std::io::Result<String> {
-    Ok(String::from_utf8_lossy(&std::fs::read(file)?).into_owned())
+    std::fs::read(file).map(String::from_utf8_lossy_owned)
 }
 
 /// Reads `file` as Effect's `FileSystem.readFileString` does: [`read_lossy`], without a leading BOM, so a file an

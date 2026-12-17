@@ -1,5 +1,7 @@
 //! Monday-first activity weeks for the CLI and TUI stats views.
 
+use std::collections::HashMap;
+
 use opencode_api_types::SessionStatsActivity;
 use opencode_util::time::{Date, MONTHS, Zone};
 
@@ -82,14 +84,12 @@ pub fn activity_calendar(
     let total = if to <= from { 0 } else { (last - monday).div_euclid(7) + 1 };
     let count = total.min(53).min((max_weeks.floor() as i64).max(1));
     let start = monday + (total - count).max(0) * 7;
-    let mut values: Vec<(&str, i64)> = Vec::new();
+    // Later entries replace a date, and even clipped dates contribute to the scale.
+    let mut values = HashMap::new();
     for day in activity {
-        match values.iter_mut().find(|(date, _)| *date == day.date) {
-            Some(entry) => entry.1 = day.steps,
-            None => values.push((&day.date, day.steps)),
-        }
+        values.insert(day.date.as_str(), day.steps);
     }
-    let mut levels: Vec<i64> = values.iter().map(|(_, steps)| *steps).filter(|steps| *steps > 0).collect();
+    let mut levels: Vec<i64> = values.values().copied().filter(|steps| *steps > 0).collect();
     levels.sort_unstable();
     levels.dedup();
     let weeks = (0..count)
@@ -97,14 +97,13 @@ pub fn activity_calendar(
             std::array::from_fn(|day| {
                 let ordinal = start + week * 7 + day as i64;
                 let key = Date::from_days(ordinal).to_string();
-                let steps = values.iter().find(|(date, _)| *date == key).map_or(0, |(_, steps)| *steps);
+                let steps = values.get(key.as_str()).copied().unwrap_or(0);
                 let level = if ordinal < first || ordinal > last {
                     -1
                 } else if steps == 0 {
                     0
                 } else {
-                    let rank = levels.iter().position(|level| *level == steps);
-                    let rank = rank.map_or(0, |rank| rank as i64 + 1) as f64;
+                    let rank = levels.binary_search(&steps).map_or(0, |rank| rank + 1) as f64;
                     ((rank / levels.len() as f64 * 4.0).ceil() as i64).max(1)
                 };
                 Day { date: key, steps, level }
@@ -115,13 +114,11 @@ pub fn activity_calendar(
     let mut months: Vec<Month> = Vec::new();
     for week in 0..count {
         let label = MONTHS[Date::from_days((start + week * 7 + 3).clamp(first, last.max(first))).month as usize - 1];
-        if months.last().is_none_or(|month| month.label != label) {
-            months.push(Month { week: week as usize, label, span: 0 });
+        if let Some(month) = months.last_mut().filter(|month| month.label == label) {
+            month.span += 1;
+        } else {
+            months.push(Month { week: week as usize, label, span: 1 });
         }
-    }
-    let ends: Vec<usize> = months.iter().skip(1).map(|month| month.week).chain([count as usize]).collect();
-    for (month, end) in months.iter_mut().zip(ends) {
-        month.span = end - month.week;
     }
     Calendar { weeks, months, clipped: count < total }
 }

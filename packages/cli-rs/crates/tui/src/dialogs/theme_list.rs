@@ -98,9 +98,9 @@ impl List {
         let Some(tui) = self.tui.upgrade() else { return };
         let list = self.clone();
         tui.app.defer(move |_| {
-            let first = list.select.borrow().as_ref().and_then(|select| select.filtered().into_iter().next());
+            let first = list.select.borrow().as_ref().and_then(|select| select.first_filtered_value());
             if let Some(first) = first {
-                list.preview(&first.value);
+                list.preview(&first);
             }
         });
     }

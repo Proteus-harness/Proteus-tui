@@ -64,16 +64,19 @@ pub enum Request {
 /// null.
 pub fn decode(input: &str) -> Result<Envelope, String> {
     let value: Value = serde_json::from_str(input).map_err(|error| format!("invalid JSON: {error}"))?;
-    let object = value.as_object().ok_or("expected a JSON-RPC request object")?;
-    if object.get("jsonrpc") != Some(&json!("2.0")) {
+    let Value::Object(mut object) = value else {
+        return Err("expected a JSON-RPC request object".into());
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err("jsonrpc: expected \"2.0\"".into());
     }
-    let id = object.get("id").cloned();
+    let id = object.remove("id");
     if id.as_ref().is_some_and(|id| !(id.is_string() || id.is_number() || id.is_null())) {
         return Err("id: expected a string, a number, or null".into());
     }
+    // Transfer the parsed params instead of cloning the full subtree for Serde.
+    let params = object.remove("params");
     let method = object.get("method").and_then(Value::as_str).ok_or("method: expected a string")?;
-    let params = object.get("params");
     let request = match method {
         "simulation.handshake" => Request::Handshake(params_of(method, params)?),
         "ui.type" => Request::Type { text: params_of::<Text>(method, params)?.text },
@@ -102,10 +105,10 @@ pub fn decode(input: &str) -> Result<Envelope, String> {
     Ok(Envelope { id, request })
 }
 
-fn params_of<T: DeserializeOwned>(method: &str, params: Option<&Value>) -> Result<T, String> {
+fn params_of<T: DeserializeOwned>(method: &str, params: Option<Value>) -> Result<T, String> {
     let params =
         params.filter(|params| params.is_object()).ok_or_else(|| format!("{method}: params: expected an object"))?;
-    serde_json::from_value(params.clone()).map_err(|error| format!("{method}: params: {error}"))
+    serde_json::from_value(params).map_err(|error| format!("{method}: params: {error}"))
 }
 
 #[derive(Deserialize)]

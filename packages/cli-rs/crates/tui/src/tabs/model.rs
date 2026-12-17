@@ -1,5 +1,7 @@
 //! Tab model operations return `None` for unchanged lists so callers can skip a write.
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use serde::{Deserialize, Serialize};
 
 pub const NEW_SESSION_TAB_TITLE: &str = "New session";
@@ -56,12 +58,42 @@ pub fn open(tabs: &[Tab], tab: Tab) -> Option<Vec<Tab>> {
         next.push(tab);
         return Some(next);
     };
-    if tab.title.is_none() || tab.title.as_deref() == Some("") || tabs[index].title == tab.title {
+    if !updates_title(&tabs[index], &tab) {
         return None;
     }
     let mut next = tabs.to_vec();
     next[index].title = tab.title;
     Some(next)
+}
+
+fn updates_title(current: &Tab, next: &Tab) -> bool {
+    next.title.as_deref().is_some_and(|title| !title.is_empty()) && current.title != next.title
+}
+
+/// Resolve open tabs to roots, keeping the first position and last nonempty title of each root.
+pub(super) fn normalize(tabs: &[Tab], mapping: &[(String, Tab)]) -> Vec<Tab> {
+    let mut mapped = HashMap::with_capacity(mapping.len());
+    for (id, tab) in mapping {
+        mapped.entry(id.as_str()).or_insert(tab);
+    }
+    let mut positions = HashMap::with_capacity(tabs.len());
+    let mut next: Vec<Tab> = Vec::with_capacity(tabs.len());
+    for tab in tabs {
+        let tab = mapped.get(tab.session_id.as_str()).copied().unwrap_or(tab);
+        match positions.entry(tab.session_id.as_str()) {
+            Entry::Vacant(entry) => {
+                entry.insert(next.len());
+                next.push(tab.clone());
+            }
+            Entry::Occupied(entry) => {
+                let current = &mut next[*entry.get()];
+                if updates_title(current, tab) {
+                    current.title.clone_from(&tab.title);
+                }
+            }
+        }
+    }
+    next
 }
 
 /// `closeSessionTab`: the tabs without `session` (`None` when it is not open), and the tab to select next (right,
@@ -186,13 +218,12 @@ impl History {
     pub fn step(&mut self, tabs: &[Tab], active: Option<&str>, forward: bool) -> Option<String> {
         let open = |session: &str| tabs.iter().any(|tab| tab.session_id == session);
         let Some(active) = active else { return self.at(self.index).filter(|session| open(session)).cloned() };
-        let candidates: Vec<usize> = if forward {
-            ((self.index + 1).max(0) as usize..self.entries.len()).collect()
+        let candidate = |&index: &usize| self.entries[index] != active && open(&self.entries[index]);
+        let target = if forward {
+            ((self.index + 1).max(0) as usize..self.entries.len()).find(candidate)
         } else {
-            (0..self.index.max(0) as usize).rev().collect()
-        };
-        let target =
-            candidates.into_iter().find(|&index| self.entries[index] != active && open(&self.entries[index]))?;
+            (0..self.index.max(0) as usize).rev().find(candidate)
+        }?;
         self.index = target as isize;
         Some(self.entries[target].clone())
     }
@@ -289,6 +320,27 @@ pub fn layout(tabs: &[&str], active: Option<&str>, available: i64, previous_star
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_keeps_first_root_position_and_latest_nonempty_title() {
+        let tab = |id, title: Option<&str>| Tab::new(id, title.map(str::to_owned));
+        let mapping = [
+            ("c1".into(), tab("root", Some("first"))),
+            ("c1".into(), tab("ignored", Some("duplicate mapping"))),
+            ("c2".into(), tab("root", Some("new"))),
+            ("c3".into(), tab("root", Some(""))),
+            ("c4".into(), tab("root", None)),
+        ];
+        let tabs = [
+            tab("c1", None),
+            tab("external", Some("other window")),
+            tab("c2", None),
+            tab("c3", Some("stale")),
+            tab("c4", Some("stale")),
+        ];
+        assert_eq!(normalize(&tabs, &mapping), [tab("root", Some("new")), tab("external", Some("other window"))]);
+    }
+
 
     #[test]
     fn rail_and_strip_preview_the_same_live_tabs_without_moving_the_new_tab() {

@@ -88,7 +88,7 @@ pub(crate) fn image(tui: &Tui, percent: u8, color: abi::Rgba) -> Option<u32> {
     }
     let id = image_id(std::process::id(), images.next.get());
     images.next.set(images.next.get() + 1);
-    let rgba = crate::plugins::prompt_footer::ring_arc(cell.0, cell.1, color, percent.into());
+    let rgba = crate::context_ring::raster(cell.0, cell.1, color, None, percent.into());
     let payload = base64::engine::general_purpose::STANDARD.encode(rgba);
     let chunks: Vec<&[u8]> = payload.as_bytes().chunks(4096).collect();
     let mut bytes = Vec::with_capacity(payload.len() + 256);

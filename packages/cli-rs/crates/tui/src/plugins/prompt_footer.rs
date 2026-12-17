@@ -617,53 +617,10 @@ impl Pies {
     }
 }
 
-/// A PNG of the context ring at `percent` in a `width` × `height` cell ([`ring_arc`]), on `page` or a transparent
-/// background.
+/// The context ring as a PNG for OpenTUI's direct placement.
 fn pie_png(width: u16, height: u16, color: abi::Rgba, page: Option<abi::Rgba>, percent: i64) -> Vec<u8> {
-    let mut rgba = ring_arc(width, height, color, percent);
-    if let Some(page) = page {
-        for pixel in rgba.chunks_mut(4) {
-            let alpha = u32::from(pixel[3]);
-            let mix = |fg: u8, bg: u8| ((u32::from(fg) * alpha + u32::from(bg) * (255 - alpha)) / 255) as u8;
-            pixel.copy_from_slice(&[mix(color.r, page.r), mix(color.g, page.g), mix(color.b, page.b), 255]);
-        }
-    }
+    let rgba = crate::context_ring::raster(width, height, color, page, percent);
     png(u32::from(width), u32::from(height), &rgba)
-}
-
-/// The context ring at `percent` in a `width` × `height` cell, as straight-alpha RGBA: a thick ring centred in the
-/// cell whose arc from 12 o'clock, clockwise, is `color` and whose rest is a faint track of it, anti-aliased by 5×5
-/// samples.
-pub(crate) fn ring_arc(width: u16, height: u16, color: abi::Rgba, percent: i64) -> Vec<u8> {
-    const SAMPLES: u16 = 5;
-    /// The track's share of the arc's opacity.
-    const TRACK: f64 = 0.28;
-    let (w, h) = (f64::from(width), f64::from(height));
-    let outer = w.min(h) * 0.47;
-    let inner = outer - (outer * 0.36).max(1.6);
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let sweep = percent.clamp(0, 100) as f64 / 100.0 * std::f64::consts::TAU;
-    let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let mut cover = 0.0;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let dx = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES) - cx;
-                    let dy = f64::from(y) + (f64::from(sy) + 0.5) / f64::from(SAMPLES) - cy;
-                    let distance = dx.hypot(dy);
-                    if distance > outer || distance <= inner {
-                        continue;
-                    }
-                    let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
-                    cover += if angle < sweep || percent >= 100 { 1.0 } else { TRACK };
-                }
-            }
-            let alpha = f64::from(color.a) * cover / f64::from(SAMPLES * SAMPLES);
-            rgba.extend([color.r, color.g, color.b, alpha.round() as u8]);
-        }
-    }
-    rgba
 }
 
 /// An RGBA image as an uncompressed PNG: zlib with stored deflate blocks, which every decoder reads.
@@ -678,39 +635,46 @@ fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         }
         !crc
     }
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        out.extend((data.len() as u32).to_be_bytes());
-        let start = out.len();
+    // Reserve the length, append the chunk in place, then checksum its type and data.
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], write: impl FnOnce(&mut Vec<u8>)) {
+        let size = out.len();
+        out.extend([0; 4]);
         out.extend(kind);
-        out.extend(data);
-        let sum = crc(&out[start..]);
-        out.extend(sum.to_be_bytes());
+        write(out);
+        let length = (out.len() - size - 8) as u32;
+        out[size..size + 4].copy_from_slice(&length.to_be_bytes());
+        out.extend(crc(&out[size + 4..]).to_be_bytes());
     }
-    let row = width as usize * 4;
-    let raw: Vec<u8> = rgba.chunks(row).flat_map(|line| std::iter::once(0).chain(line.iter().copied())).collect();
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-    for (index, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(index + 1 == blocks.len()));
-        let length = block.len() as u16;
-        zlib.extend(length.to_le_bytes());
-        zlib.extend((!length).to_le_bytes());
-        zlib.extend(*block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for byte in &raw {
-        a = (a + u32::from(*byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    zlib.extend(((b << 16) | a).to_be_bytes());
-    let mut header = Vec::new();
-    header.extend(width.to_be_bytes());
-    header.extend(height.to_be_bytes());
-    header.extend([8, 6, 0, 0, 0]);
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    chunk(&mut out, b"IHDR", &header);
-    chunk(&mut out, b"IDAT", &zlib);
-    chunk(&mut out, b"IEND", &[]);
+    let rows = rgba.chunks(width as usize * 4);
+    let size = rgba.len() + rows.len(); // one filter byte per row
+    // Signature, three chunk frames, IHDR, zlib header and Adler, then stored blocks.
+    let mut out = Vec::with_capacity(8 + 3 * 12 + 13 + 6 + 5 * size.div_ceil(65_535) + size);
+    out.extend(b"\x89PNG\r\n\x1a\n");
+    chunk(&mut out, b"IHDR", |header| {
+        header.extend(width.to_be_bytes());
+        header.extend(height.to_be_bytes());
+        header.extend([8, 6, 0, 0, 0]);
+    });
+    chunk(&mut out, b"IDAT", |zlib| {
+        // A stored block may end mid-pixel.
+        let mut raw = rows.flat_map(|line| std::iter::once(0).chain(line.iter().copied()));
+        zlib.extend([0x78, 0x01]);
+        let (mut a, mut b) = (1u32, 0u32);
+        for start in (0..size).step_by(65_535) {
+            let remaining = size - start;
+            let length = remaining.min(65_535) as u16;
+            zlib.push(u8::from(remaining <= 65_535));
+            zlib.extend(length.to_le_bytes());
+            zlib.extend((!length).to_le_bytes());
+            for byte in raw.by_ref().take(usize::from(length)) {
+                zlib.push(byte);
+                a = (a + u32::from(byte)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+        }
+        zlib.extend(((b << 16) | a).to_be_bytes());
+    });
+    chunk(&mut out, b"IEND", |_| {});
     out
 }
 
@@ -793,7 +757,7 @@ mod tests {
         // The arc's share of the ring, between the empty ring (its track) and the full one, is the percent.
         for (width, height) in [(10, 21), (19, 40), (26, 54), (38, 81)] {
             let ink = |percent| {
-                ring_arc(width, height, abi::Rgba::new(255, 255, 255, 255), percent)
+                crate::context_ring::raster(width, height, abi::Rgba::new(255, 255, 255, 255), None, percent)
                     .chunks(4)
                     .map(|pixel| f64::from(pixel[3]))
                     .sum::<f64>()

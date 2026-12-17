@@ -1,5 +1,6 @@
 //! Code-mode execution details and nested tool calls.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use opencode_api::generated::{SessionMessageAssistantTool, SessionMessageAssistantToolState, ToolContent};
@@ -30,10 +31,18 @@ enum Copied {
 
 impl Live {
     pub fn set(&self, part: SessionMessageAssistantTool) {
-        if self.part.borrow().as_ref() == Some(&part) {
+        self.set_part(Cow::Owned(part));
+    }
+
+    pub(crate) fn set_borrowed(&self, part: &SessionMessageAssistantTool) {
+        self.set_part(Cow::Borrowed(part));
+    }
+
+    fn set_part(&self, part: Cow<'_, SessionMessageAssistantTool>) {
+        if self.part.borrow().as_ref() == Some(part.as_ref()) {
             return;
         }
-        *self.part.borrow_mut() = Some(part);
+        *self.part.borrow_mut() = Some(part.into_owned());
         self.redraw();
     }
 
@@ -256,7 +265,7 @@ struct Shown {
     code: Option<String>,
     text: Option<String>,
     /// The output split into its JSON result and the warnings and logs after it.
-    highlighted: Option<(String, Option<String>)>,
+    highlighted: Option<(String, Option<std::ops::Range<usize>>)>,
     failed: bool,
     completed: bool,
     status: String,
@@ -315,6 +324,12 @@ impl Shown {
         }
     }
 
+    fn highlighted_output(&self) -> Option<(&str, Option<&str>)> {
+        let (json, tail) = self.highlighted.as_ref()?;
+        let tail = tail.as_ref().and_then(|range| self.text.as_deref()?.get(range.clone()));
+        Some((json.as_str(), tail))
+    }
+
     fn digits(&self) -> usize {
         let lines = |text: Option<&str>| text.map_or(0, |text| text.split('\n').count());
         lines(self.code.as_deref())
@@ -327,8 +342,8 @@ impl Shown {
     /// The scroll box's height before the dialog's cap: code and JSON wrap by character, so it is known.
     fn height(&self, width: usize) -> usize {
         let code_width = width.saturating_sub(self.digits() + 1).max(1);
-        let output = match &self.highlighted {
-            Some((json, rest)) => wrapped_rows(Some(json), code_width) + wrapped_rows(rest.as_deref(), code_width),
+        let output = match self.highlighted_output() {
+            Some((json, rest)) => wrapped_rows(Some(json), code_width) + wrapped_rows(rest, code_width),
             None => wrapped_rows(self.text.as_deref(), width).max(1),
         };
         wrapped_rows(self.code.as_deref(), code_width).max(1) + output + 5
@@ -347,14 +362,14 @@ fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, w
     };
     let output = View::new(app).column().child(&heading("Output"));
     let text_fg = if shown.failed { theme.text.feedback.error.base } else { theme.text.base };
-    match &shown.highlighted {
+    match shown.highlighted_output() {
         Some((json, rest)) => {
             output.add(&guttered(app, theme, syntax, json, "json", digits, code_width));
             if let Some(rest) = rest {
                 output.add(
                     &View::new(app)
                         .padding_edge(Edge::Left, (digits + 1) as u32)
-                        .child(&Text::new(app, rest.clone()).fg(text_fg).wrap(WrapMode::Word)),
+                        .child(&Text::new(app, rest.to_owned()).fg(text_fg).wrap(WrapMode::Word)),
                 );
             }
         }
@@ -405,15 +420,17 @@ pub(crate) fn guttered(
 
 /// `highlightedOutput` (`formatExecuteOutput`): a JSON result, indented because code mode returns it compact,
 /// optionally followed by `Warnings:` and `Logs:` sections.
-fn highlighted(text: &str) -> Option<(String, Option<String>)> {
+fn highlighted(text: &str) -> Option<(String, Option<std::ops::Range<usize>>)> {
     if !text.starts_with('{') && !text.starts_with('[') {
         return None;
     }
     let end =
         ["\n\nWarnings:\n", "\n\nLogs:\n"].iter().filter_map(|marker| text.find(marker)).min().unwrap_or(text.len());
     let json = serde_json::from_str::<Value>(&text[..end]).ok()?;
-    let rest = text[end..].trim();
-    Some((opencode_local::jsonc::stringify_pretty(&json), (!rest.is_empty()).then(|| rest.to_owned())))
+    let tail = text[end..].trim_start();
+    let rest = tail.trim_end();
+    let start = text.len() - tail.len();
+    Some((opencode_local::jsonc::stringify_pretty(&json), (!rest.is_empty()).then_some(start..start + rest.len())))
 }
 
 fn wrapped_rows(text: Option<&str>, width: usize) -> usize {

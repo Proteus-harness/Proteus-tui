@@ -9,7 +9,7 @@ use super::{
     Composite, Diagram, Note, NoteConnector, NoteSide, Rect, SearchBounds, SearchSpace, State, StateKind, Transition,
     manhattan_path, note_connector, search_space,
 };
-use crate::core::geometry::{Bounds, Point, orthogonal_path_points};
+use crate::core::geometry::{Bounds, Point, merge_edges, orthogonal_path_points};
 use crate::core::spatial::{Clearance, ClearancePolicy, Policy, Role, SpatialIndex, path_claim, rect_claim};
 use crate::core::text::{js_trim, measure_text_box, split_lines, width};
 use crate::flowchart::types::FlowDirection;
@@ -94,28 +94,30 @@ impl Layout {
         self.shift(&boxes, &notes, dx, dy);
     }
 
+    fn frames(&self) -> impl Iterator<Item = Bounds> + '_ {
+        self.bounds.values().map(|&i| self.arena[i]).chain(self.notes.iter().map(|n| n.bounds))
+    }
+
+    pub(super) fn feedback_lanes(&self) -> (i32, i32) {
+        let (top, bottom) = self.frames().fold((0i32, 0i32), |(lo, hi), b| (lo.min(b.top), hi.max(b.bottom())));
+        (top - 3, bottom + 3)
+    }
+
+    pub(super) fn occupied(&self) -> impl Iterator<Item = Bounds> + '_ {
+        let points = self.notes.iter().filter_map(|n| n.connector.as_ref()).flat_map(|c| &c.points);
+        self.frames().chain(points.map(|p| Bounds::rect(p.x, p.y, 1, 1)))
+    }
+
+    pub(super) fn origin(&self, extra: impl Iterator<Item = (i32, i32)>) -> (i32, i32) {
+        self.occupied().map(|b| (b.left, b.top)).chain(extra).fold((0i32, 0i32), |(x, y), (a, b)| (x.min(a), y.min(b)))
+    }
+
     fn normalize(&mut self) {
-        let boxes = self.referenced();
-        if boxes.is_empty() && self.notes.is_empty() {
-            return;
+        let parents = self.composites.values().map(|&i| self.arena[i]).map(|b| (b.left, b.top));
+        let (left, top) = self.origin(parents);
+        if left < 0 || top < 0 {
+            self.translate(-left, -top);
         }
-        let connectors = self.notes.iter().flat_map(|n| n.connector.iter().flat_map(|c| c.points.iter().copied()));
-        let min_x = boxes
-            .iter()
-            .map(|&i| self.arena[i].left)
-            .chain(self.notes.iter().map(|n| n.bounds.left))
-            .chain(connectors.clone().map(|p| p.x))
-            .fold(0, i32::min);
-        let min_y = boxes
-            .iter()
-            .map(|&i| self.arena[i].top)
-            .chain(self.notes.iter().map(|n| n.bounds.top))
-            .chain(connectors.map(|p| p.y))
-            .fold(0, i32::min);
-        if min_x == 0 && min_y == 0 {
-            return;
-        }
-        self.translate(-min_x, -min_y);
     }
 }
 
@@ -487,23 +489,8 @@ fn add_composite_bounds(diagram: &Diagram, layout: &mut Layout) {
                     .filter(|c| c.parent_id.as_deref() == Some(&composite.id))
                     .map(|c| c.id.as_str()),
             );
-        let children: Vec<Bounds> = ids.filter_map(|id| layout.get(id)).collect();
-        if children.is_empty() {
-            return None;
-        }
-        let left = children.iter().map(|b| b.left).min()? - 2;
-        let top = children.iter().map(|b| b.top).min()? - 2;
-        let right = children.iter().map(|b| b.left + b.width).max()? + 2;
-        let bottom = children.iter().map(|b| b.top + b.height).max()? + 2;
-        let w = (right - left).max(width(&composite.label) + 5);
-        let bound = Bounds {
-            left,
-            top,
-            width: w,
-            height: bottom - top,
-            center_x: left + w.div_euclid(2),
-            center_y: top + (bottom - top).div_euclid(2),
-        };
+        let edges = ids.filter_map(|id| layout.get(id)).map(|b| b.edges(2, 2)).reduce(merge_edges)?;
+        let bound = enclosing_box(edges, Some(&composite.label));
         layout.arena.push(bound);
         let index = layout.arena.len() - 1;
         layout.composites.insert(composite.id.clone(), index);
@@ -515,36 +502,30 @@ fn add_composite_bounds(diagram: &Diagram, layout: &mut Layout) {
     }
 }
 
-fn set_box(b: &mut Bounds, left: i32, top: i32, w: i32, h: i32) {
-    *b = Bounds { left, top, width: w, height: h, center_x: left + w.div_euclid(2), center_y: top + h.div_euclid(2) };
+fn enclosing_box([left, top, right, bottom]: [i32; 4], label: Option<&str>) -> Bounds {
+    let w = label.map_or(right - left, |s| (right - left).max(width(s) + 5));
+    Bounds::rect(left, top, w, bottom - top)
+}
+
+fn grow(b: &mut Bounds, edges: Option<[i32; 4]>, label: Option<&str>) {
+    if let Some(content) = edges {
+        *b = enclosing_box(merge_edges(b.edges(0, 0), content), label);
+    }
+}
+
+fn padded_row(x: i32, y: i32, w: i32) -> [i32; 4] {
+    [x - 1, y - 1, x + w + 1, y + 2]
 }
 
 fn expand_for_notes(diagram: &Diagram, layout: &mut Layout) {
     let lookup = Lookup::new(diagram);
     for composite in diagram.composites.iter().rev() {
         let Some(&index) = layout.composites.get(&composite.id) else { continue };
-        let notes: Vec<&NoteBox> =
-            layout.notes.iter().filter(|n| lookup.belongs(&n.note.target, &composite.id)).collect();
-        if notes.is_empty() {
-            continue;
-        }
-        let points: Vec<Point> =
-            notes.iter().flat_map(|n| n.connector.iter().flat_map(|c| c.points.iter().copied())).collect();
-        let b = layout.arena[index];
-        let left = notes.iter().map(|n| n.bounds.left - 2).chain(points.iter().map(|p| p.x - 1)).fold(b.left, i32::min);
-        let top = notes.iter().map(|n| n.bounds.top - 1).chain(points.iter().map(|p| p.y - 1)).fold(b.top, i32::min);
-        let right = notes
-            .iter()
-            .map(|n| n.bounds.left + n.bounds.width + 2)
-            .chain(points.iter().map(|p| p.x + 2))
-            .fold(b.left + b.width, i32::max);
-        let bottom = notes
-            .iter()
-            .map(|n| n.bounds.top + n.bounds.height + 1)
-            .chain(points.iter().map(|p| p.y + 2))
-            .fold(b.top + b.height, i32::max);
-        let w = (right - left).max(width(&composite.label) + 5);
-        set_box(&mut layout.arena[index], left, top, w, bottom - top);
+        let content = layout.notes.iter().filter(|n| lookup.belongs(&n.note.target, &composite.id)).flat_map(|n| {
+            let points = n.connector.iter().flat_map(|c| &c.points).map(|p| padded_row(p.x, p.y, 1));
+            std::iter::once(n.bounds.edges(2, 1)).chain(points)
+        });
+        grow(&mut layout.arena[index], content.reduce(merge_edges), Some(&composite.label));
     }
 }
 
@@ -614,21 +595,14 @@ fn expand_for_internal_routing(diagram: &Diagram, layout: &mut Layout) {
 fn enforce_margins(diagram: &Diagram, layout: &mut Layout) {
     fn expand(diagram: &Diagram, layout: &mut Layout, composite: &Composite) -> Option<Bounds> {
         let index = *layout.composites.get(&composite.id)?;
-        let children: Vec<Bounds> = diagram
+        let children = diagram
             .composites
             .iter()
             .filter(|c| c.parent_id.as_deref() == Some(&composite.id))
             .filter_map(|c| expand(diagram, layout, c))
-            .collect();
-        let b = layout.arena[index];
-        if children.is_empty() {
-            return Some(b);
-        }
-        let left = children.iter().map(|c| c.left - 2).fold(b.left, i32::min);
-        let top = children.iter().map(|c| c.top - 2).fold(b.top, i32::min);
-        let right = children.iter().map(|c| c.left + c.width + 2).fold(b.left + b.width, i32::max);
-        let bottom = children.iter().map(|c| c.top + c.height + 2).fold(b.top + b.height, i32::max);
-        set_box(&mut layout.arena[index], left, top, right - left, bottom - top);
+            .map(|b| b.edges(2, 2))
+            .reduce(merge_edges);
+        grow(&mut layout.arena[index], children, None);
         Some(layout.arena[index])
     }
     for composite in diagram.composites.iter().filter(|c| c.parent_id.is_none()) {
@@ -713,28 +687,22 @@ pub fn expand_for_internal_transitions(diagram: &Diagram, layout: &mut Layout, p
     let lookup = Lookup::new(diagram);
     for composite in &diagram.composites {
         let Some(&index) = layout.composites.get(&composite.id) else { continue };
-        let mut occupied: Vec<(i32, i32)> = Vec::new();
-        for plan in plans {
-            if !lookup.belongs(&plan.route.from_id, &composite.id) || !lookup.belongs(&plan.route.to_id, &composite.id)
-            {
-                continue;
-            }
-            occupied.extend(plan.cells.iter().map(|c| (c.x, c.y)));
-            if let Some(label) = &plan.label {
-                for (row, line) in label.lines.iter().enumerate() {
-                    occupied.extend((0..width(line)).map(|column| (label.x + column, label.y + row as i32)));
-                }
-            }
-        }
-        if occupied.is_empty() {
-            continue;
-        }
-        let b = layout.arena[index];
-        let left = b.left.min(occupied.iter().map(|p| p.0).min().unwrap_or(0) - 1);
-        let top = b.top.min(occupied.iter().map(|p| p.1).min().unwrap_or(0) - 1);
-        let right = (b.left + b.width).max(occupied.iter().map(|p| p.0).max().unwrap_or(0) + 2);
-        let bottom = (b.top + b.height).max(occupied.iter().map(|p| p.1).max().unwrap_or(0) + 2);
-        set_box(&mut layout.arena[index], left, top, right - left, bottom - top);
+        let content = plans
+            .iter()
+            .filter(|p| {
+                lookup.belongs(&p.route.from_id, &composite.id) && lookup.belongs(&p.route.to_id, &composite.id)
+            })
+            .flat_map(|p| {
+                let cells = p.cells.iter().map(|c| padded_row(c.x, c.y, 1));
+                let rows = p.label.iter().flat_map(|l| {
+                    l.lines.iter().enumerate().filter_map(move |(i, line)| {
+                        let w = width(line);
+                        (w > 0).then(|| padded_row(l.x, l.y + i as i32, w))
+                    })
+                });
+                cells.chain(rows)
+            });
+        grow(&mut layout.arena[index], content.reduce(merge_edges), None);
     }
     enforce_margins(diagram, layout);
 }
@@ -748,8 +716,7 @@ fn finalize(diagram: &Diagram, mut layout: Layout, budget: &mut i64) -> Result<L
     expand_for_internal_routing(diagram, &mut layout);
     if !diagram.notes.is_empty() {
         let boxes = layout.boxes();
-        let bottom = boxes.values().map(|b| b.top + b.height).fold(0, i32::max) + 3;
-        let top = boxes.values().map(|b| b.top).fold(0, i32::min) - 3;
+        let (top, bottom) = layout.feedback_lanes();
         let plans = render_plans(
             diagram,
             &boxes,

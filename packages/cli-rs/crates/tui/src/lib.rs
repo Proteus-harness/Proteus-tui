@@ -3,6 +3,7 @@
 pub mod app;
 pub mod client_mcp;
 pub mod composer;
+mod context_ring;
 pub mod dialogs;
 pub mod features;
 pub mod frame;

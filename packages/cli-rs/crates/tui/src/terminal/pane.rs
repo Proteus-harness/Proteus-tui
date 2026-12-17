@@ -13,8 +13,19 @@ use crate::prelude::*;
 
 enum Item {
     Output(Vec<u8>),
-    Resize { size: Size, checkpoint: Option<Vec<u8>> },
+    Resize { size: Size, reset_and_checkpoint: Option<Vec<u8>> },
     Ready,
+}
+
+fn resize_checkpoint(encoded: &str) -> Vec<u8> {
+    const RESET: &[u8] = b"\x1bc";
+    let mut bytes = Vec::with_capacity(RESET.len() + base64::decoded_len_estimate(encoded.len()));
+    bytes.extend_from_slice(RESET);
+    if base64::engine::general_purpose::STANDARD.decode_vec(encoded, &mut bytes).is_err() {
+        // Do not retain a large failed decode while waiting for the terminal's size.
+        return RESET.to_vec();
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -265,16 +276,16 @@ impl Pane {
                 Item::Output(output) => {
                     view.write(&output);
                 }
-                Item::Resize { size, checkpoint } => {
+                Item::Resize { size, reset_and_checkpoint } => {
                     self.set_canonical(size);
                     let mut state = self.state.borrow_mut();
                     if state.canonical != state.terminal_size {
-                        state.stream.push_front(Item::Resize { size, checkpoint });
+                        state.stream.push_front(Item::Resize { size, reset_and_checkpoint });
                         return;
                     }
                     drop(state);
-                    if let Some(checkpoint) = checkpoint {
-                        view.write([b"\x1bc".as_slice(), &checkpoint].concat());
+                    if let Some(checkpoint) = reset_and_checkpoint {
+                        view.write(&checkpoint);
                         self.apply_theme();
                     }
                 }
@@ -399,7 +410,7 @@ impl Pane {
             Message::Exited { .. } => self.state.borrow_mut().exited = true,
             Message::Resized { size, checkpoint } => self.enqueue(Item::Resize {
                 size,
-                checkpoint: Some(base64::engine::general_purpose::STANDARD.decode(checkpoint).unwrap_or_default()),
+                reset_and_checkpoint: Some(resize_checkpoint(&checkpoint)),
             }),
             Message::ReplayComplete => self.enqueue(Item::Ready),
             Message::ControllerChanged { attachment_id } => {
@@ -419,7 +430,7 @@ impl Pane {
                     self.socket.borrow_mut().take();
                     return false;
                 }
-                self.enqueue(Item::Resize { size, checkpoint: None });
+                self.enqueue(Item::Resize { size, reset_and_checkpoint: None });
                 let mut state = self.state.borrow_mut();
                 state.controller = role == Some(Role::Controller);
                 state.attached = true;

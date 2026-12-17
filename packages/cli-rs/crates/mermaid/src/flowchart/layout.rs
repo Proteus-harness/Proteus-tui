@@ -10,9 +10,7 @@ use super::labels::{
 };
 use super::routing::{self, Frames, Nodes};
 use super::types::{Diagram, Edge, FlowDirection, LabelSide, Node, NodeBounds, Route, Shape, Subgraph, SubgraphBounds};
-use crate::core::geometry::{
-    Axis, Bounds, Point, bounds_from_bounds, bounds_from_points, segment_between, segment_span,
-};
+use crate::core::geometry::{Axis, Bounds, Point, bounds_from_points, enclosing_bounds, segment_between, segment_span};
 use crate::core::text::{measure_text_box, split_lines, width};
 
 pub const DEFAULT_MIN_NODE_GAP: i32 = 5;
@@ -179,27 +177,20 @@ fn layout_with_direction(
         }
         route.label_point = Some(edge_label_layout(&route.points, &route.edge.label, route.label_axis, None).point);
     }
-    let mut extra = route_render_bounds(&routes);
-    let all = || {
-        bounds
-            .values()
-            .map(|node| node.bounds)
-            .chain(subgraph_bounds.values().map(|frame| frame.bounds))
-            .chain(extra.iter().copied())
-            .collect::<Vec<_>>()
-    };
-    let current = all();
-    let dx = 0.max(-(current.iter().map(|b| b.left).min().unwrap_or(0).min(0)));
-    let dy = 0.max(-(current.iter().map(|b| b.top).min().unwrap_or(0).min(0)));
+    let all = bounds
+        .values()
+        .map(|n| n.bounds)
+        .chain(subgraph_bounds.values().map(|frame| frame.bounds))
+        .chain(route_render_bounds(&routes));
+    let extent = enclosing_bounds(all).unwrap_or_default();
+    let dx = -extent.left.min(0);
+    let dy = -extent.top.min(0);
     if dx > 0 || dy > 0 {
         for node in bounds.values_mut() {
             node.bounds.translate(dx, dy);
         }
         for frame in subgraph_bounds.values_mut() {
             frame.bounds.translate(dx, dy);
-        }
-        for bound in &mut extra {
-            bound.translate(dx, dy);
         }
         for route in &mut routes {
             for point in &mut route.points {
@@ -212,14 +203,8 @@ fn layout_with_direction(
             }
         }
     }
-    let all = bounds
-        .values()
-        .map(|node| node.bounds)
-        .chain(subgraph_bounds.values().map(|frame| frame.bounds))
-        .chain(extra.iter().copied())
-        .collect::<Vec<_>>();
-    let max_x = all.iter().map(|b| b.left + b.width).max().unwrap_or(0).max(0);
-    let max_y = all.iter().map(|b| b.top + b.height).max().unwrap_or(0).max(0);
+    let max_x = (extent.right() + dx).max(0);
+    let max_y = (extent.bottom() + dy).max(0);
     Ok(Layout { diagram, bounds, routes, subgraph_bounds, width: max_x + 4, height: max_y + 4 })
 }
 
@@ -241,36 +226,13 @@ fn node_size(node: &Node) -> NodeSize {
 
 // Subgraph membership.
 
-pub(crate) fn collect_subgraph_node_ids(diagram: &Diagram, id: &str) -> IndexSet<String> {
-    let mut ids = IndexSet::new();
-    for subgraph in &diagram.subgraphs {
-        let child = subgraph.parent_id.as_deref() == Some(id);
-        if subgraph.id != id && !child {
-            continue;
-        }
-        ids.extend(subgraph.node_ids.iter().cloned());
-        if child {
-            ids.extend(collect_subgraph_node_ids(diagram, &subgraph.id));
-        }
-    }
-    ids
-}
-
-pub(crate) fn collect_descendant_subgraph_ids(diagram: &Diagram, id: &str) -> IndexSet<String> {
-    let mut ids = IndexSet::new();
-    for child in &diagram.subgraphs {
-        if child.parent_id.as_deref() != Some(id) {
-            continue;
-        }
-        ids.insert(child.id.clone());
-        ids.extend(collect_descendant_subgraph_ids(diagram, &child.id));
-    }
-    ids
+fn collect_subgraph_node_ids(diagram: &Diagram, id: &str) -> IndexSet<String> {
+    super::member_groups(&diagram.subgraphs, id).flat_map(|(group, _)| group.node_ids.iter().cloned()).collect()
 }
 
 fn subgraph_contains_endpoint(diagram: &Diagram, subgraph: &Subgraph, endpoint: &str) -> bool {
-    collect_subgraph_node_ids(diagram, &subgraph.id).contains(endpoint)
-        || collect_descendant_subgraph_ids(diagram, &subgraph.id).contains(endpoint)
+    super::member_groups(&diagram.subgraphs, &subgraph.id)
+        .any(|(group, child)| (child && group.id == endpoint) || group.node_ids.iter().any(|id| id == endpoint))
 }
 
 fn edge_direction(diagram: &Diagram, edge: &Edge) -> FlowDirection {
@@ -419,120 +381,106 @@ fn rank_gaps(
     gaps
 }
 
-fn rank_nodes(diagram: &Diagram) -> IndexMap<String, i32> {
-    let mut ranks: IndexMap<String, i32> = IndexMap::new();
-    let mut outgoing: IndexMap<String, Vec<String>> = IndexMap::new();
-    let mut incoming: HashSet<String> = HashSet::new();
-    let mut incoming_counts: IndexMap<String, i32> = diagram.nodes.iter().map(|node| (node.id.clone(), 0)).collect();
-    let node_ids: HashSet<&str> = diagram.nodes.iter().map(|node| node.id.as_str()).collect();
-    let subgraph = |id: &str| diagram.subgraphs.iter().find(|subgraph| subgraph.id == id);
-    let inside = |endpoint: &str, subgraph_id: &str| {
-        subgraph(subgraph_id).is_some_and(|subgraph| subgraph_contains_endpoint(diagram, subgraph, endpoint))
-    };
-    let members_of = |id: &str| -> Vec<String> {
+fn rank_nodes<'a>(diagram: &'a Diagram) -> IndexMap<&'a str, i32> {
+    let node_ids: HashSet<&str> = diagram.nodes.iter().map(|n| n.id.as_str()).collect();
+    let boundary_nodes = |id: &'a str, exits: bool| -> Vec<&'a str> {
         if node_ids.contains(id) {
-            vec![id.to_string()]
-        } else {
-            collect_subgraph_node_ids(diagram, id).into_iter().collect()
+            return vec![id];
         }
-    };
-    // Members of the subgraph with no edge inside it in `outward` direction: its exits or entries.
-    let boundary_nodes = |subgraph_id: &str, exits: bool| -> Vec<String> {
-        let members = collect_subgraph_node_ids(diagram, subgraph_id);
-        let mut internal: HashSet<String> = HashSet::new();
+        let mut members = IndexSet::new();
+        let mut nested = HashSet::new();
+        for (group, child) in super::member_groups(&diagram.subgraphs, id) {
+            if child {
+                nested.insert(group.id.as_str());
+            }
+            members.extend(group.node_ids.iter().map(String::as_str));
+        }
+        if !diagram.subgraphs.iter().any(|g| g.id == id) {
+            return members.into_iter().collect();
+        }
+        let inside = |endpoint: &str| members.contains(endpoint) || nested.contains(endpoint);
+        // Entries and exits have no inward or outward edge inside this group.
+        let mut internal = HashSet::new();
         for edge in &diagram.edges {
-            if edge.from == edge.to || !inside(&edge.from, subgraph_id) || !inside(&edge.to, subgraph_id) {
+            if edge.from == edge.to || !inside(&edge.from) || !inside(&edge.to) {
                 continue;
             }
-            internal.extend(members_of(if exits { &edge.from } else { &edge.to }));
+            let endpoint = if exits { edge.from.as_str() } else { edge.to.as_str() };
+            if node_ids.contains(endpoint) {
+                internal.insert(endpoint);
+            } else {
+                internal.extend(
+                    super::member_groups(&diagram.subgraphs, endpoint)
+                        .flat_map(|(group, _)| group.node_ids.iter().map(String::as_str)),
+                );
+            }
         }
-        let boundary: Vec<String> = members.iter().filter(|id| !internal.contains(*id)).cloned().collect();
-        if boundary.is_empty() { members.into_iter().collect() } else { boundary }
+        if members.iter().any(|id| !internal.contains(id)) {
+            members.retain(|id| !internal.contains(id));
+        }
+        members.into_iter().collect()
     };
-    let mut rank_edges: Vec<(String, String)> = Vec::new();
+
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    // A target needs both its remaining predecessor count and the longest acyclic prefix seen.
+    let mut incoming: HashMap<&str, (i32, i32)> = HashMap::new();
+    let mut link = |from: &'a str, to: &'a str| {
+        outgoing.entry(from).or_default().push(to);
+        incoming.entry(to).or_default().0 += 1;
+    };
     for edge in &diagram.edges {
-        if node_ids.contains(edge.from.as_str()) && node_ids.contains(edge.to.as_str()) {
-            rank_edges.push((edge.from.clone(), edge.to.clone()));
+        let (from, to) = (edge.from.as_str(), edge.to.as_str());
+        if node_ids.contains(from) && node_ids.contains(to) {
+            link(from, to);
             continue;
         }
-        let from_ids = if node_ids.contains(edge.from.as_str()) {
-            vec![edge.from.clone()]
-        } else {
-            boundary_nodes(&edge.from, true)
-        };
-        let to_ids =
-            if node_ids.contains(edge.to.as_str()) { vec![edge.to.clone()] } else { boundary_nodes(&edge.to, false) };
-        for from in &from_ids {
-            for to in &to_ids {
-                rank_edges.push((from.clone(), to.clone()));
+        let sources = boundary_nodes(from, true);
+        let targets = boundary_nodes(to, false);
+        for source in sources {
+            for &target in &targets {
+                link(source, target);
             }
         }
     }
-    for (from, to) in &rank_edges {
-        outgoing.entry(from.clone()).or_default().push(to.clone());
-        incoming.insert(to.clone());
-        *incoming_counts.entry(to.clone()).or_insert(0) += 1;
-    }
 
-    let mut starts: Vec<&str> =
-        diagram.nodes.iter().filter(|node| !incoming.contains(&node.id)).map(|node| node.id.as_str()).collect();
-    if starts.is_empty()
-        && let Some(first) = diagram.nodes.first()
-    {
-        starts.push(&first.id);
+    // Minimum distances supply fallback ranks for cycles and disconnected nodes.
+    let mut roots: Vec<_> =
+        diagram.nodes.iter().map(|n| n.id.as_str()).filter(|id| !incoming.contains_key(id)).collect();
+    let mut queue = roots.clone();
+    if queue.is_empty() {
+        queue.extend(diagram.nodes.first().map(|n| n.id.as_str()));
     }
-    let mut queue: Vec<String> = starts.iter().map(|id| id.to_string()).collect();
-    for id in &starts {
-        ranks.insert(id.to_string(), 0);
-    }
-    let mut index = 0;
-    while index < queue.len() {
-        let id = queue[index].clone();
-        index += 1;
-        let rank = ranks.get(&id).copied().unwrap_or(0);
-        for to in outgoing.get(&id).cloned().unwrap_or_default() {
-            let next = rank + 1;
-            if ranks.get(&to).is_some_and(|&existing| existing <= next) {
+    let mut ranks: IndexMap<_, _> = queue.iter().map(|&id| (id, 0)).collect();
+    let mut cursor = 0;
+    while let Some(&id) = queue.get(cursor) {
+        cursor += 1;
+        let next = ranks[id] + 1;
+        for &to in outgoing.get(id).into_iter().flatten() {
+            if ranks.get(to).is_some_and(|&current| current <= next) {
                 continue;
             }
-            ranks.insert(to.clone(), next);
+            ranks.insert(to, next);
             queue.push(to);
         }
     }
     for node in &diagram.nodes {
-        if !ranks.contains_key(&node.id) {
-            let size = ranks.len() as i32;
-            ranks.insert(node.id.clone(), size);
-        }
+        let size = ranks.len() as i32;
+        ranks.entry(node.id.as_str()).or_insert(size);
     }
-
-    let mut acyclic: IndexMap<String, i32> = IndexMap::new();
-    let mut queue: Vec<String> = diagram
-        .nodes
-        .iter()
-        .filter(|node| incoming_counts.get(&node.id) == Some(&0))
-        .map(|node| node.id.clone())
-        .collect();
-    for id in &queue {
-        acyclic.insert(id.clone(), 0);
-    }
-    let mut index = 0;
-    while index < queue.len() {
-        let id = queue[index].clone();
-        index += 1;
-        let rank = acyclic.get(&id).copied().unwrap_or(0);
-        for to in outgoing.get(&id).cloned().unwrap_or_default() {
-            let current = acyclic.get(&to).copied().unwrap_or(0);
-            acyclic.insert(to.clone(), current.max(rank + 1));
-            let remaining = incoming_counts.get(&to).copied().unwrap_or(0) - 1;
-            incoming_counts.insert(to.clone(), remaining);
-            if remaining == 0 {
-                queue.push(to);
+    // Only true roots drive this pass. Even a cycle entry gets its best incoming rank.
+    let mut cursor = 0;
+    while let Some(&id) = roots.get(cursor) {
+        cursor += 1;
+        let next = incoming.get(id).map_or(0, |state| state.1) + 1;
+        for &to in outgoing.get(id).into_iter().flatten() {
+            let (remaining, longest) = incoming.get_mut(to).expect("every target has an incoming count");
+            *longest = (*longest).max(next);
+            ranks.insert(to, *longest);
+            *remaining -= 1;
+            if *remaining == 0 {
+                roots.push(to);
             }
         }
-    }
-    for (id, rank) in acyclic {
-        ranks.insert(id, rank);
     }
     ranks
 }
@@ -551,7 +499,7 @@ fn layout_ranked_nodes(
     let mut by_rank: IndexMap<i32, Vec<&Node>> = IndexMap::new();
     let mut normalized: IndexMap<String, i32> = IndexMap::new();
     for node in &diagram.nodes {
-        let rank = ranks.get(&node.id).copied().unwrap_or(0);
+        let rank = ranks.get(node.id.as_str()).copied().unwrap_or(0);
         let rank = if direction.reversed() { max_rank - rank } else { rank };
         normalized.insert(node.id.clone(), rank);
         by_rank.entry(rank).or_default().push(node);
@@ -705,17 +653,13 @@ fn layout_ranked_nodes(
     (bounds, wrapped)
 }
 
-struct Link {
-    layer: usize,
-    upper: String,
-    lower: String,
-}
+type LayerLinks<'a> = Vec<(&'a str, &'a str)>;
 
 /// Barycenter ordering within ranks. Source order is kept unless a sweep strictly reduces crossings, so
 /// crossing-free diagrams render exactly as authored.
 fn reduce_rank_crossings(
     diagram: &Diagram,
-    ranks: &IndexMap<String, i32>,
+    ranks: &IndexMap<&str, i32>,
     normalized: &IndexMap<String, i32>,
     by_rank: &mut IndexMap<i32, Vec<&Node>>,
 ) {
@@ -727,38 +671,27 @@ fn reduce_rank_crossings(
     rank_keys.sort_unstable();
     let layer_of: HashMap<i32, usize> = rank_keys.iter().enumerate().map(|(index, &rank)| (rank, index)).collect();
     // Feedback edges route around the diagram, so only forward edges between adjacent ranks can cross.
-    let links: Vec<Link> = diagram
-        .edges
-        .iter()
-        .filter_map(|edge| {
-            let from_rank = ranks.get(&edge.from)?;
-            let to_rank = ranks.get(&edge.to)?;
-            if edge.order_only || *to_rank != from_rank + 1 {
-                return None;
-            }
-            let from = normalized[&edge.from];
-            let to = normalized[&edge.to];
-            if (from - to).abs() != 1 {
-                return None;
-            }
-            Some(if from < to {
-                Link { layer: layer_of[&from], upper: edge.from.clone(), lower: edge.to.clone() }
-            } else {
-                Link { layer: layer_of[&to], upper: edge.to.clone(), lower: edge.from.clone() }
-            })
-        })
-        .collect();
-    let original: Vec<Vec<String>> =
-        rank_keys.iter().map(|rank| by_rank[rank].iter().map(|node| node.id.clone()).collect()).collect();
-    let initial = layer_crossings(&original, &links);
-    if initial == 0 {
+    let mut links = vec![Vec::new(); rank_keys.len().saturating_sub(1)];
+    for edge in &diagram.edges {
+        let (a, b) = (edge.from.as_str(), edge.to.as_str());
+        let (Some(&from_rank), Some(&to_rank)) = (ranks.get(a), ranks.get(b)) else { continue };
+        if edge.order_only || to_rank != from_rank + 1 {
+            continue;
+        }
+        let (from, to) = (normalized[a], normalized[b]);
+        if (from - to).abs() == 1 {
+            links[layer_of[&from.min(to)]].push(if from < to { (a, b) } else { (b, a) });
+        }
+    }
+    let mut current: Vec<Vec<&str>> =
+        rank_keys.iter().map(|rank| by_rank[rank].iter().map(|&node| node.id.as_str()).collect()).collect();
+    let mut crossings = layer_crossings(&current, &links);
+    if crossings == 0 {
         return;
     }
-    let mut current = original.clone();
-    let mut best: Option<Vec<Vec<String>>> = None;
-    let mut crossings = initial;
+    let mut best = None;
     for sweep in 0..CROSSING_SWEEPS {
-        current = sweep_layers(&current, &links, sweep % 2 == 0);
+        sweep_layers(&mut current, &links, sweep % 2 == 0);
         let count = layer_crossings(&current, &links);
         if count < crossings {
             best = Some(current.clone());
@@ -767,71 +700,67 @@ fn reduce_rank_crossings(
     }
     let Some(best) = best else { return };
     let node_of: HashMap<&str, &Node> = by_rank.values().flatten().map(|node| (node.id.as_str(), *node)).collect();
-    let reordered: Vec<(i32, Vec<&Node>)> = rank_keys
-        .iter()
-        .zip(&best)
-        .map(|(&rank, ids)| (rank, ids.iter().map(|id| node_of[id.as_str()]).collect()))
-        .collect();
-    for (rank, nodes) in reordered {
-        by_rank.insert(rank, nodes);
+    for (rank, ids) in rank_keys.into_iter().zip(best) {
+        by_rank.insert(rank, ids.into_iter().map(|id| node_of[id]).collect());
     }
 }
 
-fn sweep_layers(layers: &[Vec<String>], links: &[Link], down: bool) -> Vec<Vec<String>> {
-    let mut next: Vec<Vec<String>> = layers.to_vec();
-    let indices: Vec<usize> =
-        if down { (1..next.len()).collect() } else { (0..next.len().saturating_sub(1)).rev().collect() };
-    for index in indices {
-        let fixed = next[if down { index - 1 } else { index + 1 }].clone();
-        let position = |id: &str| fixed.iter().position(|candidate| candidate == id).map_or(-1.0, |p| p as f64);
-        let keys: HashMap<String, f64> = next[index]
+fn sweep_layers(layers: &mut [Vec<&str>], links: &[LayerLinks<'_>], down: bool) {
+    for step in 0..links.len() {
+        let i = if down { step } else { links.len() - step - 1 };
+        let (fixed, free) = if down { (i, i + 1) } else { (i + 1, i) };
+        // Position uses the first occurrence. Repeated free IDs use the last fallback order.
+        let position: HashMap<_, _> = layers[fixed].iter().enumerate().rev().map(|(p, &id)| (id, p as f64)).collect();
+        let mut sums: HashMap<&str, (f64, usize)> = HashMap::new();
+        for &(a, b) in &links[i] {
+            let (other, id) = if down { (a, b) } else { (b, a) };
+            let (sum, n) = sums.entry(id).or_default();
+            *sum += position.get(other).copied().unwrap_or(-1.0);
+            *n += 1;
+        }
+        let keys: HashMap<_, _> = layers[free]
             .iter()
             .enumerate()
-            .map(|(order, id)| {
-                let neighbors: Vec<f64> = links
-                    .iter()
-                    .filter_map(|link| {
-                        if down && link.layer + 1 == index && link.lower == *id {
-                            return Some(position(&link.upper));
-                        }
-                        if !down && link.layer == index && link.upper == *id {
-                            return Some(position(&link.lower));
-                        }
-                        None
-                    })
-                    .collect();
-                let key = if neighbors.is_empty() {
-                    order as f64
-                } else {
-                    neighbors.iter().sum::<f64>() / neighbors.len() as f64
-                };
-                (id.clone(), key)
+            .map(|(order, &id)| {
+                let key = sums.get(id).map_or(order as f64, |&(sum, n)| sum / n as f64);
+                (id, key)
             })
             .collect();
-        next[index].sort_by(|a, b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
+        layers[free].sort_by(|a, b| keys[a].partial_cmp(&keys[b]).unwrap_or(std::cmp::Ordering::Equal));
     }
-    next
 }
 
-fn layer_crossings(layers: &[Vec<String>], links: &[Link]) -> usize {
-    let position: HashMap<&str, i64> = layers
-        .iter()
-        .flat_map(|layer| layer.iter().enumerate().map(|(index, id)| (id.as_str(), index as i64)))
-        .collect();
+fn layer_crossings(layers: &[Vec<&str>], links: &[LayerLinks<'_>]) -> usize {
+    let position: HashMap<_, _> =
+        layers.iter().flat_map(|layer| layer.iter().enumerate().map(|(i, &id)| (id, i))).collect();
     let at = |id: &str| position.get(id).copied().unwrap_or(0);
-    links
-        .iter()
-        .enumerate()
-        .map(|(index, link)| {
-            links[index + 1..]
-                .iter()
-                .filter(|other| {
-                    other.layer == link.layer
-                        && (at(&link.upper) - at(&other.upper)) * (at(&link.lower) - at(&other.lower)) < 0
-                })
-                .count()
-        })
-        .sum()
+    let mut count = 0;
+    let mut pairs = Vec::new();
+    let mut tree = Vec::new();
+    for edges in links.iter().filter(|edges| edges.len() > 1) {
+        pairs.clear();
+        pairs.extend(edges.iter().map(|&(a, b)| (at(a), at(b))));
+        // Equal upper endpoints are sorted by lower position, so ties never cross.
+        pairs.sort_unstable();
+        tree.clear();
+        tree.resize(2 + pairs.iter().map(|pair| pair.1).max().unwrap_or(0), 0usize);
+        // One-based Fenwick tree: prior lower endpoints strictly to the right are inversions.
+        for (seen, &(_, lower)) in pairs.iter().enumerate() {
+            let mut right = seen;
+            let mut i = lower + 1;
+            while i > 0 {
+                right -= tree[i];
+                i &= i - 1;
+            }
+            count += right;
+            i = lower + 1;
+            while i < tree.len() {
+                tree[i] += 1;
+                i += i & i.wrapping_neg();
+            }
+        }
+    }
+    count
 }
 
 // Subgraphs with their own direction.
@@ -868,19 +797,17 @@ fn layout_local_subgraph_directions(
         if direction == diagram.direction {
             continue;
         }
-        let children: Vec<&Subgraph> =
-            subgraphs.iter().filter(|child| child.parent_id.as_deref() == Some(&subgraph.id)).collect();
-        let covered: HashSet<String> =
-            children.iter().flat_map(|child| collect_subgraph_node_ids(diagram, &child.id)).collect();
+        let mut covered = HashSet::new();
         let mut items: Vec<LocalItem> = Vec::new();
-        for child in &children {
+        for child in subgraphs.iter().filter(|child| child.parent_id.as_deref() == Some(&subgraph.id)) {
             let node_ids: Vec<String> = collect_subgraph_node_ids(diagram, &child.id).into_iter().collect();
-            let content: Vec<Bounds> = node_ids.iter().filter_map(|id| nodes.get(id).map(|node| node.bounds)).collect();
-            if let Some(content) = bounds_from_bounds(&content) {
+            covered.extend(node_ids.iter().cloned());
+            let children = node_ids.iter().filter_map(|id| nodes.get(id).map(|n| n.bounds));
+            if let Some(content) = enclosing_bounds(children) {
                 items.push(LocalItem {
                     id: format!("subgraph:{}", child.id),
                     node_ids,
-                    bounds: frame_from_children(&child.id, &child.label, &[content]).bounds,
+                    bounds: frame_from_children(&child.id, &child.label, content).bounds,
                     child_id: Some(child.id.clone()),
                 });
             }
@@ -898,12 +825,7 @@ fn layout_local_subgraph_directions(
                 });
             }
         }
-        if items.is_empty() {
-            continue;
-        }
-        let Some(current) = bounds_from_bounds(&items.iter().map(|item| item.bounds).collect::<Vec<_>>()) else {
-            continue;
-        };
+        let Some(current) = enclosing_bounds(items.iter().map(|item| item.bounds)) else { continue };
         let mut item_of: HashMap<String, String> = HashMap::new();
         for item in &items {
             for id in &item.node_ids {
@@ -911,8 +833,10 @@ fn layout_local_subgraph_directions(
             }
             if let Some(child) = &item.child_id {
                 item_of.insert(child.clone(), item.id.clone());
-                for nested in collect_descendant_subgraph_ids(diagram, child) {
-                    item_of.insert(nested, item.id.clone());
+                for (nested, is_child) in super::member_groups(subgraphs, child) {
+                    if is_child {
+                        item_of.insert(nested.id.clone(), item.id.clone());
+                    }
                 }
             }
         }
@@ -951,10 +875,7 @@ fn layout_local_subgraph_directions(
             target_width,
         );
         wrapped |= local_wrapped;
-        let Some(extent) = bounds_from_bounds(&local_bounds.values().map(|node| node.bounds).collect::<Vec<_>>())
-        else {
-            continue;
-        };
+        let Some(extent) = enclosing_bounds(local_bounds.values().map(|node| node.bounds)) else { continue };
         let target_left = current.left + (current.width - extent.width).div_euclid(2);
         let target_top = current.top + (current.height - extent.height).div_euclid(2);
         let dx = target_left - extent.left;
@@ -1017,14 +938,13 @@ fn layout_local_subgraph_directions(
 
 // Subgraph frames.
 
-fn frame_from_children(id: &str, label: &str, children: &[Bounds]) -> SubgraphBounds {
+fn frame_from_children(id: &str, label: &str, content: Bounds) -> SubgraphBounds {
     let lines = split_lines(label);
     let label_height = lines.len() as i32;
-    let mut left = children.iter().map(|b| b.left).min().unwrap_or(0) - SUBGRAPH_PADDING_X;
-    let top = children.iter().map(|b| b.top).min().unwrap_or(0) - SUBGRAPH_PADDING_TOP.max(label_height);
-    let mut right = children.iter().map(|b| b.left + b.width).max().unwrap_or(0) + SUBGRAPH_PADDING_X;
-    let bottom =
-        children.iter().map(|b| b.top + b.height).max().unwrap_or(0) + SUBGRAPH_PADDING_BOTTOM.max(label_height);
+    let mut left = content.left - SUBGRAPH_PADDING_X;
+    let top = content.top - SUBGRAPH_PADDING_TOP.max(label_height);
+    let mut right = content.right() + SUBGRAPH_PADDING_X;
+    let bottom = content.bottom() + SUBGRAPH_PADDING_BOTTOM.max(label_height);
     let min_width = lines.iter().map(|line| width(line)).max().unwrap_or(0) + 5;
     if right - left < min_width {
         let extra = min_width - (right - left);
@@ -1115,37 +1035,26 @@ fn label_bounds(route: &Route) -> Option<Bounds> {
     Some(Bounds::rect(label.point.x, label.point.y, label.width, label.height))
 }
 
-fn route_render_bounds<'a>(routes: impl IntoIterator<Item = &'a Route>) -> Vec<Bounds> {
-    let mut bounds = Vec::new();
-    for route in routes {
-        bounds.extend(bounds_from_points(&route.points));
-        bounds.extend(label_bounds(route));
-    }
-    bounds
+fn route_render_bounds<'a>(routes: impl IntoIterator<Item = &'a Route>) -> impl Iterator<Item = Bounds> {
+    routes.into_iter().flat_map(|route| bounds_from_points(&route.points).into_iter().chain(label_bounds(route)))
 }
 
 fn layout_subgraphs(diagram: &Diagram, nodes: &Nodes, routes: &[Route]) -> Frames {
     let mut frames = Frames::new();
     let node_ids: HashSet<&str> = diagram.nodes.iter().map(|node| node.id.as_str()).collect();
     for subgraph in diagram.subgraphs.iter().rev() {
-        let mut children: Vec<Bounds> =
-            subgraph.node_ids.iter().filter_map(|id| nodes.get(id).map(|node| node.bounds)).collect();
+        let children = subgraph.node_ids.iter().filter_map(|id| nodes.get(id).map(|n| n.bounds));
         let members: HashSet<&str> = subgraph.node_ids.iter().map(String::as_str).collect();
-        children.extend(route_render_bounds(
-            routes
-                .iter()
-                .filter(|route| members.contains(route.edge.from.as_str()) && members.contains(route.edge.to.as_str())),
-        ));
-        for child in &diagram.subgraphs {
-            if child.parent_id.as_deref() != Some(&subgraph.id) {
-                continue;
-            }
-            if let Some(frame) = frames.get(&child.id) {
-                children.push(frame.bounds);
-            }
-        }
-        if !children.is_empty() {
-            let mut frame = frame_from_children(&subgraph.id, &subgraph.label, &children);
+        let inner = route_render_bounds(
+            routes.iter().filter(|r| members.contains(r.edge.from.as_str()) && members.contains(r.edge.to.as_str())),
+        );
+        let nested = diagram
+            .subgraphs
+            .iter()
+            .filter(|child| child.parent_id.as_deref() == Some(&subgraph.id))
+            .filter_map(|child| frames.get(&child.id).map(|f| f.bounds));
+        if let Some(content) = enclosing_bounds(children.chain(inner).chain(nested)) {
+            let mut frame = frame_from_children(&subgraph.id, &subgraph.label, content);
             frame.label_side = choose_subgraph_label_side(&frame, routes, &node_ids);
             frames.insert(subgraph.id.clone(), frame);
         }
@@ -1155,77 +1064,64 @@ fn layout_subgraphs(diagram: &Diagram, nodes: &Nodes, routes: &[Route]) -> Frame
 
 // Separation of top-level subgraphs and nodes.
 
-fn rank_graph_components(ids: &[String], outgoing: &IndexMap<String, IndexSet<String>>) -> HashMap<String, i32> {
-    let mut reachable: HashMap<&str, HashSet<String>> = HashMap::new();
-    for id in ids {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut queue = vec![id.clone()];
-        let mut index = 0;
-        while index < queue.len() {
-            let current = queue[index].clone();
-            index += 1;
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            if let Some(targets) = outgoing.get(&current) {
-                queue.extend(targets.iter().cloned());
-            }
-        }
-        reachable.insert(id, seen);
-    }
-    let mut component_of: HashMap<&str, usize> = HashMap::new();
-    let mut components: Vec<Vec<&str>> = Vec::new();
-    for id in ids {
-        if component_of.contains_key(id.as_str()) {
+// Iterative Kosaraju: record finishing order and reverse edges together.
+// Outgoing already indexes each distinct top-level item, including isolated items.
+fn rank_graph_components(outgoing: &IndexMap<String, IndexSet<String>>) -> HashMap<&str, i32> {
+    let n = outgoing.len();
+    let mut incoming = vec![Vec::new(); n];
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if seen[start] {
             continue;
         }
-        let component: Vec<&str> = ids
-            .iter()
-            .filter(|candidate| {
-                !component_of.contains_key(candidate.as_str())
-                    && reachable[id.as_str()].contains(*candidate)
-                    && reachable[candidate.as_str()].contains(id)
-            })
-            .map(String::as_str)
-            .collect();
-        let index = components.len();
-        for member in &component {
-            component_of.insert(member, index);
-        }
-        components.push(component);
-    }
-    let mut component_outgoing: Vec<IndexSet<usize>> = vec![IndexSet::new(); components.len()];
-    let mut incoming = vec![0; components.len()];
-    for (from, targets) in outgoing {
-        let from = component_of[from.as_str()];
-        for to in targets {
-            let to = component_of[to.as_str()];
-            if from == to || component_outgoing[from].contains(&to) {
+        seen[start] = true;
+        stack.push((start, 0));
+        while let Some((node, cursor)) = stack.last_mut() {
+            let Some(id) = outgoing[*node].get_index(*cursor) else {
+                order.push(*node);
+                stack.pop();
                 continue;
-            }
-            component_outgoing[from].insert(to);
-            incoming[to] += 1;
-        }
-    }
-    let mut component_ranks: HashMap<usize, i32> = HashMap::new();
-    let mut queue: Vec<usize> = (0..components.len()).filter(|&index| incoming[index] == 0).collect();
-    for &component in &queue {
-        component_ranks.insert(component, 0);
-    }
-    let mut index = 0;
-    while index < queue.len() {
-        let component = queue[index];
-        index += 1;
-        for &to in &component_outgoing[component] {
-            let rank = component_ranks.get(&to).copied().unwrap_or(0).max(component_ranks[&component] + 1);
-            component_ranks.insert(to, rank);
-            incoming[to] -= 1;
-            if incoming[to] == 0 {
-                queue.push(to);
+            };
+            *cursor += 1;
+            let to = outgoing.get_index_of(id).expect("no entry found for key");
+            incoming[to].push(*node);
+            if !seen[to] {
+                seen[to] = true;
+                stack.push((to, 0));
             }
         }
     }
-    ids.iter().map(|id| (id.clone(), component_ranks.get(&component_of[id.as_str()]).copied().unwrap_or(0))).collect()
+
+    // The reverse walk discovers components in source-to-sink order. A predecessor
+    // inside the current component is still -1 and contributes zero, not a new rank.
+    seen.fill(false);
+    let mut ranks = vec![-1; n];
+    let mut members = Vec::new();
+    for start in order.into_iter().rev() {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        members.push(start);
+        let mut rank = 0;
+        let mut cursor = 0;
+        while cursor < members.len() {
+            for &prev in &incoming[members[cursor]] {
+                rank = rank.max(ranks[prev] + 1);
+                if !seen[prev] {
+                    seen[prev] = true;
+                    members.push(prev);
+                }
+            }
+            cursor += 1;
+        }
+        for member in members.drain(..) {
+            ranks[member] = rank;
+        }
+    }
+    outgoing.keys().map(String::as_str).zip(ranks).collect()
 }
 
 #[derive(Clone)]
@@ -1356,13 +1252,12 @@ fn separate_top_level_items(
                 set.insert(to.clone());
             }
         }
-        let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
-        let ranks = rank_graph_components(&ids, &outgoing);
+        let ranks = rank_graph_components(&outgoing);
         {
             let (nodes_ref, frames_ref) = (&*nodes, &*frames);
             items.sort_by(|a, b| {
                 let (ab, bb) = (bounds_of(a, nodes_ref, frames_ref), bounds_of(b, nodes_ref, frames_ref));
-                ranks[&a.id].cmp(&ranks[&b.id]).then_with(|| {
+                ranks[a.id.as_str()].cmp(&ranks[b.id.as_str()]).then_with(|| {
                     if horizontal { ab.center_x.cmp(&bb.center_x) } else { ab.center_y.cmp(&bb.center_y) }
                 })
             });
@@ -1453,20 +1348,18 @@ fn separate_top_level_items(
     if ranked.len() < 2 {
         return ensure_clearance(&items, nodes, frames);
     }
-    let ranked_ids: HashSet<String> = ranked.iter().map(|item| item.id.clone()).collect();
     let mut outgoing: IndexMap<String, IndexSet<String>> =
         ranked.iter().map(|item| (item.id.clone(), IndexSet::new())).collect();
     for edge in &diagram.edges {
         let (Some(from), Some(to)) = (item_of.get(&edge.from), item_of.get(&edge.to)) else { continue };
-        if from == to || !ranked_ids.contains(from) || !ranked_ids.contains(to) {
+        if from == to || !outgoing.contains_key(from) || !outgoing.contains_key(to) {
             continue;
         }
         outgoing[from].insert(to.clone());
     }
-    let ids: Vec<String> = ranked.iter().map(|item| item.id.clone()).collect();
-    let ranks = rank_graph_components(&ids, &outgoing);
+    let ranks = rank_graph_components(&outgoing);
     for item in &mut ranked {
-        item.rank = ranks[&item.id];
+        item.rank = ranks[item.id.as_str()];
     }
     let mut by_rank: IndexMap<i32, Vec<Item>> = IndexMap::new();
     for item in &ranked {
@@ -1532,12 +1425,12 @@ fn separate_top_level_items(
         }
     }
     if target_width.is_some() && !horizontal {
-        let member_bounds = |item: &Item, nodes: &Nodes| -> Vec<Bounds> {
-            item.node_ids.iter().filter_map(|id| nodes.get(id).map(|node| node.bounds)).collect()
-        };
+        fn member_bounds<'a>(item: &'a Item, nodes: &'a Nodes) -> impl Iterator<Item = Bounds> + 'a {
+            item.node_ids.iter().filter_map(|id| nodes.get(id).map(|node| node.bounds))
+        }
         let intersects = |left: &Item, right: &Item, nodes: &Nodes| {
-            member_bounds(left, nodes).iter().any(|a| {
-                member_bounds(right, nodes).iter().any(|b| {
+            member_bounds(left, nodes).any(|a| {
+                member_bounds(right, nodes).any(|b| {
                     a.left <= b.left + b.width - 1
                         && a.left + a.width - 1 >= b.left
                         && a.top <= b.top + b.height - 1
@@ -1551,8 +1444,8 @@ fn separate_top_level_items(
                     continue;
                 }
                 let (Some(left), Some(right)) = (
-                    bounds_from_bounds(&member_bounds(&items[left_index], nodes)),
-                    bounds_from_bounds(&member_bounds(&items[right_index], nodes)),
+                    enclosing_bounds(member_bounds(&items[left_index], nodes)),
+                    enclosing_bounds(member_bounds(&items[right_index], nodes)),
                 ) else {
                     continue;
                 };

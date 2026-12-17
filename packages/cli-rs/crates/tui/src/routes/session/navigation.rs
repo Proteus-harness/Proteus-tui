@@ -28,7 +28,7 @@ pub fn find_boundary(
     user_only: bool,
 ) -> Option<Boundary> {
     let mut seen = HashSet::new();
-    let visible: Vec<Boundary> = anchors
+    let mut visible = anchors
         .iter()
         .filter(|(id, _)| seen.insert(id.as_str()))
         .filter_map(|(id, y)| {
@@ -46,17 +46,26 @@ pub fn find_boundary(
                 }
                 _ => return None,
             };
-            Some(Boundary { id: id.clone(), y: *y, top })
-        })
-        .collect();
-    if let Some(index) = current.and_then(|id| visible.iter().position(|item| item.id == id)) {
-        let target = if next { index.checked_add(1) } else { index.checked_sub(1) };
-        return target.and_then(|index| visible.get(index)).cloned();
+            Some((id, *y, top))
+        });
+    let owned = |(id, y, top): (&String, f64, f64)| Boundary { id: id.clone(), y, top };
+    let mut previous = None;
+    let mut fallback = None;
+    while let Some(row) = visible.next() {
+        if current == Some(row.0.as_str()) {
+            return (if next { visible.next() } else { previous }).map(owned);
+        }
+        previous = Some(row);
+        if next && row.1 > scroll_top && fallback.is_none() {
+            fallback = Some(row);
+            if current.is_none() {
+                break;
+            }
+        } else if !next && row.1 < scroll_top {
+            fallback = Some(row);
+        }
     }
-    if next {
-        return visible.into_iter().find(|item| item.y > scroll_top);
-    }
-    visible.into_iter().rev().find(|item| item.y < scroll_top)
+    fallback.map(owned)
 }
 
 /// The slack that lets a view of `viewport` rows scroll to `top` over `rows` rows.

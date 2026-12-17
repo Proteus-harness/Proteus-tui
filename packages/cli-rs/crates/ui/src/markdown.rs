@@ -113,40 +113,40 @@ pub fn inline_hook(
 /// render shows as typed, with its delimiters. With markers shown (no conceal), math keeps its source, as other
 /// markup does.
 fn math_spans(math: &InlineMathRenderer, spans: Vec<InlineSpan>, cx: &InlineContext<'_>) -> Vec<InlineSpan> {
-    if !cx.conceal {
+    if !cx.conceal || spans.iter().all(|span| span.math.is_none()) {
         return spans;
     }
     // Math spans come in source order, so each one's typed form is searched for after the previous one.
     let mut from = 0;
-    spans
-        .into_iter()
-        .flat_map(|mut span| {
-            let Some(tex) = span.math.clone() else { return vec![span] };
-            let typed = typed_math(cx.source, &tex, from);
-            from = typed.as_ref().map_or(from, |typed| typed.1);
-            let rendered = math(&tex).filter(|pieces| pieces.iter().any(|piece| !piece.content.is_empty()));
-            let Some(rendered) = rendered else {
-                if let Some((text, _)) = typed {
-                    span.span.content = text.into();
-                }
-                return vec![span];
+    let mut shown = Vec::with_capacity(spans.len());
+    for mut span in spans {
+        let Some(tex) = span.math.clone() else {
+            shown.push(span);
+            continue;
+        };
+        let typed = typed_math(cx.source, &tex, from);
+        from = typed.as_ref().map_or(from, |typed| typed.1);
+        let rendered = math(&tex).filter(|pieces| pieces.iter().any(|piece| !piece.content.is_empty()));
+        let Some(rendered) = rendered else {
+            if let Some((text, _)) = typed {
+                span.span.content = text.into();
+            }
+            shown.push(span);
+            continue;
+        };
+        let base = span.span.style;
+        shown.extend(rendered.into_iter().map(|piece| {
+            let style = Style {
+                fg: piece.style.fg.or(base.fg),
+                bg: piece.style.bg.or(base.bg),
+                attributes: base.attributes.union(piece.style.attributes),
             };
-            let base = span.span.style;
-            rendered
-                .into_iter()
-                .map(|piece| {
-                    let style = Style {
-                        fg: piece.style.fg.or(base.fg),
-                        bg: piece.style.bg.or(base.bg),
-                        attributes: base.attributes.union(piece.style.attributes),
-                    };
-                    let mut inline = span.clone();
-                    inline.span = Span::styled(piece.content, style);
-                    inline
-                })
-                .collect()
-        })
-        .collect()
+            let mut inline = span.clone();
+            inline.span = Span::styled(piece.content, style);
+            inline
+        }));
+    }
+    shown
 }
 
 /// OpenTUI's math spans hold the TeX without its delimiters, so TeX that does not render takes them back from the
@@ -373,35 +373,37 @@ impl MarkdownParser {
         let Ok(blocks) = self.doc.parse(source) else {
             return ParsedMarkdown::default();
         };
-        // Precompute top-level block indices and table row counts from the engine's preorder tree.
-        let mut top_count = 0usize;
-        let mut block_top = Vec::with_capacity(blocks.len());
-        let mut table_rows = vec![0usize; blocks.len()];
-        for block in &blocks {
+        // The native count and indices are u32. Keep one record per block, in preorder.
+        #[derive(Clone, Copy, Default)]
+        struct Position {
+            top: u32,
+            rows: u32,
+            row: u32, // Next row on a table; assigned ordinal on a row.
+        }
+        let mut positions = vec![Position::default(); blocks.len()];
+        let mut top = 0;
+        for (slot, block) in blocks.iter().enumerate() {
             if block.parent_index == u32::MAX {
-                block_top.push(top_count);
-                top_count += 1;
-            } else {
-                let parent = block.parent_index as usize;
-                block_top.push(block_top.get(parent).copied().unwrap_or(0));
-                if u32::from(block.kind) == sys::OT_MD_TABLE_ROW && parent < table_rows.len() {
-                    table_rows[parent] += 1;
+                positions[slot].top = top;
+                top += 1;
+            } else if let Some(parent) = positions.get_mut(block.parent_index as usize) {
+                if u32::from(block.kind) == sys::OT_MD_TABLE_ROW {
+                    parent.rows += 1;
                 }
+                positions[slot].top = parent.top;
             }
         }
-        let mut current_row = vec![0usize; blocks.len()];
         let mut shown = Vec::new();
         for block in &blocks {
             let index = block.index as usize;
-            let top_index = block_top.get(index).copied().unwrap_or(0);
+            let top_index = positions.get(index).map_or(0, |position| position.top as usize);
             let kind = u32::from(block.kind);
             match kind {
                 sys::OT_MD_TABLE_ROW => {
-                    let parent = block.parent_index as usize;
-                    if parent < current_row.len() {
-                        let row = current_row[parent];
-                        current_row[parent] = row + 1;
-                        current_row[index] = row;
+                    if let Some(parent) = positions.get_mut(block.parent_index as usize) {
+                        let row = parent.row;
+                        parent.row += 1;
+                        positions[index].row = row;
                     }
                 }
                 sys::OT_MD_PARAGRAPH | sys::OT_MD_HEADING | sys::OT_MD_TABLE_CELL => {
@@ -420,9 +422,9 @@ impl MarkdownParser {
                     }
                     if table_cell {
                         let row_block = block.parent_index as usize;
-                        let row = current_row.get(row_block).copied().unwrap_or(0);
+                        let row = positions.get(row_block).map_or(0, |position| position.row as usize);
                         let table_block = blocks.get(row_block).map(|row| row.parent_index as usize).unwrap_or(0);
-                        let total_rows = table_rows.get(table_block).copied().unwrap_or(1).max(1);
+                        let total_rows = positions.get(table_block).map_or(1, |position| position.rows.max(1) as usize);
                         shown.push(ShownBlock::TableCell { top_index, row, total_rows, text });
                     } else {
                         shown.push(ShownBlock::Prose { top_index, text });

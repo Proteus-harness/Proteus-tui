@@ -3,6 +3,7 @@ use super::{Motion, OneCellMotion, channels, millis, one_cell_frame, rgba, runni
 use opentui::App;
 use opentui::prelude::*;
 use opentui::widget::{Component, Constraint, Custom, Element, Painter, Widget};
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -55,7 +56,7 @@ pub struct Spinner {
 }
 
 struct SpinnerView {
-    glyphs: Vec<Vec<String>>,
+    frames: Vec<String>,
     interval: Duration,
     color: SpinnerColor,
     label: Option<String>,
@@ -70,7 +71,7 @@ struct SpinnerView {
 impl Spinner {
     pub fn new(app: &App) -> Self {
         let view = SpinnerView {
-            glyphs: split(&SPINNER_FRAMES),
+            frames: SPINNER_FRAMES.map(str::to_owned).into(),
             interval: SPINNER_INTERVAL,
             color: SpinnerColor::Solid(Color::DEFAULT_FOREGROUND),
             label: None,
@@ -118,7 +119,7 @@ impl Spinner {
     /// Replaces the frames and starts over at the first.
     pub fn frames<S: AsRef<str>>(self, frames: &[S]) -> Self {
         self.widget.update(|view| {
-            view.glyphs = split(frames);
+            view.frames = frames.iter().map(|frame| frame.as_ref().to_owned()).collect();
             view.motion.clock.set(Duration::ZERO);
         });
         self.restart();
@@ -194,7 +195,7 @@ impl Spinner {
     fn restart(&self) {
         let motion = self.widget.update(|view| {
             let moving =
-                view.animations && (view.shimmer.is_some() || (view.glyphs.len() > 1 && !view.interval.is_zero()));
+                view.animations && (view.shimmer.is_some() || (view.frames.len() > 1 && !view.interval.is_zero()));
             let step = view.shimmer.is_none().then_some(view.interval);
             view.motion = Motion::new(&self.app, moving, step, None, view.motion.clock.get());
             view.motion.clone()
@@ -210,15 +211,15 @@ impl SpinnerView {
     }
 
     fn frame(&self) -> usize {
-        spinner_frame(self.glyphs.len(), self.interval, self.motion.clock.get())
+        spinner_frame(self.frames.len(), self.interval, self.motion.clock.get())
     }
 
-    fn line(&self) -> String {
-        let glyph = if self.moving() { self.glyphs.get(self.frame()).map(|glyphs| glyphs.concat()) } else { None };
-        let glyph = glyph.unwrap_or_else(|| self.still.clone());
+    fn line(&self) -> Cow<'_, str> {
+        let glyph = if self.moving() { self.frames.get(self.frame()) } else { None };
+        let glyph = glyph.unwrap_or(&self.still);
         match &self.label {
-            Some(label) => format!("{glyph} {label}"),
-            None => glyph,
+            Some(label) => Cow::Owned(format!("{glyph} {label}")),
+            None => Cow::Borrowed(glyph),
         }
     }
 }
@@ -243,12 +244,13 @@ impl Component for SpinnerView {
             return;
         }
         let index = self.frame();
-        let Some(glyphs) = self.glyphs.get(index) else { return };
+        let Some(frame) = self.frames.get(index) else { return };
+        let count = frame.chars().count();
         let mut x = 0;
-        for (char, glyph) in glyphs.iter().enumerate() {
+        for (char, glyph) in glyphs(frame).enumerate() {
             let color = match &self.color {
                 SpinnerColor::Solid(color) => *color,
-                SpinnerColor::Each(color) => color(index, char, self.glyphs.len(), glyphs.len()),
+                SpinnerColor::Each(color) => color(index, char, self.frames.len(), count),
             };
             // A transparent background makes OpenTUI blend translucent glyphs with the underlying cell.
             painter.text(x, 0, glyph, Style::new().fg(color).bg(Color::TRANSPARENT));
@@ -256,7 +258,7 @@ impl Component for SpinnerView {
         }
         if let Some(label) = &self.label {
             painter.text(
-                frame_width(painter, &self.glyphs) as i32 + 1,
+                frame_width(painter, &self.frames) as i32 + 1,
                 0,
                 label,
                 Style::new().fg(base).bg(Color::TRANSPARENT),
@@ -267,7 +269,7 @@ impl Component for SpinnerView {
     fn measure(&self, width: Constraint, height: Constraint) -> (f32, f32) {
         let text = |text: &str| unicode_width::UnicodeWidthStr::width(text) as f32;
         let glyph = if self.moving() {
-            self.glyphs.iter().map(|glyphs| text(&glyphs.concat())).fold(0.0, f32::max)
+            self.frames.iter().map(|frame| text(frame)).fold(0.0, f32::max)
         } else {
             text(&self.still)
         };
@@ -287,13 +289,13 @@ pub fn one_cell_color(motion: &OneCellMotion, color: Color) -> SpinnerColor {
     }
 }
 
-fn frame_width(painter: &Painter<'_>, glyphs: &[Vec<String>]) -> u32 {
-    glyphs.iter().map(|glyphs| glyphs.iter().map(|glyph| painter.text_width(glyph)).sum()).max().unwrap_or(0)
+/// Color callbacks and paint coordinates use Unicode scalars, not bytes or grapheme clusters.
+fn glyphs(frame: &str) -> impl Iterator<Item = &str> {
+    frame.char_indices().map(|(start, ch)| &frame[start..start + ch.len_utf8()])
 }
 
-/// Each frame as its characters. Spinner frames are single code points or simple sequences of them.
-fn split<S: AsRef<str>>(frames: &[S]) -> Vec<Vec<String>> {
-    frames.iter().map(|frame| frame.as_ref().chars().map(String::from).collect()).collect()
+fn frame_width(painter: &Painter<'_>, frames: &[String]) -> u32 {
+    frames.iter().map(|frame| glyphs(frame).map(|glyph| painter.text_width(glyph)).sum()).max().unwrap_or(0)
 }
 
 impl Widget for Spinner {

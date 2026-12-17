@@ -58,7 +58,7 @@ pub fn sync(tui: &Tui, changes: &Changes) {
     }
     let live: Vec<Rc<Links>> = tui.session_links.links.borrow().iter().filter_map(Weak::upgrade).collect();
     for links in live {
-        let changed: HashSet<SessionID> = links
+        let changed: HashSet<String> = links
             .used
             .borrow_mut()
             .iter_mut()
@@ -67,7 +67,7 @@ pub fn sync(tui: &Tui, changes: &Changes) {
                 let label = label_of(tui, id, true);
                 (*used != label).then(|| {
                     *used = label;
-                    id.clone()
+                    id.0.clone()
                 })
             })
             .collect();
@@ -78,8 +78,8 @@ pub fn sync(tui: &Tui, changes: &Changes) {
     }
 }
 
-fn mentions_any(source: &str, sessions: &HashSet<SessionID>) -> bool {
-    mentions(source).any(|mention| sessions.iter().any(|id| id.0 == mention.id(source)))
+fn mentions_any(source: &str, sessions: &HashSet<String>) -> bool {
+    mentions(source).any(|mention| sessions.contains(mention.id(source)))
 }
 
 /// Transforms inline Markdown spans to link known session IDs without recording or triggering
@@ -136,7 +136,7 @@ fn link_spans(
     }
     let url = cx.syntax.merge(["markup.link.url"]);
     let mut out = Vec::with_capacity(spans.len());
-    for span in spans {
+    for mut span in spans {
         let text = span.span.content.as_ref();
         // Like the web app, a code span links only when it is exactly a session ID, so a command such as
         // `opencode --session ses_…` stays copyable.
@@ -145,6 +145,9 @@ fn link_spans(
             out.push(span);
             continue;
         }
+        // Pieces keep the span metadata, not a clone of its entire original body.
+        let content = std::mem::take(&mut span.span.content);
+        let text = content.as_ref();
         let mut last = 0;
         for mention in mentions(text) {
             let id = SessionID(mention.id(text).to_owned());
@@ -156,10 +159,10 @@ fn link_spans(
             }
             let Some(label) = label else { continue };
             if last < mention.start {
-                out.push(piece(&span, &text[last..mention.start]));
+                out.push(piece(&span, text[last..mention.start].to_owned()));
             }
             let shown = if cx.conceal { format!("@{label}") } else { text[mention.start..mention.end].to_owned() };
-            let mut link = piece(&span, &shown);
+            let mut link = piece(&span, shown);
             link.span.style = Style {
                 fg: url.fg.or(span.span.style.fg),
                 attributes: url.attributes.union(Attributes::UNDERLINE),
@@ -170,17 +173,20 @@ fn link_spans(
             last = mention.end;
         }
         match last {
-            0 => out.push(span),
-            last if last < text.len() => out.push(piece(&span, &text[last..])),
+            0 => {
+                span.span.content = content;
+                out.push(span);
+            }
+            last if last < text.len() => out.push(piece(&span, text[last..].to_owned())),
             _ => {}
         }
     }
     out
 }
 
-fn piece(span: &InlineSpan, text: &str) -> InlineSpan {
+fn piece(span: &InlineSpan, text: String) -> InlineSpan {
     let mut piece = span.clone();
-    piece.span.content = text.to_owned().into();
+    piece.span.content = text.into();
     piece
 }
 
@@ -305,6 +311,15 @@ mod tests {
 
     fn found(text: &str) -> Vec<&str> {
         mentions(text).map(|mention| &text[mention.start..mention.end]).collect()
+    }
+
+    #[test]
+    fn title_changes_match_a_whole_session_reference() {
+        let other = "ses_otherotherotherotherothero";
+        let changed = HashSet::from([KNOWN.to_owned()]);
+        assert!(mentions_any(&format!("中文 @session:{KNOWN}🙂"), &changed));
+        assert!(!mentions_any(&format!("https://example.com/{KNOWN} {other}"), &changed));
+        assert!(!mentions_any(KNOWN, &HashSet::from([other.to_owned()])));
     }
 
     #[test]

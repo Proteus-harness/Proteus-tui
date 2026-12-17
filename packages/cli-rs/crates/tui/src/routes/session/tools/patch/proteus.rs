@@ -86,6 +86,7 @@ fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
         file.relative = file.operation != "+";
         let body = std::mem::take(&mut file.text);
         let mut lines = body.lines().peekable();
+        let mut hunk_header = String::new();
         while lines.peek().is_some() {
             let mut label = "";
             while let Some(l) = lines.next_if(|s| s.starts_with("@@")) {
@@ -93,20 +94,22 @@ fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
                     label = &l[2..];
                 }
             }
-            let mut part = String::new();
+            let start = file.text.len();
             let (mut old, mut new) = (0, 0);
             while let Some(l) = lines.next_if(|s| !s.starts_with("@@")) {
                 old += usize::from(!l.starts_with('+'));
                 new += usize::from(!l.starts_with('-'));
                 if !l.starts_with(['+', '-', ' ']) {
-                    part.push(' ');
+                    file.text.push(' ');
                 }
-                let _ = writeln!(part, "{l}");
+                file.text.push_str(l);
+                file.text.push('\n');
             }
-            if !part.is_empty() {
+            if file.text.len() != start {
+                hunk_header.clear();
                 let _ =
-                    writeln!(file.text, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
-                file.text.push_str(&part);
+                    writeln!(hunk_header, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
+                file.text.insert_str(start, &hunk_header);
             }
         }
     }
@@ -291,7 +294,7 @@ impl<'a> Source<'a> {
         let clickable = props.status() == Status::Error
             || match files.as_slice() {
                 [] => !self.fallback().trim().is_empty(),
-                [file] => file.has_diff || self.copy_source().is_some(),
+                [file] => file.has_diff || self.has_copy_source(),
                 _ => true,
             };
         Preview { title: one_line(&title, width), counts, clickable, files }
@@ -299,18 +302,34 @@ impl<'a> Source<'a> {
 
     /// An input with only a preamble is not a patch. Some older calls
     /// contain just that preamble and supply the real data in metadata.
-    fn copy_source(&self) -> Option<&str> {
+    fn has_copy_source(&self) -> bool {
         if self.git {
-            return self.raw.contains("diff --git ").then_some(self.raw.as_ref());
+            return self.raw.contains("diff --git ");
         }
         if self.files.iter().any(|file| file.patch.contains("@@ -")) {
-            return None;
+            return false;
         }
-        self.raw.lines().any(|line| header(line).is_some()).then_some(self.raw.as_ref())
+        self.raw.lines().any(|line| header(line).is_some())
+    }
+
+    fn into_copy(self) -> String {
+        if self.has_copy_source() {
+            return self.raw.into_owned();
+        }
+        let patches = self.files.iter().map(|file| file.patch).filter(|patch| !patch.is_empty());
+        let bytes = patches.clone().map(|patch| patch.len() + 1).sum::<usize>().saturating_sub(1);
+        let mut copy = String::with_capacity(bytes);
+        for (index, patch) in patches.enumerate() {
+            if index != 0 {
+                copy.push('\n');
+            }
+            copy.push_str(patch);
+        }
+        copy
     }
 
     pub(super) fn render(
-        &self,
+        self,
         cx: &Context<'_>,
         shown: &Shown,
         files: Vec<Change>,
@@ -325,9 +344,7 @@ impl<'a> Source<'a> {
                 text.fg(theme.text.feedback.error.base);
             });
         }
-        let copy = self.copy_source().map(str::to_owned).unwrap_or_else(|| {
-            self.files.iter().map(|file| file.patch).filter(|patch| !patch.is_empty()).collect::<Vec<_>>().join("\n")
-        });
+        let copy = self.into_copy();
         let single = files.len() == 1;
         for (index, file) in files.into_iter().enumerate() {
             if single {

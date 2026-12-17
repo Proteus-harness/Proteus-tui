@@ -55,13 +55,15 @@ struct List {
 impl List {
     fn options(&self) -> Vec<SelectOption<String>> {
         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return Vec::new() };
-        let prompts = tui.data.read(|state| queued::prompts(state, &view.session));
-        let count = prompts.len();
-        prompts
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, text))| SelectOption::new(text, id).footer(format!("{} of {count}", index + 1)))
-            .collect()
+        tui.data.read(|state| {
+            let users = queued::users(state, &view.session);
+            let count = users.clone().count();
+            let mut options = Vec::with_capacity(count);
+            options.extend(users.enumerate().map(|(index, user)| {
+                SelectOption::new(user.payload.text.clone(), user.id.0.clone()).footer(format!("{} of {count}", index + 1))
+            }));
+            options
+        })
     }
 
     /// Refreshes the options after each store flush that touched the inbox, while the dialog is open.
@@ -88,7 +90,10 @@ impl List {
     /// Cancel the prompt and close the dialog if the queue is empty.
     fn delete(&self, inbox: &str) {
         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
-        let last = tui.data.read(|state| queued::prompts(state, &view.session).len() == 1);
+        let last = tui.data.read(|state| {
+            let mut ids = queued::ids(state, &view.session);
+            ids.next().is_some() && ids.next().is_none()
+        });
         queued::mutate(&tui, &view.session, Action::Cancel, inbox, None, move |tui, cancelled| {
             if cancelled && last {
                 tui.dialogs.clear();

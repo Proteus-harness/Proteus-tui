@@ -259,6 +259,10 @@ impl State {
     /// Invalidates every read, as after a disconnect.
     pub(crate) fn invalidate_all(&mut self) {
         self.sessions.iter_mut().for_each(|session| session.reads.invalidate());
+        self.invalidate_non_session_reads();
+    }
+
+    pub(crate) fn invalidate_non_session_reads(&mut self) {
         self.reads.values_mut().for_each(ReadState::invalidate);
     }
 

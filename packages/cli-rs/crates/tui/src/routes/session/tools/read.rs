@@ -1,6 +1,6 @@
 //! File-read status and loaded paths.
 
-use super::dispatch::{Props, Status, format_path};
+use super::dispatch::{Props, Status, path_formatter};
 use super::generic::Generic;
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
@@ -35,7 +35,12 @@ impl Read {
 
         let loaded: Vec<String> = match props.metadata.get("loaded") {
             Some(Value::Array(items)) if props.status() == Status::Completed => {
-                items.iter().filter_map(Value::as_str).map(|path| format_path(cx, Some(path))).collect()
+                let mut paths = items.iter().filter_map(Value::as_str).peekable();
+                if paths.peek().is_some() {
+                    paths.map(path_formatter(cx.directory)).collect()
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         };

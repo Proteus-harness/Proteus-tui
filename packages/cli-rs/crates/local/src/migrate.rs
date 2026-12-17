@@ -58,10 +58,20 @@ fn read_json(file: &Path) -> Option<Map<String, Value>> {
 
 /// The in-place rewrite of an existing `cli.json`, or `None` when nothing changes.
 fn rewrite(text: &str) -> Option<String> {
-    let config = jsonc::parse(text)?;
+    let tree = jsonc::parse_tree(text);
+    if tree.errors > 0 {
+        return None;
+    }
+    let config = tree.value(tree.root()?);
     let config = config.as_object()?;
     let terminal = config.get("terminal").and_then(Value::as_object);
     let legacy_copy = terminal.and_then(|t| t.get("copy_on_select")).and_then(Value::as_bool);
+    let keybinds = config.get("keybinds").and_then(Value::as_object);
+    // Current files need neither a second syntax tree nor an owned edit buffer.
+    if legacy_copy.is_none() && keybinds.is_none_or(|keys| current_keybinds(&tree, keys)) {
+        return None;
+    }
+    drop(tree);
     let renamed = match legacy_copy {
         None => text.to_string(),
         Some(copy) => {
@@ -77,7 +87,7 @@ fn rewrite(text: &str) -> Option<String> {
             })?
         }
     };
-    let updated = match config.get("keybinds").and_then(Value::as_object) {
+    let updated = match keybinds {
         None => renamed,
         Some(keybinds) => {
             // Drop every top-level `keybinds` property but the last, which is the one the parser keeps.
@@ -95,11 +105,26 @@ fn rewrite(text: &str) -> Option<String> {
     (updated != text).then_some(updated)
 }
 
-fn rename_keybind(text: &str, name: &str, keybinds: &Map<String, Value>) -> String {
-    let target = v1_target(name).or_else(|| {
+fn current_keybinds(tree: &Tree, keys: &Map<String, Value>) -> bool {
+    let objects = keybind_objects(tree);
+    let [property] = objects.as_slice() else { return false };
+    let Some(&object) = tree.node(*property).children.get(1) else { return false };
+    // The parsed map kept only the last duplicate. Leave every duplicate
+    // (including unknown keys) on the existing comment-preserving rewrite path.
+    tree.node(object).children.len() == keys.len()
+        && keys.keys().all(|name| {
+            keybind_target(name).is_none_or(|target| target == name && KEYBIND_NAMES.contains(&target))
+        })
+}
+
+fn keybind_target(name: &str) -> Option<&str> {
+    v1_target(name).or_else(|| {
         (KEYBIND_NAMES.contains(&name) || V1_COMMAND_MAP.iter().any(|(_, to)| *to == name)).then_some(name)
-    });
-    let Some(target) = target else { return text.to_string() };
+    })
+}
+
+fn rename_keybind(text: &str, name: &str, keybinds: &Map<String, Value>) -> String {
+    let Some(target) = keybind_target(name) else { return text.to_string() };
     let tree = jsonc::parse_tree(text);
     let properties = keybind_properties(&tree, name);
     if properties.is_empty() {

@@ -4,6 +4,7 @@ use opencode_api::generated::*;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::changes::Touched;
 use crate::core::{Delta, Effect, Head, Ticket};
@@ -30,6 +31,25 @@ pub(crate) struct HeadPages {
     /// The cursor to the messages newer than the newest one fetched.
     pub(crate) previous: Option<String>,
     pub(crate) refreshed: HashMap<String, SessionMessageInfo>,
+}
+
+/// An anchored view of the history while a head read reconciles its pages.
+struct HeadHistory<'a> {
+    items: &'a [SessionMessageInfo],
+    outbox: &'a HashSet<String>,
+    pending: HashSet<&'a str>,
+    created: HashSet<&'a str>,
+}
+
+impl HeadHistory<'_> {
+    fn eligible(&self, id: &str) -> bool {
+        !self.outbox.contains(id) && !self.pending.contains(id) && !self.created.contains(id)
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.eligible(id).then_some(())?;
+        self.items.iter().position(|item| item.id() == id)
+    }
 }
 
 /// A message that later events still change (`unsettled`). A client that missed those events holds it as it was.
@@ -72,7 +92,8 @@ pub struct Transcript {
     keys: Vec<MessageKey>,
     /// The position of each key's item, by key; `u32::MAX` once it left. The next key is its length.
     positions: Vec<u32>,
-    index: HashMap<String, usize>,
+    /// Raw IDs name stable keys; `positions` owns their moving offsets.
+    index: HashMap<String, MessageKey>,
     /// Parts whose start we saw while their assistant was loaded.
     streaming: HashSet<(MessageKey, StreamPart)>,
 }
@@ -88,7 +109,7 @@ impl Transcript {
     }
 
     pub fn get(&self, id: &str) -> Option<&SessionMessageInfo> {
-        self.index.get(id).map(|&position| &self.items[position])
+        self.id_position(id).map(|position| &self.items[position])
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -97,7 +118,11 @@ impl Transcript {
 
     /// The key of message `id`.
     pub fn key(&self, id: &str) -> Option<MessageKey> {
-        self.index.get(id).map(|&position| self.keys[position])
+        self.index.get(id).copied()
+    }
+
+    fn id_position(&self, id: &str) -> Option<usize> {
+        self.position(self.key(id)?)
     }
 
     /// Where the message of `key` is.
@@ -110,7 +135,7 @@ impl Transcript {
     }
 
     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut SessionMessageInfo> {
-        let position = *self.index.get(id)?;
+        let position = self.id_position(id)?;
         self.items.get_mut(position)
     }
 
@@ -131,7 +156,7 @@ impl Transcript {
         }
         let mut keys = Vec::with_capacity(items.len());
         for (position, item) in items.iter().enumerate() {
-            let kept = self.index.get(item.id()).map(|&old| self.keys[old]);
+            let kept = self.key(item.id());
             let key = match kept.filter(|key| self.positions[key.0 as usize] == u32::MAX) {
                 Some(key) => key,
                 None => self.mint(),
@@ -144,24 +169,44 @@ impl Transcript {
         self.reindex(0);
     }
 
-    /// Puts `older` before the items, each under a new key.
-    pub(crate) fn prepend(&mut self, mut older: Vec<SessionMessageInfo>) {
-        let mut keys: Vec<MessageKey> = (0..older.len()).map(|_| self.mint()).collect();
+    /// Puts older messages not already indexed before the items, each under a new key.
+    fn prepend_missing(
+        &mut self,
+        older: impl IntoIterator<Item = SessionMessageInfo>,
+        mut prepare: impl FnMut(&mut SessionMessageInfo),
+    ) -> usize {
+        let mut older: Vec<_> = older
+            .into_iter()
+            .filter(|item| !self.contains(item.id()))
+            .map(|mut item| {
+                prepare(&mut item);
+                item
+            })
+            .collect();
+        let added = older.len();
+        let complete = self.index.len() == self.items.len();
+        let mut keys: Vec<MessageKey> = (0..added).map(|_| self.mint()).collect();
         keys.append(&mut self.keys);
         older.append(&mut self.items);
         (self.items, self.keys) = (older, keys);
-        self.reindex(0);
+        // A duplicate ID can leave an older occurrence unindexed after a trim.
+        // Rebuild those ambiguous cases; otherwise only the new keys need ID bindings.
+        self.reindex_with_ids(0, if complete { added } else { self.items.len() });
+        added
     }
 
-    /// Keeps only the items `keep` accepts, with their keys, and gives back the room of the rest.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&SessionMessageInfo) -> bool) {
-        for (item, key) in self.items.iter().zip(&self.keys) {
-            if !keep(item) {
+    /// Keeps the requested IDs with their keys, and gives back the room of the rest.
+    pub(crate) fn retain_ids(&mut self, retained: &HashSet<String>) {
+        let mut keys = self.keys.iter();
+        self.items.retain(|item| {
+            let key = keys.next();
+            let keep = retained.contains(item.id());
+            if !keep && let Some(key) = key {
                 self.positions[key.0 as usize] = u32::MAX;
             }
-        }
+            keep
+        });
         self.keys.retain(|key| self.positions[key.0 as usize] != u32::MAX);
-        self.items.retain(keep);
         self.streaming.retain(|(key, _)| self.positions[key.0 as usize] != u32::MAX);
         self.index = HashMap::new();
         self.reindex(0);
@@ -176,7 +221,7 @@ impl Transcript {
         }
         let key = self.mint();
         self.positions[key.0 as usize] = self.items.len() as u32;
-        self.index.insert(item.id().to_owned(), self.items.len());
+        self.index.insert(item.id().to_owned(), key);
         self.items.push(item);
         self.keys.push(key);
         true
@@ -184,8 +229,8 @@ impl Transcript {
 
     /// Replaces the item with the same ID, or appends it.
     pub(crate) fn upsert(&mut self, item: SessionMessageInfo) {
-        match self.index.get(item.id()) {
-            Some(&position) => {
+        match self.id_position(item.id()) {
+            Some(position) => {
                 self.streaming.retain(|(key, _)| *key != self.keys[position]);
                 self.items[position] = item;
             }
@@ -197,18 +242,20 @@ impl Transcript {
 
     /// Removes `id` and returns its former position, if present.
     pub(crate) fn remove(&mut self, id: &str) -> Option<usize> {
-        let position = self.index.remove(id)?;
+        let complete = self.index.len() == self.items.len();
+        let key = self.index.remove(id)?;
+        let position = self.position(key)?;
         self.items.remove(position);
-        let key = self.keys.remove(position);
+        self.keys.remove(position);
         self.streaming.retain(|(stream, _)| *stream != key);
         self.positions[key.0 as usize] = u32::MAX;
-        self.reindex(position);
+        self.reindex_with_ids(position, if complete { position } else { self.items.len() });
         Some(position)
     }
 
     /// Moves the item to the end and returns its former position, if present.
     pub(crate) fn move_last(&mut self, id: &str) -> Option<usize> {
-        let position = self.index.get(id).copied()?;
+        let position = self.id_position(id)?;
         let item = self.items.remove(position);
         self.items.push(item);
         let key = self.keys.remove(position);
@@ -239,14 +286,21 @@ impl Transcript {
     }
 
     fn reindex(&mut self, start: usize) {
+        self.reindex_with_ids(start, self.items.len());
+    }
+
+    fn reindex_with_ids(&mut self, start: usize, ids_end: usize) {
         for (position, item) in self.items.iter().enumerate().skip(start) {
-            match self.index.get_mut(item.id()) {
-                Some(at) => *at = position,
-                None => {
-                    self.index.insert(item.id().to_owned(), position);
+            let key = self.keys[position];
+            if position < ids_end {
+                match self.index.get_mut(item.id()) {
+                    Some(indexed) => *indexed = key,
+                    None => {
+                        self.index.insert(item.id().to_owned(), key);
+                    }
                 }
             }
-            self.positions[self.keys[position].0 as usize] = position as u32;
+            self.positions[key.0 as usize] = position as u32;
         }
     }
 
@@ -307,10 +361,33 @@ pub(crate) fn from_event(id: &EventID) -> SessionMessageID {
 pub(crate) fn omit_file_data(content: &mut [ToolContent]) {
     for item in content {
         let ToolContent::File(file) = item else { continue };
-        if file.uri.starts_with("data:") {
-            file.uri = format!("data:{};base64,", file.mime);
+        if let Some(uri) = omitted_inline_uri(&file.uri, &file.mime) {
+            file.uri = uri;
         }
     }
+}
+
+fn omitted_inline_uri(uri: &str, mime: &str) -> Option<String> {
+    uri.starts_with("data:").then(|| format!("data:{mime};base64,"))
+}
+
+/// Owns the visible content of a borrowed event without copying the inline data that is omitted.
+fn project_tool_content(content: &[ToolContent], omit: bool) -> Vec<ToolContent> {
+    if !omit {
+        return content.to_vec();
+    }
+    content
+        .iter()
+        .map(|item| {
+            if let ToolContent::File(ToolFileContent { r#type, uri, mime, name }) = item
+                && let Some(uri) = omitted_inline_uri(uri, mime)
+            {
+                ToolContent::File(ToolFileContent { r#type: *r#type, uri, mime: mime.clone(), name: name.clone() })
+            } else {
+                item.clone()
+            }
+        })
+        .collect()
 }
 
 /// A tool file whose `data:` payload [`omit_file_data`] emptied (`isDroppedFile`).
@@ -340,27 +417,11 @@ fn has_dropped_file_data(message: &SessionMessageInfo) -> bool {
         .any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if has_dropped_file(tool)))
 }
 
-fn omit_message_file_data(message: &mut SessionMessageInfo) {
-    let SessionMessageInfo::Assistant(assistant) = message else { return };
-    for part in &mut assistant.content {
-        let SessionMessageAssistantContentItem::Tool(tool) = part else { continue };
-        match &mut tool.state {
-            SessionMessageAssistantToolState::Completed(state) => omit_file_data(&mut state.content),
-            SessionMessageAssistantToolState::Error(state) => {
-                if let Some(content) = &mut state.content {
-                    omit_file_data(content);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Drops what no reader of the store uses and what it would cost to keep: the provider's replay state (`native`,
 /// reasoning signatures among it), the step's snapshots and raw finish reason, and a running tool's durable `data`. Of
 /// a compaction's `native` only whether it carries the provider's window stays (`{ "messages": true }`), which its row
-/// shows.
-fn drop_unread(message: &mut SessionMessageInfo) {
+/// shows. Optionally empties the file payloads that can be restored on demand.
+fn prepare_stored(message: &mut SessionMessageInfo, omit_files: bool) {
     match message {
         SessionMessageInfo::Assistant(assistant) => {
             (assistant.native, assistant.snapshot, assistant.raw_finish) = (None, None, None);
@@ -370,8 +431,17 @@ fn drop_unread(message: &mut SessionMessageInfo) {
                     SessionMessageAssistantContentItem::Reasoning(reasoning) => reasoning.native = None,
                     SessionMessageAssistantContentItem::Tool(tool) => {
                         tool.native = None;
-                        if let SessionMessageAssistantToolState::Running(state) = &mut tool.state {
-                            state.data = None;
+                        match &mut tool.state {
+                            SessionMessageAssistantToolState::Running(state) => state.data = None,
+                            SessionMessageAssistantToolState::Completed(state) if omit_files => {
+                                omit_file_data(&mut state.content);
+                            }
+                            SessionMessageAssistantToolState::Error(state) if omit_files => {
+                                if let Some(content) = &mut state.content {
+                                    omit_file_data(content);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     SessionMessageAssistantContentItem::Unknown(_) => {}
@@ -438,10 +508,7 @@ impl State {
     }
 
     pub(crate) fn stored(&self, mut message: SessionMessageInfo) -> SessionMessageInfo {
-        if self.omit_file_data {
-            omit_message_file_data(&mut message);
-        }
-        drop_unread(&mut message);
+        prepare_stored(&mut message, self.omit_file_data);
         message
     }
 
@@ -510,17 +577,10 @@ impl State {
         }
     }
 
-    /// Records a durable edit for the head read of its session in flight, to replay onto the page.
-    pub(crate) fn record_edit(&mut self, event: &V2Event) {
-        let Some(read) = edit_session(event)
-            .and_then(|session| self.sessions.get_mut(session))
-            .and_then(|session| session.head_read.as_mut())
-        else {
-            return;
-        };
-        if read.room() {
-            read.edits.push(event.clone());
-        }
+    /// The active head read may retain this durable edit before the driver applies it.
+    pub(crate) fn edit_log(&mut self, event: &V2Event) -> Option<&mut Vec<Arc<V2Event>>> {
+        let read = self.sessions.get_mut(edit_session(event)?)?.head_read.as_mut()?;
+        read.room().then_some(&mut read.edits)
     }
 
     /// The head read `head`, while it is still the active read of its transcript window.
@@ -536,50 +596,39 @@ impl State {
     /// when the transcript is not anchored or `read` overflowed, and excluding pending/outbox inputs (which sit where
     /// they were admitted until delivered) and rows events created during `read` (which `publish_head` places by
     /// `durable.seq`).
-    fn history_for_head(&self, session: &SessionID, read: &HeadRead) -> Vec<usize> {
-        let Some(record) = self.sessions.get(session) else { return Vec::new() };
+    fn history_for_head<'a>(&'a self, session: &SessionID, read: &'a HeadRead) -> Option<HeadHistory<'a>> {
+        let record = self.sessions.get(session)?;
         if read.overflowed {
-            return Vec::new();
+            return None;
         }
-        let Some(transcript) = &record.transcript else { return Vec::new() };
+        let transcript = record.transcript.as_ref()?;
         let items = match record.anchored {
-            Anchor::None => return Vec::new(),
+            Anchor::None => return None,
             Anchor::Live => transcript.items(),
             Anchor::Prefix(n) => &transcript.items()[..n.min(transcript.items().len())],
         };
-        let pending: HashSet<&str> = self.inputs(session).into_iter().collect();
-        let created: HashSet<&str> = read.created.iter().map(|(id, _)| id.as_str()).collect();
-        items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                let id = item.id();
-                !self.outbox.contains(id) && !pending.contains(id) && !created.contains(id)
-            })
-            .map(|(position, _)| position)
-            .collect()
+        let pending = self.inputs(session).into_iter().collect();
+        let created = read.created.iter().map(|(id, _)| id.as_str()).collect();
+        Some(HeadHistory { items, outbox: &self.outbox, pending, created })
     }
 
     /// The oldest loaded history ID when `first` does not fall inside it (`apart`, history half), or `None` when
     /// `head` ended, has no anchored history, or already meets it.
     pub(crate) fn head_gap(&self, head: &Head, first: &str) -> Option<String> {
         let read = self.live_head(head)?;
-        let items = self.messages(&head.session);
-        let history = self.history_for_head(&head.session, read);
-        let oldest = items[*history.first()?].id();
-        (!history.iter().any(|&position| items[position].id() == first)).then(|| oldest.to_owned())
+        let history = self.history_for_head(&head.session, read)?;
+        let oldest = history.items.iter().find(|item| history.eligible(item.id()))?.id();
+        history.position(first).is_none().then(|| oldest.to_owned())
     }
 
     /// Loaded messages older than `first` that are still running and must be read again while `head` is live.
     pub(crate) fn head_unsettled(&self, head: &Head, first: &str) -> Vec<SessionMessageID> {
         let Some(read) = self.live_head(head) else { return Vec::new() };
-        let items = self.messages(&head.session);
-        let history = self.history_for_head(&head.session, read);
-        let Some(at) = history.iter().position(|&position| items[position].id() == first) else { return Vec::new() };
-        history[..at]
+        let Some(history) = self.history_for_head(&head.session, read) else { return Vec::new() };
+        let Some(at) = history.position(first) else { return Vec::new() };
+        history.items[..at]
             .iter()
-            .map(|&position| &items[position])
-            .filter(|item| unsettled(item))
+            .filter(|item| history.eligible(item.id()) && unsettled(item))
             .map(|item| SessionMessageID(item.id().to_owned()))
             .collect()
     }
@@ -620,14 +669,19 @@ impl State {
         // cannot have been removed, since a revert removes from its boundary to the end. `prefix` holds their
         // positions in the transcript, ascending.
         let prefix: Option<Vec<usize>> = fetched.first().and_then(|first| {
-            let items = self.messages(session);
-            let mut history = self.history_for_head(session, &read);
-            let at = history.iter().position(|&position| items[position].id() == first.id())?;
-            if history[..at].iter().any(|&position| ids.contains(items[position].id())) {
-                return None;
+            let history = self.history_for_head(session, &read)?;
+            let at = history.position(first.id())?;
+            let mut kept = Vec::new();
+            for (position, item) in history.items[..at].iter().enumerate() {
+                let id = item.id();
+                if history.eligible(id) {
+                    if ids.contains(id) {
+                        return None;
+                    }
+                    kept.push(position);
+                }
             }
-            history.truncate(at);
-            Some(history)
+            Some(kept)
         });
         // Kept pages keep the cursor to the page before them. When `fetched` starts at the first loaded message
         // (`prefix` is empty) and the server reports no older pages, drop the old cursor too.
@@ -643,10 +697,21 @@ impl State {
         let prefix = prefix.unwrap_or_default();
         let transcript = self.transcript(session);
         let in_prefix = |id: &str| {
-            let position = transcript.and_then(|transcript| transcript.index.get(id));
-            position.is_some_and(|position| prefix.binary_search(position).is_ok())
+            let position = transcript.and_then(|transcript| transcript.id_position(id));
+            position.is_some_and(|position| prefix.binary_search(&position).is_ok())
         };
-        let mut kept = ids.clone();
+        // A read racing an admission must not wipe its local transcript row.
+        let admitted: HashSet<&str> = self
+            .pending(session)
+            .iter()
+            .filter(|item| matches!(item, SessionInboxInfo::User(_) | SessionInboxInfo::Synthetic(_)))
+            .map(|item| item.id())
+            .collect();
+        // The transcript only holds delivered input, so a pending row it contains missed its
+        // inbox.delivered event (and maybe its enqueued echo) while the event stream was down.
+        let delivered: Vec<String> =
+            admitted.iter().filter(|id| ids.contains(**id)).map(|id| (*id).to_owned()).collect();
+        let mut kept = ids;
         let anchor = fetched.iter().filter_map(|item| seq(item.id())).min();
         let mut streamed: Vec<&(String, i64)> =
             read.created.iter().filter(|(id, _)| !kept.contains(id) && !in_prefix(id)).collect();
@@ -658,13 +723,6 @@ impl State {
                 !unknown && (next.is_none() || Some(*seq) > anchor) && !in_prefix(id) && kept.insert(id.clone())
             })
             .filter_map(|(id, _)| self.message(session, id).cloned())
-            .collect();
-        // A read racing an admission must not wipe its local transcript row.
-        let admitted: HashSet<&str> = self
-            .pending(session)
-            .iter()
-            .filter(|item| matches!(item, SessionInboxInfo::User(_) | SessionInboxInfo::Synthetic(_)))
-            .map(|item| item.id())
             .collect();
         let mut local: Vec<_> = self
             .messages(session)
@@ -680,10 +738,6 @@ impl State {
         let unshown =
             self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
         local.extend(unshown.filter_map(crate::inbox::row));
-        // The transcript only holds delivered input, so a pending row it contains missed its
-        // inbox.delivered event (and maybe its enqueued echo) while the event stream was down.
-        let delivered: Vec<String> =
-            admitted.iter().filter(|id| ids.contains(**id)).map(|id| (*id).to_owned()).collect();
         let mut rest = fetched;
         rest.extend(streamed);
         rest.extend(local);
@@ -709,16 +763,21 @@ impl State {
                 .eq(rest.iter().map(SessionMessageInfo::id));
         if same {
             let mut changed = false;
-            let fresh = prefix
-                .iter()
-                .filter_map(|&position| Some((position, refreshed.remove(transcript.items[position].id())?)));
-            let rest = rest.into_iter().enumerate().map(|(offset, message)| (prefix.len() + offset, message));
-            for (position, message) in fresh.collect::<Vec<_>>().into_iter().chain(rest) {
-                if transcript.items[position] != message {
-                    self.log.message(key, transcript.keys[position]);
-                    transcript.items[position] = message;
+            let keys = &transcript.keys;
+            let mut replace = |items: &mut [SessionMessageInfo], position: usize, message| {
+                if items[position] != message {
+                    self.log.message(key, keys[position]);
+                    items[position] = message;
                     changed = true;
                 }
+            };
+            for &position in &prefix {
+                if let Some(message) = refreshed.remove(transcript.items[position].id()) {
+                    replace(&mut transcript.items, position, message);
+                }
+            }
+            for (offset, message) in rest.into_iter().enumerate() {
+                replace(&mut transcript.items, prefix.len() + offset, message);
             }
             if changed {
                 self.touch_key(key, Touched::CONTENT);
@@ -1005,15 +1064,13 @@ impl State {
         let data = &event.data;
         let omit = self.omit_file_data;
         self.edit_tool(&data.session_id, &data.assistant_message_id, &data.id, |tool| {
-            let SessionMessageAssistantToolState::Running(state) = &tool.state else { return };
-            let mut content = data.content.clone();
-            if omit {
-                omit_file_data(&mut content);
-            }
+            let SessionMessageAssistantToolState::Running(state) = &mut tool.state else { return };
+            let content = project_tool_content(&data.content, omit);
+            let metadata = data.metadata.clone();
             tool.state = SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
                 status: tag::Completed,
-                input: state.input.clone(),
-                metadata: data.metadata.clone(),
+                input: std::mem::take(&mut state.input),
+                metadata,
                 content,
             });
             tool.executed = Some(data.executed || tool.executed == Some(true));
@@ -1025,20 +1082,20 @@ impl State {
         let data = &event.data;
         let omit = self.omit_file_data;
         self.edit_tool(&data.session_id, &data.assistant_message_id, &data.id, |tool| {
-            let input = match &tool.state {
-                SessionMessageAssistantToolState::Streaming(_) => Default::default(),
-                SessionMessageAssistantToolState::Running(state) => state.input.clone(),
+            let running = match &mut tool.state {
+                SessionMessageAssistantToolState::Streaming(_) => None,
+                SessionMessageAssistantToolState::Running(state) => Some(state),
                 _ => return,
             };
-            let mut content = data.content.clone();
-            if omit && let Some(content) = &mut content {
-                omit_file_data(content);
-            }
+            let content = data.content.as_deref().map(|content| project_tool_content(content, omit));
+            let error = data.error.clone();
+            let metadata = data.metadata.clone();
+            let input = running.map(|state| std::mem::take(&mut state.input)).unwrap_or_default();
             tool.state = SessionMessageAssistantToolState::Error(SessionMessageToolStateError {
                 status: tag::Error,
-                error: data.error.clone(),
+                error,
                 input,
-                metadata: data.metadata.clone(),
+                metadata,
                 content,
             });
             tool.executed = Some(data.executed || tool.executed == Some(true));
@@ -1214,35 +1271,29 @@ impl State {
             return;
         }
         let transcript = self.transcript_mut(session);
-        let completed = |id: SessionMessageID, metadata, time| {
-            SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(SessionMessageCompactionCompleted {
-                r#type: tag::Compaction,
-                id,
-                metadata,
-                time,
-                status: tag::Completed,
-                reason: data.reason.clone(),
-                model: data.model.clone(),
-                native: provider_window(data.native.as_ref()),
-                summary: data.text.clone(),
-                cost: data.cost,
-                tokens: data.tokens.clone(),
-            }))
+        let completed = |id, time| SessionMessageCompactionCompleted {
+            r#type: tag::Compaction,
+            id,
+            metadata: None,
+            time,
+            status: tag::Completed,
+            reason: data.reason.clone(),
+            model: data.model.clone(),
+            native: provider_window(data.native.as_ref()),
+            summary: data.text.clone(),
+            cost: data.cost,
+            tokens: data.tokens.clone(),
         };
-        if let Some(position) = running_compaction(transcript) {
-            let SessionMessageInfo::Compaction(SessionMessageCompaction::Running(current)) =
-                &transcript.items()[position]
-            else {
-                return;
-            };
-            let id = current.id.clone();
-            let next = completed(id.clone(), current.metadata.clone(), current.time.clone());
-            transcript.items_mut()[position] = next;
+        if let Some(id) = replace_running_compaction(transcript, |current| {
+            let mut next = completed(current.id.clone(), current.time.clone());
+            next.metadata = current.metadata.take();
+            SessionMessageCompaction::Completed(next)
+        }) {
             self.message_changed(session, &id);
             return;
         }
-        let item = completed(from_event(&event.id), None, SessionInboxUserTime { created: event.created });
-        self.insert_message(session, item);
+        let item = completed(from_event(&event.id), SessionInboxUserTime { created: event.created });
+        self.insert_message(session, SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(item)));
     }
 
     pub(crate) fn on_compaction_failed(&mut self, event: &SessionCompactionFailed) {
@@ -1252,34 +1303,41 @@ impl State {
             return;
         }
         let transcript = self.transcript_mut(session);
-        let running = running_compaction(transcript).and_then(|position| match &transcript.items()[position] {
-            SessionMessageInfo::Compaction(SessionMessageCompaction::Running(current)) => {
-                Some((position, current.clone()))
-            }
-            _ => None,
-        });
-        let failed = |id, metadata, time| {
-            SessionMessageInfo::Compaction(SessionMessageCompaction::Failed(SessionMessageCompactionFailed {
-                r#type: tag::Compaction,
-                id,
-                metadata,
-                time,
-                status: tag::Failed,
-                reason: data.reason.clone(),
-                error: data.error.clone(),
-                cost: data.cost,
-                tokens: data.tokens.clone(),
-            }))
+        let failed = |id, metadata, time| SessionMessageCompactionFailed {
+            r#type: tag::Compaction,
+            id,
+            metadata,
+            time,
+            status: tag::Failed,
+            reason: data.reason.clone(),
+            error: data.error.clone(),
+            cost: data.cost,
+            tokens: data.tokens.clone(),
         };
-        if let Some((position, current)) = running {
-            transcript.items_mut()[position] = failed(current.id.clone(), current.metadata, current.time);
-            self.message_changed(session, &current.id);
+        if let Some(id) = replace_running_compaction(transcript, |current| {
+            let mut next = failed(current.id.clone(), None, current.time.clone());
+            next.metadata = current.metadata.take();
+            SessionMessageCompaction::Failed(next)
+        }) {
+            self.message_changed(session, &id);
             return;
         }
         let id = data.input_id.clone().unwrap_or_else(|| from_event(&event.id));
         let item = failed(id, event.metadata.clone(), SessionInboxUserTime { created: event.created });
-        self.insert_message(session, item);
+        self.insert_message(session, SessionMessageInfo::Compaction(SessionMessageCompaction::Failed(item)));
     }
+}
+
+fn replace_running_compaction(
+    transcript: &mut Transcript,
+    replace: impl FnOnce(&mut SessionMessageCompactionRunning) -> SessionMessageCompaction,
+) -> Option<SessionMessageID> {
+    let position = running_compaction(transcript)?;
+    let row = &mut transcript.items_mut()[position];
+    let SessionMessageInfo::Compaction(SessionMessageCompaction::Running(current)) = row else { return None };
+    let id = current.id.clone();
+    *row = SessionMessageInfo::Compaction(replace(current));
+    Some(id)
 }
 
 fn running_compaction(transcript: &Transcript) -> Option<usize> {
@@ -1314,7 +1372,7 @@ fn last_reasoning(assistant: &mut SessionMessageAssistant) -> Option<&mut Sessio
 pub(crate) struct HeadRead {
     ticket: u64,
     created: Vec<(String, i64)>,
-    edits: Vec<V2Event>,
+    edits: Vec<Arc<V2Event>>,
     overflowed: bool,
 }
 
@@ -1406,7 +1464,7 @@ impl State {
         let Some(record) = self.sessions.get_mut(session).filter(|record| record.reattaching) else { return };
         record.reattaching = false;
         if let Some(transcript) = &mut record.transcript {
-            transcript.retain(|item| outbox.contains(item.id()));
+            transcript.retain_ids(outbox);
         }
         self.touch(session, Touched::SHAPE);
     }
@@ -1439,27 +1497,40 @@ impl State {
             .collect()
     }
 
-    /// Copies back only the emptied tool files of a message read again: live events may have moved the message on
-    /// since the server read it.
+    /// Restores content only for tools whose file data was dropped, leaving their live state and other tools alone.
     pub(crate) fn restore_files(&mut self, session: &SessionID, message: &SessionMessageID, item: SessionMessageInfo) {
-        let SessionMessageInfo::Assistant(fetched) = item else { return };
+        let SessionMessageInfo::Assistant(mut fetched) = item else { return };
         if self.omit_file_data {
             return;
         }
         self.edit_assistant(session, message, |assistant| {
-            for part in &mut assistant.content {
-                let SessionMessageAssistantContentItem::Tool(tool) = part else { continue };
+            for at in 0..assistant.content.len() {
+                let (before, after) = assistant.content.split_at_mut(at + 1);
+                let SessionMessageAssistantContentItem::Tool(tool) = &mut before[at] else { continue };
                 if !has_dropped_file(tool) {
                     continue;
                 }
-                let content = fetched.content.iter().rev().find_map(|other| match other {
+                let other = fetched.content.iter_mut().rev().find_map(|part| match part {
                     SessionMessageAssistantContentItem::Tool(other) if other.id == tool.id => Some(other),
                     _ => None,
                 });
-                let Some(content) = content.and_then(tool_content) else { continue };
+                let content = other.and_then(|other| match &mut other.state {
+                    SessionMessageAssistantToolState::Completed(state) => Some(&mut state.content),
+                    SessionMessageAssistantToolState::Error(state) => state.content.as_mut(),
+                    _ => None,
+                });
+                let Some(content) = content else { continue };
+                // The fetched copy is only needed again for another dropped row of this tool.
+                let content = if after.iter().any(|part| {
+                    matches!(part, SessionMessageAssistantContentItem::Tool(later) if later.id == tool.id && has_dropped_file(later))
+                }) {
+                    content.clone()
+                } else {
+                    std::mem::take(content)
+                };
                 match &mut tool.state {
-                    SessionMessageAssistantToolState::Completed(state) => state.content = content.to_vec(),
-                    SessionMessageAssistantToolState::Error(state) => state.content = Some(content.to_vec()),
+                    SessionMessageAssistantToolState::Completed(state) => state.content = content,
+                    SessionMessageAssistantToolState::Error(state) => state.content = Some(content),
                     _ => {}
                 }
             }
@@ -1480,7 +1551,7 @@ impl State {
 
     /// Where a load that read from `page` goes on: `None` while `page` is current, so its pages publish; else from
     /// the cursor a refresh left, `Some(None)` when none is left.
-    pub(crate) fn page_moved(&self, session: &SessionID, page: &Page) -> Option<Option<Page>> {
+    fn page_moved(&self, session: &SessionID, page: &Page) -> Option<Option<Page>> {
         let record = self.sessions.get(session);
         let current = record.and_then(|session| session.cursor.as_ref());
         let incarnation = self.incarnation(session);
@@ -1493,20 +1564,21 @@ impl State {
 
     /// Publishes older pages read from `page`, oldest last in `fetched`, while `page` is current; with `keep`, then
     /// drops the newest pages past it (see [`State::trim`]).
-    pub(crate) fn complete_older(&mut self, session: &SessionID, page: &Page, older: Older) {
-        if self.page_moved(session, page).is_none() {
+    pub(crate) fn complete_older(&mut self, session: &SessionID, page: &Page, older: Older) -> Option<Option<Page>> {
+        let moved = self.page_moved(session, page);
+        if moved.is_none() {
             self.prepend_older(session, older);
         }
+        moved
     }
 
     fn prepend_older(&mut self, session: &SessionID, older: Older) {
-        let fetched: Vec<_> = older.fetched.into_iter().map(|item| self.stored(item)).collect();
+        let omit_files = self.omit_file_data;
         let key = self.sessions.entry(session);
         let record = &mut self.sessions[key];
         let transcript = record.transcript.get_or_insert_default();
-        let prepended: Vec<_> = fetched.into_iter().rev().filter(|item| !transcript.contains(item.id())).collect();
-        let added = prepended.len();
-        transcript.prepend(prepended);
+        let added =
+            transcript.prepend_missing(older.fetched.into_iter().rev(), |item| prepare_stored(item, omit_files));
         if let Anchor::Prefix(n) = &mut record.anchored {
             *n += added;
         }
@@ -1564,15 +1636,17 @@ pub(crate) struct Cut {
     older: bool,
 }
 
-/// The two edges of a page, newest first in `data`, with the cursors past its oldest and its newest message.
+/// The two edges of a page in server order (`asc`: oldest first), with cursors past the oldest and newest message.
 pub(crate) fn page_cuts(
     data: &[SessionMessageInfo],
     older: Option<String>,
     newer: Option<String>,
     asc: bool,
 ) -> Vec<Cut> {
-    let oldest = data.last().zip(older).map(|(item, cursor)| (item, cursor, true));
-    let newest = data.first().zip(newer).map(|(item, cursor)| (item, cursor, false));
+    let (first, last) = (data.first(), data.last());
+    let (old, new) = if asc { (first, last) } else { (last, first) };
+    let oldest = old.zip(older).map(|(item, cursor)| (item, cursor, true));
+    let newest = new.zip(newer).map(|(item, cursor)| (item, cursor, false));
     oldest
         .into_iter()
         .chain(newest)
@@ -1615,7 +1689,7 @@ impl State {
     fn trim(&mut self, key: SessionKey, keep: &Keep, older: bool) {
         let record = &mut self.sessions[key];
         let Some(transcript) = &mut record.transcript else { return };
-        let (Some(&first), Some(&last)) = (transcript.index.get(&keep.oldest), transcript.index.get(&keep.newest))
+        let (Some(first), Some(last)) = (transcript.id_position(&keep.oldest), transcript.id_position(&keep.newest))
         else {
             return;
         };
@@ -1627,7 +1701,7 @@ impl State {
             .cuts
             .iter()
             .filter(|cut| cut.older == older)
-            .filter_map(|cut| Some((*transcript.index.get(&cut.id)?, cut)))
+            .filter_map(|cut| Some((transcript.id_position(&cut.id)?, cut)))
             .filter(
                 |(at, _)| if older { *at > 0 && at + margin <= first } else { *at >= last + margin && at + 1 < len },
             )
@@ -1714,18 +1788,25 @@ impl State {
         // The page around a message keeps the window short of the tail even when it is the newest page: a newer read
         // then finds nothing and reads the tail again, with what live events added meanwhile.
         let full = read.around || page.data.len() >= PAGE_SIZE as usize;
-        let mut data: Vec<_> = page.data.into_iter().map(|item| self.stored(item)).collect();
-        if asc {
-            data.reverse();
-        }
+        let mut data = page.data;
         let cuts = page_cuts(&data, older.clone(), newer.clone(), asc);
         if read.cursor.is_none() && !full {
             // The page is the whole session: what it holds before the loaded messages is their older history.
+            if asc {
+                data.reverse();
+            }
             return self.prepend_older(session, Older { fetched: data, cuts, next: None, keep: None });
+        }
+        // Prepare newest first as before, without reversing a page already in publication order.
+        let prepare = |item: &mut SessionMessageInfo| prepare_stored(item, self.omit_file_data);
+        if asc {
+            data.iter_mut().rev().for_each(prepare);
+        } else {
+            data.iter_mut().for_each(prepare);
+            data.reverse();
         }
         let record = &mut self.sessions[key];
         let transcript = record.transcript.get_or_insert_default();
-        data.reverse();
         if read.cursor.is_none() {
             transcript.replace(data);
             transcript.streaming.clear();
@@ -1834,7 +1915,7 @@ mod tests {
         }
         let [a, b, c] = ["a", "b", "c"].map(|id| transcript.key(id).unwrap());
         transcript.remove("a");
-        transcript.prepend(vec![message("z")]);
+        assert_eq!(transcript.prepend_missing([message("z")], |_| {}), 1);
         let z = transcript.key("z").unwrap();
         transcript.replace(vec![message("b"), message("d"), message("c")]);
         assert_eq!((transcript.key("b"), transcript.key("c")), (Some(b), Some(c)));
@@ -1845,4 +1926,100 @@ mod tests {
             assert_eq!(transcript.position(*key), Some(position));
         }
     }
+
+    #[test]
+    fn older_rows_restore_an_unindexed_duplicate_survivor() {
+        let mut transcript = Transcript::default();
+        transcript.replace(vec![message("duplicate"), message("duplicate"), message("tail")]);
+        let [first, second, _] = <[MessageKey; 3]>::try_from(transcript.keys()).unwrap();
+        assert_eq!(transcript.key("duplicate"), Some(second));
+        transcript.truncate(1);
+        assert_eq!(transcript.key("duplicate"), None);
+        assert_eq!(transcript.prepend_missing([], |_| {}), 0);
+        assert_eq!(transcript.key("duplicate"), Some(first));
+    }
+
+    #[test]
+    fn older_rows_preserve_newest_occurrence_and_resident_keys() {
+        let mut transcript = Transcript::default();
+        transcript.append(message("tail"));
+        let tail = transcript.key("tail").unwrap();
+        assert_eq!(transcript.prepend_missing([message("new"), message("new"), message("tail")], |_| {}), 2);
+        assert_eq!(transcript.key("new"), Some(transcript.keys()[1]));
+        assert_eq!(transcript.key("tail"), Some(tail));
+        assert_eq!(transcript.position(tail), Some(2));
+    }
+
+    fn restore_assistant(parts: &[(&str, &str, &str)]) -> SessionMessageInfo {
+        let content = parts
+            .iter()
+            .map(|&(id, status, uri)| {
+                let content = vec![ToolContent::File(ToolFileContent {
+                    uri: uri.into(), mime: "image/png".into(), ..Default::default()
+                })];
+                let state = match status {
+                    "error" => SessionMessageAssistantToolState::Error(SessionMessageToolStateError {
+                        content: Some(content), ..Default::default()
+                    }),
+                    "no-file-error" => SessionMessageAssistantToolState::Error(Default::default()),
+                    "running" => SessionMessageAssistantToolState::Running(Default::default()),
+                    _ => SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
+                        content, ..Default::default()
+                    }),
+                };
+                SessionMessageAssistantContentItem::Tool(SessionMessageAssistantTool {
+                    r#type: Default::default(), id: id.into(), name: "fixture".into(), executed: None,
+                    native: None, state, time: Default::default(),
+                })
+            })
+            .collect();
+        SessionMessageInfo::Assistant(SessionMessageAssistant {
+            id: SessionMessageID("msg_fixture".into()), content, ..Default::default()
+        })
+    }
+
+    fn restored_uri(message: &SessionMessageInfo, at: usize) -> Option<&str> {
+        let SessionMessageInfo::Assistant(assistant) = message else { return None };
+        let SessionMessageAssistantContentItem::Tool(tool) = assistant.content.get(at)? else { return None };
+        let ToolContent::File(file) = tool_content(tool)?.first()? else { return None };
+        Some(&file.uri)
+    }
+
+    #[test]
+    fn restoring_tool_file_data_moves_the_latest_payload_after_its_last_target() {
+        let (mut state, session, message) = (State::default(), SessionID::from("ses_fixture"), SessionMessageID("msg_fixture".into()));
+        let placeholder = "data:image/png;base64,";
+        state.transcript_mut(&session).append(restore_assistant(&[
+            ("duplicate", "completed", placeholder),
+            ("duplicate", "error", placeholder),
+            ("duplicate", "completed", "data:image/png;base64,unchanged"),
+            ("older-only", "completed", placeholder),
+            ("error-without-file", "error", placeholder),
+            ("unique", "completed", placeholder),
+        ]));
+        let newest = format!("{placeholder}{}", "A".repeat(4 * 1024 * 1024));
+        let fetched = restore_assistant(&[
+            ("duplicate", "completed", "data:image/png;base64,earlier"),
+            ("duplicate", "error", &newest),
+            ("older-only", "completed", &newest),
+            ("older-only", "running", ""),
+            ("error-without-file", "completed", &newest),
+            ("error-without-file", "no-file-error", ""),
+            ("unique", "completed", &newest),
+        ]);
+        let last_source = restored_uri(&fetched, 1).unwrap().as_ptr();
+        let unique_source = restored_uri(&fetched, 6).unwrap().as_ptr();
+        state.restore_files(&session, &message, fetched);
+        let restored = state.message(&session, message.as_str()).unwrap();
+        assert_eq!(restored_uri(restored, 0), Some(newest.as_str()));
+        assert_eq!(restored_uri(restored, 1), Some(newest.as_str()));
+        assert_ne!(restored_uri(restored, 0).unwrap().as_ptr(), last_source);
+        assert_eq!(restored_uri(restored, 1).unwrap().as_ptr(), last_source, "last recipient keeps the fetched allocation");
+        assert_eq!(restored_uri(restored, 2), Some("data:image/png;base64,unchanged"));
+        assert_eq!(restored_uri(restored, 3), Some(placeholder));
+        assert_eq!(restored_uri(restored, 4), Some(placeholder));
+        assert_eq!(restored_uri(restored, 5), Some(newest.as_str()));
+        assert_eq!(restored_uri(restored, 5).unwrap().as_ptr(), unique_source);
+    }
+
 }

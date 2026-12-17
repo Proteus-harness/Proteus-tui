@@ -861,13 +861,13 @@ impl Inner {
         };
         let display = match (&catalog, &selection) {
             (Some(catalog), Some(selection)) => {
-                let (model, provider) = catalog.labels(selection.model.as_ref());
+                let (model, provider, variant) = catalog.model_display(selection.model.as_ref());
                 Display {
                     agent: Some(opencode_ui::tool_info::titlecase(selection.agent.id.as_str())),
                     auto: tui.config().permissions == Permissions::Autoaccept,
                     model,
                     provider,
-                    variant: selection.model.as_ref().and_then(|model| catalog.effort(model)),
+                    variant,
                     limit: tui.local.limit_label(),
                 }
             }

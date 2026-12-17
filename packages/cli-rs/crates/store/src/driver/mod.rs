@@ -378,9 +378,9 @@ impl Data {
         let key = store.read_key(read);
         let (token, wait) = match store.start_read(key) {
             Start::Done => return futures_util::future::ready(Ok(())).boxed().shared(),
-            Start::Join(token) => return store.tasks().reads[&token].clone(),
+            Start::Join(token) => return store.tasks().unit[&token].clone(),
             Start::Run(token) => (token, None),
-            Start::After(token, stale) => (token, Some(store.tasks().reads[&stale].clone())),
+            Start::After(token, stale) => (token, Some(store.tasks().unit[&stale].clone())),
         };
         let ticket = Ticket { key, token };
         let start = match wait {
@@ -408,12 +408,12 @@ impl Data {
             remote
                 .call(move |data| {
                     data.finish(completion, |tasks| {
-                        tasks.reads.remove(&token);
+                        tasks.unit.remove(&token);
                     })
                 })
                 .await?
         });
-        store.tasks().reads.insert(token, task.clone());
+        store.tasks().unit.insert(token, task.clone());
         task
     }
 
@@ -472,8 +472,15 @@ impl Data {
                     at = end;
                     continue;
                 }
-                if let Some(event) = batch[at].event() {
-                    store.state.apply(event, effects);
+                let payload = &mut batch[at];
+                if let Some(event) = payload.event() {
+                    if let Some(edits) = store.state.edit_log(event) {
+                        let event = payload.share_edit();
+                        edits.push(Arc::clone(event));
+                        store.state.apply(event, effects);
+                    } else {
+                        store.state.apply(event, effects);
+                    }
                 }
                 at += 1;
             }
@@ -481,11 +488,17 @@ impl Data {
         self.inner.joined.set(text);
         let mut told = false;
         for Payload(kind, _) in batch.drain(..) {
-            let Kind::Event(event) = kind else { continue };
-            if Delta::of(&event).is_some() {
-                // A delta of a session whose messages are not loaded changes nothing, and is kept all the same.
-                told |= self.inner.deltas.keep(event);
-            } else if self.listens(&event) {
+            let signal = match kind {
+                Kind::Event(event) if Delta::of(&event).is_some() => {
+                    // Keep a listened delta even if its session has no loaded messages.
+                    told |= self.inner.deltas.keep(event);
+                    None
+                }
+                Kind::Event(event) => self.listens(&event).then_some(event),
+                Kind::Retained(event) => self.listens(&event).then(|| Arc::unwrap_or_clone(event)),
+                Kind::Hot(..) | Kind::Moving => None,
+            };
+            if let Some(event) = signal {
                 self.inner.signals.borrow_mut().push(event);
                 told = true;
             }
@@ -527,12 +540,8 @@ pub(crate) struct Store {
 /// the write that settles its work in the state, so a token the state holds always finds its task.
 #[derive(Default)]
 pub(crate) struct Tasks {
-    /// Keyed loads.
-    pub(crate) reads: HashMap<u64, Task<()>>,
-    /// Optimistic creations: what admissions to the session wait for.
-    pub(crate) creations: HashMap<u64, Task<()>>,
-    /// Admissions: what the next admission of the session waits for.
-    pub(crate) sends: HashMap<u64, Task<()>>,
+    /// Keyed reads and the unit gates for creation and admission share the state's token space.
+    pub(crate) unit: HashMap<u64, Task<()>>,
     /// Older-page loads.
     pub(crate) loads: HashMap<u64, Task<bool>>,
     /// Compactions: a second gesture returns the same request.

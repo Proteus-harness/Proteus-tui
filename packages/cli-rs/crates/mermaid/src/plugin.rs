@@ -8,7 +8,7 @@ use opencode_plugin_abi::{Color, Fenced, Plugin, Rgba, Setup, Span};
 
 use crate::flowchart::drawing::{bold, italic};
 use crate::render::layout_width;
-use crate::{Diagram, Kind, Palette, Rendered, draws, render};
+use crate::{Diagram, Kind, Palette, Rendered, Run, draws, render};
 
 pub const ID: &str = "opencode.merman";
 
@@ -64,26 +64,27 @@ fn register(setup: &mut Setup, shown: Shown) {
             }
         };
         shown.insert(fence.key, Drew { kind: diagram.kind, code: fence.code.clone(), width, palette });
-        fenced(&diagram)
+        fence_rows(diagram.lines.into_iter().map(IntoIterator::into_iter))
     });
 }
 
 /// A diagram's rows as the host draws them. TS sets one row of top margin, which Core's Markdown uses as the gap
 /// before the block; the Rust Markdown puts that gap between blocks itself.
 pub fn fenced(diagram: &Diagram) -> Fenced {
-    let lines = diagram
-        .lines
-        .iter()
+    fence_rows(diagram.lines.iter().map(|row| row.iter().cloned()))
+}
+
+fn fence_rows(rows: impl Iterator<Item = impl Iterator<Item = Run>>) -> Fenced {
+    let lines = rows
         .map(|line| {
-            line.iter()
-                .map(|run| Span {
-                    fg: run.fg.map(Color::Rgba),
-                    bg: run.bg.map(Color::Rgba),
-                    italic: run.attributes & italic() != 0,
-                    bold: run.attributes & bold() != 0,
-                    ..Span::new(run.text.clone())
-                })
-                .collect()
+            line.map(|run| Span {
+                fg: run.fg.map(Color::Rgba),
+                bg: run.bg.map(Color::Rgba),
+                italic: run.attributes & italic() != 0,
+                bold: run.attributes & bold() != 0,
+                ..Span::new(run.text)
+            })
+            .collect()
         })
         .collect();
     // TS `TextRenderable`'s default fg, which unstyled cells (blank interiors, run gaps) keep.

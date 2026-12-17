@@ -96,7 +96,7 @@ fn enabled(tui: &Tui) -> bool {
 pub(super) fn display_title(title: Option<&str>) -> String {
     let Some(title) = title else { return APP_NAME.to_owned() };
     let plain = opencode_ui::terminal_text(title);
-    let clean = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = opencode_ui::locale::single_line(&plain);
     let name = clean.strip_prefix(APP_NAME).and_then(|rest| rest.strip_prefix(" · ")).unwrap_or(&clean);
     if name.is_empty() || name == APP_NAME || is_fallback(name) {
         return APP_NAME.to_owned();

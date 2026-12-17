@@ -166,38 +166,34 @@ impl<S: Copy + PartialEq> Canvas<S> {
     /// The styled runs of each row: cells with equal `key` join one run. A row ends at its last non-blank
     /// cell or after the styled blanks that follow it.
     pub fn runs<K: PartialEq>(&self, trim: Trim, key: impl Fn(&Cell<S>) -> K) -> Vec<Vec<(String, &Cell<S>)>> {
+        self.run_rows(trim, key).collect()
+    }
+
+    pub(crate) fn run_rows<K: PartialEq>(
+        &self,
+        trim: Trim,
+        key: impl Fn(&Cell<S>) -> K,
+    ) -> impl Iterator<Item = Vec<(String, &Cell<S>)>> {
         let (start, end) = self.row_range(trim);
-        (start..end)
-            .map(|row_index| {
-                let row = &self.cells[row_index];
-                let mut row_end = self.row_ends[row_index] as usize;
-                while row_end < row.len() && row[row_end].style.is_some() {
-                    row_end += 1;
-                }
-                let mut runs: Vec<(String, &Cell<S>)> = Vec::new();
-                let mut current: Option<(&Cell<S>, K)> = None;
+        (start..end).map(move |row_index| {
+            let row = &self.cells[row_index];
+            let mut row_end = self.row_ends[row_index] as usize;
+            while row_end < row.len() && row[row_end].style.is_some() {
+                row_end += 1;
+            }
+            let mut runs = Vec::new();
+            let mut cells = row[..row_end].iter().map(|cell| (cell, key(cell))).peekable();
+            while let Some((first, k)) = cells.next() {
                 let mut text = String::new();
-                for cell in &row[..row_end] {
-                    let next = key(cell);
-                    let same = current.as_ref().is_some_and(|(_, key)| *key == next);
-                    if !same {
-                        if let Some((first, _)) = current.take()
-                            && !text.is_empty()
-                        {
-                            runs.push((std::mem::take(&mut text), first));
-                        }
-                        text.clear();
-                        current = Some((cell, next));
-                    }
+                text.push_str(&first.ch);
+                while let Some((cell, _)) = cells.next_if(|(_, v)| k == *v) {
                     text.push_str(&cell.ch);
                 }
-                if let Some((first, _)) = current
-                    && !text.is_empty()
-                {
+                if !text.is_empty() {
                     runs.push((text, first));
                 }
-                runs
-            })
-            .collect()
+            }
+            runs
+        })
     }
 }

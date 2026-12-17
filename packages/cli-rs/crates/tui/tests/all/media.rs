@@ -26,6 +26,64 @@ fn fixture(name: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(std::fs::read(file).unwrap())
 }
 
+#[tokio::test]
+async fn picture_decodes_the_same_image_from_remote_and_local_sources() {
+    use opencode_api::client::Client;
+    use opencode_api::generated::AbsolutePath;
+    use opencode_api::memory::{Memory, Route as MemoryRoute};
+    use opencode_tui::media::files::{LIMITS, MediaFiles, Sources, image_bytes, picture};
+
+    let png = include_bytes!("fixtures/media/image.png");
+    let hash = "0".repeat(64);
+    let blob = format!("/api/experimental/media/{hash}");
+    let file = "/api/fs/read/photo.png";
+    let memory = Memory::new(vec![
+        MemoryRoute::body("GET", &blob, 200, Some("image/png"), &png[..]),
+        MemoryRoute::body("GET", file, 200, Some("image/png"), &png[..]),
+    ]);
+    let temp = opencode_util::temp::tempdir().unwrap();
+    let local = temp.path().join("photo.png");
+    std::fs::write(&local, png).unwrap();
+    let sources = Sources {
+        files: MediaFiles::new(temp.path().join("cache"), LIMITS),
+        local_server: false,
+        client: Client::with_transport("http://memory.invalid", Arc::new(memory.clone())).unwrap(),
+    };
+    let item = |uri: String| MediaItem {
+        id: "photo".into(),
+        kind: MediaKind::Image,
+        mime: "image/png".into(),
+        uri: uri.into(),
+        name: Some("photo.png".into()),
+        path: None,
+        source: None,
+        location: Some(LocationRef { directory: AbsolutePath("/project".into()), workspace_id: None }),
+    };
+    let media = item(format!("media:{hash}"));
+    let remote = item("file:///project/photo.png".into());
+    let data = item(format!("data:image/png;base64,{}", fixture("image.png")));
+    // A usable local path takes precedence over the remote URI.
+    let local = MediaItem { path: Some(local.to_string_lossy().into_owned()), ..remote.clone() };
+
+    for item in [media, remote, data, local] {
+        let raw: Vec<u8> = image_bytes(item.clone(), sources.clone()).await.unwrap();
+        assert_eq!(&raw[..], &png[..]);
+        for target in [None, Some((4, 4))] {
+            let pixels = picture(item.clone(), sources.clone(), target).await.unwrap();
+            let expected = match target {
+                None => opencode_plugin::image::decode(png),
+                Some(size) => opencode_plugin::image::thumbnail(png, size),
+            }
+            .unwrap();
+            assert_eq!((pixels.width, pixels.height, pixels.rgba), (expected.width, expected.height, expected.rgba));
+        }
+    }
+    let paths: Vec<_> = memory.requests().into_iter().map(|request| request.path).collect();
+    assert_eq!(paths, [blob.as_str(), blob.as_str(), blob.as_str(), file, file, file]);
+    let invalid = item("data:image/png;base64,AA==".into());
+    assert!(matches!(picture(invalid, sources, None).await, Err(error) if error == "The picture does not decode"));
+}
+
 const MIMES: &[&str] = &[
     "image/png",
     "IMAGE/JPEG",
@@ -728,7 +786,7 @@ fn posters_follow_a_tile_moved_without_a_scroll_or_resize() {
         location: None,
     };
     let height = 4;
-    strip.update(&[video], 60, height, std::rc::Rc::new(|_, _| {}));
+    strip.update(std::rc::Rc::new(vec![video]), 60, height, std::rc::Rc::new(|_, _| {}));
     let column = View::new(app.app())
         .absolute()
         .position(Edge::Left, 0)

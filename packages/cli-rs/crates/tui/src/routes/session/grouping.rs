@@ -94,9 +94,20 @@ impl Group {
 
     /// The rows below, depth first (`descendants`).
     pub fn entries(&self) -> Vec<&Spec> {
+        self.select_entries(Some)
+    }
+
+    fn select_entries<'a, T>(&'a self, mut select: impl FnMut(&'a Spec) -> Option<T>) -> Vec<T> {
         let mut entries = Vec::new();
-        self.each_entry(&mut |spec| entries.push(spec));
+        self.each_entry(&mut |spec| entries.extend(select(spec)));
         entries
+    }
+
+    fn thoughts_done(&self, index: Messages<'_>) -> bool {
+        self.children.iter().all(|node| match node {
+            Node::Entry(spec) => reasoning_done(spec, index),
+            Node::Group(group) => group.thoughts_done(index),
+        })
     }
 
     /// [`Self::entries`] one at a time.
@@ -287,12 +298,11 @@ pub fn partition_pending(specs: &mut [Spec], pending: &HashSet<&str>, index: Mes
             continue;
         }
         if group.kind == Kind::Exploration {
-            let (waiting, rest): (Vec<Node>, Vec<Node>) = std::mem::take(&mut group.children)
-                .into_iter()
-                .partition(|node| matches!(node, Node::Entry(spec) if blocked(spec)));
-            group.children = rest.into_iter().chain(waiting).collect();
+            let waiting: Vec<_> =
+                group.children.extract_if(.., |node| matches!(node, Node::Entry(spec) if blocked(spec))).collect();
+            group.children.extend(waiting);
         }
-        group.pending = group.entries().into_iter().filter(|spec| blocked(spec)).cloned().collect();
+        group.pending = group.select_entries(|spec| blocked(spec).then(|| spec.clone()));
     }
 }
 
@@ -304,7 +314,7 @@ fn path(spec: &Spec, index: Messages<'_>, verbosity: Verbosity) -> (&'static [Ki
             let message = index.get(*key);
             // A running compaction is pending and leaves the group before it open.
             let running = matches!(message, Some(SessionMessageInfo::Compaction(SessionMessageCompaction::Running(_))));
-            let path: &[Kind] = if instruction_paths(message).is_empty() {
+            let path: &[Kind] = if instruction_path_refs(message).next().is_none() {
                 &[]
             } else if low {
                 &[Kind::Activity, Kind::Instructions]
@@ -346,32 +356,39 @@ fn tool<'a>(index: Messages<'a>, message: MessageKey, part: &Part) -> Option<&'a
 }
 
 fn reasoning_done(spec: &Spec, index: Messages<'_>) -> bool {
-    let Spec::Part { message, part } = spec else { return false };
-    let Some(assistant) = index.assistant(*message) else { return false };
-    matches!(
-        part.resolve(assistant),
-        Some(SessionMessageAssistantContentItem::Reasoning(reasoning))
-            if reasoning.time.as_ref().is_some_and(|time| time.completed.is_some())
-    )
+    thought(index, spec).is_some_and(|(_, part)| part.time.as_ref().is_some_and(|time| time.completed.is_some()))
 }
 
 pub fn instruction_paths(message: Option<&SessionMessageInfo>) -> Vec<String> {
-    let Some(SessionMessageInfo::Synthetic(message)) = message else { return Vec::new() };
-    let Some(instruction) =
-        message.metadata.as_ref().and_then(|metadata| metadata.get("instruction")).and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    instruction
-        .get("paths")
-        .and_then(|paths| paths.as_array())
-        .map(|paths| paths.iter().filter_map(|path| path.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default()
+    instruction_path_refs(message).map(str::to_owned).collect()
 }
 
-pub fn exploration_label(tools: &[&SessionMessageAssistantTool], completed: bool) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for tool in tools {
+pub(super) fn instruction_path_refs(message: Option<&SessionMessageInfo>) -> impl Iterator<Item = &str> + Clone {
+    let metadata = match message {
+        Some(SessionMessageInfo::Synthetic(message)) => message.metadata.as_ref(),
+        _ => None,
+    };
+    metadata
+        .and_then(|metadata| metadata.get("instruction"))
+        .and_then(|instruction| instruction.as_object())
+        .and_then(|instruction| instruction.get("paths"))
+        .and_then(|paths| paths.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+#[derive(Default)]
+struct Exploration {
+    // At most the five distinct tool categories below, in order of first appearance.
+    counts: [(&'static str, usize); 5],
+    used: usize,
+    running: bool,
+}
+
+impl Exploration {
+    fn push(&mut self, tool: &SessionMessageAssistantTool) {
+        self.running |= tool.time.completed.is_none();
         let name = match ToolKind::of(&tool.name) {
             ToolKind::Grep | ToolKind::Glob | ToolKind::WebSearch => "search",
             ToolKind::WebFetch => "fetch",
@@ -379,20 +396,40 @@ pub fn exploration_label(tools: &[&SessionMessageAssistantTool], completed: bool
             ToolKind::Read => "read",
             _ => "generic",
         };
-        match counts.iter_mut().find(|(other, _)| *other == name) {
+        match self.counts[..self.used].iter_mut().find(|(other, _)| *other == name) {
             Some((_, count)) => *count += 1,
-            None => counts.push((name, 1)),
+            None => {
+                self.counts[self.used] = (name, 1);
+                self.used += 1;
+            }
         }
     }
-    let names: Vec<String> = counts
-        .iter()
-        .map(|(name, count)| match (*count, *name) {
-            (1, name) => format!("1 {name}"),
-            (count, name @ ("search" | "fetch")) => format!("{count} {name}es"),
-            (count, name) => format!("{count} {name}s"),
-        })
-        .collect();
-    format!("{}: {}", if completed { "Explored" } else { "Exploring" }, names.join(", "))
+
+    fn label(&self, completed: bool) -> String {
+        use std::fmt::Write as _;
+
+        let mut label = String::from(if completed { "Explored: " } else { "Exploring: " });
+        for (index, &(name, count)) in self.counts[..self.used].iter().enumerate() {
+            if index > 0 {
+                label.push_str(", ");
+            }
+            let suffix = match (count, name) {
+                (1, _) => "",
+                (_, "search" | "fetch") => "es",
+                _ => "s",
+            };
+            let _ = write!(label, "{count} {name}{suffix}");
+        }
+        label
+    }
+}
+
+pub fn exploration_label(tools: &[&SessionMessageAssistantTool], completed: bool) -> String {
+    let mut summary = Exploration::default();
+    for tool in tools {
+        summary.push(tool);
+    }
+    summary.label(completed)
 }
 
 pub enum Activity<'a> {
@@ -443,11 +480,15 @@ pub fn activity_summary(items: &[Activity<'_>], instructions: usize, closed: boo
             *count += 1;
         }
     };
+    let mut first_active = None;
     for item in items {
         let active = item.active(closed);
+        if active && first_active.is_none() {
+            first_active = Some(item);
+        }
         match item {
             Activity::Thought(_, part) => {
-                if !active && !reasoning::content(part).is_empty() {
+                if !active && !reasoning::shown(part).is_empty() {
                     add("thought");
                 }
             }
@@ -479,18 +520,21 @@ pub fn activity_summary(items: &[Activity<'_>], instructions: usize, closed: boo
             }
         }
     }
-    let label = counts
-        .iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(name, count)| format!("{count} {name}{}", if *count == 1 { "" } else { "s" }))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let active = items.iter().any(|item| item.active(closed));
-    if !label.is_empty() {
-        return (label, active);
+    use std::fmt::Write as _;
+
+    let mut label = String::new();
+    for (name, count) in counts.into_iter().filter(|(_, count)| *count > 0) {
+        if !label.is_empty() {
+            label.push_str(", ");
+        }
+        let _ = write!(label, "{count} {name}{}", if count == 1 { "" } else { "s" });
     }
-    let busy = items.iter().find(|item| item.active(closed)).map(busy_label).unwrap_or_default();
-    (busy, active)
+    if label.is_empty()
+        && let Some(item) = first_active
+    {
+        label = busy_label(item);
+    }
+    (label, first_active.is_some())
 }
 
 fn busy_label(item: &Activity<'_>) -> String {
@@ -576,11 +620,26 @@ enum ChildKey {
     Group(GroupId),
 }
 
-impl ChildKey {
-    fn new(node: &Node, mode: Mode, level: usize) -> Option<Self> {
+#[derive(Clone, Copy)]
+enum ChildSpec<'a> {
+    Entry(&'a Spec),
+    Group(&'a Group),
+}
+
+impl<'a> From<&'a Node> for ChildSpec<'a> {
+    fn from(node: &'a Node) -> Self {
         match node {
-            Node::Entry(spec) => entry_ref(spec).map(|(message, part)| Self::Entry(mode, message, part)),
-            Node::Group(group) => group.id(level).map(Self::Group),
+            Node::Entry(spec) => Self::Entry(spec),
+            Node::Group(group) => Self::Group(group),
+        }
+    }
+}
+
+impl ChildKey {
+    fn new(node: ChildSpec<'_>, mode: Mode, level: usize) -> Option<Self> {
+        match node {
+            ChildSpec::Entry(spec) => entry_ref(spec).map(|(message, part)| Self::Entry(mode, message, part)),
+            ChildSpec::Group(group) => group.id(level).map(Self::Group),
         }
     }
 }
@@ -715,14 +774,21 @@ impl GroupView {
             &inner.body,
             &inner.children,
             &body_cx,
-            children,
+            children.iter().map(ChildSpec::from),
             mode.unwrap_or(Mode::Normal),
             completed,
             pending,
         );
-        let waiting: Vec<Node> =
-            if outside { pending.iter().map(|spec| Node::Entry(spec.clone())).collect() } else { Vec::new() };
-        inner.children(&inner.outside, &inner.outside_children, cx, &waiting, Mode::Normal, completed, &[]);
+        let outside = if outside { pending } else { &[] };
+        inner.children(
+            &inner.outside,
+            &inner.outside_children,
+            cx,
+            outside.iter().map(ChildSpec::Entry),
+            Mode::Normal,
+            completed,
+            &[],
+        );
     }
 
     fn reasoning(
@@ -733,44 +799,45 @@ impl GroupView {
         expanded: bool,
         grouped: bool,
     ) -> (Option<Header>, Option<Mode>) {
-        let thoughts: Vec<_> = group
-            .entries()
-            .into_iter()
-            .filter_map(|spec| thought(cx, spec))
-            .filter(|(_, part)| !reasoning::content(part).is_empty())
-            .collect();
-        if thoughts.is_empty() {
-            return (None, None);
-        }
+        let mut last = None;
+        let mut count = 0;
+        let mut total = -0.0_f64;
+        group.each_entry(&mut |spec| {
+            let Some((message, part)) = thought(cx.lookup, spec) else { return };
+            let shown = reasoning::shown(part);
+            if shown.is_empty() {
+                return;
+            }
+            count += 1;
+            last = Some((message, part, shown));
+            if grouped
+                && let Some(time) = &part.time
+                && let Some(completed) = time.completed
+            {
+                total += (completed - time.created).max(0.0);
+            }
+        });
+        let Some((message, part, shown)) = last else { return (None, None) };
         if !grouped {
             return (None, Some(Mode::Normal));
         }
         let mut latest = self.0.latest.borrow_mut();
-        if let Some((message, part)) = thoughts.last() {
-            match reasoning::summary(&reasoning::content(part)) {
-                Some(title) => *latest = Some(title),
-                None if part.time.as_ref().and_then(|time| time.completed).is_some()
-                    || message.time.completed.is_some() =>
-                {
-                    *latest = None
-                }
-                None => {}
+        match reasoning::summary(&shown) {
+            Some(title) => *latest = Some(title),
+            None if part.time.as_ref().and_then(|time| time.completed).is_some()
+                || message.time.completed.is_some() =>
+            {
+                *latest = None
             }
+            None => {}
         }
-        let total: f64 = thoughts
-            .iter()
-            .filter_map(|(_, part)| {
-                let time = part.time.as_ref()?;
-                Some((time.completed? - time.created).max(0.0))
-            })
-            .sum();
         let label = if completed {
             let mut label = "Thought".to_owned();
             if let (false, Some(title)) = (expanded, latest.as_ref()) {
                 label.push_str(&format!(": {title}"));
             }
-            if thoughts.len() > 1 {
-                label.push_str(&format!(" · {} steps", thoughts.len()));
+            if count > 1 {
+                label.push_str(&format!(" · {count} steps"));
             }
             if total > 0.0 {
                 label.push_str(&format!(" · {}", duration(total)));
@@ -803,25 +870,22 @@ impl GroupView {
         if !grouped {
             return (None, Some(Mode::Normal));
         }
-        let tools: Vec<_> = group
-            .entries()
-            .into_iter()
-            .filter(|spec| !pending.contains(spec))
-            .filter_map(|spec| match spec {
-                Spec::Part { message, part } => match part.resolve(cx.assistant(*message)?)? {
-                    SessionMessageAssistantContentItem::Tool(tool) => Some(tool),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        if tools.is_empty() {
+        let mut summary = Exploration::default();
+        group.each_entry(&mut |spec| {
+            if !pending.contains(spec)
+                && let Spec::Part { message, part } = spec
+                && let Some(tool) = tool(cx.lookup, *message, part)
+            {
+                summary.push(tool);
+            }
+        });
+        if summary.used == 0 {
             return (None, None);
         }
-        let completed = completed || tools.iter().all(|tool| tool.time.completed.is_some());
+        let completed = completed || !summary.running;
         let header = Header {
             icon: if completed { opencode_ui::disclosure(expanded) } else { "✱" },
-            label: exploration_label(&tools, completed),
+            label: summary.label(completed),
             spinner: !completed,
             color: HeaderColor::Muted,
         };
@@ -836,21 +900,21 @@ impl GroupView {
         expanded: bool,
         pending: &[Spec],
     ) -> (Option<Header>, Option<Mode>) {
-        let entries = group.entries();
-        let items: Vec<_> = entries
-            .iter()
-            .filter(|spec| !pending.contains(spec))
-            .filter_map(|spec| {
-                let Spec::Part { message, part } = spec else { return None };
-                let assistant = cx.assistant(*message)?;
-                match part.resolve(assistant)? {
-                    SessionMessageAssistantContentItem::Reasoning(part) => Some(Activity::Thought(assistant, part)),
-                    SessionMessageAssistantContentItem::Tool(tool) => Some(Activity::Tool(tool)),
-                    _ => None,
-                }
-            })
-            .collect();
-        let files = instruction_files(cx, &entries);
+        let mut files = Vec::new();
+        let items = group.select_entries(|spec| {
+            collect_instructions(cx, spec, &mut files);
+            if pending.contains(spec) {
+                return None;
+            }
+            let Spec::Part { message, part } = spec else { return None };
+            let assistant = cx.assistant(*message)?;
+            match part.resolve(assistant)? {
+                SessionMessageAssistantContentItem::Reasoning(part) => Some(Activity::Thought(assistant, part)),
+                SessionMessageAssistantContentItem::Tool(tool) => Some(Activity::Tool(tool)),
+                _ => None,
+            }
+        });
+        let files = distinct_files(files);
         if files == 0
             && pending.is_empty()
             && let Some(failed) = finished_tools(&items)
@@ -880,7 +944,9 @@ impl GroupView {
     }
 
     fn instructions(&self, cx: &Context<'_>, group: &Group, expanded: bool) -> (Option<Header>, Option<Mode>) {
-        let files = instruction_files(cx, &group.entries());
+        let mut files = Vec::new();
+        group.each_entry(&mut |spec| collect_instructions(cx, spec, &mut files));
+        let files = distinct_files(files);
         let header = Header {
             icon: "◈",
             label: format!("Instructions: {files} {}", if files == 1 { "file" } else { "files" }),
@@ -906,26 +972,24 @@ impl GroupView {
 }
 
 fn thought<'a>(
-    cx: &'a Context<'_>,
+    index: Messages<'a>,
     spec: &Spec,
 ) -> Option<(&'a SessionMessageAssistant, &'a SessionMessageAssistantReasoning)> {
     let Spec::Part { message, part } = spec else { return None };
-    let assistant = cx.assistant(*message)?;
+    let assistant = index.assistant(*message)?;
     match part.resolve(assistant)? {
         SessionMessageAssistantContentItem::Reasoning(part) => Some((assistant, part)),
         _ => None,
     }
 }
 
-fn instruction_files(cx: &Context<'_>, entries: &[&Spec]) -> usize {
-    let mut files: Vec<String> = entries
-        .iter()
-        .filter_map(|spec| match spec {
-            Spec::Message(key) => Some(instruction_paths(cx.message(*key))),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+fn collect_instructions<'a>(cx: &'a Context<'_>, spec: &Spec, files: &mut Vec<&'a str>) {
+    if let Spec::Message(key) = spec {
+        files.extend(instruction_path_refs(cx.message(*key)));
+    }
+}
+
+fn distinct_files(mut files: Vec<&str>) -> usize {
     files.sort();
     files.dedup();
     files.len()
@@ -958,20 +1022,20 @@ impl Inner {
     /// Mounts `nodes` in `target` in order, reusing the children in `store` that are still there, and leaves out
     /// the rows in `pending` (`Children`).
     #[allow(clippy::too_many_arguments)]
-    fn children(
+    fn children<'a>(
         &self,
         target: &View,
         store: &RefCell<Vec<(ChildKey, Child)>>,
         cx: &Context<'_>,
-        nodes: &[Node],
+        mut nodes: impl Iterator<Item = ChildSpec<'a>> + Clone,
         mode: Mode,
         completed: bool,
         pending: &[Spec],
     ) {
-        let waiting = |node: &Node| matches!(node, Node::Entry(spec) if pending.contains(spec));
+        let waiting = |node: ChildSpec<'_>| matches!(node, ChildSpec::Entry(spec) if pending.contains(spec));
         let mut children = store.borrow_mut();
         let mut old = std::mem::take(&mut *children);
-        for (index, node) in nodes.iter().enumerate() {
+        while let Some(node) = nodes.next() {
             if waiting(node) {
                 continue;
             }
@@ -981,35 +1045,30 @@ impl Inner {
                 Some(position) => old.remove(position),
                 None => {
                     let child = match node {
-                        Node::Entry(_) if mode == Mode::Thought => Child::Thought(Thought::new(cx)),
-                        Node::Entry(spec) => {
+                        ChildSpec::Entry(_) if mode == Mode::Thought => Child::Thought(Thought::new(cx)),
+                        ChildSpec::Entry(spec) => {
                             let row = Row::new(cx, spec);
                             row.wrapper.margin_edge(Edge::Top, 0);
                             Child::Row(Box::new(row))
                         }
-                        Node::Group(_) => Child::Group(GroupView::new(cx, level)),
+                        ChildSpec::Group(_) => Child::Group(GroupView::new(cx, level)),
                     };
                     (key, child)
                 }
             };
             match (&child, node) {
-                (Child::Row(row), Node::Entry(spec)) => row.update(cx, spec),
-                (Child::Thought(view), Node::Entry(spec)) => {
-                    if let Some((message, part)) = thought(cx, spec) {
+                (Child::Row(row), ChildSpec::Entry(spec)) => row.update(cx, spec),
+                (Child::Thought(view), ChildSpec::Entry(spec)) => {
+                    if let Some((message, part)) = thought(cx.lookup, spec) {
                         view.update(message, part, cx.conceal);
                     }
                 }
-                (Child::Group(view), Node::Group(group)) => {
+                (Child::Group(view), ChildSpec::Group(group)) => {
                     // A nested group closes when its parent did, when anything but a pending row follows it, or
                     // when every thought in it finished.
                     let completed = completed
-                        || nodes[index + 1..].iter().any(|next| !waiting(next))
-                        || (group.kind == Kind::Reasoning
-                            && group.entries().iter().all(|spec| {
-                                thought(cx, spec).is_some_and(|(_, part)| {
-                                    part.time.as_ref().and_then(|time| time.completed).is_some()
-                                })
-                            }));
+                        || nodes.clone().any(|next| !waiting(next))
+                        || (group.kind == Kind::Reasoning && group.thoughts_done(cx.lookup));
                     view.render(cx, group, completed, pending, false);
                 }
                 _ => {}

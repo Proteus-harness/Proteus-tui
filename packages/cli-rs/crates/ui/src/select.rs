@@ -335,7 +335,8 @@ struct State<T> {
     selected: usize,
     selection: Option<(T, Option<String>)>,
     reset_selection: bool,
-    grouped: Vec<(String, Vec<usize>)>,
+    /// Each nonempty group's name and first position in flat, in first-seen order.
+    sections: Vec<(String, usize)>,
     flat: Vec<usize>,
     filtered: Vec<SelectOption<T>>,
     /// Where each position's entry starts, its category header included, and last the list's height.
@@ -481,7 +482,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
             selected: 0,
             selection: None,
             reset_selection: false,
-            grouped: Vec::new(),
+            sections: Vec::new(),
             flat: Vec::new(),
             filtered: Vec::new(),
             starts: vec![0],
@@ -659,6 +660,11 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         self.0.state.borrow().filtered.clone()
     }
 
+    /// The value of the first filtered option, independent of the selected row.
+    pub fn first_filtered_value(&self) -> Option<T> {
+        self.0.state.borrow().filtered.first().map(|option| option.value.clone())
+    }
+
     pub fn selected(&self) -> Option<SelectOption<T>> {
         let state = self.0.state.borrow();
         state.flat.get(state.selected).map(|&index| state.filtered[index].clone())
@@ -768,9 +774,11 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         self.0.state.borrow().flat.len()
     }
 
-    // `filtered`, `grouped`, and `flat` from the options for the current filter.
+    // `filtered`, `sections`, and `flat` from the options for the current filter.
     fn recompute(&self, options: Vec<SelectOption<T>>) {
         let props = self.props();
+        // Keep the unselected options until the state borrow ends, like other source rows.
+        let _unranked;
         let mut state = self.0.state.borrow_mut();
         let filter = state.filter.clone();
         let filtered: Vec<SelectOption<T>> = match &props.search {
@@ -786,21 +794,31 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                     kept.retain(|x| !x.disabled);
                     kept
                 } else {
-                    let options: Vec<&SelectOption<T>> = options.iter().filter(|x| !x.disabled).collect();
-                    fuzzy::go_cached(
+                    let ranked = fuzzy::go_cached(
                         &mut self.0.prepared.borrow_mut(),
                         &needle,
                         &options,
                         |option| {
+                            if option.disabled {
+                                return [None; 3];
+                            }
                             [Some(option.title.as_str()), option.category.as_deref(), option.search_text.as_deref()]
                         },
                         // Title matches weigh twice as much as category and search text.
                         |scores| scores[0] * 2.0 + scores[1] + scores[2],
                         props.filter_threshold,
-                    )
-                    .into_iter()
-                    .map(|index| options[index].clone())
-                    .collect()
+                    );
+                    if ranked.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut source: Vec<_> = options.into_iter().map(Some).collect();
+                        let found = ranked
+                            .into_iter()
+                            .map(|index| source[index].take().expect("one result per option"))
+                            .collect();
+                        _unranked = source;
+                        found
+                    }
                 }
             }
         };
@@ -810,10 +828,10 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         } else {
             let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
             for (index, option) in filtered.iter().enumerate() {
-                let category = option.category.clone().unwrap_or_default();
+                let category = option.category.as_deref().unwrap_or_default();
                 match groups.iter_mut().find(|(name, _)| *name == category) {
                     Some((_, members)) => members.push(index),
-                    None => groups.push((category, vec![index])),
+                    None => groups.push((category.to_owned(), vec![index])),
                 }
             }
             groups
@@ -821,12 +839,14 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let mut flat = Vec::with_capacity(filtered.len());
         let (mut starts, mut tops) = (Vec::with_capacity(filtered.len() + 1), Vec::with_capacity(filtered.len()));
         let (mut y, mut rows) = (0, 0);
-        for (i, (category, members)) in grouped.iter().enumerate() {
-            for (k, &index) in members.iter().enumerate() {
+        let mut sections = Vec::with_capacity(grouped.len());
+        for (i, (category, members)) in grouped.into_iter().enumerate() {
+            let first = flat.len();
+            for (k, index) in members.into_iter().enumerate() {
                 starts.push(y);
                 if k == 0 && !category.is_empty() {
                     let header = if i > 0 { 2 } else { 1 };
-                    (y, rows) = (y + header + breaks(category), rows + header);
+                    (y, rows) = (y + header + breaks(&category), rows + header);
                 }
                 tops.push(y);
                 // TS scrolls by the laid-out row: a title's line breaks add rows, as the queued prompts' do.
@@ -834,6 +854,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 rows += 1 + filtered[index].details.len() as u32;
                 flat.push(index);
             }
+            sections.push((category, first));
         }
         starts.push(y);
         state.rows = rows;
@@ -841,7 +862,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         state.starts = starts;
         state.tops = tops;
         state.flat = flat;
-        state.grouped = grouped;
+        state.sections = sections;
         state.filtered = filtered;
         self.0.rows_stale.set(true);
     }
@@ -1006,22 +1027,18 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         }
         let target = {
             let state = self.0.state.borrow();
-            let sections: Vec<&(String, Vec<usize>)> =
-                state.grouped.iter().filter(|(_, members)| !members.is_empty()).collect();
-            if sections.is_empty() {
+            let len = state.sections.len() as i64;
+            if len == 0 {
                 return;
             }
-            let category =
-                state.flat.get(state.selected).map(|&index| state.filtered[index].category.clone().unwrap_or_default());
-            let current =
-                sections.iter().position(|(name, _)| Some(name) == category.as_ref()).map_or(-1, |index| index as i64);
-            let len = sections.len() as i64;
-            let section = sections[((current + direction + len) % len) as usize];
-            state.flat.iter().position(|&index| index == section.1[0])
+            let current = if state.selected < state.flat.len() {
+                state.sections.partition_point(|(_, first)| *first <= state.selected) as i64 - 1
+            } else {
+                -1
+            };
+            state.sections[((current + direction + len) % len) as usize].1
         };
-        if let Some(index) = target {
-            self.move_index(index, true, true);
-        }
+        self.move_index(target, true, true);
     }
 
     // `moveTo`.
@@ -1241,7 +1258,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let body = &self.0.body;
         let scroll = &self.0.scroll;
         let state = self.0.state.borrow();
-        if state.grouped.is_empty() {
+        if state.flat.is_empty() {
             body.clear();
             scroll.clear();
             self.0.window.set(None);
@@ -1388,21 +1405,19 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let rows: Vec<Row<T>> =
             slots.into_iter().zip(&wanted).map(|(slot, &look)| slot.unwrap_or_else(|| self.new_row(look))).collect();
         // The mounted headers, each with the position of its group's first row.
-        let mut named = Vec::new();
-        let mut position = 0;
-        for (i, (category, members)) in state.grouped.iter().enumerate() {
-            if !category.is_empty() && (lo..hi).contains(&position) {
-                named.push((category.as_str(), i == 0, position));
-            }
-            position += members.len();
-        }
+        let first = state.sections.partition_point(|(_, start)| *start < lo);
+        let named = state.sections[first..]
+            .iter()
+            .take_while(|(_, start)| *start < hi)
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, start)| (name.as_str(), *start == 0, *start));
         let same_headers = self
             .0
             .headers
             .borrow()
             .iter()
             .map(|(name, first, _)| (name.as_str(), *first))
-            .eq(named.iter().map(|&(name, first, _)| (name, first)));
+            .eq(named.clone().map(|(name, first, _)| (name, first)));
         // The rows left out keep their place: those above the window's first entry, its header included, and those
         // below its last.
         self.0.above.height(state.starts[lo]);
@@ -1413,7 +1428,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             scroll.add(&self.0.above);
             let old_headers = std::mem::take(&mut *self.0.headers.borrow_mut());
             let mut headers = Vec::new();
-            let mut named = named.into_iter().peekable();
+            let mut named = named.peekable();
             for (offset, row) in rows.iter().enumerate() {
                 if let Some((category, first, _)) = named.next_if(|&(_, _, at)| at == lo + offset) {
                     let header = old_headers
@@ -1779,16 +1794,23 @@ pub fn truncate_middle(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_owned();
-    }
     let keep_start = (max - 1).div_ceil(2);
     let keep_end = (max - 1) / 2;
-    let head: String = chars[..keep_start].iter().collect();
-    if keep_end == 0 {
-        return head + "…";
+    let mut indices = text.char_indices();
+    let Some((head_end, _)) = indices.nth(keep_start) else { return text.to_owned() };
+    if indices.nth(keep_end).is_none() {
+        return text.to_owned();
     }
-    let tail: String = chars[chars.len() - keep_end..].iter().collect();
-    format!("{head}…{tail}")
+    let head = &text[..head_end];
+    let tail = if keep_end == 0 {
+        ""
+    } else {
+        let (start, _) = text.char_indices().nth_back(keep_end - 1).expect("the text exceeds max characters");
+        &text[start..]
+    };
+    let mut out = String::with_capacity(head.len() + '…'.len_utf8() + tail.len());
+    out.push_str(head);
+    out.push('…');
+    out.push_str(tail);
+    out
 }

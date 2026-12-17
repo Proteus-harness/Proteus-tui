@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
-use super::paint::{MarkerFade, feedback, hold, indicator, paint_pulse, spinner_fps, step};
+use super::paint::{TabIndicator, feedback, hold, indicator, paint_pulse, spinner_fps, step};
 use super::pulse::{self, Pulse};
 use super::{NEW_TAB, Status, observe_markers};
 
@@ -31,8 +31,8 @@ pub struct Strip {
     slots: RefCell<Vec<(usize, usize, String)>>,
     plus: Cell<Option<usize>>,
     pulses: RefCell<HashMap<String, Pulse>>,
-    fades: RefCell<HashMap<String, MarkerFade>>,
-    spins: RefCell<HashMap<String, u64>>,
+    indicators: RefCell<HashMap<String, TabIndicator>>,
+    spin_ticks: Cell<u64>,
     /// The strip's ticks while a spinner shows and while a pulse moves.
     spin: RefCell<Option<AnimationTick>>,
     pulse: RefCell<Option<AnimationTick>>,
@@ -63,8 +63,8 @@ pub fn new(app: &App, tui: Weak<Tui>) -> Custom<Strip> {
             slots: RefCell::default(),
             plus: Cell::new(None),
             pulses: RefCell::default(),
-            fades: RefCell::default(),
-            spins: RefCell::default(),
+            indicators: RefCell::default(),
+            spin_ticks: Cell::default(),
             spin: RefCell::default(),
             pulse: RefCell::default(),
             marquee: Marquee::default(),
@@ -100,13 +100,12 @@ pub fn leave(app: &App, strip: &Custom<Strip>) {
 pub fn forget(strip: &Custom<Strip>) {
     strip.with(|strip| {
         strip.pulses.borrow_mut().clear();
-        strip.fades.borrow_mut().clear();
-        strip.spins.borrow_mut().clear();
+        strip.indicators.borrow_mut().clear();
     });
 }
 
 pub fn fading(strip: &Custom<Strip>, now: Instant) -> bool {
-    strip.with(|strip| strip.fades.borrow().values().any(|marker| marker.moving(now)))
+    strip.with(|strip| strip.indicators.borrow().values().any(|marker| marker.moving(now)))
 }
 
 pub fn observe(strip: &Custom<Strip>, tui: &Tui, changes: &Changes) {
@@ -114,7 +113,7 @@ pub fn observe(strip: &Custom<Strip>, tui: &Tui, changes: &Changes) {
         if changes.sessions() {
             strip.names.take();
         }
-        observe_markers(&strip.fades, tui);
+        observe_markers(&strip.indicators, tui);
     });
 }
 
@@ -210,9 +209,8 @@ impl Component for Strip {
         // The last paint's slots, overwritten in place: a tab painted again keeps its owned ID.
         let mut slots = self.slots.take();
         let mut pulses = self.pulses.borrow_mut();
-        let mut markers = self.fades.borrow_mut();
-        let mut spins = self.spins.borrow_mut();
-        let mut spinning = Vec::new();
+        let mut markers = self.indicators.borrow_mut();
+        let mut spin = false;
         let now = tui.app.now();
         for (offset, tab) in items[layout.visible()].iter().enumerate() {
             let index = layout.start + offset;
@@ -281,17 +279,15 @@ impl Component for Strip {
             let label = if session == NEW_TAB { "+".to_owned() } else { (index + 1).to_string() };
             let unread_color = feedback.unwrap_or(palette.unread);
             if !markers.contains_key(session) {
-                markers.insert(session.to_owned(), MarkerFade::new(&status, unread_color));
+                markers.insert(session.to_owned(), TabIndicator::new(&status, unread_color));
             }
             let marker = markers.get_mut(session).expect("inserted above");
             marker.set(&status, unread_color, animations, now);
             let faded = marker.color(&status, background, theme.text.base, now);
             // `TabIndicator` mounts a `<spinner>` while the tab runs with animations on and no numbers.
             let spinner = runs && animations && !numbers;
-            let step = if spinner { *spins.entry(session.to_owned()).or_insert(0) } else { 0 };
-            if spinner {
-                spinning.push(session.to_owned());
-            }
+            spin |= spinner;
+            let step = marker.frame(spinner, self.spin_ticks.get());
             let (glyph, unread) = indicator(&status, &label, "", numbers, animations, faded.is_some(), step);
             // The strip's `TabIndicator` takes no `selected`, so a selected tab's marker fades too.
             let indicator_color = if numbers {
@@ -351,15 +347,14 @@ impl Component for Strip {
         slots.truncate(layout.widths.len());
         // A tab's `TabPulse` and spinner unmount with it: drop those of tabs no longer painted.
         pulses.retain(|session, _| slots.iter().any(|(_, _, painted)| painted == session));
-        spins.retain(|session, _| spinning.contains(session));
-        let (live, spin) = (pulses.values().any(Pulse::live), !spins.is_empty());
-        drop((pulses, spins));
+        let live = pulses.values().any(Pulse::live);
+        drop(pulses);
         // Both tick only while the strip is drawn. The clock shares their frames: 20 a second while a tab runs.
         hold(&self.spin, spin, || {
             tui.frame.strip.on_animation_tick(
                 spinner_fps(),
                 bind!(tui.weak(), |tui, _, tick: Tick| {
-                    tui.frame.strip.with(|strip| step(&strip.spins, tick.ticks));
+                    tui.frame.strip.with(|strip| step(&strip.spin_ticks, tick.ticks));
                 }),
             )
         });

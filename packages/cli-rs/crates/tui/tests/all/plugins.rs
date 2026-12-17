@@ -743,6 +743,37 @@ fn storage_keys_of_dotted_ids_and_keys_keep_apart() {
     assert_eq!(file("plugin.acme.cloud.token"), other, "TS's name is the dot-free key's");
 }
 
+#[test]
+fn plugin_storage_replacements_match_preview_and_disk() {
+    use opencode_plugin::Host as _;
+
+    let root = opencode_util::temp::tempdir().unwrap();
+    let paths = support::home_paths(&root.path().join("home"));
+    let storage = opencode_local::storage::Storage::new(&paths.state, "test").unwrap();
+    let deps = Deps {
+        route: Route::Home,
+        roots: support::roots(paths, "test"),
+        ..support::deps(Arc::new(support::empty()))
+    };
+    let h = support::mount(80, 24, deps);
+    let tui = &*h.tui;
+    let key = "plugin.test.replacement";
+    let first = json!({"text": "a".repeat(16_384), "version": 1});
+    let restored = json!([{"version": 2, "text": "б".repeat(8_192)}, true]);
+    tui.storage_write(key, &first.to_string()).unwrap();
+    assert_eq!(tui.storage_read(key), Some(first.to_string()));
+    tui.storage_restore(key, Some(&restored.to_string()));
+    assert_eq!(tui.storage_read(key), Some(restored.to_string()));
+    assert!(tui.storage_write(key, "true").is_err());
+    opencode_tui::plugins::host::flush_storage(tui);
+    assert_eq!(storage.load(key, &Value::Null).unwrap(), restored);
+
+    tui.storage_restore(key, None);
+    assert_eq!(tui.storage_read(key), None);
+    opencode_tui::plugins::host::flush_storage(tui);
+    assert_eq!(storage.load(key, &Value::Null).unwrap(), Value::Null);
+}
+
 const FIELD: usize = opencode_plugin::storage::VALUE_BYTES / 64 * 35;
 
 thread_local! {

@@ -145,30 +145,51 @@ impl Panel {
         let result = clean(result);
         let error = clean(error.unwrap_or_default());
         let code = clean(code.unwrap_or_default());
-        let sections = [
-            (if code.is_empty() { "result" } else { "Вывод" }, result.as_ref(), failed),
-            ("error", if error.trim() == result.trim() { "" } else { error.as_ref() }, true),
-            ("JavaScript", if code.trim() == result.trim() { "" } else { code.as_ref() }, false),
-        ];
-        let visible = sections.into_iter().filter(|(_, text, _)| !text.trim().is_empty());
+        let sections = code_sections(result, error, code, failed);
         let width = width.saturating_sub(8).max(1);
         if self
             .blocks
             .borrow()
             .iter()
             .map(|b| (b.key.as_str(), b.width, b.part, b.text.as_str(), b.failed))
-            .eq(visible.clone().map(|(part, text, failed)| (key, width, part, text, failed)))
+            .eq(sections.iter().flatten().map(|(part, text, failed)| (key, width, *part, text.as_ref(), *failed)))
         {
             return;
         }
         self.clear();
-        for (part, text, failed) in visible {
-            let block = Block::new(&tui, key.to_owned(), width, part, text.to_owned(), failed, self);
+        for (part, text, failed) in sections.into_iter().flatten() {
+            let block = Block::new(&tui, key.to_owned(), width, part, compact_section(text), failed, self);
             self.root.add(&block.root);
             self.blocks.borrow_mut().push(block);
         }
         self.root.visible(!self.blocks.borrow().is_empty());
     }
+}
+
+// Visibility and equivalence are unchanged; keep an owned cleaned string
+// from clean() intact until the mounted block takes it.
+type CodeSection<'a> = (&'static str, Cow<'a, str>, bool);
+
+fn code_sections<'a>(
+    result: Cow<'a, str>,
+    error: Cow<'a, str>,
+    code: Cow<'a, str>,
+    failed: bool,
+) -> [Option<CodeSection<'a>>; 3] {
+    let title = if code.is_empty() { "result" } else { "Вывод" };
+    let visible = result.trim();
+    let result_visible = !visible.is_empty();
+    let error_visible = !error.trim().is_empty() && error.trim() != visible;
+    let code_visible = !code.trim().is_empty() && code.trim() != visible;
+    [
+        result_visible.then_some((title, result, failed)),
+        error_visible.then_some(("error", error, true)),
+        code_visible.then_some(("JavaScript", code, false)),
+    ]
+}
+
+fn compact_section(text: Cow<'_, str>) -> String {
+    text.into_owned().into_boxed_str().into_string()
 }
 
 struct Block {

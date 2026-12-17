@@ -279,7 +279,7 @@ fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::R
         let Some(next) = change(&String::from_utf8_lossy(&bytes)) else { return Ok(()) };
         let temp = PathBuf::from(format!("{}.{}.{}.tmp", file.display(), std::process::id(), crate::id::v4()));
         let replaced = write_synced(&temp, &next).and_then(|()| {
-            if !unchanged(file, old.is_some().then_some(&bytes))? {
+            if !unchanged(file, old.is_some().then_some(bytes.as_slice()))? {
                 return Ok(false);
             }
             opencode_util::busy::rename_synced(&temp, file).map(|()| true)
@@ -309,11 +309,25 @@ fn write_synced(file: &Path, text: &str) -> io::Result<()> {
 }
 
 // Whether `file` still holds `read`, the bytes read before, or is still missing (`None`).
-fn unchanged(file: &Path, read: Option<&Vec<u8>>) -> io::Result<bool> {
-    match fs::read(file) {
-        Ok(current) => Ok(read == Some(&current)),
+fn unchanged(file: &Path, read: Option<&[u8]>) -> io::Result<bool> {
+    match fs::File::open(file).and_then(|current| same_bytes(current, read)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(read.is_none()),
-        Err(error) => Err(error),
+        result => result,
+    }
+}
+
+fn same_bytes(mut current: impl Read, mut remaining: Option<&[u8]>) -> io::Result<bool> {
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let size = match current.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if size == 0 {
+            return Ok(remaining == Some(&[]));
+        }
+        // Still read through EOF on a mismatch, so a late read error is not hidden.
+        remaining = remaining.and_then(|rest| rest.strip_prefix(&chunk[..size]));
     }
 }
 

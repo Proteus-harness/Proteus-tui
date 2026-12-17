@@ -19,7 +19,7 @@ type Hook = RefCell<Option<Weak<dyn Fn()>>>;
 pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
     let app = &cx.app;
     let theme = &cx.theme;
-    let details = details(&props);
+    let text = Rc::new(detail_text(&props));
     let weak = tui.weak();
 
     let copied = Rc::new(Cell::new(false));
@@ -27,7 +27,7 @@ pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
     copied.set(cx.keep(move || kept.get()).unwrap_or(false));
     let hook: Rc<Hook> = Rc::default();
     let copy: Rc<dyn Fn()> = {
-        let (weak, copied, text, hook) = (weak.clone(), copied.clone(), details.text, hook.clone());
+        let (weak, copied, text, hook) = (weak.clone(), copied.clone(), text.clone(), hook.clone());
         Rc::new(bind!(weak, |tui| {
             if !crate::features::selection::put(&tui.app, &text) {
                 tui.toasts.error("Failed to copy to clipboard");
@@ -41,9 +41,10 @@ pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
         }))
     };
     let investigate: Rc<dyn Fn()> = {
-        let (weak, prompt) = (weak.clone(), details.prompt);
+        let diagnostic_ref = props.diagnostic_ref.clone();
+        let weak = weak.clone();
         Rc::new(bind!(weak, |tui| {
-            let prompt = prompt.clone();
+            let prompt = investigation_prompt(&text, diagnostic_ref.as_deref());
             tui.app.defer(bind!(tui, |tui, _| {
                 tui.dialogs.clear();
                 // `route.navigate({ type: "home", location: location.ref, prompt })`: the new home prompt is replaced by
@@ -151,18 +152,27 @@ pub struct Details {
 }
 
 pub fn details(props: &Props) -> Details {
+    let text = detail_text(props);
+    let prompt = investigation_prompt(&text, props.diagnostic_ref.as_deref());
+    Details { text, prompt }
+}
+
+fn detail_text(props: &Props) -> String {
     let mut lines = vec![props.title.clone()];
     lines.extend(props.context.clone());
     lines.push(format!("Error: {}", props.error));
     lines.extend(props.diagnostic_ref.as_ref().map(|reference| format!("Reference: {reference}")));
-    let text = lines.join("\n");
+    lines.join("\n")
+}
+
+fn investigation_prompt(text: &str, diagnostic_ref: Option<&str>) -> String {
     let mut prompt =
-        vec!["Investigate why this OpenCode component failed in the current project.".to_owned(), text.clone()];
-    prompt.extend(props.diagnostic_ref.as_ref().map(|reference| {
+        vec!["Investigate why this OpenCode component failed in the current project.".to_owned(), text.to_owned()];
+    prompt.extend(diagnostic_ref.map(|reference| {
         format!(
             "Find the server log entry matching reference {reference} and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone."
         )
     }));
     prompt.push("Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.".to_owned());
-    Details { text, prompt: prompt.join("\n\n") }
+    prompt.join("\n\n")
 }

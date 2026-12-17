@@ -1,0 +1,44 @@
+//! Shared raster for the host's virtual placement and the footer's direct PNG.
+
+use opencode_plugin::abi::Rgba;
+
+/// The context ring at `percent` in a `width` × `height` cell, as RGBA: a thick ring centred in the
+/// cell whose arc from 12 o'clock, clockwise, is `color` and whose rest is a faint track of it, anti-aliased by 5×5
+/// samples. Keep straight alpha for a transparent cell; otherwise blend onto the opaque page.
+pub(crate) fn raster(width: u16, height: u16, color: Rgba, page: Option<Rgba>, percent: i64) -> Vec<u8> {
+    const SAMPLES: u16 = 5;
+    /// The track's share of the arc's opacity.
+    const TRACK: f64 = 0.28;
+    let (w, h) = (f64::from(width), f64::from(height));
+    let outer = w.min(h) * 0.47;
+    let inner = outer - (outer * 0.36).max(1.6);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let sweep = percent.clamp(0, 100) as f64 / 100.0 * std::f64::consts::TAU;
+    let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let mut cover = 0.0;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let dx = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES) - cx;
+                    let dy = f64::from(y) + (f64::from(sy) + 0.5) / f64::from(SAMPLES) - cy;
+                    let distance = dx.hypot(dy);
+                    if distance > outer || distance <= inner {
+                        continue;
+                    }
+                    let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
+                    cover += if angle < sweep || percent >= 100 { 1.0 } else { TRACK };
+                }
+            }
+            let alpha = (f64::from(color.a) * cover / f64::from(SAMPLES * SAMPLES)).round() as u8;
+            rgba.extend(if let Some(page) = page {
+                let alpha = u32::from(alpha);
+                let mix = |fg: u8, bg: u8| ((u32::from(fg) * alpha + u32::from(bg) * (255 - alpha)) / 255) as u8;
+                [mix(color.r, page.r), mix(color.g, page.g), mix(color.b, page.b), 255]
+            } else {
+                [color.r, color.g, color.b, alpha]
+            });
+        }
+    }
+    rgba
+}

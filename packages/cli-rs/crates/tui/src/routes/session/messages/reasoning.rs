@@ -120,7 +120,17 @@ impl Reasoning {
         let place = message.content.iter().position(|item| {
             matches!(item, SessionMessageAssistantContentItem::Reasoning(reasoning) if std::ptr::eq(reasoning, part))
         });
-        self.0.expanded.key(format!("reasoning {} {}", message.id, place.unwrap_or_default()));
+        self.update_at(cx, message, part, place.unwrap_or_default());
+    }
+
+    pub(super) fn update_at(
+        &self,
+        cx: &Context<'_>,
+        message: &SessionMessageAssistant,
+        part: &SessionMessageAssistantReasoning,
+        place: usize,
+    ) {
+        self.0.expanded.key(format!("reasoning {} {}", message.id, place));
         let content = shown(part);
         let time = part.time.as_ref();
         let done = time.and_then(|time| time.completed).is_some() || message.time.completed.is_some();
@@ -243,7 +253,7 @@ pub(crate) fn content(part: &SessionMessageAssistantReasoning) -> String {
 }
 
 /// [`content`], borrowed from the part unless it holds the placeholder.
-fn shown(part: &SessionMessageAssistantReasoning) -> std::borrow::Cow<'_, str> {
+pub(in crate::routes::session) fn shown(part: &SessionMessageAssistantReasoning) -> std::borrow::Cow<'_, str> {
     match part.text.contains("[REDACTED]") {
         true => part.text.replacen("[REDACTED]", "", 1).trim().to_owned().into(),
         false => part.text.trim().into(),

@@ -339,18 +339,18 @@ pub fn apply_masks(fixture: &mut Fixture, masks: &[Mask]) -> Result<(), String> 
             }
             Mask::Line { line, .. } => {
                 let pattern = regex::Regex::new(line).map_err(|error| format!("mask {line:?}: {error}"))?;
+                let mut starts = Vec::new();
+                let mut text = String::new();
                 for row in 0..fixture.height {
-                    let symbols: Vec<String> = fixture.row(row).iter().map(|cell| cell.symbol.clone()).collect();
-                    // The byte offset where each cell starts, so a match maps back to cells.
-                    let starts: Vec<usize> = symbols
-                        .iter()
-                        .scan(0, |offset, symbol| {
-                            let start = *offset;
-                            *offset += symbol.len();
-                            Some(start)
-                        })
-                        .collect();
-                    let text = symbols.concat();
+                    let cells = fixture.row(row);
+                    starts.clear();
+                    text.clear();
+                    starts.reserve(cells.len());
+                    // Byte offsets map regex matches back to the original cells.
+                    for cell in cells {
+                        starts.push(text.len());
+                        text.push_str(&cell.symbol);
+                    }
                     for found in pattern.find_iter(&text) {
                         for (column, start) in starts.iter().enumerate() {
                             if (found.start()..found.end()).contains(start) {
@@ -500,6 +500,28 @@ mod tests {
             })
             .collect();
         Fixture { width: rows[0].chars().count() as u32, height: rows.len() as u32, cells }
+    }
+
+    #[test]
+    fn line_masks_map_utf8_offsets_after_previous_masks() {
+        let mut fixture = grid(&["abcde", "abcde"]);
+        for (col, symbol) in ["é", "", "x\u{301}", "🙂", "z"].into_iter().enumerate() {
+            fixture.cell_mut(col as u32, 0).unwrap().symbol = symbol.to_owned();
+        }
+        let line = |line: &str| Mask::Line { line: line.to_owned(), reason: String::new() };
+        apply_masks(&mut fixture, &[line("x\u{301}|🙂")]).unwrap();
+        let symbols = |fixture: &Fixture, row| {
+            fixture.row(row).iter().map(|cell| cell.symbol.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(symbols(&fixture, 0), ["é", " ", " ", " ", "z"]);
+        assert_eq!(symbols(&fixture, 1), ["a", "b", "c", "d", "e"]);
+        assert!(fixture.row(0)[1..=3].iter().all(|cell| cell == &masked()));
+
+        let invalid = "(";
+        let error = apply_masks(&mut fixture, &[line(" z"), line(invalid)]).unwrap_err();
+        assert_eq!(error, format!("mask {invalid:?}: {}", regex::Regex::new(invalid).unwrap_err()));
+        assert_eq!(symbols(&fixture, 0), ["é", " ", " ", " ", " "]);
+        assert_eq!(symbols(&fixture, 1), ["a", "b", "c", "d", "e"]);
     }
 
     #[test]

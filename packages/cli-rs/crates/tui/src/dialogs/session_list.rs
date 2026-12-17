@@ -389,7 +389,7 @@ impl List {
         let picker = picker_location(tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            session_rows(&self.state.borrow(), store, location).find(|session| &session.id == id).map(title)
+            session_row(&self.state.borrow(), store, location, id).map(title)
         })
     }
 
@@ -397,8 +397,7 @@ impl List {
         let picker = picker_location(tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            session_rows(&self.state.borrow(), store, location)
-                .find(|session| &session.id == id)
+            session_row(&self.state.borrow(), store, location, id)
                 .map(|session| Location::from(&session.location))
         })
     }
@@ -496,25 +495,46 @@ pub fn dialog_theme(tui: &Tui) -> Theme {
     tui.page().surface(opencode_ui::theme::Surface::Dialog)
 }
 
-/// Borrow the most recent reply, or use the loaded sessions as the local fallback.
-fn session_rows<'a>(
-    state: &'a State,
-    store: &'a Store,
-    location: Option<&LocationPublicInfo>,
-) -> impl Iterator<Item = &'a SessionInfo> + use<'a> {
+/// Some(empty) is a chosen reply, not a signal to use loaded rows.
+fn remote_session_rows(state: &State) -> Option<&[SessionInfo]> {
     let query = state.filter.trim();
     let read = state.results.as_ref();
-    let remote = if query != state.search.trim() {
+    if query != state.search.trim() {
         read.map(|results| results.sessions.as_slice())
     } else if state.loading {
         Some(read.map(|results| results.sessions.as_slice()).unwrap_or_default())
     } else {
         read.filter(|results| results.query == query && results.all_projects == state.all_projects && !results.error)
             .map(|results| results.sessions.as_slice())
-    };
-    // Some(empty) is a chosen reply, not a signal to use loaded rows.
-    let local = if remote.is_none() { local_sessions(store, state, location, query) } else { Vec::new() };
+    }
+}
+
+/// Borrow the most recent reply, or use the loaded sessions as the local fallback.
+fn session_rows<'a>(
+    state: &'a State,
+    store: &'a Store,
+    location: Option<&LocationPublicInfo>,
+) -> impl Iterator<Item = &'a SessionInfo> + use<'a> {
+    let remote = remote_session_rows(state);
+    let local = if remote.is_none() { local_sessions(store, state, location) } else { Vec::new() };
     remote.into_iter().flatten().chain(local)
+}
+
+fn session_row<'a>(
+    state: &'a State,
+    store: &'a Store,
+    location: Option<&LocationPublicInfo>,
+    id: &SessionID,
+) -> Option<&'a SessionInfo> {
+    if let Some(remote) = remote_session_rows(state) {
+        return remote.iter().find(|session| &session.id == id);
+    }
+    let raw = state.filter.trim();
+    if let Some(exact) = local_session_link(store, raw) {
+        return (&exact.id == id).then_some(exact);
+    }
+    let row = store.session(id)?;
+    local_session_matches(row, state, location, &raw.to_lowercase()).then_some(row)
 }
 
 fn picker_options<'a, T>(
@@ -522,6 +542,9 @@ fn picker_options<'a, T>(
     pins: &[SessionID],
     mut option: impl FnMut(&SessionInfo, bool) -> T,
 ) -> Vec<T> {
+    if pins.is_empty() {
+        return sessions.map(|session| option(session, false)).collect();
+    }
     // Only pins need a random lookup. A duplicate reply updates that slot
     // with the last visible row, while the original pin list sets its order.
     let mut pinned: HashMap<_, Option<&SessionInfo>> = pins.iter().map(|id| (id, None)).collect();
@@ -539,35 +562,33 @@ fn picker_options<'a, T>(
     rows
 }
 
-fn local_sessions<'a>(
-    store: &'a Store,
-    state: &State,
-    location: Option<&LocationPublicInfo>,
-    query: &str,
-) -> Vec<&'a SessionInfo> {
-    let raw = query.trim();
-    if let Some(exact) =
-        crate::features::session_links::parse_id(raw).and_then(|id| store.session(&SessionID(id.to_owned())))
-    {
+fn local_sessions<'a>(store: &'a Store, state: &State, location: Option<&LocationPublicInfo>) -> Vec<&'a SessionInfo> {
+    let raw = state.filter.trim();
+    if let Some(exact) = local_session_link(store, raw) {
         return vec![exact];
     }
     let query = raw.to_lowercase();
-    store
-        .sessions()
-        .into_iter()
-        .filter(|session| {
-            session.time.archived.is_none()
-                && (state.all_projects
-                    || location.is_some_and(|current| {
-                        session.project_id == current.project.id && session.location.directory == current.directory
-                    }))
-        })
-        .filter(|session| {
-            query.is_empty()
-                || (session.parent_id.is_none()
-                    && (title(session).to_lowercase().contains(&query) || session.id.0.to_lowercase().contains(&query)))
-        })
-        .collect()
+    store.sessions().into_iter().filter(|session| local_session_matches(session, state, location, &query)).collect()
+}
+
+fn local_session_link<'a>(store: &'a Store, raw: &str) -> Option<&'a SessionInfo> {
+    crate::features::session_links::parse_id(raw).and_then(|id| store.session(&SessionID(id.to_owned())))
+}
+
+fn local_session_matches(
+    session: &SessionInfo,
+    state: &State,
+    location: Option<&LocationPublicInfo>,
+    query: &str,
+) -> bool {
+    session.time.archived.is_none()
+        && (state.all_projects
+            || location.is_some_and(|current| {
+                session.project_id == current.project.id && session.location.directory == current.directory
+            }))
+        && (query.is_empty()
+            || (session.parent_id.is_none()
+                && (title(session).to_lowercase().contains(query) || session.id.0.to_lowercase().contains(query))))
 }
 
 fn list_input(location: &LocationPublicInfo, query: &str, all_projects: bool) -> SessionListInput {
@@ -599,13 +620,17 @@ async fn read(client: &Client, input: &SessionListInput, query: &str) -> Option<
         client.session_get(&SessionGetInput { session_id: id.clone() }).await.ok().filter(|session| session.id == id)
     };
     let (listed, exact) = futures_util::future::join(client.session_list(input), exact).await;
-    let listed = listed.ok()?.data;
-    Some(match exact {
-        Some(exact) => {
-            std::iter::once(exact.clone()).chain(listed.into_iter().filter(|session| session.id != exact.id)).collect()
-        }
-        None => listed,
-    })
+    Some(prepend_exact(listed.ok()?.data, exact))
+}
+
+/// The direct read wins over any copy from the scoped search.
+fn prepend_exact(mut listed: Vec<SessionInfo>, exact: Option<SessionInfo>) -> Vec<SessionInfo> {
+    if let Some(exact) = exact {
+        listed.retain(|row| row.id != exact.id);
+        listed.reserve_exact(1);
+        listed.insert(0, exact);
+    }
+    listed
 }
 
 fn picker_location(tui: &Tui) -> Location {
@@ -738,22 +763,19 @@ pub mod pins {
         static PINS: RefCell<HashMap<Option<PathBuf>, Vec<SessionID>>> = RefCell::default();
     }
 
+    fn with_pins<R>(key: &Option<PathBuf>, f: impl FnOnce(&mut Vec<SessionID>) -> R) -> R {
+        PINS.with(|pins| {
+            let mut pins = pins.borrow_mut();
+            let list = pins.entry(key.clone()).or_insert_with(|| {
+                key.as_deref().map(opencode_local::pins::load).unwrap_or_default().into_iter().map(SessionID).collect()
+            });
+            f(list)
+        })
+    }
+
     /// The pinned session IDs, oldest pin first.
     pub fn list(tui: &Tui) -> Vec<SessionID> {
-        let key = tui.state_dir();
-        PINS.with(|pins| {
-            pins.borrow_mut()
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    key.as_deref()
-                        .map(opencode_local::pins::load)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(SessionID)
-                        .collect()
-                })
-                .clone()
-        })
+        with_pins(&tui.state_dir(), |list| list.clone())
     }
 
     pub fn slots(tui: &Tui) -> Vec<SessionID> {
@@ -768,23 +790,24 @@ pub mod pins {
     }
 
     pub fn toggle(tui: &Tui, id: &SessionID) {
-        let pinned = !list(tui).contains(id);
-        set(tui, id, pinned);
+        update(tui, id, true);
     }
 
     /// `prune` on `session.deleted`: the file loses the pin even when only another client had it.
     pub fn prune(tui: &Tui, id: &SessionID) {
-        set(tui, id, false);
+        update(tui, id, false);
     }
 
-    fn set(tui: &Tui, id: &SessionID, pinned: bool) {
-        let mut list = list(tui);
-        list.retain(|pin| pin != id);
-        if pinned {
-            list.push(id.clone());
-        }
+    fn update(tui: &Tui, id: &SessionID, toggle: bool) {
         let key = tui.state_dir();
-        PINS.with(|pins| pins.borrow_mut().insert(key.clone(), list));
+        let pinned = with_pins(&key, |list| {
+            let pinned = toggle && !list.contains(id);
+            list.retain(|pin| pin != id);
+            if pinned {
+                list.push(id.clone());
+            }
+            pinned
+        });
         let Some(state) = key else { return };
         let id = id.0.clone();
         static WRITER: OnceLock<Serial> = OnceLock::new();

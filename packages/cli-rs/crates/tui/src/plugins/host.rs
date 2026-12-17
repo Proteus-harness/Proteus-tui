@@ -9,7 +9,7 @@ use opencode_api::generated::{
     PluginSource, PluginState, ProviderID, ProviderInfo, SessionInboxDelivery, UsageLimitsInfo, V2Event, VcsInfo,
 };
 use opencode_api::kinds::EventKinds;
-use opencode_local::cli_config::AttentionSoundName;
+use opencode_local::cli_config::{AttentionSoundName, Info};
 use opencode_local::serial::Serial;
 use opencode_local::storage::Storage;
 use opencode_plugin::abi;
@@ -94,7 +94,7 @@ impl Host for Tui {
         if !(value.is_object() || value.is_array()) {
             return Err("a stored value is an object or an array".to_owned());
         }
-        store(self, key, value.clone(), move |stored| *stored = value);
+        store(self, key, value);
         Ok(())
     }
 
@@ -116,7 +116,7 @@ impl Host for Tui {
 
     fn storage_restore(&self, key: &str, json: Option<&str>) {
         match json.and_then(|json| serde_json::from_str::<Value>(json).ok()) {
-            Some(value) => store(self, key, value.clone(), move |stored| *stored = value),
+            Some(value) => store(self, key, value),
             // A key that held nothing goes, in order with the writes before it.
             None => queue(self, key, None, |storage, key| storage.remove(key)),
         }
@@ -617,11 +617,11 @@ pub fn changed(tui: &Tui, changes: &Changes, sync: impl FnOnce(Option<&abi::Chan
     tui.reads.batch.replace(changed);
 }
 
-/// Shows `shown` under storage key `key` at once, and queues `change` of the latest stored value under the storage
-/// lock after every write made before it. The plugin queues [`opencode_plugin::Host::storage_changed`] after it.
-fn store(tui: &Tui, key: &str, shown: Value, change: impl FnOnce(&mut Value) + Send + 'static) {
-    queue(tui, key, Some(shown.to_string()), |storage, key| {
-        storage.update(key, &serde_json::json!({}), change).map(drop)
+/// Shows the replacement at once, then moves it to the ordered writer.
+fn store(tui: &Tui, key: &str, value: Value) {
+    let shown = value.to_string();
+    queue(tui, key, Some(shown), move |storage, key| {
+        storage.update(key, &serde_json::json!({}), move |stored| *stored = value).map(drop)
     });
 }
 
@@ -1089,8 +1089,7 @@ impl abi::Read for Reader<'_> {
             return Some(Value::from(id));
         }
         let path = setting_path(name)?;
-        let config = self.tui.settings.info().to_value();
-        path.iter().try_fold(&config, |value, key| value.get(key)).filter(|value| !value.is_null()).cloned()
+        read_config_setting(&self.tui.settings.config().info, &path)
     }
 
     fn image_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1109,6 +1108,17 @@ impl abi::Read for Reader<'_> {
 /// The path in the TUI config of the plugins' setting `name` ([`abi::SETTINGS`]).
 fn setting_path(name: &str) -> Option<Vec<&str>> {
     abi::SETTINGS.contains(&name).then(|| name.split('.').collect())
+}
+
+/// Project the owning section for today's plugin settings. The ABI list
+/// remains the only admission check; other sections keep the same lookup.
+fn read_config_setting(info: &Info, path: &[&str]) -> Option<Value> {
+    let (mut value, path) = match path {
+        ["diffs", rest @ ..] => (serde_json::to_value(info.diffs.as_ref()?).ok()?, rest),
+        ["prompt", rest @ ..] => (serde_json::to_value(info.prompt.as_ref()?).ok()?, rest),
+        _ => (info.to_value(), path),
+    };
+    path.iter().try_fold(&mut value, |value, key| value.get_mut(key)).map(Value::take).filter(|value| !value.is_null())
 }
 
 fn set_setting(tui: &Tui, name: &str, value: Value) {
@@ -1443,7 +1453,7 @@ struct PluginsChanged;
 
 /// Discover configured legacy entries so the manager can explain why they are skipped.
 pub fn external(tui: &Rc<Tui>, external: External) {
-    let entries = configured(tui, tui.plugins.skipped());
+    let entries = configured(tui.plugins.skipped());
     let project = opencode_plugin::loader::project_root(&external.cwd);
     let loader = Loader::new(external.config_dir, external.cwd, entries);
     // `--no-plugins`: no carrier starts, and every target is listed as skipped.
@@ -1478,7 +1488,7 @@ pub fn external(tui: &Rc<Tui>, external: External) {
         let host = host(&tui);
         let targets = tui.plugins.set_targets(&host, current.iter().flatten().map(target));
         plugins.replace(current);
-        loader.set_configured(configured(&tui, targets));
+        loader.set_configured(configured(targets));
         loader.reconcile(&host, &tui.plugins);
         watch(&tui, &loader, &watches);
         tell_plugins(&tui);
@@ -1540,16 +1550,10 @@ pub fn decide(
     });
 }
 
-fn configured(tui: &Tui, targets: Vec<String>) -> Vec<Configured> {
-    let options = |target: &str| {
-        tui.config().info.plugins.iter().flatten().find_map(|plugin| match plugin {
-            opencode_local::cli_config::Plugin::Package { package, options: Some(options) } if package == target => {
-                Some(serde_json::Value::Object(options.clone()).to_string())
-            }
-            _ => None,
-        })
-    };
-    targets.into_iter().map(|target| Configured { options: options(&target), target }).collect()
+fn configured(targets: Vec<String>) -> Vec<Configured> {
+    // Built-in-only TUI lists external packages by target. Their authored
+    // options remain in the accepted config, not the passive loader.
+    targets.into_iter().map(|target| Configured { target, options: None }).collect()
 }
 
 type Watched<W = opencode_local::watch::Watch> = (PathBuf, Option<u64>, W);
@@ -1665,6 +1669,31 @@ mod tests {
             ("tôkyo", false),
         ] {
             assert_eq!(opencode_plugin::theme_file_name(name), plain, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_config_setting_reads_allowed_leaves_without_defaulting() {
+        let info = opencode_local::cli_config::decode_text(
+            r#"{
+                "diffs":{"source":"working","view":"unified","fullscreen":true,"tree":false,"single":true,"wrap":"word"},
+                "prompt":{"hints":false,"editor":true},"theme":{"name":"Fixture"}
+            }"#,
+        )
+        .unwrap();
+        for name in abi::SETTINGS {
+            let path = setting_path(name).unwrap();
+            let full = info.to_value();
+            let expected = path.iter().try_fold(&full, |value, key| value.get(key));
+            assert!(expected.is_some(), "{name}");
+            assert_eq!(read_config_setting(&info, &path).as_ref(), expected, "{name}");
+            assert_eq!(read_config_setting(&Info::default(), &path), None, "{name}");
+        }
+        // Adding a future ordinary setting in a third section would not need
+        // a second allowlist. Today its name still does not pass setting_path.
+        assert_eq!(read_config_setting(&info, &["theme", "name"]), Some(Value::from("Fixture")));
+        for name in ["diffs.wrap", "prompt.editor", "theme.name", "plugins", "session.permissions"] {
+            assert!(setting_path(name).is_none(), "{name}");
         }
     }
 

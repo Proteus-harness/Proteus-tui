@@ -818,9 +818,9 @@ impl Surface {
     /// Takes the theme without a call: the last tree is adopted again in it. A surface that reads the palette
     /// gets a view instead.
     pub fn restyle(&self, host: &dyn Host) {
-        let last = self.state.borrow().last.clone();
+        let last = self.state.borrow().last.as_ref().filter(|_| !self.palette).cloned();
         match last {
-            Some(last) if !self.palette => {
+            Some(last) => {
                 let theme = host.theme();
                 if let Err(refused) = self.adopt(host, &theme, last, &ContentMap::default(), false) {
                     log::error!("surface {}: its last tree again: {refused}", self.id.surface);

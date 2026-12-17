@@ -31,6 +31,10 @@ fn fake(session: Value, messages: Vec<Value>, inbox: Vec<Value>) -> Fake {
             }
             ("GET", p) if p == format!("{path}/inbox") => (200, json!({ "data": inbox })),
             ("DELETE", p) if p == format!("{path}/revert") => (204, Value::Null),
+            ("GET", "/api/shell/shl_poll_fixture/output") => (
+                200,
+                support::list("/project", json!({ "output": "poll fixture output\n", "cursor": 20, "size": 20, "truncated": false })),
+            ),
             // A subagent's session, which a completion opens; one the server lacks would close again.
             ("GET", "/api/session/ses_child") => (
                 200,
@@ -137,6 +141,23 @@ fn compactions_show_their_status_summary_and_queue() {
     // The running compaction waits for the turn, after the rest; the queued one comes last.
     in_order(&screen, &["1.3K in", "Second question", "✗ Compaction", "cancelled", "⋯ Compaction", "◇"]);
     assert!(support::lines(&h.log).contains(&format!("GET /api/session/{ID}/inbox")));
+}
+
+
+#[test]
+fn expanding_finished_shell_row_without_printed_output_reads_its_page() {
+    let messages = vec![json!({
+        "id": "msg_1", "type": "shell", "shellID": "shl_poll_fixture", "command": "fixture-shell",
+        "status": "exited", "exit": 0, "time": { "created": 1000, "completed": 1200 },
+    })];
+    let h = open(36, session(json!({})), messages, Vec::new(), Info::default());
+    h.wait_for("fixture-shell");
+    let request = "GET /api/shell/shl_poll_fixture/output";
+    let reads = || support::lines(&h.log).iter().filter(|path| path.starts_with(request)).count();
+    assert_eq!(reads(), 0);
+    h.app.click(10, h.row("fixture-shell"));
+    h.wait_for("poll fixture output");
+    assert_eq!(reads(), 1);
 }
 
 #[test]
@@ -474,6 +495,49 @@ fn image_previews_show_three_and_count_the_rest() {
     let screen = h.wait_for("Look at these");
     assert!(!screen.contains("more"), "{screen}");
     assert!(screen.contains("file  a.png"), "{screen}");
+}
+
+#[test]
+fn inline_media_preview_loads_server_image_and_shows_refusal() {
+    use opencode_api::memory::{Memory, Route as MemoryRoute};
+    use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+
+    struct ImageRoutes(Fake, Memory);
+    impl Transport for ImageRoutes {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            if request.url.path().starts_with("/api/experimental/media/") {
+                self.1.send(request)
+            } else {
+                self.0.send(request)
+            }
+        }
+    }
+
+    let accepted = "a".repeat(64);
+    let refused = "b".repeat(64);
+    let mut message = user("msg_1", 1000, "Look at these");
+    message["files"] = json!([&accepted, &refused].map(|hash| json!({
+        "data": format!("media:{hash}"), "mime": "image/png", "source": { "type": "inline" },
+    })));
+    let good = format!("/api/experimental/media/{accepted}");
+    let bad = format!("/api/experimental/media/{refused}");
+    let memory = Memory::new(vec![
+        MemoryRoute::body("GET", &good, 200, Some("image/png"), &include_bytes!("fixtures/media/image.png")[..]),
+        MemoryRoute::json("GET", &bad, 404, &json!({"message":"missing"})),
+    ]);
+    let on = Session { image_preview: Some(true), ..Session::default() };
+    let routes = ImageRoutes(fake(session(json!({})), vec![message], Vec::new()), memory.clone());
+    let deps = Deps {
+        config: support::config(Info { animations: Some(false), session: Some(on), ..Info::default() }),
+        route: Route::Session { id: opencode_api::generated::SessionID(ID.into()) },
+        ..support::deps(Arc::new(routes))
+    };
+    let h = support::mount(80, 24, deps);
+    let count = |path: &str| memory.requests().iter().filter(|request| request.path == path).count();
+    h.wait_for("Look at these");
+    let screen = h.wait_for("No preview");
+    assert_eq!(screen.matches("No preview").count(), 1);
+    assert_eq!((count(&good), count(&bad)), (1, 1));
 }
 
 // #63577: with previews off the store keeps no tool-result image bytes; turning previews on reads them back.

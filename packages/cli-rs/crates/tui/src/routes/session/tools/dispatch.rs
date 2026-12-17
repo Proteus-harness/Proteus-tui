@@ -288,9 +288,13 @@ pub enum Status {
 
 /// `usePathFormatter().format`: relative to the session's directory, with `~` for the home directory.
 pub fn format_path(cx: &Context<'_>, input: Option<&str>) -> String {
+    path_formatter(cx.directory)(input.unwrap_or_default())
+}
+
+pub(super) fn path_formatter(directory: Option<&str>) -> impl Fn(&str) -> String + '_ {
     let cwd = std::env::current_dir().unwrap_or_default();
     let home = std::env::home_dir();
-    opencode_ui::path::format(input.unwrap_or_default(), cx.directory, &cwd, home.as_deref())
+    move |path| opencode_ui::path::format(path, directory, &cwd, home.as_deref())
 }
 
 /// The width tool rows lay out in (`ctx.width`).
@@ -458,10 +462,16 @@ impl InlineTool {
     /// Paints in the live theme again. A running call keeps its spinner, so the spinner keeps its frame.
     pub fn restyle(&self) {
         let inner = &self.0;
-        let Some(state) = inner.state.borrow().clone() else { return };
-        if matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() || state.disclosure.is_some() {
-            inner.state.take();
-            self.set(state);
+        let rebuild = {
+            let stored = inner.state.borrow();
+            let Some(state) = stored.as_ref() else { return };
+            matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() || state.disclosure.is_some()
+        };
+        if rebuild {
+            let state = inner.state.take();
+            if let Some(state) = state {
+                self.set(state);
+            }
             return;
         }
         inner.recolor();
@@ -861,8 +871,8 @@ impl BlockTool {
         let theme = inner.theme.get();
         inner.root.border_color(theme.background.base);
         inner.paint_background();
-        let Some(block) = inner.state.borrow().clone() else { return };
-        let (spinner_fg, fg) = inner.header_colors(&block);
+        let colors = inner.state.borrow().as_ref().map(|block| inner.header_colors(block));
+        let Some((spinner_fg, fg)) = colors else { return };
         let widgets = inner.header_widgets.borrow();
         if let Some(spinner) = &widgets.0 {
             spinner.set_color(spinner_fg);

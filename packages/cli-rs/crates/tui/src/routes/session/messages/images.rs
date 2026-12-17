@@ -1,5 +1,6 @@
 //! Image previews for user messages and tool results. Inline data decodes locally; media references fetch by hash.
 
+use bytes::Bytes;
 use opencode_api::generated::{
     ExperimentalMediaGetInput, MediaHash, PromptFileAttachment, SessionMessageAssistantTool,
     SessionMessageAssistantToolState, ToolContent,
@@ -26,7 +27,7 @@ pub struct Images {
     /// The images shown, and the height of their cells.
     rendered: RefCell<Option<(Gallery, u16)>>,
     /// Bytes read for `media:` refs, by URI, shared by the row's images.
-    media: Rc<RefCell<HashMap<String, Vec<u8>>>>,
+    media: Rc<RefCell<HashMap<String, Bytes>>>,
     texts: Rc<RefCell<Vec<Text>>>,
 }
 
@@ -75,14 +76,14 @@ impl Images {
             self.rendered.take();
             self.root.add(self.strip.root());
         }
-        let items = if cx.image_preview { items } else { Vec::new() };
+        let items = Rc::new(if cx.image_preview { items } else { Vec::new() });
         self.root.visible(!items.is_empty());
         let height = preview::height(cx.app);
         // The left border of a user message takes one more cell.
         let width = cx.content.saturating_sub(self.padding_left + 3);
         let (session, shown) = (cx.session.clone(), items.clone());
         self.strip.update(
-            &items,
+            items,
             width,
             height,
             Rc::new(move |tui, index| crate::media::open_gallery(tui, &session, shown.get(index))),
@@ -102,7 +103,7 @@ impl Images {
         self.root.clear();
         self.texts.borrow_mut().clear();
         self.root.visible(!uris.is_empty());
-        // The row's one copy of its images, which every cell's click shares; the viewer copies it when one opens it.
+        // The row, its click handlers, and an open viewer share the same immutable gallery.
         let images: Gallery = uris.into_iter().map(|uri| (uri, None)).collect();
         let overflow = preview::row(&self.app, &self.root, &images, height, |cell, uri, index| {
             self.show(cell, uri);
@@ -113,7 +114,7 @@ impl Images {
                 }
                 cx.stop_propagation();
                 if let Some(tui) = tui.upgrade() {
-                    crate::dialogs::image_preview::show(&tui, images.to_vec(), index);
+                    crate::dialogs::image_preview::show_shared(&tui, images.clone(), index);
                 }
             });
         });
@@ -136,7 +137,7 @@ impl Images {
             let (cell, media, uri, app) = (cell.clone(), self.media.clone(), uri.to_owned(), self.app.clone());
             let texts = self.texts.clone();
             self.app.spawn(async move { client.experimental_media_get(&input).await }, move |_, result| {
-                let bytes = result.ok().map(|bytes| bytes.to_vec());
+                let bytes = result.ok();
                 place(&app, &cell, bytes.as_deref(), &texts);
                 if let Some(bytes) = bytes {
                     media.borrow_mut().insert(uri, bytes);

@@ -291,14 +291,14 @@ impl Data {
             remote
                 .call(move |data| {
                     data.complete(completion, |tasks| {
-                        tasks.creations.remove(&token);
+                        tasks.unit.remove(&token);
                     })
                 })
                 .await?;
             result
         });
         if fresh {
-            store.tasks().creations.insert(token, task.clone().map(|result| result.map(|_| ())).boxed().shared());
+            store.tasks().unit.insert(token, task.clone().map(|result| result.map(|_| ())).boxed().shared());
         }
         self.flush(store);
         (id, task)
@@ -617,10 +617,10 @@ async fn load_pages(
                 true => (cursor.previous.flatten(), cursor.next.flatten()),
                 false => (cursor.next.flatten(), cursor.previous.flatten()),
             };
+            cuts.extend(page_cuts(&data, older.clone(), newer, page.asc));
             if page.asc {
                 data.reverse();
             }
-            cuts.extend(page_cuts(&data, older.clone(), newer, page.asc));
             fetched.extend(data);
             next = older;
             if !all {
@@ -628,14 +628,8 @@ async fn load_pages(
             }
         }
         let (session, keep) = (session.clone(), keep.clone());
-        let moved = remote.call(move |data| {
-            data.write(|state| {
-                let moved = state.page_moved(&session, &page);
-                let older = Older { fetched, cuts, next, keep };
-                state.complete(Completion::Older { session, page, older }, &mut Vec::new());
-                moved
-            })
-        });
+        let older = Older { fetched, cuts, next, keep };
+        let moved = remote.call(move |data| data.write(|state| state.complete_older(&session, &page, older)));
         match moved.await? {
             None => return Ok(true),
             Some(None) => return Ok(false),
@@ -749,8 +743,8 @@ impl Data {
     {
         let mut store = self.lock();
         let Admission { token, creating, previous } = store.begin_admission(session, compaction);
-        let created = creating.map(|creating| store.tasks().creations[&creating].clone());
-        let previous = previous.map(|previous| store.tasks().sends[&previous].clone());
+        let created = creating.map(|creating| store.tasks().unit[&creating].clone());
+        let previous = previous.map(|previous| store.tasks().unit[&previous].clone());
         let remote = self.remote();
         let request = self.spawn(async move {
             let ready = futures_util::future::try_join3(
@@ -782,7 +776,7 @@ impl Data {
             let completion = complete(token, &result);
             let completed = remote.call(move |data| {
                 data.complete(completion, |tasks| {
-                    tasks.sends.remove(&token);
+                    tasks.unit.remove(&token);
                     tasks.compactions.remove(&token);
                 })
             });
@@ -790,7 +784,7 @@ impl Data {
             result
         });
         let chain = request.clone().map(|result| result.map(|_| ())).boxed().shared();
-        store.tasks().sends.insert(token, chain);
+        store.tasks().unit.insert(token, chain);
         register(store.tasks(), token, &request);
         self.flush(store);
         request

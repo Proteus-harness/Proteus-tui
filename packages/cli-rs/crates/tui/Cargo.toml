@@ -19,6 +19,7 @@ opencode-plugin.workspace = true
 opencode-drive.workspace = true
 opencode-util = { workspace = true, features = ["ring"] }
 base64.workspace = true
+bytes.workspace = true
 miniz_oxide.workspace = true
 freetype-rs.workspace = true
 zeno.workspace = true
@@ -40,7 +41,6 @@ rand.workspace = true
 rustix = { workspace = true, features = ["thread"] }
 
 [dev-dependencies]
-bytes.workspace = true
 # The performance scenarios (`tests/all/perf.rs`): the process's CPU time and the thread's instruction counter.
 libc.workspace = true
 opencode-latex.workspace = true

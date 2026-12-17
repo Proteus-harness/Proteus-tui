@@ -153,8 +153,7 @@ fn prepare(kind: Kind, source: &str, palette: &Palette, max_width: i32) -> Resul
 
 fn flowchart_lines(grid: &flowchart::drawing::Grid, palette: &Palette) -> Vec<Vec<Run>> {
     use flowchart::drawing::{FADE_STEPS, Style};
-    let node_fades = ramp(FADE_STEPS, palette.box_border, palette.line);
-    let database_fades = ramp(FADE_STEPS, palette.box_border, palette.line);
+    let fades = ramp(FADE_STEPS, palette.box_border, palette.line);
     let fg = |style: Style| match style {
         Style::Node | Style::Database => palette.box_text,
         Style::NodeBorder | Style::DatabaseBorder => palette.box_border,
@@ -162,11 +161,10 @@ fn flowchart_lines(grid: &flowchart::drawing::Grid, palette: &Palette) -> Vec<Ve
         Style::Label => palette.text,
         Style::Group => palette.group,
         Style::GroupLabel => palette.group_text,
-        Style::NodeFade(step) => node_fades[usize::from(step)],
-        Style::DatabaseFade(step) => database_fades[usize::from(step)],
+        Style::NodeFade(step) | Style::DatabaseFade(step) => fades[usize::from(step)],
     };
     let bg = |style: Style| (style == Style::Label).then_some(palette.label_background);
-    runs(grid, TRIM_BOTH, |cell| (cell.style, cell.attributes), |style| style.map(fg), |style| style.and_then(bg))
+    runs(grid, TRIM_BOTH, |cell| (cell.style, cell.attributes), fg, bg)
 }
 
 fn sequence_lines(grid: &sequence::drawing::Grid, palette: &Palette) -> Vec<Vec<Run>> {
@@ -193,7 +191,7 @@ fn sequence_lines(grid: &sequence::drawing::Grid, palette: &Palette) -> Vec<Vec<
         Style::FragmentLabel => Some(palette.background),
         _ => None,
     };
-    runs(grid, TRIM_NONE, |cell| cell.style, |style| style.map(fg), |style| style.and_then(bg))
+    runs(grid, TRIM_NONE, |cell| cell.style, fg, bg)
 }
 
 fn gantt_lines(grid: &gantt::Grid, palette: &Palette) -> Vec<Vec<Run>> {
@@ -207,7 +205,7 @@ fn gantt_lines(grid: &gantt::Grid, palette: &Palette) -> Vec<Vec<Run>> {
         Style::Milestone => rgb(198, 160, 246),
         Style::TrackFaint => blend(palette.muted, palette.background, 0.72),
     };
-    runs(grid, TRIM_BOTTOM, |cell| cell.style, |style| style.map(fg), |_| None)
+    runs(grid, TRIM_BOTTOM, |cell| cell.style, fg, |_| None)
 }
 
 fn gitgraph_lines(grid: &gitgraph::Grid, palette: &Palette) -> Vec<Vec<Run>> {
@@ -219,7 +217,7 @@ fn gitgraph_lines(grid: &gitgraph::Grid, palette: &Palette) -> Vec<Vec<Run>> {
         Style::Highlight | Style::Reverse => palette.warning,
         Style::Label => palette.text,
     };
-    runs(grid, TRIM_BOTTOM, |cell| cell.style, |style| style.map(fg), |_| None)
+    runs(grid, TRIM_BOTTOM, |cell| cell.style, fg, |_| None)
 }
 
 fn timeline_lines(grid: &timeline::Grid, palette: &Palette) -> Vec<Vec<Run>> {
@@ -235,7 +233,7 @@ fn timeline_lines(grid: &timeline::Grid, palette: &Palette) -> Vec<Vec<Run>> {
         Style::SectionFade(step) => blend(section, spine, FADES[usize::from(step)]),
         Style::PeriodFade(step) => blend(period, spine, FADES[usize::from(step)]),
     };
-    runs(grid, TRIM_BOTTOM, |cell| cell.style, |style| style.map(fg), |_| None)
+    runs(grid, TRIM_BOTTOM, |cell| cell.style, fg, |_| None)
 }
 
 fn state_lines(grid: &state::drawing::Grid, palette: &Palette) -> Vec<Vec<Run>> {
@@ -257,21 +255,25 @@ fn state_lines(grid: &state::drawing::Grid, palette: &Palette) -> Vec<Vec<Run>> 
         Style::DepartureRamp(step) => departure_ramp[usize::from(step)],
     };
     let bg = |style: Style| (style == Style::Label).then_some(palette.label_background);
-    runs(grid, TRIM_BOTH, |cell| cell.style, |style| style.map(fg), |style| style.and_then(bg))
+    runs(grid, TRIM_BOTH, |cell| cell.style, fg, bg)
 }
 
 fn runs<S: Copy + PartialEq, K: PartialEq>(
     grid: &Canvas<S>,
     trim: Trim,
     key: impl Fn(&crate::core::canvas::Cell<S>) -> K,
-    fg: impl Fn(Option<S>) -> Option<Rgba>,
-    bg: impl Fn(Option<S>) -> Option<Rgba>,
+    fg: impl Fn(S) -> Rgba,
+    bg: impl Fn(S) -> Option<Rgba>,
 ) -> Vec<Vec<Run>> {
-    grid.runs(trim, key)
-        .into_iter()
+    grid.run_rows(trim, key)
         .map(|row| {
             row.into_iter()
-                .map(|(text, cell)| Run { text, fg: fg(cell.style), bg: bg(cell.style), attributes: cell.attributes })
+                .map(|(text, cell)| Run {
+                    text,
+                    fg: cell.style.map(&fg),
+                    bg: cell.style.and_then(&bg),
+                    attributes: cell.attributes,
+                })
                 .collect()
         })
         .collect()

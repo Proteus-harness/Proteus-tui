@@ -1033,27 +1033,40 @@ impl FindMarkdown {
                 feed_raw(markdown, source);
             }
         }
-        // Register code-block renderers for every code block language in this document.
-        let mut needed: Vec<String> = Vec::new();
+        // The parser emits document preorder: one top-level block's descendants are contiguous.
+        // If it owns both code and inline content, rerunning the inline hook rebuilds its code too.
+        let (mut code_top, mut inline_top) = (None, None);
+        let (mut has_custom, mut has_dynamic, mut nested_code_with_inline) = (false, false, false);
+        let mut code_count = 0;
+        let mut needed = Vec::new();
         for block in &parsed.blocks {
             let lang = match block {
-                ShownBlock::Code { language: Some(lang), .. } => Some(lang.as_str()),
-                ShownBlock::Code { has_info: false, .. } => Some(PLAIN_FENCE_LANG),
-                _ => None,
+                ShownBlock::Code { top_index, language, has_info, .. } => {
+                    code_top = Some(*top_index);
+                    code_count += 1;
+                    has_custom |= block.has_custom_renderer();
+                    has_dynamic |= block.is_dynamic_claimed();
+                    language.as_deref().or((!*has_info).then_some(PLAIN_FENCE_LANG))
+                }
+                ShownBlock::Prose { top_index, .. } | ShownBlock::TableCell { top_index, .. } => {
+                    inline_top = Some(*top_index);
+                    None
+                }
             };
+            nested_code_with_inline |= code_top == inline_top;
             if let Some(lang) = lang
-                && !needed.iter().any(|existing| existing == lang)
+                && !needed.contains(&lang)
             {
-                needed.push(lang.to_owned());
+                needed.push(lang);
             }
         }
         for lang in needed {
-            if state.borrow().registered_langs.contains(&lang) {
+            if state.borrow().registered_langs.iter().any(|known| known == lang) {
                 continue;
             }
-            let original = cx.renderers.get(&lang).cloned();
+            let original = cx.renderers.get(lang).cloned();
             let state_ref = state.clone();
-            markdown.code_block_renderer(&lang, move |block: &CodeBlock<'_>| {
+            markdown.code_block_renderer(lang, move |block: &CodeBlock<'_>| {
                 if !state_ref.borrow().pass_active {
                     // During wrapper registration on a non-empty widget, keep any existing custom
                     // widget in place without issuing a duplicate plugin render call.
@@ -1098,19 +1111,17 @@ impl FindMarkdown {
                 }
                 Some(container.as_any())
             });
-            state.borrow_mut().registered_langs.push(lang);
+            state.borrow_mut().registered_langs.push(lang.to_owned());
         }
         // Replacing a hook builds every block again, but OpenTUI keeps unchanged code blocks when a first hook arrives:
         // a row without one gets a pass-through hook, so the counting hook below replaces it and reaches its fences.
         if !was_active && self.hook_free.get() && !fresh_empty {
             markdown.inline_hook(|spans, _| spans);
         }
-        let (assumed_drawn, in_place, nested_code_with_inline) = {
+        let (assumed_drawn, in_place) = {
             let mut inner = state.borrow_mut();
             let source_changed = inner.last_source != source;
             let conceal_changed = inner.last_conceal != cx.conceal;
-            let has_custom = parsed.blocks.iter().any(ShownBlock::has_custom_renderer);
-            let has_dynamic = parsed.blocks.iter().any(ShownBlock::is_dynamic_claimed);
             let width_changed = has_custom && inner.last_width != cx.content;
             if source_changed {
                 inner.code_slots.clear();
@@ -1119,20 +1130,6 @@ impl FindMarkdown {
             // block that matches `active.pattern` already has a live highlight `Text` widget (or is
             // drawn by a plugin), update prose/tables via `rerun_inline_hook` and code spans via
             // `Text::set_text` without rebuilding sibling plugin-drawn fences.
-            let code_count = parsed.blocks.iter().filter(|b| matches!(b, ShownBlock::Code { .. })).count();
-            // A code block nested inside a list/quote alongside prose shares its `top_index` with
-            // inline content, so `rerun_inline_hook` would rebuild that code block too.
-            let nested_code_with_inline = parsed.blocks.iter().any(|block| {
-                let ShownBlock::Code { top_index, .. } = block else { return false };
-                parsed.blocks.iter().any(|other| {
-                    matches!(
-                        other,
-                        ShownBlock::Prose { top_index: other_top, .. }
-                            | ShownBlock::TableCell { top_index: other_top, .. }
-                        if other_top == top_index
-                    )
-                })
-            });
             let in_place = was_active
                 && !fresh_empty
                 && !source_changed
@@ -1167,7 +1164,7 @@ impl FindMarkdown {
             inner.theme = cx.theme.clone();
             inner.syntax = cx.syntax.clone();
             inner.md_colors = opencode_ui::markdown::view_colors(cx.theme, cx.syntax);
-            (prepare_pass(&mut inner, &parsed, &active.pattern), in_place, nested_code_with_inline)
+            (prepare_pass(&mut inner, &parsed, &active.pattern), in_place)
         };
         let install_hook = || {
             let weak_tui = cx.tui.weak();

@@ -121,9 +121,14 @@ impl State {
 
     /// The transcript row of a user or synthetic inbox item (`materializeInboxMessage`).
     pub(crate) fn materialize(&mut self, item: &SessionInboxInfo) {
-        let Some(row) = row(item) else { return };
-        self.upsert_message(&SessionID::from(item.session_id()), row);
+        if let Some((session, row)) = projected_row(item) {
+            self.upsert_message(&session, row);
+        }
     }
+}
+
+fn projected_row(item: &SessionInboxInfo) -> Option<(SessionID, SessionMessageInfo)> {
+    row(item).map(|row| (SessionID::from(item.session_id()), row))
 }
 
 /// The transcript row a user or synthetic inbox item shows as once delivered, and shows as before then while the loaded
@@ -415,22 +420,23 @@ impl State {
                 self.outbox.remove(&id);
             }
         }
-        // Keep optimistic rows still awaiting their echo: this read may have raced ahead
-        // of an admission the server does not know yet.
-        let inflight: Vec<_> =
-            self.pending(session).iter().filter(|item| self.outbox.contains(item.id())).cloned().collect();
+        // A read can race ahead of optimistic rows still awaiting their echo. Move those
+        // rows out of the old list; others not in the reply were cancelled or delivered.
+        let listed: HashSet<&str> = pending.iter().map(SessionInboxInfo::id).collect();
+        let previous = self.sessions.get_mut(session).map(|record| std::mem::take(&mut record.pending));
+        let mut inflight = Vec::new();
+        let mut dropped = Vec::new();
+        for item in previous.into_iter().flatten() {
+            if self.outbox.contains(item.id()) {
+                inflight.push(item);
+            } else if !listed.contains(item.id()) {
+                dropped.push(item.id().to_owned());
+            }
+        }
         let mut merged = pending;
         merged.extend(inflight);
-        // An item the read no longer lists was cancelled or delivered by an event this client missed (a
-        // reconnect loses events): its row goes, and a synced transcript reads again for a delivered one.
-        let listed: HashSet<&str> = merged.iter().map(SessionInboxInfo::id).collect();
-        let dropped: Vec<String> = self
-            .pending(session)
-            .iter()
-            .filter(|item| !listed.contains(item.id()))
-            .map(|item| item.id().to_owned())
-            .collect();
-        let record = self.sessions.get_or_insert(session);
+        let key = self.sessions.entry(session);
+        let record = &mut self.sessions[key];
         let mut retracted = false;
         for id in &dropped {
             if let Some(position) = record.transcript.as_mut().and_then(|transcript| transcript.remove(id)) {
@@ -441,7 +447,7 @@ impl State {
         if retracted {
             record.seal_anchor();
         }
-        record.pending = merged.clone();
+        record.pending = merged;
         let read = Read::Session(session.as_str(), SessionRead::Messages);
         let reread = retracted && self.has_read(read);
         if retracted {
@@ -451,8 +457,10 @@ impl State {
             self.invalidate(read);
         }
         self.touch(session, Touched::PENDING);
-        for item in &merged {
-            self.materialize(item);
+        for index in 0..self.sessions[key].pending.len() {
+            if let Some((session, row)) = projected_row(&self.sessions[key].pending[index]) {
+                self.upsert_message(&session, row);
+            }
         }
         if reread {
             effects.push(Effect::Messages(session.clone()));

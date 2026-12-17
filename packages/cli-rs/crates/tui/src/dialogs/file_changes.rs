@@ -2,7 +2,6 @@
 
 use opencode_api::generated::{FileDiffInfoStatus, VcsFileStatus};
 use opencode_ui::dialog::{DIALOG_INSET, FooterAction, FooterProps, layout};
-use unicode_width::UnicodeWidthStr;
 
 use crate::prelude::*;
 
@@ -52,7 +51,7 @@ pub fn show(tui: &Tui, files: Vec<VcsFileStatus>, texts: Texts, on_choice: Rc<dy
                     .group("Dialog"),
             ]));
             let width = u32::from(app.size().0).saturating_sub(2).min(DialogSize::Medium.width());
-            let counts = files.iter().map(|file| count_text(file).width() + 2).max().unwrap_or(0);
+            let counts = files.iter().map(|file| count_width(file) + 2).max().unwrap_or(0);
             let name_width = (width as i64 - DIALOG_INSET as i64 * 2 - 2 - counts.max(7) as i64).max(2);
             let list = cx.scroll_box().scrollbars(false).height(files.len().min(8) as u32);
             for file in &files {
@@ -112,11 +111,16 @@ pub fn status_label(status: &FileDiffInfoStatus) -> &'static str {
     }
 }
 
-/// `+added -removed`, each only when non-zero.
-fn count_text(file: &VcsFileStatus) -> String {
-    let added = if file.additions != 0 { format!("+{}", file.additions) } else { String::new() };
-    let removed = if file.deletions != 0 { format!(" -{}", file.deletions) } else { String::new() };
-    added + &removed
+/// Width of the ASCII `+added -removed` fragments painted by `file_row`.
+fn count_width(file: &VcsFileStatus) -> usize {
+    let width = |count: i64, prefix| {
+        if count == 0 {
+            0
+        } else {
+            prefix + count.unsigned_abs().ilog10() as usize + 1 + usize::from(count < 0)
+        }
+    };
+    width(file.additions, 1) + width(file.deletions, 2)
 }
 
 fn file_row(app: &App, page: &opencode_ui::theme::Theme, file: &VcsFileStatus, name_width: i64) -> View {

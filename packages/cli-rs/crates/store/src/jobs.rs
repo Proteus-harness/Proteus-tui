@@ -15,11 +15,16 @@ impl State {
     /// Running jobs owned by `session` or any session below it: a synced tree's listed members, plus jobs whose
     /// owner loaded session info places below it. In arrival order.
     pub fn jobs(&self, session: &SessionID) -> Vec<&JobInfo> {
+        self.jobs_iter(session).collect()
+    }
+
+    fn jobs_iter<'a, 's>(
+        &'a self, session: &'s SessionID,
+    ) -> impl Iterator<Item = &'a JobInfo> + use<'a, 's> {
         let members = self.sessions.get(session).and_then(|session| session.job_tree.as_ref());
         self.jobs
             .values()
-            .filter(|job| members.is_some_and(|members| members.contains(job.id())) || self.job_within(job, session))
-            .collect()
+            .filter(move |job| members.is_some_and(|members| members.contains(job.id())) || self.job_within(job, session))
     }
 
     /// The running jobs in each session's tree (TS `ownedJobs`), by session, each in the order of `jobs`. A subagent
@@ -27,6 +32,15 @@ impl State {
     /// parent is not loaded still reaches it. One walk up from each job serves a whole family, where asking per member
     /// walked every job once per member.
     pub fn owned_jobs<'a>(&'a self, jobs: &[&'a JobInfo]) -> HashMap<&'a str, Vec<&'a JobInfo>> {
+        self.group_owned_jobs(jobs.iter().copied())
+    }
+
+    /// Ownership groups for a session without materializing the ordered job list.
+    pub fn owned_jobs_for(&self, session: &SessionID) -> HashMap<&str, Vec<&JobInfo>> {
+        self.group_owned_jobs(self.jobs_iter(session))
+    }
+
+    fn group_owned_jobs<'a>(&'a self, jobs: impl Iterator<Item = &'a JobInfo>) -> HashMap<&'a str, Vec<&'a JobInfo>> {
         let mut owned: HashMap<&str, Vec<&JobInfo>> = HashMap::new();
         for job in jobs {
             let owner = job.session_id();
@@ -38,7 +52,7 @@ impl State {
             while let Some(id) = current {
                 let list = owned.entry(id).or_default();
                 // Seen on this walk: the parents loop.
-                if list.last().is_some_and(|last| std::ptr::eq(*last, *job)) {
+                if list.last().is_some_and(|last| std::ptr::eq(*last, job)) {
                     break;
                 }
                 list.push(job);
@@ -116,14 +130,6 @@ impl State {
         }
     }
 
-    /// Reads the synced trees again, after `server.connected`.
-    pub(crate) fn job_roots(&mut self, effects: &mut Vec<Effect>) {
-        for session in self.sessions.iter_mut().filter(|session| session.job_tree.is_some()) {
-            session.reads[SessionRead::Jobs].invalidate();
-            effects.push(Effect::Jobs(session.id.clone()));
-        }
-    }
-
     /// Whether a session is `ancestor` or below it, by the parents in loaded session info.
     fn within_tree(&self, session: &SessionID, ancestor: &SessionID) -> bool {
         let mut seen = HashSet::new();
@@ -174,14 +180,14 @@ impl State {
             effects.push(Effect::Jobs(root));
             return;
         };
-        let listed: HashSet<String> = list.iter().map(|job| job.id().to_owned()).collect();
         let mut next: IndexMap<String, JobInfo> = list.into_iter().map(|job| (job.id().to_owned(), job)).collect();
         for (id, change) in changes {
             match change {
                 None => {
                     next.shift_remove(&id);
                 }
-                Some(info) if listed.contains(&id) || self.job_within(&info, &root) => {
+                // The overlay visits each ID once, so this key still has its snapshot membership.
+                Some(info) if next.contains_key(&id) || self.job_within(&info, &root) => {
                     next.insert(id, info);
                 }
                 Some(_) => {}

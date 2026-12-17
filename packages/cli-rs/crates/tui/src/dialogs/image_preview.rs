@@ -1,5 +1,6 @@
 //! Full-size image preview with navigation between attachments.
 
+use bytes::Bytes;
 use opencode_api::generated::{ExperimentalMediaGetInput, MediaHash};
 use opencode_ui::dialog::{DialogCx, FooterAction, FooterProps, layout};
 use opencode_ui::prompt_input::attach::data_uri;
@@ -7,7 +8,12 @@ use opentui::native::ImageFit;
 use opentui::widget::ImageView;
 
 use crate::media::model::media_hash;
+use crate::media::preview::Gallery;
 use crate::prelude::*;
+
+pub(crate) fn show_shared(tui: &Tui, images: Gallery, initial: usize) {
+    show_gallery(tui, images, initial, None, None);
+}
 
 pub fn show(tui: &Tui, images: Vec<(String, Option<String>)>, initial: usize) {
     show_closing(tui, images, initial, None, None);
@@ -20,6 +26,10 @@ pub fn show_closing(
     on_close: Option<Box<dyn FnOnce()>>,
     key: Option<String>,
 ) {
+    show_gallery(tui, images.into(), initial, on_close, key);
+}
+
+fn show_gallery(tui: &Tui, images: Gallery, initial: usize, on_close: Option<Box<dyn FnOnce()>>, key: Option<String>) {
     if images.is_empty() {
         return;
     }
@@ -58,12 +68,12 @@ pub fn show_closing(
 
 struct Viewer {
     tui: Weak<Tui>,
-    images: Vec<(String, Option<String>)>,
+    images: Gallery,
     index: Cell<usize>,
     root: View,
     cx: RefCell<Weak<DialogCx>>,
     /// Bytes of `media:` refs by URI; `None` for a read that failed.
-    media: RefCell<HashMap<String, Option<Vec<u8>>>>,
+    media: RefCell<HashMap<String, Option<Bytes>>>,
 }
 
 impl Viewer {
@@ -134,7 +144,9 @@ impl Viewer {
 
     /// The image's bytes: a `data:` URI decodes in place, a `media:` ref is read once.
     fn bytes(self: &Rc<Self>, tui: &Tui, uri: &str) -> Load {
-        let Some(hash) = media_hash(uri) else { return data_uri(uri).map_or(Load::Failed, Load::Ready) };
+        let Some(hash) = media_hash(uri) else {
+            return data_uri(uri).map(Bytes::from).map_or(Load::Failed, Load::Ready);
+        };
         if let Some(cached) = self.media.borrow().get(uri) {
             return cached.clone().map_or(Load::Failed, Load::Ready);
         }
@@ -144,7 +156,7 @@ impl Viewer {
         tui.app.spawn(
             async move { client.experimental_media_get(&input).await },
             bind!(weak, |viewer, _, result| {
-                viewer.media.borrow_mut().insert(uri, result.ok().map(|bytes| bytes.to_vec()));
+                viewer.media.borrow_mut().insert(uri, result.ok());
                 viewer.draw();
             }),
         );
@@ -154,6 +166,6 @@ impl Viewer {
 
 enum Load {
     Pending,
-    Ready(Vec<u8>),
+    Ready(Bytes),
     Failed,
 }

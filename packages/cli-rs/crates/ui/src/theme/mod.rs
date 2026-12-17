@@ -11,6 +11,7 @@ mod tokens;
 mod v1;
 mod v1_new;
 
+use std::cell::OnceCell;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -59,12 +60,27 @@ pub struct HueSource<'a> {
 pub(crate) struct Views {
     pub hue: Vec<(String, Scale)>,
     pub categorical: Vec<Scale>,
+    agent_palette: OnceCell<Vec<Color>>,
     /// The index into `hue` of each categorical scale.
     pub categorical_hues: Vec<usize>,
-    /// The page, dialog, and dialog-footer tokens.
-    pub surfaces: [Tokens; 3],
-    /// Each surface's tokens with the hue step each was read from.
-    pub tones: [Vec<resolve::Tone>; 3],
+    /// Page, dialog, and dialog footer, in that order.
+    surfaces: [Palette; 3],
+}
+
+type Origin = Option<(usize, usize)>;
+
+#[derive(Clone)]
+struct Palette {
+    tokens: Tokens,
+    /// Color lives in the token field. Keep only its source, in declaration order.
+    origins: Vec<Origin>,
+}
+
+impl Palette {
+    fn visit(&self, mut f: impl FnMut(&Color, &Origin)) {
+        let mut origins = self.origins.iter();
+        self.tokens.visit_colors(&mut |color| f(color, origins.next().expect("resolved token")));
+    }
 }
 
 /// A resolved theme seen from one surface (`ResolvedTheme`). Dereferences to that surface's [`Tokens`]; cloning is
@@ -79,7 +95,7 @@ impl Deref for Theme {
     type Target = Tokens;
 
     fn deref(&self) -> &Tokens {
-        &self.views.surfaces[self.surface]
+        &self.views.surfaces[self.surface].tokens
     }
 }
 
@@ -89,7 +105,7 @@ impl PartialEq for Theme {
     fn eq(&self, other: &Self) -> bool {
         self.surface == other.surface
             && (Rc::ptr_eq(&self.views, &other.views)
-                || (self.views.surfaces == other.views.surfaces
+                || (self.views.surfaces.iter().zip(&other.views.surfaces).all(|(a, b)| a.tokens == b.tokens)
                     && self.views.hue == other.views.hue
                     && self.views.categorical == other.views.categorical))
     }
@@ -202,6 +218,19 @@ impl Theme {
         &self.views.categorical
     }
 
+    /// The first occurrence of each categorical step-400 color, shared by agent surfaces.
+    pub fn agent_palette(&self) -> &[Color] {
+        self.views.agent_palette.get_or_init(|| {
+            let mut palette = Vec::new();
+            for color in self.categorical().iter().map(|scale| scale.step(400)) {
+                if !palette.contains(&color) {
+                    palette.push(color);
+                }
+            }
+            palette
+        })
+    }
+
     /// The hue step `color` was read from. Like TypeScript, which matches by object identity, this takes a
     /// reference into the theme: a token field (on any surface) or a step of [`Theme::hues`] or
     /// [`Theme::categorical`]. A copy, a literal token, or a foreign color has no source.
@@ -219,7 +248,7 @@ impl Theme {
     }
 
     fn shift(&self, color: &Color, amount: i32) -> Color {
-        let shifted = |tone: Option<(usize, usize)>| {
+        let shifted = |tone: Origin| {
             tone.map_or(*color, |(hue, position)| {
                 let position = (position as i32 + amount).clamp(0, STEPS.len() as i32 - 1) as usize;
                 self.views.hue[hue].1.0[position]
@@ -229,63 +258,52 @@ impl Theme {
             return shifted(tone);
         }
         // `Color` is `Copy`, so callers copy tokens without noticing; TypeScript keeps the token object.
-        let tiers = self.tones(color);
-        let Some(tier) = tiers.iter().find(|tier| !tier.is_empty()) else { return *color };
-        let first = shifted(tier[0]);
-        if tier.iter().all(|tone| shifted(*tone) == first) {
-            return first;
+        for local in [true, false] {
+            let mut first = None;
+            let mut unanimous = true;
+            for (surface, palette) in self.views.surfaces.iter().enumerate() {
+                if (surface == self.surface) != local {
+                    continue;
+                }
+                palette.visit(|token, origin| {
+                    if unanimous && token == color {
+                        let value = shifted(*origin);
+                        unanimous = *first.get_or_insert(value) == value;
+                    }
+                });
+            }
+            if let Some(value) = first {
+                return if unanimous { value } else { *color };
+            }
         }
-        *color
+        let mut colors = self.steps().filter(|(step, _)| *step == color).map(|(_, origin)| shifted(Some(origin)));
+        let Some(first) = colors.next() else { return *color };
+        if colors.all(|c| c == first) { first } else { *color }
     }
 
-    /// The tones of the tokens with this value on this surface and on the others, then the hue steps with it.
-    fn tones(&self, color: &Color) -> [Vec<Option<(usize, usize)>>; 3] {
-        let mut tiers: [Vec<_>; 3] = Default::default();
-        for (surface, tokens) in self.views.surfaces.iter().enumerate() {
-            let tier = &mut tiers[usize::from(surface != self.surface)];
-            let mut count = 0;
-            tokens.visit_colors(&mut |token| {
-                if token == color {
-                    tier.push(self.views.tones[surface][count].1);
-                }
-                count += 1;
-            });
-        }
+    fn steps(&self) -> impl Iterator<Item = (&Color, (usize, usize))> {
         let named = self.views.hue.iter().map(|(_, scale)| scale).enumerate();
         let categorical =
             self.views.categorical.iter().zip(&self.views.categorical_hues).map(|(scale, hue)| (*hue, scale));
-        tiers[2] = named
+        named
             .chain(categorical)
-            .flat_map(|(hue, scale)| {
-                (0..STEPS.len()).filter(|step| scale.0[*step] == *color).map(move |step| Some((hue, step)))
-            })
-            .collect();
-        tiers
+            .flat_map(|(hue, scale)| scale.0.iter().enumerate().map(move |(step, color)| (color, (hue, step))))
     }
 
-    /// The tone of the token or step `color` points at: `Some(None)` for a token not read from a hue, `None` for a
-    /// color outside the theme.
-    fn identity(&self, color: &Color) -> Option<Option<(usize, usize)>> {
-        for (surface, tokens) in self.views.surfaces.iter().enumerate() {
-            let mut index = None;
-            let mut count = 0;
-            tokens.visit_colors(&mut |token| {
+    /// A literal token still has identity (Some(None)); an external color has none.
+    fn identity(&self, color: &Color) -> Option<Origin> {
+        for palette in &self.views.surfaces {
+            let mut found = None;
+            palette.visit(|token, origin| {
                 if std::ptr::eq(token, color) {
-                    index = Some(count);
+                    found = Some(*origin);
                 }
-                count += 1;
             });
-            if let Some(index) = index {
-                return Some(self.views.tones[surface][index].1);
+            if found.is_some() {
+                return found;
             }
         }
-        let step = |scale: &Scale| scale.0.iter().position(|step| std::ptr::eq(step, color));
-        let hue = self.views.hue.iter().enumerate().find_map(|(hue, (_, scale))| Some((hue, step(scale)?)));
-        hue.or_else(|| {
-            let categorical = self.views.categorical.iter().zip(&self.views.categorical_hues);
-            categorical.into_iter().find_map(|(scale, hue)| Some((*hue, step(scale)?)))
-        })
-        .map(Some)
+        self.steps().find_map(|(step, origin)| std::ptr::eq(step, color).then_some(Some(origin)))
     }
 }
 

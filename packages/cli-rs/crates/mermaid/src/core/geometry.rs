@@ -59,6 +59,10 @@ impl Bounds {
     pub fn bottom(&self) -> i32 {
         self.top + self.height
     }
+
+    pub(crate) fn edges(&self, dx: i32, dy: i32) -> [i32; 4] {
+        [self.left - dx, self.top - dy, self.right() + dx, self.bottom() + dy]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,25 +86,22 @@ pub struct Span {
     pub end: i32,
 }
 
+// Only combine extrema. Point bounds include the last cell; frame bounds already end after it.
+pub(crate) fn merge_edges([l, t, r, b]: [i32; 4], [x, y, right, bottom]: [i32; 4]) -> [i32; 4] {
+    [l.min(x), t.min(y), r.max(right), b.max(bottom)]
+}
+
 pub fn bounds_from_bounds(bounds: &[Bounds]) -> Option<Bounds> {
-    if bounds.is_empty() {
-        return None;
-    }
-    let left = bounds.iter().map(|b| b.left).min()?;
-    let top = bounds.iter().map(|b| b.top).min()?;
-    let right = bounds.iter().map(|b| b.left + b.width).max()?;
-    let bottom = bounds.iter().map(|b| b.top + b.height).max()?;
+    enclosing_bounds(bounds.iter().copied())
+}
+
+pub(crate) fn enclosing_bounds(bounds: impl Iterator<Item = Bounds>) -> Option<Bounds> {
+    let [left, top, right, bottom] = bounds.map(|b| b.edges(0, 0)).reduce(merge_edges)?;
     Some(Bounds::rect(left, top, right - left, bottom - top))
 }
 
 pub fn bounds_from_points(points: &[Point]) -> Option<Bounds> {
-    if points.is_empty() {
-        return None;
-    }
-    let left = points.iter().map(|p| p.x).min()?;
-    let top = points.iter().map(|p| p.y).min()?;
-    let right = points.iter().map(|p| p.x).max()?;
-    let bottom = points.iter().map(|p| p.y).max()?;
+    let [left, top, right, bottom] = points.iter().map(|p| [p.x, p.y, p.x, p.y]).reduce(merge_edges)?;
     Some(Bounds::rect(left, top, right - left + 1, bottom - top + 1))
 }
 

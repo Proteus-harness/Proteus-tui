@@ -6,8 +6,8 @@
 use opencode_api::generated::*;
 
 use crate::location::{Catalog, Loaded, Location};
-use crate::messages::{HeadPages, Older, Page, StreamPart, WindowRead};
-use crate::reads::{LocationKey, ReadKey};
+use crate::messages::{HeadPages, StreamPart, WindowRead};
+use crate::reads::{LocationKey, ReadKey, SessionRead};
 use crate::sessions::{Outcome, SessionKey};
 use crate::state::{Error, State};
 
@@ -50,12 +50,6 @@ pub(crate) enum Completion {
         session: SessionID,
         message: SessionMessageID,
         result: Result<SessionMessageInfo, Error>,
-    },
-    /// Older messages read from `page`.
-    Older {
-        session: SessionID,
-        page: Page,
-        older: Older,
     },
     /// A page that moves a window away from the tail.
     Window(WindowRead, SessionMessagesResponse),
@@ -318,7 +312,6 @@ impl Completion {
             Self::Projects(_, result) => result.as_ref().err(),
             Self::Renamed { .. }
             | Self::Missing(_)
-            | Self::Older { .. }
             | Self::Window(..)
             | Self::OlderEnded { .. }
             | Self::Prompted { .. }
@@ -344,7 +337,6 @@ impl State {
                 self.complete_message(&session, incarnation, item)
             }
             Completion::Restored { session, message, result: Ok(item) } => self.restore_files(&session, &message, item),
-            Completion::Older { session, page, older } => self.complete_older(&session, &page, older),
             Completion::Window(read, page) => self.complete_window(read, page, effects),
             Completion::OlderEnded { session, token } => self.end_older(&session, token),
             Completion::Pending(read, result) => self.complete_pending(read, result, effects),
@@ -386,23 +378,20 @@ impl State {
 }
 
 impl State {
-    /// Applies one event (a `handleEvent` arm), and pushes the reads it asks for to `effects`.
+    /// Applies one event (newly captured by the driver, or replayed from a completed head read).
     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
         if let Some(delta) = Delta::of(event) {
             return self.apply_delta(delta);
         }
         self.event_seq = event.durable_seq();
-        self.record_edit(event);
         match event {
             V2Event::ServerConnected(_) => {
                 // Every connection after the first is a reconnect, also one the status watch
                 // coalesced (`resync`, a queue-full drop): what the old stream left cached is
                 // stale, and every view must look again.
-                if self.connected {
-                    for session in self.sessions.iter_mut() {
-                        session.seal_anchor();
-                    }
-                    self.invalidate_all();
+                let reconnect = self.connected;
+                if reconnect {
+                    self.invalidate_non_session_reads();
                 } else {
                     // The first stream opens after the route reads, and the server does not replay what it sent
                     // before the subscription: a catalog read in that window can have missed the update that
@@ -416,7 +405,19 @@ impl State {
                 let token = self.token();
                 self.active_updates = Some((token, Default::default()));
                 effects.extend([Effect::Active(token), Effect::Rehydrate]);
-                self.job_roots(effects);
+                for session in self.sessions.iter_mut() {
+                    if reconnect {
+                        session.seal_anchor();
+                        session.reads.invalidate();
+                    }
+                    if session.job_tree.is_some() {
+                        // Even the first connection refreshes a tree that a view already read.
+                        if !reconnect {
+                            session.reads[SessionRead::Jobs].invalidate();
+                        }
+                        effects.push(Effect::Jobs(session.id.clone()));
+                    }
+                }
             }
             V2Event::SessionCreated(event) => self.on_session_created(&event.data, effects),
             V2Event::SessionDeleted(event) => self.mark_deleted(&event.data.session_id),
@@ -531,5 +532,110 @@ impl State {
             V2Event::ExperimentalJobUpdated(event) => self.on_job_updated(&event.data.info),
             _ => self.on_catalog_event(event, effects),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reads::{Phase, Read, ReadState, SessionRead};
+    use crate::sessions::Anchor;
+
+    /// A first connection refreshes known job trees and unheard reads only. A reconnect additionally seals the
+    /// transcript anchors and invalidates all reads, without skipping or reordering the known job trees.
+    #[test]
+    fn connection_refreshes_each_sessions_state_in_the_existing_effect_order() {
+        let mut state = State::default();
+        let [first, middle, last] = ["ses_z", "ses_m", "ses_a"].map(SessionID::from);
+        for (id, anchor, has_jobs) in
+            [(&first, Anchor::Live, true), (&middle, Anchor::Prefix(1), false), (&last, Anchor::None, true)]
+        {
+            for n in 0..3 {
+                let row = serde_json::from_value(serde_json::json!({
+                    "id": format!("msg_{n}"), "type": "user", "text": "", "time": { "created": 1 }
+                }))
+                .unwrap();
+                state.insert_message(id, row);
+            }
+            let record = state.sessions.get_mut(id).unwrap();
+            record.anchored = anchor;
+            if has_jobs {
+                record.job_tree = Some(Default::default());
+            }
+            record.reads[SessionRead::Info] = ReadState::Done;
+            record.reads[SessionRead::Family] = ReadState::Loading { token: 4, phase: Phase::Queued };
+            record.reads[SessionRead::Pending] = ReadState::Loading { token: 5, phase: Phase::Running };
+            record.reads[SessionRead::Messages] = ReadState::Loading { token: 6, phase: Phase::Stale };
+            record.reads[SessionRead::Jobs] = ReadState::Done;
+        }
+        state.reads.insert(ReadKey::Projects, ReadState::Done);
+        let location = Location::new("/synthetic");
+        let catalog = state.read_key(Read::Catalog(Catalog::Agent, &location));
+        state.reads.insert(catalog, ReadState::Done);
+        let connected: V2Event = serde_json::from_value(serde_json::json!({
+            "id": "evt_connected", "created": 1, "type": "server.connected", "data": {}
+        }))
+        .unwrap();
+
+        let sentinel = SessionID::from("ses_waiting");
+        let mut effects = vec![Effect::Session(sentinel.clone())];
+        state.apply(&connected, &mut effects);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Session(before), Effect::Active(1), Effect::Rehydrate, Effect::Jobs(a), Effect::Jobs(b)]
+                if before == &sentinel && a == &first && b == &last
+        ));
+        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Done)));
+        assert!(matches!(state.reads.get(&catalog), Some(ReadState::Idle)));
+        for (id, expected_anchor, has_jobs) in
+            [(&first, Anchor::Live, true), (&middle, Anchor::Prefix(1), false), (&last, Anchor::None, true)]
+        {
+            let record = state.sessions.get_mut(id).unwrap();
+            assert_eq!(record.anchored, expected_anchor);
+            assert!(matches!(record.reads[SessionRead::Info], ReadState::Done));
+            assert!(matches!(
+                record.reads[SessionRead::Pending],
+                ReadState::Loading { token: 5, phase: Phase::Running }
+            ));
+            assert_eq!(matches!(record.reads[SessionRead::Jobs], ReadState::Idle), has_jobs);
+            record.reads[SessionRead::Jobs] = ReadState::Done;
+        }
+
+        effects.clear();
+        state.apply(&connected, &mut effects);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Active(2), Effect::Rehydrate, Effect::Jobs(a), Effect::Jobs(b)] if a == &first && b == &last
+        ));
+        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Idle)));
+        for (id, expected_anchor) in [(&first, Anchor::Prefix(3)), (&middle, Anchor::Prefix(1)), (&last, Anchor::None)]
+        {
+            let record = state.sessions.get(id).unwrap();
+            assert_eq!(record.anchored, expected_anchor);
+            assert!(matches!(record.reads[SessionRead::Info], ReadState::Idle));
+            assert!(matches!(record.reads[SessionRead::Family], ReadState::Loading { token: 4, phase: Phase::Queued }));
+            assert!(matches!(record.reads[SessionRead::Pending], ReadState::Loading { token: 5, phase: Phase::Stale }));
+            assert!(matches!(
+                record.reads[SessionRead::Messages],
+                ReadState::Loading { token: 6, phase: Phase::Stale }
+            ));
+            assert!(matches!(record.reads[SessionRead::Jobs], ReadState::Idle));
+        }
+    }
+
+    #[test]
+    fn disconnect_invalidation_does_not_seal_an_anchor_before_reconnect() {
+        let mut state = State::default();
+        let session = SessionID::from("ses_test");
+        let record = state.sessions.get_or_insert(&session);
+        record.anchored = Anchor::Live;
+        record.reads[SessionRead::Messages] = ReadState::Done;
+        state.reads.insert(ReadKey::Projects, ReadState::Done);
+
+        state.invalidate_all();
+        let record = state.sessions.get(&session).unwrap();
+        assert_eq!(record.anchored, Anchor::Live);
+        assert!(matches!(record.reads[SessionRead::Messages], ReadState::Idle));
+        assert!(matches!(state.reads.get(&ReadKey::Projects), Some(ReadState::Idle)));
     }
 }

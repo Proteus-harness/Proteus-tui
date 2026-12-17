@@ -124,6 +124,33 @@ fn event(kind: &str, seq: u64, data: Value) -> Value {
 }
 
 #[test]
+fn verbose_token_footer_shows_tool_arguments_in_their_original_order() {
+    let mut message = assistant("msg_2", 1500, json!([{
+        "type": "tool", "name": "read", "id": "call_1", "time": {"created": 1500},
+        "state": {"status": "completed", "input": {
+            "zeta": "tail", "command": "read file", "id": "target", "payload": {"secret": "not a scalar"}
+        }, "content": []}
+    }]), Some(4000));
+    message["finish"] = json!("tool-calls");
+    let info = Info {
+        debug: Some(Debug { turn_tokens: Some(TurnTokens::Verbose), ..Debug::default() }),
+        session: Some(medium()),
+        ..Info::default()
+    };
+    let answer = assistant("msg_3", 4100, json!([{"type": "text", "text": "Read complete."}]), Some(5300));
+    let h = open(100, 35, "ses_r", vec![user("msg_1", 1000, "Read it"), message, answer], info);
+    h.wait_for("+ Tokens:");
+    let (x, y) = h.find("+ Tokens:");
+    h.app.click(x, y);
+    let screen = h.wait_for("id: target");
+    let primary = screen.rfind("read file").unwrap();
+    let zeta = screen.rfind("zeta: tail").unwrap();
+    let id = screen.rfind("id: target").unwrap();
+    assert!(primary < zeta && zeta < id, "{screen}");
+    assert!(!screen.contains("not a scalar"), "{screen}");
+}
+
+#[test]
 fn user_markdown_reasoning_and_footer_render_as_the_typescript_rows() {
     let messages = vec![
         json!({

@@ -242,15 +242,7 @@ impl UsageInner {
         if !self.expanded.get() {
             return;
         }
-        let width = |name: &str, value: &dyn Fn(&Step) -> String| {
-            steps.iter().map(|step| value(step).chars().count()).max().unwrap_or(0).max(name.len())
-        };
-        let columns = (
-            width("Step", &|step| step.finish.clone()),
-            width("New", &|step| locale(step.new_tokens)),
-            width("Cached", &|step| locale(step.cached)),
-            width("Total", &|step| locale(step.total)),
-        );
+        let columns = usage_columns(&steps);
         let row = |app: &App| View::new(app).column().padding_edge(Edge::Left, 2);
         let header = format!(
             "{:<step$}{:>new$}  {:>cached$}  {:>total$}",
@@ -267,19 +259,20 @@ impl UsageInner {
         for step in steps.iter() {
             let line = row(&self.app);
             let fg = if self.verbose.get() && step.finish == "tool-call" { theme.text.base } else { theme.text.muted };
+            let [mut new, mut cached, mut total] = [[0; TOKEN_NUMBER_BYTES]; 3];
             line.add(&Text::new(
                 &self.app,
                 vec![
                     Span::styled(format!("{:<width$}", step.finish, width = columns.0 + 2), Style::new().fg(fg)),
                     Span::styled(
-                        format!("{:>width$}", locale(step.new_tokens), width = columns.1),
+                        format!("{:>width$}", locale_in(step.new_tokens, &mut new), width = columns.1),
                         Style::new().fg(fg),
                     ),
                     Span::styled(
                         format!(
                             "  {:>cached$}  {:>total$}",
-                            locale(step.cached),
-                            locale(step.total),
+                            locale_in(step.cached, &mut cached),
+                            locale_in(step.total, &mut total),
                             cached = columns.2,
                             total = columns.3,
                         ),
@@ -358,38 +351,68 @@ fn tool_summary(tool: &opencode_api::generated::SessionMessageAssistantTool) -> 
         State::Unknown(value) => match value.get("input") {
             Some(serde_json::Value::String(text)) => return text.clone(),
             Some(serde_json::Value::Object(map)) => {
-                return summarize(&map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>());
+                return summarize(map.iter().map(|(k, v)| (k.as_str(), v)), |key| map.get(key));
             }
             _ => return String::new(),
         },
     };
-    summarize(&input.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>())
+    summarize(input.iter().map(|(k, v)| (k.as_str(), v)), |key| input.get(key))
 }
 
-fn summarize(input: &[(&str, &serde_json::Value)]) -> String {
+fn summarize<'a>(
+    input: impl Iterator<Item = (&'a str, &'a serde_json::Value)> + Clone,
+    get: impl Fn(&str) -> Option<&'a serde_json::Value>,
+) -> String {
+    use serde_json::Value;
+    use std::fmt::{self, Write};
+
     let primary = ["command", "id", "pattern", "url", "query", "path", "description", "code"]
         .into_iter()
-        .find(|key| input.iter().any(|(name, _)| name == key));
-    let scalar = |value: &serde_json::Value| match value {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
+        .find_map(|key| get(key).map(|value| (key, value)));
+    let render = |out: &mut dyn Write| -> fmt::Result {
+        let mut started = false;
+        let parts = primary.into_iter().map(|(_, value)| (None, value)).chain(
+            input.clone().filter(|(name, _)| Some(*name) != primary.map(|(name, _)| name))
+                .map(|(name, value)| (Some(name), value)),
+        );
+        for (name, value) in parts {
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                || (name.is_none() && value.as_str() == Some(""))
+            {
+                continue;
+            }
+            if started {
+                out.write_str("  ")?;
+            }
+            started = true;
+            if let Some(name) = name {
+                out.write_str(name)?;
+                out.write_str(": ")?;
+            }
+            match value {
+                Value::String(text) => out.write_str(text)?,
+                Value::Number(number) => write!(out, "{number}")?,
+                Value::Bool(value) => out.write_str(if *value { "true" } else { "false" })?,
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
     };
-    let mut parts = Vec::new();
-    if let Some((_, value)) = input.iter().find(|(name, _)| Some(*name) == primary)
-        && let Some(value) = scalar(value)
-    {
-        parts.push(value);
+    // Preallocate the visible text exactly so one long argument followed by
+    // a short one does not double the capacity of a retained summary.
+    struct Length(usize);
+    impl Write for Length {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.saturating_add(text.len());
+            Ok(())
+        }
     }
-    parts.extend(
-        input
-            .iter()
-            .filter(|(name, _)| Some(*name) != primary)
-            .filter_map(|(name, value)| scalar(value).map(|value| format!("{name}: {value}"))),
-    );
-    parts.retain(|part| !part.is_empty());
-    parts.join("  ")
+
+    let mut length = Length(0);
+    render(&mut length).expect("string lengths are countable");
+    let mut out = String::with_capacity(length.0);
+    render(&mut out).expect("write to string");
+    out
 }
 
 /// `SessionTurn.duration`: milliseconds from the prompt that started the turn until `message`
@@ -469,15 +492,50 @@ fn created(message: &SessionMessageInfo) -> f64 {
     opencode_store::MessageExt::created(message)
 }
 
-pub fn locale(value: f64) -> String {
+fn usage_columns(steps: &[Step]) -> (usize, usize, usize, usize) {
+    let mut buf = [0; TOKEN_NUMBER_BYTES];
+    steps.iter().fold(
+        ("Step".len(), "New".len(), "Cached".len(), "Total".len()),
+        |(step, new, cached, total), entry| {
+            (
+                step.max(entry.finish.chars().count()),
+                new.max(locale_in(entry.new_tokens, &mut buf).len()),
+                cached.max(locale_in(entry.cached, &mut buf).len()),
+                total.max(locale_in(entry.total, &mut buf).len()),
+            )
+        },
+    )
+}
+
+// Nineteen decimal digits, six separators and the sign of i64::MIN.
+const TOKEN_NUMBER_BYTES: usize = 26;
+
+fn locale_in(value: f64, buf: &mut [u8; TOKEN_NUMBER_BYTES]) -> &str {
     let rounded = value.round() as i64;
-    let digits = rounded.unsigned_abs().to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
+    let mut remaining = rounded.unsigned_abs();
+    let mut start = buf.len();
+    let mut group = 0;
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
         }
-        grouped.push(digit);
+        group += 1;
+        if group == 3 {
+            start -= 1;
+            buf[start] = b',';
+            group = 0;
+        }
     }
-    if rounded < 0 { format!("-{grouped}") } else { grouped }
+    if rounded < 0 {
+        start -= 1;
+        buf[start] = b'-';
+    }
+    std::str::from_utf8(&buf[start..]).expect("token numbers are ASCII")
+}
+
+pub fn locale(value: f64) -> String {
+    locale_in(value, &mut [0; TOKEN_NUMBER_BYTES]).to_owned()
 }

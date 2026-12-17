@@ -76,7 +76,7 @@ impl Status {
 
 /// `TabIndicator`'s `createComputed` runs on every status change, not on paint: a marker that a `session.view`
 /// clears before the next paint still fades out.
-fn observe_markers(markers: &RefCell<HashMap<String, paint::MarkerFade>>, tui: &Tui) {
+fn observe_markers(markers: &RefCell<HashMap<String, paint::TabIndicator>>, tui: &Tui) {
     let theme = tui.page();
     let animations = opencode_ui::motion::enabled(tui.config().info.animations);
     let now = tui.app.now();
@@ -413,18 +413,9 @@ pub fn sync(tui: &Tui, changes: &Changes, statuses: bool) {
                 (tab.session_id.clone(), Tab::new(root, title))
             })
             .collect();
-        let normalize = move |tabs: &[Tab]| {
-            tabs.iter().fold(Vec::new(), |next, tab| {
-                let tab = mapping
-                    .iter()
-                    .find(|(id, _)| *id == tab.session_id)
-                    .map_or_else(|| tab.clone(), |(_, tab)| tab.clone());
-                model::open(&next, tab).unwrap_or(next)
-            })
-        };
-        if normalize(&open)[..] != open[..] {
+        if model::normalize(&open, &mapping)[..] != open[..] {
             // Applied again to the file, which may hold another client's tabs.
-            update(tui, move |scope| scope.tabs = normalize(&scope.tabs));
+            update(tui, move |scope| scope.tabs = model::normalize(&scope.tabs, &mapping));
         }
     }
     // The tab bar draws the tabs' statuses, titles, projects and branches.

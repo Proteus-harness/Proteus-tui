@@ -19,7 +19,7 @@ pub struct Strip {
     root: View,
     tui: Weak<Tui>,
     tiles: RefCell<Vec<Tile>>,
-    rendered: RefCell<Option<(Vec<MediaItem>, u16, u16)>>,
+    rendered: RefCell<Option<(Rc<Vec<MediaItem>>, u16, u16)>>,
     more: RefCell<Option<(View, Text)>>,
     on_open: Rc<RefCell<Option<OnOpen>>>,
 }
@@ -51,16 +51,15 @@ impl Strip {
     }
 
     /// Shows `items` in tiles `height` rows tall within `width` columns. Unchanged items keep their tiles.
-    pub fn update(&self, items: &[MediaItem], width: u16, height: u16, on_open: OnOpen) {
+    pub fn update(&self, items: Rc<Vec<MediaItem>>, width: u16, height: u16, on_open: OnOpen) {
         *self.on_open.borrow_mut() = Some(on_open);
-        let same = |(shown, w, h): &(Vec<MediaItem>, u16, u16)| shown == items && (*w, *h) == (width, height);
+        let same = |(shown, w, h): &(Rc<Vec<MediaItem>>, u16, u16)| *shown == items && (*w, *h) == (width, height);
         if self.rendered.borrow().as_ref().is_some_and(same) {
             return;
         }
-        let next = (items.to_vec(), width, height);
         let Some(tui) = self.tui.upgrade() else { return };
         let theme = tui.page();
-        let widths = strip_tiles(items, width, height);
+        let widths = strip_tiles(&items, width, height);
         let count = widths.len();
         let mut tiles = self.tiles.borrow_mut();
         let mut kept: Vec<Tile> = Vec::new();
@@ -103,7 +102,7 @@ impl Strip {
             (view, text)
         });
         *self.more.borrow_mut() = more;
-        *self.rendered.borrow_mut() = Some(next);
+        *self.rendered.borrow_mut() = Some((items, width, height));
     }
 }
 
@@ -111,24 +110,31 @@ impl Strip {
 /// are hidden. Square images and 16:9 videos, with cells twice as tall as wide, each followed by a one-cell gap.
 pub fn strip_tiles(items: &[MediaItem], width: u16, height: u16) -> Vec<u16> {
     let ratio = |item: &MediaItem| if item.kind == MediaKind::Video { 32.0 / 9.0 } else { 2.0 };
-    let widths: Vec<i64> = items.iter().map(|item| (f64::from(height) * ratio(item)).round() as i64).collect();
-    let ends: Vec<i64> = widths
-        .iter()
-        .scan(-1, |used, tile| {
-            *used += tile + 1;
-            Some(*used)
-        })
-        .collect();
     let width = i64::from(width);
-    if ends.last().is_none_or(|used| *used <= width) {
-        return widths.iter().map(|tile| *tile as u16).collect();
+    let mut shown = Vec::<u16>::new();
+    let mut used = -1;
+    for item in items {
+        let tile = (f64::from(height) * ratio(item)).round() as i64;
+        let end = used + tile + 1;
+        if end > width {
+            let reserve = format!("+{} more", items.len()).chars().count() as i64 + 3;
+            let first = shown.first().copied().map_or(tile, i64::from);
+            // Only the shown suffix can make room for the overflow tile.
+            while used > width - reserve {
+                let Some(tile) = shown.pop() else { break };
+                used -= i64::from(tile) + 1;
+            }
+            if shown.is_empty() {
+                // At least one shows, even if the first must shrink.
+                let room = (width - if items.len() > 1 { reserve } else { 0 }).max(4);
+                shown.push(first.min(room) as u16);
+            }
+            break;
+        }
+        shown.push(tile as u16);
+        used = end;
     }
-    let reserve = format!("+{} more", items.len()).chars().count() as i64 + 3;
-    let hidden = ends.iter().position(|end| end + reserve > width).unwrap_or(0);
-    // At least one shows; a lone tile that does not fit shrinks to the space beside the "+N more" tile.
-    let count = hidden.max(1);
-    let room = (width - if count < items.len() { reserve } else { 0 }).max(4);
-    widths[..count].iter().map(|tile| (*tile).min(room) as u16).collect()
+    shown
 }
 
 /// Calls `run` on a left press and release over `view`. A release that ends a text selection reaches copy-on-select

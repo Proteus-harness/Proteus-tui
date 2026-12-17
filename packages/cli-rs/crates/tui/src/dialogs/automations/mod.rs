@@ -440,7 +440,7 @@ impl Automations {
                 let cells = cells(row, text, now, zone);
                 let mut option = SelectOption::new(cells.name, id.to_owned());
                 option.truncate = Truncate::None;
-                option.search_text = Some(format!("{} {}", row.name, format::schedule(row, zone)));
+                option.search_text = Some(cells.search);
                 option.description_spans = (!cells.middle.is_empty())
                     .then(|| cells.middle.into_iter().map(|(cell, tone)| (cell, tone_color(&theme, tone))).collect());
                 option.footer_fg = cells.right.as_ref().and_then(|(_, tone)| tone_color(&theme, *tone));
@@ -591,27 +591,27 @@ impl Automations {
                     ("Prompt", None, prompt.prompt.clone())
                 }
                 AutomationAction::Code(code) => {
-                    let source: Vec<&str> = code.code.lines().collect();
+                    let total = code.code.lines().count();
                     // The arguments take a line of their own only where the code shows more than one.
                     let args = code
                         .args
                         .as_ref()
                         .filter(|_| lines > 1)
                         .map(|args| serde_json::to_string(args).unwrap_or_default());
-                    let shown = if args.is_some() { lines.saturating_sub(1).max(1) } else { lines }.min(source.len());
+                    let shown = if args.is_some() { lines.saturating_sub(1).max(1) } else { lines }.min(total);
                     let digits = shown.max(1).to_string().len();
                     let room = width.saturating_sub(digits + 1).max(1);
-                    let mut preview: Vec<String> =
-                        source[..shown].iter().map(|line| select::truncate(line, room)).collect();
-                    if source.len() > shown
+                    let mut preview = Vec::with_capacity(shown);
+                    preview.extend(code.code.lines().take(shown).map(|line| select::truncate(line, room)));
+                    if total > shown
                         && let Some(last) = preview.last_mut()
                     {
                         *last = format!("{}…", select::truncate(last, room.saturating_sub(1)).trim_end_matches('…'));
                     }
-                    cut |= source.len() > shown;
+                    cut |= total > shown;
                     let syntax = opencode_ui::code::syntax_theme(theme);
                     let block = View::new(app)
-                        .child(&heading("Code".to_owned(), source.len(), shown))
+                        .child(&heading("Code".to_owned(), total, shown))
                         .child(&guttered(app, theme, &syntax, &preview.join("\n"), "typescript", digits, room));
                     if let Some(args) = &args {
                         let line = format!("args {args}");
@@ -805,6 +805,7 @@ impl Automations {
 #[derive(Debug)]
 struct Cells {
     name: String,
+    search: String,
     /// The columns after the name, each padded to its width.
     middle: Vec<(String, Tone)>,
     right: Option<(String, Tone)>,
@@ -825,22 +826,24 @@ fn cells(row: &AutomationInfo, text: usize, now: f64, zone: Zone) -> Cells {
     // Cut to leave two cells before the next column.
     let padded = |text: &str, width: usize| format!("{:<width$}", cut(text, width.saturating_sub(2)));
     let name = padded(&row.name, name_width);
+    let (schedule, shorter) = format::row_schedule(row, zone, wide.then_some(SCHEDULE - 2));
+    let search = format!("{} {schedule}", row.name);
     if !wide && !middle {
         let (cell, tone) = match last {
             Some((text, tone)) if tone != Tone::Plain => (text, tone),
             _ => (next, Tone::Plain),
         };
         let right = (!cell.is_empty()).then(|| (format!("{:>LAST$}", cut(&cell, LAST)), tone));
-        return Cells { name, middle: Vec::new(), right };
+        return Cells { name, search, middle: Vec::new(), right };
     }
     let (last, tone) = last.unwrap_or((String::new(), Tone::Plain));
     let mut columns = Vec::new();
     if wide {
-        columns.push((padded(&format::schedule_in(row, zone, SCHEDULE - 2), SCHEDULE), Tone::Plain));
+        columns.push((padded(shorter.as_deref().unwrap_or(&schedule), SCHEDULE), Tone::Plain));
     }
     columns.push((format!("{:>LAST$}", cut(&last, LAST)), tone));
     let right = (!next.is_empty()).then(|| (format!("{next:>NEXT$}"), Tone::Plain));
-    Cells { name, middle: columns, right }
+    Cells { name, search, middle: columns, right }
 }
 
 /// A key of the open automation: its key, its footer title, what it runs, the title's color when not the default, and
@@ -922,6 +925,7 @@ mod tests {
             row.name = "ab ".repeat(rng.below(50) as usize);
             let text = 30 + rng.below(100) as usize;
             let cells = cells(&row, text, NOW, Zone::Fixed(rng.below(50_400) as i32 - 25_200));
+            assert!(cells.search.starts_with(&format!("{} ", row.name)));
             let width = |cell: &str| cell.chars().count();
             let columns: Vec<usize> = cells.middle.iter().map(|(cell, _)| width(cell)).collect();
             let expected: &[usize] = match text {

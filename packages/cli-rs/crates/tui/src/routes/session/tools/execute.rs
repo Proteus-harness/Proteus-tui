@@ -173,7 +173,7 @@ impl Execute {
             *inner.call.borrow_mut() = Some((cx.session.clone(), props.message.to_owned(), props.part.id.clone()));
         }
         if let Some(dialog) = inner.dialog.borrow().upgrade() {
-            dialog.set(props.part.clone());
+            dialog.set_borrowed(props.part);
         }
     }
 }

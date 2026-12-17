@@ -433,7 +433,7 @@ pub fn decode_text(text: &str) -> Option<Info> {
 /// decodes the result, which is `{}` when it does not decode.
 pub fn merge(values: &[Option<Value>]) -> Info {
     let merged = values.iter().flatten().fold(Map::new(), |result, value| match normalize_legacy_tabs(value) {
-        Value::Object(overlay) => merge_records(result, &overlay),
+        Value::Object(overlay) => merge_records(result, overlay),
         _ => result,
     });
     Info::decode(&Value::Object(merged)).unwrap_or_default()
@@ -454,15 +454,15 @@ fn normalize_legacy_tabs(value: &Value) -> Value {
     value
 }
 
-fn merge_records(mut base: Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
+fn merge_records(mut base: Map<String, Value>, overlay: Map<String, Value>) -> Map<String, Value> {
     for (key, value) in overlay {
-        let merged = match (base.get_mut(key), value) {
+        let merged = match (base.get_mut(&key), value) {
             (Some(Value::Object(current)), Value::Object(next)) => {
                 Value::Object(merge_records(std::mem::take(current), next))
             }
-            _ => value.clone(),
+            (_, value) => value,
         };
-        base.insert(key.clone(), merged);
+        base.insert(key, merged);
     }
     base
 }
@@ -582,7 +582,7 @@ impl CliConfig {
             let body = if updated.ends_with('\n') { updated } else { updated + "\n" };
             write_private(&self.file, &self.file.with_extension("json.tmp"), &body)
                 .map_err(|error| Error::Update(error.to_string()))?;
-            Ok(merge(&[Some(config.to_value()), self.content.clone()]))
+            Ok(self.merge_decoded(Some(config)))
         })?
     }
 
@@ -616,11 +616,21 @@ impl CliConfig {
     }
 
     fn load(&self, migration: Option<Value>) -> Info {
-        let base = migration.or_else(|| {
-            let text = crate::read_text(&self.file).ok()?;
-            decode_text(&text).map(|info| info.to_value())
-        });
-        merge(&[base, self.content.clone()])
+        if let Some(base) = migration {
+            return merge(&[Some(base), self.content.clone()]);
+        }
+        let decoded = crate::read_text(&self.file).ok().and_then(|text| decode_text(&text));
+        self.merge_decoded(decoded)
+    }
+
+    fn merge_decoded(&self, decoded: Option<Info>) -> Info {
+        // Raw migration and overlays still use merge. A decoded legacy tab flag
+        // needs that path too: merge renames it even without an overlay.
+        let tabs = decoded.as_ref().and_then(|info| info.tabs.as_ref());
+        if self.content.is_none() && tabs.is_none_or(|tabs| tabs.enabled.is_none()) {
+            return decoded.unwrap_or_default();
+        }
+        merge(&[decoded.map(|info| info.to_value()), self.content.clone()])
     }
 
     fn locked<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {

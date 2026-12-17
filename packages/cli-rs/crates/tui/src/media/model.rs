@@ -275,6 +275,25 @@ pub fn reply_media(
     location: &LocationRef,
     mentioned: &Mentioned<'_>,
 ) -> Vec<MediaItem> {
+    reply_media_selected(message, location, mentioned, None)
+}
+
+/// Build only the text row’s media; first mentions and checks are still reply-wide.
+pub(crate) fn reply_media_for_part(
+    message: &opencode_api::generated::SessionMessageAssistant,
+    location: &LocationRef,
+    mentioned: &Mentioned<'_>,
+    ordinal: usize,
+) -> Vec<MediaItem> {
+    reply_media_selected(message, location, mentioned, Some(ordinal))
+}
+
+fn reply_media_selected(
+    message: &opencode_api::generated::SessionMessageAssistant,
+    location: &LocationRef,
+    mentioned: &Mentioned<'_>,
+    ordinal: Option<usize>,
+) -> Vec<MediaItem> {
     if message.time.completed.is_none() {
         return Vec::new();
     }
@@ -283,29 +302,29 @@ pub fn reply_media(
         SessionMessageAssistantContentItem::Text(text) => Some(text),
         _ => None,
     });
-    texts
-        .enumerate()
-        .flat_map(|(part, text)| {
-            let videos = mentioned_videos(&text.text, &location.directory.0, mentioned.home);
-            let mut items = Vec::new();
-            for (index, (file, mime)) in videos.into_iter().enumerate() {
-                if !named.insert(file.clone()) || !(mentioned.exists)(&file, location) {
-                    continue;
-                }
-                items.push(MediaItem {
-                    id: format!("{}:text:{part}:{index}", message.id.0),
-                    kind: MediaKind::Video,
-                    mime: mime.to_owned(),
-                    uri: file_url(&file).into(),
-                    name: Some(Flavor::of(&file).basename(&file).to_owned()),
-                    path: None,
-                    source: None,
-                    location: Some(location.clone()),
-                });
+    let mut items = Vec::new();
+    for (part, text) in texts.enumerate() {
+        let videos = mentioned_videos(&text.text, &location.directory.0, mentioned.home);
+        for (index, (file, mime)) in videos.into_iter().enumerate() {
+            if !named.insert(file.clone()) || !(mentioned.exists)(&file, location) {
+                continue;
             }
-            items
-        })
-        .collect()
+            if ordinal.is_some_and(|ordinal| ordinal != part) {
+                continue;
+            }
+            items.push(MediaItem {
+                id: format!("{}:text:{part}:{index}", message.id.0),
+                kind: MediaKind::Video,
+                mime: mime.to_owned(),
+                uri: file_url(&file).into(),
+                name: Some(Flavor::of(&file).basename(&file).to_owned()),
+                path: None,
+                source: None,
+                location: Some(location.clone()),
+            });
+        }
+    }
+    items
 }
 
 /// `mentionedVideos`: the playable videos `text` names, deduplicated with the first mention first, as server paths in
@@ -671,9 +690,10 @@ pub fn media_name(item: &MediaItem) -> String {
 /// `mediaPath`: the item's path on this machine, or a `file:` URL's path on the session's server in that server's
 /// flavor: a Windows server's drive or UNC path keeps its backslashes and host.
 pub fn media_path(item: &MediaItem) -> Option<String> {
-    if let Some(path) = &item.path {
-        return Some(path.clone());
-    }
+    item.path.clone().or_else(|| media_uri_path(item))
+}
+
+fn media_uri_path(item: &MediaItem) -> Option<String> {
     let uri = if has_file_scheme(&item.uri) { Some(&*item.uri) } else { item.source.as_deref() };
     let url = opencode_api::js::parse_url(uri?).ok().filter(|url| url.scheme() == "file")?;
     let raw = url.path();
@@ -713,17 +733,20 @@ pub fn percent_decode(text: &str) -> Option<String> {
 /// `mediaFileKey`: [`media_path`] spelled one way for every spelling of the file: a Windows drive whatever its
 /// letter's case.
 pub fn media_file_key(item: &MediaItem) -> Option<String> {
-    let file = media_path(item)?;
+    media_path(item).map(file_key)
+}
+
+fn file_key(file: String) -> String {
     let bytes = file.as_bytes();
-    Some(if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
+    if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
         format!("{}{}", file[..1].to_uppercase(), &file[1..])
     } else {
         file
-    })
+    }
 }
 
 /// `mediaSource`: a file however its URL is encoded, the [`content_key`] of an inline file, or the URI itself, shared.
 pub fn media_source(item: &MediaItem) -> std::sync::Arc<str> {
-    let file = media_file_key(&MediaItem { path: None, ..item.clone() }).map(Into::into);
+    let file = media_uri_path(item).map(file_key).map(Into::into);
     file.or_else(|| content_key(item)).unwrap_or_else(|| item.uri.clone())
 }

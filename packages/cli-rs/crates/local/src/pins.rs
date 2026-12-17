@@ -13,7 +13,7 @@ pub fn file(state: &Path) -> PathBuf {
 
 /// The pinned session IDs, oldest pin first; none when the file is missing or broken.
 pub fn load(state: &Path) -> Vec<String> {
-    pinned(&read(&file(state)))
+    into_pins(read(&file(state)))
 }
 
 /// Adds `id` at the end, or with `pinned: false` removes it, and returns the list written.
@@ -21,40 +21,41 @@ pub fn set(state: &Path, id: &str, pinned: bool) -> Result<Vec<String>, lock::Er
     let file = file(state);
     lock::with_lock(&state.join("locks"), &file.to_string_lossy(), &lock::Options::default(), || {
         let mut document = read(&file);
-        let mut list = self::pinned(&document);
-        let present = list.iter().any(|pin| pin == id);
-        if present == pinned {
-            return Ok(list);
+        let present = document["pinned"].as_array().is_some_and(|pins| pins.iter().any(|pin| pin.as_str() == Some(id)));
+        if present != pinned {
+            let entry = &mut document["pinned"];
+            if let Value::Array(pins) = entry {
+                pins.retain(|pin| pin.as_str().is_some_and(|pin| pinned || pin != id));
+                if pinned {
+                    pins.push(Value::String(id.to_owned()));
+                }
+            } else {
+                *entry = Value::Array(vec![Value::String(id.to_owned())]);
+            }
+            write_json_atomic(&file, &document)?;
         }
-        if pinned {
-            list.push(id.to_owned());
-        } else {
-            list.retain(|pin| pin != id);
-        }
-        document.insert("pinned".into(), Value::Array(list.iter().cloned().map(Value::String).collect()));
-        write_json_atomic(&file, &Value::Object(document))?;
-        Ok(list)
+        Ok(into_pins(document))
     })?
     .map_err(lock::Error::Io)
 }
 
-fn read(file: &Path) -> Map<String, Value> {
+fn read(file: &Path) -> Value {
     crate::read_lossy(file)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
-fn pinned(document: &Map<String, Value>) -> Vec<String> {
-    document
-        .get("pinned")
-        .and_then(Value::as_array)
-        .map(|pinned| pinned.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default()
+fn into_pins(mut document: Value) -> Vec<String> {
+    let Some(Value::Array(pins)) = document.get_mut("pinned").map(Value::take) else { return Vec::new() };
+    let mut names = Vec::new();
+    for pin in pins {
+        if let Value::String(name) = pin {
+            names.push(name);
+        }
+    }
+    names
 }
 
 #[cfg(test)]

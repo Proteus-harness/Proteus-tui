@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use opencode_api::client::Client;
 use opencode_api::generated::{
     AgentInfo, AgentInfoMode, IntegrationInfo, LocationQueryInput, ModelInfo, ModelInfoStatus, ModelRef, ProviderInfo,
-    SessionInfo, UsageLimitsInfo,
+    UsageLimitsInfo,
 };
 use opencode_local::model_pref::{self, Model, ModelPreferences, Preference};
 use opencode_local::storage::Storage;
@@ -389,9 +389,14 @@ impl Local {
         self.catalog(|data| f(data.and_then(|data| data.model.as_deref()).unwrap_or_default()))
     }
 
+    /// Retain the published model list without holding the store read during a search.
+    pub(crate) fn model_snapshot(&self) -> Option<Arc<[ModelInfo]>> {
+        self.catalog(|data| data?.model.clone())
+    }
+
     /// Indexed lookup into the current catalog's models, cached per catalog `Arc`.
     pub(crate) fn model_index(&self) -> Option<Rc<ModelIndex>> {
-        let models = self.catalog(|data| data?.model.clone())?;
+        let models = self.model_snapshot()?;
         let mut slot = self.model_index.borrow_mut();
         if slot.as_ref().is_none_or(|cached| !Arc::ptr_eq(&cached.models, &models)) {
             *slot = Some(Rc::new(ModelIndex::new(models)));
@@ -399,8 +404,13 @@ impl Local {
         slot.clone()
     }
 
+    fn with_model_info<R>(&self, model: &Model, read: impl FnOnce(Option<&ModelInfo>) -> R) -> R {
+        let index = self.model_index();
+        read(index.as_ref().and_then(|index| index.get(&model.provider_id, &model.model_id)))
+    }
+
     pub fn model_info(&self, model: &Model) -> Option<ModelInfo> {
-        self.model_index()?.get(&model.provider_id, &model.model_id).cloned()
+        self.with_model_info(model, |info| info.cloned())
     }
 
     /// Model `model` of `provider` in `models`, through the cached index when `models` is the current catalog, as a
@@ -497,11 +507,23 @@ impl Local {
         self.model_index().is_some_and(|index| index.contains(&model.provider_id, &model.model_id))
     }
 
+    fn agent_catalog<R>(&self, project: impl FnOnce(&[AgentInfo]) -> R) -> R {
+        self.catalog(|data| project(data.and_then(|data| data.agent.as_deref()).unwrap_or_default()))
+    }
+
     pub fn agents(&self) -> Vec<AgentInfo> {
-        self.catalog(|data| listed(data).cloned().collect())
+        self.agent_catalog(|agents| listed(agents).cloned().collect())
     }
 
     pub fn agent(&self) -> Option<AgentInfo> {
+        self.with_agent(Clone::clone)
+    }
+
+    fn agent_id(&self) -> Option<String> {
+        self.with_agent(|agent| agent.id.0.clone())
+    }
+
+    fn with_agent<R>(&self, project: impl FnOnce(&AgentInfo) -> R) -> Option<R> {
         let selected = {
             let state = self.state.borrow();
             match self.route() {
@@ -520,21 +542,24 @@ impl Local {
                 None => state.agent.clone(),
             }
         };
-        self.catalog(|data| {
+        self.agent_catalog(|agents| {
             // A command can switch the session to a hidden agent, which stays out of the list but is still in use.
-            primary(data).find(|agent| Some(&agent.id.0) == selected.as_ref()).or_else(|| listed(data).next()).cloned()
+            primary(agents)
+                .find(|agent| Some(&agent.id.0) == selected.as_ref())
+                .or_else(|| listed(agents).next())
+                .map(project)
         })
     }
 
     pub fn set_agent(&self, id: &str) {
-        if !self.agents().iter().any(|agent| agent.id.0 == id) {
+        if !self.agent_catalog(|agents| listed(agents).any(|agent| agent.id.0 == id)) {
             self.toasts.show(
                 ToastOptions::new(Variant::Warning, format!("Agent not found: {id}"))
                     .duration(Duration::from_millis(3000)),
             );
             return;
         }
-        let changed = self.agent().is_none_or(|agent| agent.id.0 != id);
+        let changed = self.with_agent(|agent| agent.id.0 != id).unwrap_or(true);
         if changed {
             self.remember();
         }
@@ -557,19 +582,20 @@ impl Local {
     }
 
     pub fn move_agent(&self, direction: i64) {
-        let agents = self.agents();
-        let Some(current) = self.agent() else { return };
-        let index = agents.iter().position(|agent| agent.id == current.id);
+        // Keep the same list/current/revalidation order, without holding the
+        // store read or cloning a catalogue of complete agent definitions.
+        let snapshot = self.catalog(|data| data?.agent.clone());
+        let Some(current) = self.with_agent(|agent| agent.id.0.clone()) else { return };
+        let mut agents = listed(snapshot.as_deref().unwrap_or_default());
+        let index = agents.clone().position(|agent| agent.id.0 == current);
         let next = index.map_or(-1, |index| index as i64) + direction;
-        let next = if next < 0 {
-            agents.len() as i64 - 1
-        } else if next >= agents.len() as i64 {
-            0
+        let agent = if next < 0 {
+            agents.next_back()
         } else {
-            next
+            usize::try_from(next).ok().and_then(|next| agents.clone().nth(next)).or_else(|| agents.next())
         };
-        if let Some(agent) = agents.get(next as usize) {
-            self.set_agent(&agent.id.0.clone());
+        if let Some(agent) = agent {
+            self.set_agent(&agent.id.0);
         }
     }
 
@@ -585,32 +611,29 @@ impl Local {
         if let Some(configured) = self.configured().filter(|c| self.is_valid(&c.model)) {
             return Some(configured.model);
         }
-        let recent = self.state.borrow().preference.recent.clone();
-        if let Some(model) = recent.into_iter().find(|item| self.is_valid(item)) {
+        let recent = self.state.borrow().preference.recent.iter().find(|item| self.is_valid(item)).cloned();
+        if let Some(model) = recent {
             return Some(model);
         }
         self.models(|models| models.first().map(|first| Model::new(&first.provider_id.0, &first.id)))
     }
 
-    fn new_session_model(&self) -> Option<Model> {
-        let agent = self.agent();
+    fn new_selection(&self) -> Option<Selection> {
+        let agent = self.with_agent(|agent| (agent.id.0.clone(), agent.model.clone()));
         let chosen = agent
             .as_ref()
-            .and_then(|agent| self.state.borrow().new_session.get(&self.location_agent_key(&agent.id.0)).cloned());
-        let configured = agent
-            .as_ref()
-            .and_then(|agent| agent.model.as_ref())
-            .map(|model| Model::new(&model.provider_id.0, &model.id));
-        [chosen, configured]
+            .and_then(|(id, _)| self.state.borrow().new_session.get(&self.location_agent_key(id)).cloned());
+        let configured = agent.and_then(|(_, model)| model);
+        let agent_model = configured.as_ref().map(|model| Model::new(&model.provider_id.0, &model.id));
+        let model = [chosen, agent_model]
             .into_iter()
             .flatten()
             .find(|model| self.is_valid(model))
-            .or_else(|| self.fallback().filter(|model| self.is_valid(model)))
+            .or_else(|| self.fallback().filter(|model| self.is_valid(model)))?;
+        Some(self.preferred(&model, configured))
     }
 
-    fn preferred(&self, model: &Model) -> Selection {
-        let configured = self.agent().and_then(|agent| agent.model);
-        let fallback = self.configured();
+    fn preferred(&self, model: &Model, configured: Option<ModelRef>) -> Selection {
         let preferred = self.state.borrow().preference.variant.get(&model.key()).cloned();
         let variant = preferred
             .or_else(|| {
@@ -618,18 +641,16 @@ impl Local {
                     .filter(|c| c.provider_id.0 == model.provider_id && c.id == model.model_id)
                     .and_then(|c| c.variant)
             })
-            .or_else(|| fallback.filter(|f| f.model == *model).and_then(|f| f.variant));
-        let variant = model_pref::normalize_variant(variant.as_deref()).map(str::to_owned);
-        let info = self.model_info(model);
-        Selection {
-            model: model.clone(),
-            variant: variant
-                .filter(|variant| info.is_some_and(|info| info.variants.iter().any(|item| item.id == *variant))),
-        }
+            .or_else(|| self.configured().filter(|f| f.model == *model).and_then(|f| f.variant));
+        let variant = variant.filter(|variant| model_pref::normalize_variant(Some(variant)).is_some());
+        let variant = self.with_model_info(model, |info| {
+            variant.filter(|variant| info.is_some_and(|info| info.variants.iter().any(|item| item.id == *variant)))
+        });
+        Selection { model: model.clone(), variant }
     }
 
-    fn durable(session: Option<&SessionInfo>) -> Option<Selection> {
-        let model = session?.model.as_ref()?;
+    fn durable(model: Option<&ModelRef>) -> Option<Selection> {
+        let model = model?;
         Some(Selection {
             model: Model::new(&model.provider_id.0, &model.id),
             variant: model_pref::normalize_variant(model.variant.as_deref()).map(str::to_owned),
@@ -637,29 +658,29 @@ impl Local {
     }
 
     fn session_selection(&self, routed: &Routed) -> Option<Selection> {
-        let agent = self.agent()?;
+        let agent_id = self.agent_id()?;
         let drafted =
-            self.state.borrow().selections.get(&routed.id().0).and_then(|drafts| drafts.get(&agent.id.0)).cloned();
+            self.state.borrow().selections.get(&routed.id().0).and_then(|drafts| drafts.get(&agent_id)).cloned();
         let selected = drafted.or_else(|| {
             self.data.read(|state| {
                 let session = state.session(routed.id());
-                let own = session.and_then(|session| session.agent.as_ref()).is_none_or(|other| *other == agent.id);
-                own.then(|| Self::durable(session)).flatten()
+                let own = session.and_then(|session| session.agent.as_ref()).is_none_or(|other| other.0 == agent_id);
+                own.then(|| Self::durable(session.and_then(|session| session.model.as_ref()))).flatten()
             })
         });
         if let Some(selected) = selected {
-            let info = self.model_info(&selected.model);
-            let keep =
-                info.is_none_or(|info| info.variants.iter().any(|item| Some(&item.id) == selected.variant.as_ref()));
+            let keep = self.with_model_info(&selected.model, |info| {
+                info.is_none_or(|info| info.variants.iter().any(|item| Some(&item.id) == selected.variant.as_ref()))
+            });
             return Some(Selection { variant: selected.variant.filter(|_| keep), ..selected });
         }
-        self.new_session_model().map(|model| self.preferred(&model))
+        self.new_selection()
     }
 
     pub fn selection(&self) -> Option<Selection> {
         match self.route() {
             Some(routed) => self.session_selection(&routed),
-            None => self.new_session_model().map(|model| self.preferred(&model)),
+            None => self.new_selection(),
         }
     }
 
@@ -667,32 +688,20 @@ impl Local {
         self.selection().map(|selection| selection.model)
     }
 
-    pub fn parsed(&self) -> (String, String, bool) {
-        let Some(selection) = self.selection() else {
-            return ("Proteus".into(), "Модель не выбрана".into(), false);
-        };
-        let provider = self
-            .provider(&selection.model.provider_id)
-            .map_or(selection.model.provider_id.clone(), |provider| provider.name);
-        let info = self.model_info(&selection.model);
-        let reasoning = info.as_ref().is_some_and(|info| !info.variants.is_empty());
-        let model = info.map_or_else(|| format!("{} (unavailable)", selection.model.model_id), |info| info.name);
-        (provider, model, reasoning)
-    }
-
     fn set_session_draft(&self, routed: &Routed, selection: Selection) {
-        let Some(agent) = self.agent() else { return };
+        let Some(agent_id) = self.agent_id() else { return };
         let (own, same) = self.data.read(|state| {
             let session = state.session(routed.id());
-            let own = session.and_then(|session| session.agent.as_ref()).is_none_or(|other| *other == agent.id);
-            (own, Self::durable(session).is_some_and(|durable| durable.key() == selection.key()))
+            let own = session.and_then(|session| session.agent.as_ref()).is_none_or(|other| other.0 == agent_id);
+            let durable = Self::durable(session.and_then(|session| session.model.as_ref()));
+            (own, durable.is_some_and(|durable| durable.key() == selection.key()))
         });
         let mut state = self.state.borrow_mut();
         let drafts = state.selections.entry(routed.id().0.clone()).or_default();
         if own && same {
-            drafts.remove(&agent.id.0);
+            drafts.remove(&agent_id);
         } else {
-            drafts.insert(agent.id.0.clone(), selection);
+            drafts.insert(agent_id, selection);
         }
     }
 
@@ -701,13 +710,13 @@ impl Local {
             let current = self.session_selection(&routed);
             let selection = match current {
                 Some(current) if current.model == *model => current,
-                _ => self.preferred(model),
+                _ => self.preferred(model, self.with_agent(|agent| agent.model.clone()).flatten()),
             };
             self.set_session_draft(&routed, selection);
             return true;
         }
-        let Some(agent) = self.agent() else { return false };
-        let key = self.location_agent_key(&agent.id.0);
+        let Some(agent_id) = self.agent_id() else { return false };
+        let key = self.location_agent_key(&agent_id);
         self.state.borrow_mut().new_session.insert(key, model.clone());
         true
     }
@@ -727,39 +736,39 @@ impl Local {
         self.reconcile(session, &[]);
     }
 
-    // Reconcile each selection event before reconciling the final stored session.
+    // Settle ordered events before the final accepted selection, captured
+    // before settlement can read the store or redraw.
     fn reconcile(&self, id: &SessionID, selected: &[Selected]) {
-        let session = self.data.read(|state| state.session(id).cloned());
-        let Some(session) = session else { return };
-        for (agent, model) in selected {
-            self.settle(id, &SessionInfo { agent: agent.clone(), model: model.clone(), ..session.clone() });
+        let stored =
+            self.data.read(|state| state.session(id).map(|session| (session.agent.clone(), session.model.clone())));
+        let Some(stored) = stored else { return };
+        for selection in selected.iter().chain(std::iter::once(&stored)) {
+            self.settle(id, selection);
         }
-        self.settle(id, &session);
     }
 
-    fn settle(&self, id: &SessionID, session: &SessionInfo) {
-        let agent = session.agent.as_ref().map(|agent| agent.0.clone());
+    fn settle(&self, id: &SessionID, selection: &Selected) {
+        let agent = selection.0.as_ref().map(|agent| agent.0.as_str());
         {
             let mut state = self.state.borrow_mut();
             // Keep an entry after acknowledgment: CLI defaults must not override a user's later choice.
             if let Some(draft) = state.agent_drafts.get_mut(&id.0)
                 && draft.is_some()
-                && *draft == agent
+                && draft.as_deref() == agent
             {
                 *draft = None;
             }
         }
         let expected = self.state.borrow().commits.get(&id.0).cloned();
         let Some((expected_agent, expected_selection)) = expected else { return };
-        let durable = Self::durable(Some(session));
-        if agent.as_ref() != Some(&expected_agent) || durable.is_none_or(|durable| durable.key() != expected_selection)
-        {
+        let durable = Self::durable(selection.1.as_ref());
+        if agent != Some(expected_agent.as_str()) || durable.is_none_or(|durable| durable.key() != expected_selection) {
             return;
         }
         self.state.borrow_mut().commits.remove(&id.0);
         // Inactive agents keep their remembered choices after another agent commits.
         let here = self.route().is_some_and(|routed| routed.id() == id);
-        if !here || self.agent().is_none_or(|agent| agent.id.0 != expected_agent) {
+        if !here || self.with_agent(|agent| agent.id.0 == expected_agent) != Some(true) {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -781,10 +790,10 @@ impl Local {
     }
 
     fn remember(&self) {
-        let (Some(routed), Some(agent), Some(selection)) = (self.route(), self.agent(), self.selection()) else {
+        let (Some(routed), Some(agent_id), Some(selection)) = (self.route(), self.agent_id(), self.selection()) else {
             return;
         };
-        self.state.borrow_mut().selections.entry(routed.id().0.clone()).or_default().insert(agent.id.0, selection);
+        self.state.borrow_mut().selections.entry(routed.id().0.clone()).or_default().insert(agent_id, selection);
     }
 
     pub fn set(&self, model: &Model, recent: bool) {
@@ -851,31 +860,35 @@ impl Local {
     }
 
     pub fn cycle_favorite(&self, direction: i64) {
-        let favorites: Vec<Model> = self.favorite().into_iter().filter(|item| self.is_valid(item)).collect();
-        if favorites.is_empty() {
-            self.toasts.show(
-                ToastOptions::new(Variant::Info, "Add a favorite model to use this shortcut")
-                    .duration(Duration::from_millis(3000)),
-            );
-            return;
-        }
-        let len = favorites.len() as i64;
-        let index = self.selection().and_then(|current| favorites.iter().position(|item| *item == current.model));
-        let index = match index {
-            None if direction == 1 => 0,
-            None => len - 1,
-            Some(index) => {
-                let next = index as i64 + direction;
-                if next < 0 {
-                    len - 1
-                } else if next >= len {
-                    0
-                } else {
-                    next
-                }
+        let next = {
+            let state = self.state.borrow();
+            let favorites: Vec<&Model> = state.preference.favorite.iter().filter(|item| self.is_valid(item)).collect();
+            if favorites.is_empty() {
+                drop(state);
+                self.toasts.show(
+                    ToastOptions::new(Variant::Info, "Add a favorite model to use this shortcut")
+                        .duration(Duration::from_millis(3000)),
+                );
+                return;
             }
+            let len = favorites.len() as i64;
+            let index = self.selection().and_then(|current| favorites.iter().position(|item| **item == current.model));
+            let index = match index {
+                None if direction == 1 => 0,
+                None => len - 1,
+                Some(index) => {
+                    let next = index as i64 + direction;
+                    if next < 0 {
+                        len - 1
+                    } else if next >= len {
+                        0
+                    } else {
+                        next
+                    }
+                }
+            };
+            (*favorites[index as usize]).clone()
         };
-        let next = favorites[index as usize].clone();
         if !self.select_model(&next) {
             return;
         }
@@ -883,10 +896,32 @@ impl Local {
         self.notify();
     }
 
+    pub(crate) fn has_variants(&self) -> bool {
+        self.selection().is_some_and(|selection| {
+            self.with_model_info(&selection.model, |info| info.is_some_and(|info| !info.variants.is_empty()))
+        })
+    }
+
+    pub(crate) fn needs_variant_picker(&self) -> bool {
+        self.selection().is_some_and(|selection| {
+            self.with_model_info(&selection.model, |info| {
+                info.is_some_and(|info| {
+                    !info.variants.is_empty()
+                        && !selection.variant.as_ref().is_some_and(|current| {
+                            info.variants.iter().any(|variant| &variant.id == current)
+                        })
+                })
+            })
+        })
+    }
+
     pub fn variants(&self) -> Vec<String> {
         self.selection()
-            .and_then(|selection| self.model_info(&selection.model))
-            .map(|info| info.variants.into_iter().map(|variant| variant.id).collect())
+            .and_then(|selection| {
+                self.with_model_info(&selection.model, |info| {
+                    info.map(|info| info.variants.iter().map(|variant| variant.id.clone()).collect())
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -954,14 +989,13 @@ impl ModelIndex {
 }
 
 /// Primary agents, including hidden ones that a command can switch a session to.
-fn primary(data: Option<&LocationData>) -> impl Iterator<Item = &AgentInfo> + Clone {
-    let agents = data.and_then(|data| data.agent.as_deref()).unwrap_or_default();
+fn primary(agents: &[AgentInfo]) -> impl DoubleEndedIterator<Item = &AgentInfo> + Clone {
     agents.iter().filter(|agent| !matches!(agent.mode, AgentInfoMode::Subagent))
 }
 
 /// The agents a user picks from: neither subagents nor hidden.
-fn listed(data: Option<&LocationData>) -> impl Iterator<Item = &AgentInfo> + Clone {
-    primary(data).filter(|agent| !agent.hidden)
+fn listed(agents: &[AgentInfo]) -> impl DoubleEndedIterator<Item = &AgentInfo> + Clone {
+    primary(agents).filter(|agent| !agent.hidden)
 }
 
 /// Any stored or detected connection, or a listed provider with models beyond the keyless OpenCode catalog, such as

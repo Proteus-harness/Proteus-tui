@@ -2532,22 +2532,14 @@ impl Registry {
 
     /// [`Registry::new`] with built-ins as the registry runs them.
     pub(crate) fn define<'a>(builtins: Vec<Definition>, targets: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut plugins: Vec<Plugin> =
-            builtins.into_iter().map(|definition| Plugin::new(definition, Source::Builtin, true)).collect();
         let directives: Vec<String> = targets.into_iter().map(str::to_owned).collect();
-        for target in directives.iter().map(String::as_str) {
-            if let Some(selector) = target.strip_prefix('-') {
-                plugins
-                    .iter_mut()
-                    .filter(|plugin| matches(selector, &plugin.definition.id))
-                    .for_each(|plugin| plugin.enabled = false);
-                continue;
-            }
-            plugins
-                .iter_mut()
-                .filter(|plugin| matches(target, &plugin.definition.id))
-                .for_each(|plugin| plugin.enabled = true);
-        }
+        let plugins: Vec<Plugin> = builtins
+            .into_iter()
+            .map(|definition| {
+                let enabled = directive_enabled(&directives, &definition.id);
+                Plugin::new(definition, Source::Builtin, enabled)
+            })
+            .collect();
         let skipped =
             unnamed(&plugins, &directives).into_iter().map(|target| (target, Status::Skipped(SKIPPED.to_owned())));
         Self {
@@ -2738,11 +2730,7 @@ impl Registry {
     fn enabled(&self, target: &str, id: &str) -> bool {
         let directives = self.directives.borrow();
         let after = directives.iter().position(|directive| *directive == target).map_or(0, |index| index + 1);
-        directives[after..].iter().fold(true, |enabled, directive| match directive.strip_prefix('-') {
-            Some(selector) if matches(selector, id) => false,
-            None if matches(directive, id) => true,
-            _ => enabled,
-        })
+        directive_enabled(&directives[after..], id)
     }
 
     /// Records that the build of `target` did not load, and returns whether an active plugin of it keeps running. An
@@ -3299,6 +3287,21 @@ fn unnamed(plugins: &[Plugin], directives: &[String]) -> Vec<String> {
         }
     }
     unnamed
+}
+
+// The last matching directive wins; no match keeps the default enabled.
+fn directive_enabled(directives: &[String], id: &str) -> bool {
+    directives
+        .iter()
+        .rev()
+        .find_map(|directive| {
+            let (selector, enabled) = match directive.strip_prefix('-') {
+                Some(selector) => (selector, false),
+                None => (directive.as_str(), true),
+            };
+            matches(selector, id).then_some(enabled)
+        })
+        .unwrap_or(true)
 }
 
 /// Whether a `plugins` selector names plugin `id`: itself, `*`, or a `prefix.*` it starts with.

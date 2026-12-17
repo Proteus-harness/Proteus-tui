@@ -1,7 +1,7 @@
 //! Subagent tree and session selection.
 
 use opencode_api::generated::{SessionInfo, SessionInterruptInput};
-use opencode_store::SessionStatus;
+use opencode_store::{SessionStatus, State as Store};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -25,8 +25,12 @@ pub(super) struct Entry {
 
 impl Entry {
     fn active(&self) -> bool {
-        self.running || !self.jobs.is_empty()
+        active(self.running, !self.jobs.is_empty())
     }
+}
+
+fn active(running: bool, has_jobs: bool) -> bool {
+    running || has_jobs
 }
 
 #[derive(Default)]
@@ -86,20 +90,20 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
     let entries = tui
         .data
         .read(|state| {
-            let sessions = state.sessions();
-            let jobs = state.jobs(&SessionID::from(state.root(&inner.session)));
-            let owned = state.owned_jobs(&jobs);
-            family(&sessions, &inner.session)
-                .into_iter()
-                .map(|(session, prefix)| Entry {
-                    jobs: owned.get(session.id.as_str()).into_iter().flatten().map(|job| job.id().to_owned()).collect(),
-                    ..entry(session, prefix, &inner.session, state.status(&session.id))
+            let owned = state.owned_jobs_for(&SessionID::from(state.root(&inner.session)));
+            let family = family(state, &inner.session);
+            // Keep the old single reservation when most rows match the filter.
+            let mut entries = Vec::with_capacity(family.len());
+            entries.extend(family.into_iter().filter_map(|(session, prefix)| {
+                let jobs = owned.get(session.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+                let running = state.status(&session.id) == SessionStatus::Running;
+                (active(running, !jobs.is_empty()) == filter).then(|| Entry {
+                    jobs: jobs.iter().map(|job| job.id().to_owned()).collect(),
+                    ..entry(session, prefix, &inner.session, running)
                 })
-                .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .filter(|entry| entry.active() == filter)
-        .collect();
+            }));
+            entries
+        });
     let mut state = inner.subagents.borrow_mut();
     state.entries = entries;
     if state.centered.as_ref() != Some(&inner.session) && !state.entries.is_empty() {
@@ -230,7 +234,7 @@ pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
     Page { empty, rows, hints }
 }
 
-fn entry(session: &SessionInfo, prefix: String, current: &SessionID, status: SessionStatus) -> Entry {
+fn entry(session: &SessionInfo, prefix: String, current: &SessionID, running: bool) -> Entry {
     let title = crate::dialogs::session_list::title(session);
     let found = AGENT.captures(&title);
     let agent = match (&session.agent, &found) {
@@ -250,32 +254,33 @@ fn entry(session: &SessionInfo, prefix: String, current: &SessionID, status: Ses
         session: session.id.clone(),
         agent,
         title,
-        running: status == SessionStatus::Running,
+        running,
         jobs: Vec::new(),
         prefix,
     }
 }
 
 /// `sessionFamily`: every descendant of the root of `id`, depth first, each with its tree prefix.
-fn family<'a>(sessions: &[&'a SessionInfo], id: &SessionID) -> Vec<(&'a SessionInfo, String)> {
-    let Some(current) = sessions.iter().find(|session| session.id == *id) else { return Vec::new() };
-    let mut root = *current;
-    let mut seen = vec![root.id.clone()];
-    while let Some(parent) =
-        root.parent_id.as_ref().and_then(|parent| sessions.iter().find(|session| session.id == *parent))
-    {
-        if seen.contains(&parent.id) {
+fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)> {
+    let Some(mut root) = store.session(id) else { return Vec::new() };
+    let mut seen = vec![&root.id];
+    // Stop at the last loaded root: pending/unknown parents have no row here.
+    while let Some(parent) = root.parent_id.as_ref().and_then(|parent| store.session(parent)) {
+        if seen.contains(&&parent.id) {
             break;
         }
-        seen.push(parent.id.clone());
+        seen.push(&parent.id);
         root = parent;
     }
-    // Each session's children in list order, so the walk does not scan every session per descendant.
     let mut children: HashMap<&SessionID, Vec<&'a SessionInfo>> = HashMap::new();
-    for session in sessions {
+    for session in store.loaded_sessions() {
         if let Some(parent) = &session.parent_id {
-            children.entry(parent).or_default().push(*session);
+            children.entry(parent).or_default().push(session);
         }
+    }
+    // Only siblings are compared. Stable ties keep their original store order.
+    for group in children.values_mut() {
+        group.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
     }
     let mut out = Vec::new();
     walk(&children, &root.id, &[], &mut out);

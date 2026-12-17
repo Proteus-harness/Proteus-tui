@@ -340,20 +340,12 @@ struct Paint {
     theme: Theme,
     syntax: Arc<SyntaxTheme>,
     thinking_syntax: Arc<SyntaxTheme>,
-    /// The categorical colors at step 400, each once: an agent without a color of its own takes one by position.
-    palette: Vec<Color>,
 }
 
 impl Paint {
     fn new(theme: Theme) -> Self {
         let syntax = opencode_ui::code::syntax_theme(&theme);
-        let mut palette = Vec::new();
-        for color in theme.categorical().iter().map(|scale| scale.step(400)) {
-            if !palette.contains(&color) {
-                palette.push(color);
-            }
-        }
-        Self { thinking_syntax: Arc::new(thinking_syntax(&syntax, theme.text.muted)), syntax, theme, palette }
+        Self { thinking_syntax: Arc::new(thinking_syntax(&syntax, theme.text.muted)), syntax, theme }
     }
 }
 
@@ -1696,31 +1688,15 @@ impl Inner {
         let mut rows = self.rows.borrow_mut();
         let mut pinned = self.find_pinned.borrow_mut();
         let pinned_keys = self.find_pinned_keys.borrow();
-        let dropped_count = if pinned_keys.is_empty() {
-            let before = rows.len();
-            rows.retain(|key, row| {
-                let keep = plan.wanted.contains(key);
-                if !keep {
-                    row.wrapper.detach();
-                }
-                keep
-            });
-            before - rows.len()
-        } else {
-            let gone: Vec<RowKey> = rows.keys().copied().filter(|key| !plan.wanted.contains(key)).collect();
-            let mut count = 0usize;
-            for key in gone {
-                if let Some(row) = rows.remove(&key) {
-                    row.wrapper.detach();
-                    if pinned_keys.contains(&key) {
-                        pinned.insert(key, row);
-                    } else {
-                        count += 1;
-                    }
-                }
+        let mut dropped_count = 0;
+        for (key, row) in rows.extract_if(|key, _| !plan.wanted.contains(key)) {
+            row.wrapper.detach();
+            if !pinned_keys.is_empty() && pinned_keys.contains(&key) {
+                pinned.insert(key, row);
+            } else {
+                dropped_count += 1;
             }
-            count
-        };
+        }
         if dropped_count > 0 {
             crate::features::release::dropped(cx.app, dropped_count);
         }
@@ -1925,7 +1901,6 @@ impl Inner {
             theme: &paint.theme,
             syntax: &paint.syntax,
             thinking_syntax: &paint.thinking_syntax,
-            palette: &paint.palette,
             renderers: &self.renderers,
             claims: &self.claims,
             events: Events(self.this.clone()),
@@ -2451,7 +2426,12 @@ fn shape(message: &SessionMessageInfo) -> u64 {
         }
         SessionMessageInfo::Synthetic(synthetic) => {
             synthetic.description.as_deref().is_none_or(|text| text.trim().is_empty()).hash(&mut hasher);
-            grouping::instruction_paths(Some(message)).hash(&mut hasher);
+            let paths = grouping::instruction_path_refs(Some(message));
+            // Keep the slice hash without allocating owned path strings.
+            paths.clone().count().hash(&mut hasher);
+            for path in paths {
+                path.hash(&mut hasher);
+            }
         }
         SessionMessageInfo::Compaction(compaction) => {
             std::mem::discriminant(compaction).hash(&mut hasher);
@@ -2503,7 +2483,6 @@ pub struct Context<'a> {
     /// Syntax theme for reasoning text, with all tokens muted.
     pub thinking_syntax: &'a Arc<SyntaxTheme>,
     /// The categorical colors agents take by position.
-    pub palette: &'a [Color],
     pub renderers: &'a CodeBlockRenderers,
     pub claims: &'a ToolClaims,
     pub events: Events,
@@ -2556,9 +2535,10 @@ impl Context<'_> {
     /// the visible agents; an agent the location does not list takes the first.
     pub fn agent_color(&self, agent: &str) -> Color {
         let mut visible = self.agents.iter().filter(|item| !item.hidden).enumerate();
-        let Some((index, item)) = visible.find(|(_, item)| item.id.as_str() == agent) else { return self.palette[0] };
+        let palette = self.theme.agent_palette();
+        let Some((index, item)) = visible.find(|(_, item)| item.id.as_str() == agent) else { return palette[0] };
         let own = item.color.as_ref().and_then(|color| Color::parse(color.as_str()));
-        own.unwrap_or(self.palette[index % self.palette.len()])
+        own.unwrap_or(palette[index % palette.len()])
     }
 
     pub fn model_name(&self, model: &ModelRef) -> String {
@@ -2580,12 +2560,20 @@ pub enum Part {
 
 impl Part {
     pub fn resolve<'a>(&self, message: &'a SessionMessageAssistant) -> Option<&'a SessionMessageAssistantContentItem> {
+        self.resolve_indexed(message).map(|(_, item)| item)
+    }
+
+    fn resolve_indexed<'a>(
+        &self,
+        message: &'a SessionMessageAssistant,
+    ) -> Option<(usize, &'a SessionMessageAssistantContentItem)> {
         let (want_text, ordinal) = match self {
             Self::Tool(index) => {
                 return message
                     .content
                     .get(*index)
-                    .filter(|item| matches!(item, SessionMessageAssistantContentItem::Tool(_)));
+                    .filter(|item| matches!(item, SessionMessageAssistantContentItem::Tool(_)))
+                    .map(|item| (*index, item));
             }
             Self::Text(ordinal) => (true, *ordinal),
             Self::Reasoning(ordinal) => (false, *ordinal),
@@ -2593,7 +2581,8 @@ impl Part {
         message
             .content
             .iter()
-            .filter(|item| match item {
+            .enumerate()
+            .filter(|(_, item)| match item {
                 SessionMessageAssistantContentItem::Text(_) => want_text,
                 SessionMessageAssistantContentItem::Reasoning(_) => !want_text,
                 _ => false,
@@ -2704,6 +2693,37 @@ pub fn reduce(messages: Messages<'_>, turn_tokens: bool) -> Vec<Spec> {
     reduce_window(messages, turn_tokens, true, &HashSet::new())
 }
 
+#[derive(Default)]
+struct TurnRows<'a> {
+    tail: Option<(&'a SessionMessageAssistant, MessageKey)>,
+    last_used: Option<&'a SessionMessageAssistant>,
+    usage: Vec<MessageKey>,
+    previous: Option<footer::CacheUsage>,
+}
+
+impl<'a> TurnRows<'a> {
+    fn step(&mut self, assistant: &'a SessionMessageAssistant, key: MessageKey, turn_tokens: bool) {
+        self.tail = Some((assistant, key));
+        if turn_tokens && footer::total(assistant) > 0.0 {
+            self.last_used = Some(assistant);
+            self.usage.push(key);
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.tail.is_some_and(|(assistant, _)| settled(assistant))
+    }
+
+    fn flush(&mut self, rows: &mut Vec<Spec>) {
+        let Some((_, key)) = self.tail.take() else { return };
+        rows.push(Spec::Footer(key));
+        if let Some(last) = self.last_used.take() {
+            rows.push(Spec::TurnUsage { messages: std::mem::take(&mut self.usage), previous: self.previous.clone() });
+            self.previous = Some(footer::CacheUsage::of(last));
+        }
+    }
+}
+
 /// Proteus history can mark every saved fragment (including a tool) as `stop`.
 /// Render its content immediately, but defer the metadata until the turn ends.
 fn reduce_window(
@@ -2713,32 +2733,12 @@ fn reduce_window(
     queued: &HashSet<MessageKey>,
 ) -> Vec<Spec> {
     let mut rows = Vec::new();
-    let mut steps: Vec<(&SessionMessageAssistant, MessageKey)> = Vec::new();
-    let mut previous_turn: Option<footer::CacheUsage> = None;
-    let flush = |rows: &mut Vec<Spec>,
-                 steps: &mut Vec<(&SessionMessageAssistant, MessageKey)>,
-                 previous_turn: &mut Option<footer::CacheUsage>| {
-        let Some(&(_, key)) = steps.last() else { return };
-        rows.push(Spec::Footer(key));
-        if !turn_tokens {
-            steps.clear();
-            return;
-        }
-        let used: Vec<_> = steps.drain(..).filter(|(step, _)| footer::total(step) > 0.0).collect();
-        let Some((last, _)) = used.last() else { return };
-        rows.push(Spec::TurnUsage {
-            messages: used.iter().map(|(_, key)| *key).collect(),
-            previous: previous_turn.clone(),
-        });
-        *previous_turn = Some(footer::CacheUsage::of(last));
-    };
-    let finished = |steps: &[(&SessionMessageAssistant, MessageKey)]| {
-        steps.last().is_some_and(|(assistant, _)| settled(assistant))
-    };
+    let mut running = Vec::new();
+    let mut turn = TurnRows::default();
     // An execution failure that repeats the error of the turn's last step or compaction is
     // already on screen.
-    let mut shown_error: Option<(String, String)> = None;
-    for (position, message) in compaction::running_last(messages.visible) {
+    let mut shown_error: Option<(&str, &str)> = None;
+    for (position, message) in messages.visible.iter().enumerate() {
         let key = messages.key_at(position);
         if queued.contains(&key) {
             continue;
@@ -2747,15 +2747,15 @@ fn reduce_window(
             SessionMessageInfo::Assistant(assistant) => assistant,
             SessionMessageInfo::Idle(idle) => {
                 if let Some(error) = &idle.error
-                    && shown_error.as_ref() != Some(&(error.r#type.clone(), error.message.clone()))
+                    && shown_error != Some((error.r#type.as_str(), error.message.as_str()))
                 {
                     rows.push(Spec::Message(key));
                 }
                 shown_error = None;
-                if steps.is_empty() && idle.outcome == SessionInfoOutcome::Interrupted {
+                if turn.tail.is_none() && idle.outcome == SessionInfoOutcome::Interrupted {
                     rows.push(Spec::Footer(key));
                 }
-                flush(&mut rows, &mut steps, &mut previous_turn);
+                turn.flush(&mut rows);
                 continue;
             }
             SessionMessageInfo::Synthetic(synthetic)
@@ -2766,11 +2766,15 @@ fn reduce_window(
             SessionMessageInfo::Compaction(compaction) => {
                 match compaction {
                     SessionMessageCompaction::Failed(failed) => {
-                        shown_error = Some((failed.error.r#type.clone(), failed.error.message.clone()))
+                        shown_error = Some((failed.error.r#type.as_str(), failed.error.message.as_str()))
                     }
                     SessionMessageCompaction::Completed(_) => {
                         shown_error = None;
-                        previous_turn = None;
+                        turn.previous = None;
+                    }
+                    SessionMessageCompaction::Running(_) => {
+                        running.push(key);
+                        continue;
                     }
                     _ => {}
                 }
@@ -2781,17 +2785,17 @@ fn reduce_window(
             _ => {
                 // Legacy transcripts lack idle markers. An input after a terminal
                 // answer closes it, whereas steering an unfinished step does not.
-                if matches!(message, SessionMessageInfo::User(_) | SessionMessageInfo::Synthetic(_)) && finished(&steps)
+                if matches!(message, SessionMessageInfo::User(_) | SessionMessageInfo::Synthetic(_)) && turn.finished()
                 {
-                    flush(&mut rows, &mut steps, &mut previous_turn);
+                    turn.flush(&mut rows);
                     shown_error = None;
                 }
                 rows.push(Spec::Message(key));
                 continue;
             }
         };
-        steps.push((assistant, key));
-        shown_error = assistant.error.as_ref().map(|error| (error.r#type.clone(), error.message.clone()));
+        turn.step(assistant, key, turn_tokens);
+        shown_error = assistant.error.as_ref().map(|error| (error.r#type.as_str(), error.message.as_str()));
         let (mut texts, mut reasonings) = (0, 0);
         for (index, item) in assistant.content.iter().enumerate() {
             let part = match item {
@@ -2822,10 +2826,12 @@ fn reduce_window(
             rows.push(Spec::Message(key));
         }
     }
+    // Wait for other messages, but keep the running rows before the final turn footer.
+    rows.extend(running.into_iter().map(Spec::Message));
     // An older detached page can end in the middle of a turn. The store
     // reprojects it once we load the following page.
-    if complete_tail && finished(&steps) {
-        flush(&mut rows, &mut steps, &mut previous_turn);
+    if complete_tail && turn.finished() {
+        turn.flush(&mut rows);
     }
     rows
 }
@@ -2927,9 +2933,10 @@ impl Row {
             }
             (Body::Reasoning(view), Spec::Part { message, part }) => {
                 if let Some(assistant) = cx.assistant(*message)
-                    && let Some(SessionMessageAssistantContentItem::Reasoning(reasoning)) = part.resolve(assistant)
+                    && let Some((index, SessionMessageAssistantContentItem::Reasoning(reasoning))) =
+                        part.resolve_indexed(assistant)
                 {
-                    view.update(cx, assistant, reasoning);
+                    view.update_at(cx, assistant, reasoning, index);
                 }
             }
             (Body::Tool(view), Spec::Part { message, part }) => {
@@ -3141,6 +3148,31 @@ mod tests {
             reduce_window(window, false, true, &HashSet::from([MessageKey(3)])),
             vec![Spec::Message(MessageKey(0)), Spec::Footer(MessageKey(4))],
         );
+    }
+
+    #[test]
+    fn running_compactions_stay_after_the_messages_and_before_the_visible_tail_footer() {
+        let running = |id| json!({
+            "id": id, "type": "compaction", "status": "running", "reason": "auto",
+            "summary": "", "time": { "created": 1 },
+        });
+        let list = messages(json!([
+            running("msg_0"),
+            { "id": "msg_1", "type": "user", "text": "hi", "time": { "created": 1 } },
+            running("msg_2"),
+            assistant("msg_3", json!([]), Some("stop")),
+            running("msg_4"),
+        ]));
+        let window = Messages::of(&list);
+        let queued = HashSet::from([MessageKey(2)]);
+        let mut expected = vec![
+            Spec::Message(MessageKey(1)),
+            Spec::Message(MessageKey(0)),
+            Spec::Message(MessageKey(4)),
+        ];
+        assert_eq!(reduce_window(window, false, false, &queued), expected);
+        expected.push(Spec::Footer(MessageKey(3)));
+        assert_eq!(reduce_window(window, false, true, &queued), expected);
     }
 
     #[test]

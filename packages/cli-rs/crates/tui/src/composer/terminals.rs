@@ -11,8 +11,8 @@ pub(super) struct State {
     visible: Option<String>,
     /// An index into the entries and the "+ New terminal" row after them.
     selected: Option<usize>,
-    /// What the selection effect last saw: whether the tab showed, the terminals, and the shown one.
-    seen: Option<(Vec<String>, Option<String>)>,
+    /// Inactive updates keep the entries, but reopening resets the selection.
+    was_active: bool,
 }
 
 pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
@@ -20,16 +20,20 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
     let entries = tui.terminals.list(session);
     let visible = crate::frame::terminal_shown(tui).then(|| tui.terminals.selected(session)).flatten();
     let mut state = inner.terminals.borrow_mut();
+    let active = inner.is_active(Tab::Terminals);
+    let reset = active
+        && (!state.was_active
+            || state.visible != visible
+            || !state
+                .entries
+                .iter()
+                .map(|terminal| &terminal.id.0)
+                .eq(entries.iter().map(|terminal| &terminal.id.0)));
     state.entries = entries;
     state.visible = visible;
-    if !inner.is_active(Tab::Terminals) {
-        state.seen = None;
-        return;
-    }
-    let seen = (state.entries.iter().map(|terminal| terminal.id.0.clone()).collect(), state.visible.clone());
-    if state.seen.as_ref() != Some(&seen) {
+    state.was_active = active;
+    if reset {
         state.selected = state.entries.iter().position(|terminal| Some(&terminal.id.0) == state.visible.as_ref());
-        state.seen = Some(seen);
     }
 }
 

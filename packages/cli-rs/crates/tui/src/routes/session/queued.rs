@@ -27,7 +27,10 @@ pub fn ids<'a>(state: &'a State, session: &SessionID) -> impl Iterator<Item = &'
     users(state, session).map(|user| user.id.as_str())
 }
 
-fn users<'a>(state: &'a State, session: &SessionID) -> impl Iterator<Item = &'a SessionInboxUser> + use<'a> {
+pub(crate) fn users<'a>(
+    state: &'a State,
+    session: &SessionID,
+) -> impl Iterator<Item = &'a SessionInboxUser> + Clone + use<'a> {
     state.pending(session).iter().filter_map(|item| match item {
         SessionInboxInfo::User(user) if user.delivery == SessionInboxDelivery::Queue => Some(user),
         _ => None,
@@ -270,7 +273,7 @@ impl Inner {
             if !undone {
                 return;
             }
-            super::actions::append_prompt(tui, &session, restored.clone(), false);
+            super::actions::append_prompt(tui, &session, restored, false);
             tui.dialogs.clear();
             if *tui.route() == (crate::routes::Route::Session { id: session }) {
                 tui.app.focus(&prompt.textarea);

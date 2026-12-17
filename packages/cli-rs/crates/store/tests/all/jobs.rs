@@ -145,3 +145,59 @@ async fn relists_on_reconnect_and_forgets_a_deleted_tree() {
     settle().await;
     assert_eq!(lists.len(), 2);
 }
+
+/// A late update must keep a job the server listed even if its owner is not loaded. Other late jobs are
+/// admitted only by tree ownership; duplicates in the snapshot keep their first place and latest data.
+#[tokio::test(flavor = "local")]
+async fn applies_snapshot_membership_to_late_updates() {
+    let (data, lists) = setup();
+    let synced = data.job_sync(&root());
+    let list = request(&lists, 0).await;
+    update(&data, job("job_remote", "completed", "ses_unloaded"));
+    let mut remote_late = job("job_remote", "running", "ses_unloaded");
+    remote_late["title"] = "live".into();
+    update(&data, remote_late);
+    update(&data, running("job_finished"));
+    update(&data, job("job_finished", "completed", "ses_root"));
+    update(&data, job("job_elsewhere", "running", "ses_elsewhere"));
+    update(&data, running("job_new"));
+
+    let mut duplicate = running("job_duplicate");
+    duplicate["title"] = "last".into();
+    list.resolve(json!([
+        job("job_remote", "running", "ses_unloaded"),
+        running("job_duplicate"),
+        running("job_kept"),
+        duplicate,
+        running("job_finished"),
+    ]));
+    synced.await.unwrap();
+    data.read(|state| {
+        let jobs = state.jobs(&root());
+        let rows: Vec<_> = jobs.iter().map(|job| (job.id(), job.title())).collect();
+        assert_eq!(
+            rows,
+            [("job_remote", Some("live")), ("job_new", None), ("job_duplicate", Some("last")), ("job_kept", None)]
+        );
+    });
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_failed_job_refresh_keeps_the_previous_tree_until_retry() {
+    let (data, lists) = setup();
+    let synced = data.job_sync(&root());
+    request(&lists, 0).await.resolve(json!([running("job_previous")]));
+    synced.await.unwrap();
+
+    emit(&data, json!({ "id": "evt_connected", "created": 3, "type": "server.connected", "data": {} }));
+    let failed = request(&lists, 1).await;
+    let joined = data.job_sync(&root());
+    failed.resolve(Value::Null);
+    assert!(joined.await.is_err());
+    assert_eq!(ids(&data), ["job_previous"]);
+
+    let retry = data.job_sync(&root());
+    request(&lists, 2).await.resolve(json!([running("job_current")]));
+    retry.await.unwrap();
+    assert_eq!(ids(&data), ["job_current"]);
+}

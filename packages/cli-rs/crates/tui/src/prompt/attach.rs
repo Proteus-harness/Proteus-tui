@@ -6,7 +6,7 @@ use crate::media::preview::{self, Gallery};
 use crate::prelude::*;
 
 /// The draft's media tiles, with the items, width and height they show.
-type DraftStrip = (crate::media::tile::Strip, Vec<crate::media::model::MediaItem>, u16, u16);
+type DraftStrip = (crate::media::tile::Strip, Rc<Vec<crate::media::model::MediaItem>>, u16, u16);
 
 pub struct Previews {
     root: View,
@@ -80,7 +80,7 @@ impl Previews {
                     return;
                 }
                 if let Some(tui) = weak.upgrade() {
-                    crate::dialogs::image_preview::show(&tui, images.to_vec(), index);
+                    crate::dialogs::image_preview::show_shared(&tui, images.clone(), index);
                 }
             }
         };
@@ -119,7 +119,7 @@ impl Previews {
             self.rendered.take();
             let strip = crate::media::tile::Strip::new(tui);
             self.root.add(strip.root());
-            *slot = Some((strip, Vec::new(), 0, 0));
+            *slot = Some((strip, Rc::new(Vec::new()), 0, 0));
         }
         let Some((strip, shown, shown_width, shown_height)) = slot.as_mut() else { return };
         // Typing changes no file, so the tiles are only rebuilt and compared when one changed.
@@ -129,18 +129,19 @@ impl Previews {
         }
         *self.rendered.borrow_mut() = Some(next);
         let items = if enabled { draft_media(&prompt.prompt.borrow(), tui.startup.args.local) } else { Vec::new() };
-        if *shown == items && *shown_width == width && *shown_height == height {
+        if **shown == items && *shown_width == width && *shown_height == height {
             return;
         }
         self.root.visible(!items.is_empty());
         self.root.height(height + 1);
+        let items = Rc::new(items);
         let opened = items.clone();
         strip.update(
-            &items,
+            items.clone(),
             width,
             height,
             Rc::new(move |tui, index| {
-                crate::media::viewer::open(tui, opened.clone(), index, Default::default());
+                crate::media::viewer::open(tui, opened.as_ref().clone(), index, Default::default());
             }),
         );
         (*shown, *shown_width, *shown_height) = (items, width, height);

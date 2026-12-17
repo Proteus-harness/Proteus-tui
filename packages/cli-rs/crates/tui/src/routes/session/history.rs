@@ -214,7 +214,7 @@ mod tests {
 
     use super::super::actions::{prompt, reply};
     use super::*;
-    use crate::dialogs::timeline::{older_prompts, prompts};
+    use crate::dialogs::timeline::{newest_prompts, older_prompts};
 
     /// v2.4.6 `session.message.list` over a session, oldest first, from a cursor: the messages before it, newest first,
     /// of the type asked for. A cursor is the index of the message it follows, and a page holds two at most, so the
@@ -276,12 +276,12 @@ mod tests {
             .finish(&server, &session, None, reply);
         let timeline = match &cursor {
             Some(cursor) => {
-                older_prompts(&server, &session, Some((cursor.clone(), false)), prompts(&history[loaded..]))
+                older_prompts(&server, &session, Some((cursor.clone(), false)), newest_prompts(&history[loaded..]))
                     .now_or_never()
                     .unwrap()
                     .unwrap()
             }
-            None => prompts(history),
+            None => newest_prompts(history),
         };
         let undo = undo.now_or_never().unwrap().unwrap().map(|user| user.id.0);
         (undo, copy.now_or_never().unwrap().unwrap(), timeline)
@@ -306,6 +306,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_prompt_picker_receives_loaded_and_older_rows_newest_first() {
+        let history: Vec<_> =
+            [0, 2, 1, 0, 2].into_iter().enumerate().map(|(index, kind)| message(kind, index)).collect();
+        let ids: Vec<_> = read(&history, Some("msg_2"), 3).2.into_iter().map(|(id, _, _)| id).collect();
+        assert_eq!(ids, ["msg_3", "msg_2", "msg_0"]);
     }
 
     /// Undo takes the last prompt with text before the boundary, or in the whole session for a boundary it lacks.

@@ -607,9 +607,12 @@ fn apply(tui: &Tui, info: Info) {
         return;
     }
     let before = tui.settings.resolved.replace(next);
-    let info = tui.settings.info();
     let theme = |info: &Info| info.theme.clone().unwrap_or_default();
-    let (old, new) = (theme(&before.info), theme(&info));
+    let (old, new, animations, scroll) = {
+        let accepted = tui.settings.config();
+        let info = &accepted.info;
+        (theme(&before.info), theme(info), info.animations, scroll_config(info))
+    };
     let mut changed = false;
     {
         let mut state = tui.theme.borrow_mut();
@@ -627,18 +630,22 @@ fn apply(tui: &Tui, info: Info) {
     if changed {
         tui.theme_changed();
     }
-    opencode_ui::motion::set_running(&tui.app, opencode_ui::motion::enabled(info.animations));
-    tui.dialogs.set_scroll(scroll_config(&info));
+    opencode_ui::motion::set_running(&tui.app, opencode_ui::motion::enabled(animations));
+    tui.dialogs.set_scroll(scroll);
     let leader = tui.settings.config().leader_timeout;
     tui.keymap.set_leader_timeout(leader);
-    let keybinds = tui.settings.config().keybinds();
-    if keybinds != before.keybinds() {
-        tui.keymap.set_keybinds(opencode_ui::keymap::Keybinds::resolve(&keybinds, !cfg!(windows)).unwrap_or_else(
-            |error| {
-                log::warn!("invalid keybinds config: {error}");
-                opencode_ui::keymap::Keybinds::defaults()
-            },
-        ));
+    let keybinds = {
+        let accepted = tui.settings.config();
+        let empty = Map::new();
+        let keybinds = accepted.info.keybinds.as_ref().map(|keys| keys.map()).unwrap_or(&empty);
+        let previous = before.info.keybinds.as_ref().map(|keys| keys.map()).unwrap_or(&empty);
+        (keybinds != previous).then(|| opencode_ui::keymap::Keybinds::resolve(keybinds, !cfg!(windows)))
+    };
+    if let Some(keybinds) = keybinds {
+        tui.keymap.set_keybinds(keybinds.unwrap_or_else(|error| {
+            log::warn!("invalid keybinds config: {error}");
+            opencode_ui::keymap::Keybinds::defaults()
+        }));
     }
     crate::tabs::route_changed(tui);
     crate::frame::refresh(tui);
@@ -651,31 +658,56 @@ fn apply(tui: &Tui, info: Info) {
 }
 
 pub fn value(tui: &Tui, setting: &Setting) -> Value {
+    value_in(tui, setting, None)
+}
+
+fn value_in(tui: &Tui, setting: &Setting, config: Option<&Value>) -> Value {
     // The theme state resolves aliases and missing themes, so it names what is actually shown.
     if setting.is_theme() {
         return Value::from(tui.theme.borrow().selected());
     }
-    let config = tui.settings.info().to_value();
+    let owned;
+    let config = match config {
+        Some(config) => config,
+        None => {
+            owned = tui.settings.config().info.to_value();
+            &owned
+        }
+    };
     let current =
-        setting.path.iter().try_fold(&config, |node, key| node.get(*key)).filter(|value| !value.is_null()).cloned();
+        setting.path.iter().try_fold(config, |node, key| node.get(*key)).filter(|value| !value.is_null()).cloned();
     match current {
         Some(value) => value,
         None => setting.rich_media_default.filter(|_| tui.rich_media()).unwrap_or(setting.default).value(),
     }
 }
 
-/// The values Left and Right cycle through: the theme names in `localeCompare` base order for the theme.
-fn values(tui: &Tui, setting: &Setting) -> Option<Vec<Value>> {
+fn step_index(mut matches: impl ExactSizeIterator<Item = bool>, direction: i32) -> Option<usize> {
+    let len = matches.len() as i64;
+    if len == 0 {
+        return None;
+    }
+    let at = matches.position(|is_current| is_current).map_or(-1, |at| at as i64);
+    Some((at + i64::from(direction) + len).rem_euclid(len) as usize)
+}
+
+fn choice_step(tui: &Tui, setting: &Setting, current: &Value, direction: i32) -> Option<Value> {
     if setting.is_theme() {
+        // The same case-insensitive order as the theme list.
         let mut names = tui.theme.borrow().names();
         names.sort_by_key(|name| name.to_lowercase());
-        return Some(names.into_iter().map(Value::from).collect());
+        let index = step_index(names.iter().map(|name| current.as_str() == Some(name.as_str())), direction)?;
+        return Some(Value::from(names.swap_remove(index)));
     }
-    (!setting.values.is_empty()).then(|| setting.values.iter().map(|lit| lit.value()).collect())
+    let index = step_index(setting.values.iter().map(|lit| lit.value() == *current), direction)?;
+    Some(setting.values[index].value())
 }
 
 pub fn display(tui: &Tui, setting: &Setting) -> String {
-    let current = value(tui, setting);
+    display_value(setting, value(tui, setting))
+}
+
+fn display_value(setting: &Setting, current: Value) -> String {
     if let Some(range) = setting.range {
         return (range.format)(current.as_f64().unwrap_or(f64::NAN));
     }
@@ -694,12 +726,8 @@ fn change(tui: &Tui, saving: &Rc<Cell<bool>>, index: usize, direction: i32) {
     }
     let Some(setting) = SETTINGS.get(index) else { return };
     let current = value(tui, setting);
-    let next = match (values(tui, setting), setting.range) {
-        (Some(choices), _) if !choices.is_empty() => {
-            let len = choices.len() as i64;
-            let at = choices.iter().position(|choice| *choice == current).map_or(-1, |at| at as i64);
-            choices[(at + i64::from(direction) + len).rem_euclid(len) as usize].clone()
-        }
+    let next = match (choice_step(tui, setting, &current, direction), setting.range) {
+        (Some(choice), _) => choice,
         (_, Some(range)) => {
             let number = current.as_f64().unwrap_or(f64::NAN) + f64::from(direction) * range.step;
             number_value(range.min.max(number).min(range.max))
@@ -716,12 +744,14 @@ fn change(tui: &Tui, saving: &Rc<Cell<bool>>, index: usize, direction: i32) {
 }
 
 fn options(tui: &Tui) -> Vec<SelectOption<usize>> {
+    let config = tui.settings.config().info.to_value();
     SETTINGS
         .iter()
         .enumerate()
         .map(|(index, setting)| {
             let mut option = SelectOption::new(setting.title, index).category(setting.category);
-            option.choice = Some(Choice { value: display(tui, setting), open: setting.is_theme() });
+            let current = value_in(tui, setting, Some(&config));
+            option.choice = Some(Choice { value: display_value(setting, current), open: setting.is_theme() });
             option.detail = Some(Detail::Text(setting.description.to_owned()));
             if !setting.keywords.is_empty() {
                 option.search_text = Some(setting.keywords.join(" "));

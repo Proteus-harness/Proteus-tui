@@ -53,9 +53,7 @@ pub fn state(
         return (false, Source::Default);
     }
     let opt_in = OPT_IN_ONLY.contains(&key);
-    let env = parse(overrides.unwrap_or_default());
-    let all = env.get(WILDCARD) == Some(&true) && !opt_in;
-    if let Some(value) = env.get(key).copied().or(all.then_some(true)) {
+    if let Some(value) = overrides.and_then(|list| override_value(list, key, opt_in)) {
         return (value, Source::Env);
     }
     let setting = |name: &str| experimental.and_then(|flags| flags.get(name)).copied();
@@ -71,12 +69,18 @@ pub fn on_by_default(channel: &str) -> bool {
     matches!(channel, "local" | "dev")
 }
 
-/// `ConfigFlag.overrides`: a comma-separated list such as `schedules,-media_blob`, as each key's setting; a leading `-`
-/// turns a key off, and a later entry for the same key wins.
-fn parse(list: &str) -> IndexMap<&str, bool> {
-    list.split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(|item| item.strip_prefix('-').map_or((item, true), |key| (key, false)))
-        .collect()
+// A later entry wins for the same key, but the explicit key outranks the wildcard.
+// Read only those two entries; this query does not need a complete override map.
+fn override_value(list: &str, key: &str, opt_in: bool) -> Option<bool> {
+    let mut wildcard = None;
+    for item in list.rsplit(',').map(str::trim).filter(|item| !item.is_empty()) {
+        let (name, value) = item.strip_prefix('-').map_or((item, true), |name| (name, false));
+        if name == key {
+            return Some(value);
+        }
+        if !opt_in && name == WILDCARD {
+            wildcard.get_or_insert(value);
+        }
+    }
+    wildcard.filter(|value| *value)
 }

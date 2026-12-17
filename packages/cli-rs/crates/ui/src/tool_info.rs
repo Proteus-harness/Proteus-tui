@@ -128,7 +128,7 @@ pub fn execute_call_summary(call: &ExecuteCall) -> String {
 
 /// `tool [key=value …]`: a call by its name and the primitive entries of its input, on one line.
 pub fn call_summary<'a>(tool: &str, input: impl IntoIterator<Item = (&'a String, &'a Value)>) -> String {
-    let args = primitive_input_summary(input, &[]).split_whitespace().collect::<Vec<_>>().join(" ");
+    let args = crate::locale::single_line(&primitive_input_summary(input, &[]));
     if args.is_empty() {
         return tool.to_owned();
     }

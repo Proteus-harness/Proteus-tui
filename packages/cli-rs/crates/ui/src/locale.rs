@@ -1,5 +1,17 @@
 pub use crate::tool_info::titlecase;
 
+/// Render a label on one line by joining Unicode-whitespace-separated words.
+pub fn single_line(text: &str) -> String {
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else { return String::new() };
+    let mut line = first.to_owned();
+    for word in words {
+        line.push(' ');
+        line.push_str(word);
+    }
+    line
+}
+
 /// `Locale.duration`: `850ms`, `12.4s`, `3m 5s`, `2h 10m`, `1d 4h`.
 pub fn duration(input: f64) -> String {
     if input < 1000.0 {

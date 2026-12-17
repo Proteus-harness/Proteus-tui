@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use super::color::{from_hex, is_hex};
 use super::document::{STATES, STEP_KEYS, STEPS, VARIANTS, modes};
 use super::tokens::Tokens;
-use super::{Scale, ThemeMode, Views, mode_name};
+use super::{Origin, Palette, Scale, ThemeMode, Views, mode_name};
 use opencode_api_types::js::truthy;
 
 const SECTIONS: [&str; 8] = ["text", "background", "border", "scrollbar", "diff", "find", "syntax", "markdown"];
@@ -63,9 +63,9 @@ fn resolve_definition(page: Group<'_>) -> Result<Views, String> {
     Ok(Views {
         hue,
         categorical,
+        agent_palette: Default::default(),
         categorical_hues,
-        surfaces: [base.0, dialog_view.0, footer.0],
-        tones: [base.1, dialog_view.1, footer.1],
+        surfaces: [base, dialog_view, footer],
     })
 }
 
@@ -225,7 +225,7 @@ enum Read<'a> {
 
 /// A resolved color and the hue step (hue index, step index) it was read from. TypeScript finds a color's step by
 /// object identity; the source recorded here stands in for it.
-pub(crate) type Tone = (Color, Option<(usize, usize)>);
+type Tone = (Color, Origin);
 
 struct Resolver<'a, 'v> {
     groups: &'v [Group<'a>],
@@ -233,24 +233,24 @@ struct Resolver<'a, 'v> {
     cache: HashMap<&'a str, Tone>,
 }
 
-/// The tokens of one surface, and every token's [`Tone`] in [`Tokens::visit`] order.
-fn resolve_view(groups: &[Group<'_>], hue: &[(String, Scale)]) -> Result<(Tokens, Vec<Tone>), String> {
+/// Fill the token and its origin together in declaration order.
+fn resolve_view(groups: &[Group<'_>], hue: &[(String, Scale)]) -> Result<Palette, String> {
     let mut resolver = Resolver { groups, hue, cache: HashMap::new() };
     let mut result = Tokens::blank();
-    let mut tones = Vec::new();
+    let mut origins = Vec::new();
     let mut error = None;
     result.visit(&mut |path, color| {
         if error.is_none() {
             match resolver.token(path) {
-                Ok(tone) => {
-                    *color = tone.0;
-                    tones.push(tone);
+                Ok((value, origin)) => {
+                    *color = value;
+                    origins.push(origin);
                 }
                 Err(message) => error = Some(message),
             }
         }
     });
-    error.map_or(Ok((result, tones)), Err)
+    error.map_or(Ok(Palette { tokens: result, origins }), Err)
 }
 
 impl<'a> Resolver<'a, '_> {

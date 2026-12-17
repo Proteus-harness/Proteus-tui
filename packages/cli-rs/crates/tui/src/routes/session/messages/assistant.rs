@@ -139,11 +139,12 @@ impl TextPart {
                 let exists = |file: &str, location: &LocationRef| {
                     crate::media::checks::exists(cx.tui, file, location, &self.asked, &self.found)
                 };
-                let prefix = format!("{}:text:{ordinal}:", message.id.0);
-                crate::media::model::reply_media(message, &location, &crate::media::mentioned(cx.tui, &exists))
-                    .into_iter()
-                    .filter(|item| item.id.starts_with(&prefix))
-                    .collect()
+                crate::media::model::reply_media_for_part(
+                    message,
+                    &location,
+                    &crate::media::mentioned(cx.tui, &exists),
+                    ordinal,
+                )
             }
             None => Vec::new(),
         };

@@ -1,5 +1,7 @@
 //! Inline transcript notices for skills and session changes.
 
+use std::borrow::Cow;
+
 use opencode_api::generated::{ModelInfo, ModelRef};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -149,44 +151,43 @@ fn line(message: &SessionMessageInfo, models: &[ModelInfo], width: usize) -> Lin
             text: system.description.clone().unwrap_or_else(|| "Instructions updated".to_owned()),
         },
         SessionMessageInfo::Synthetic(synthetic) => {
-            let text = synthetic.description.clone().unwrap_or_default();
+            let text = synthetic.description.as_deref().unwrap_or_default();
             let meta = |key: &str| {
                 synthetic
                     .metadata
                     .as_ref()
                     .and_then(|metadata| metadata.get(key))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
             };
             let source = meta("source");
-            if !matches!(source.as_deref(), Some("subagent" | "shell" | "codemode")) {
-                return Line::Inline { icon: if source.as_deref() == Some("goal") { "◎" } else { "◈" }, text };
+            if !matches!(source, Some("subagent" | "shell" | "codemode")) {
+                return Line::Inline { icon: if source == Some("goal") { "◎" } else { "◈" }, text: text.to_owned() };
             }
-            let shell = source.as_deref() == Some("shell");
-            let script = source.as_deref() == Some("codemode");
+            let shell = source == Some("shell");
+            let script = source == Some("codemode");
             let state = meta("state");
-            let actor = match source.as_deref() {
+            let actor = match source {
                 Some("shell") => "Shell".to_owned(),
                 Some("codemode") => "Script".to_owned(),
-                _ => titlecase(meta("agent").as_deref().unwrap_or("Subagent")),
+                _ => titlecase(meta("agent").unwrap_or("Subagent")),
             };
-            let status = match state.as_deref() {
+            let status = match state {
                 Some("completed") | None => "finished",
                 Some("error") => "failed",
                 Some(other) => other,
             };
-            let mark = if state.as_deref() == Some("completed") { "↳" } else { "!" };
+            let mark = if state == Some("completed") { "↳" } else { "!" };
             let heading = format!("{mark} {actor} {status}");
             let description = if script {
-                meta("jobID").unwrap_or_default()
+                Cow::Borrowed(meta("jobID").unwrap_or_default())
             } else if shell {
-                text.split_whitespace().collect::<Vec<_>>().join(" ")
+                Cow::Owned(opencode_ui::locale::single_line(text))
             } else {
-                text
+                Cow::Borrowed(text)
             };
             let suffix = truncate_width(&format!(" · {description}"), width.saturating_sub(3 + heading.width()));
-            let child = if source.as_deref() == Some("subagent") { meta("childID") } else { None };
-            Line::Completion { heading, suffix, state, child }
+            let child = if source == Some("subagent") { meta("childID").map(str::to_owned) } else { None };
+            Line::Completion { heading, suffix, state: state.map(str::to_owned), child }
         }
         _ => Line::Plain(String::new()),
     }

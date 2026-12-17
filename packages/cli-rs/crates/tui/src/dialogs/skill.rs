@@ -107,7 +107,7 @@ fn options(skills: &[SkillInfo]) -> Vec<SelectOption<SkillID>> {
             option.description = skill
                 .description
                 .as_deref()
-                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .map(opencode_ui::locale::single_line)
                 .filter(|text| !text.is_empty());
             option
         })

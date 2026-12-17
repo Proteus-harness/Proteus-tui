@@ -1,8 +1,7 @@
 //! Rendering primitives shared by the horizontal strip, vertical rail and title marquee.
 //! No dependency on either layout, the app controller or the tab store.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use opencode_ui::theme::{Theme, tint};
@@ -25,8 +24,8 @@ pub(super) fn hold(handle: &RefCell<Option<AnimationTick>>, wanted: bool, start:
     }
 }
 
-pub(super) fn step(spins: &RefCell<HashMap<String, u64>>, ticks: u64) {
-    spins.borrow_mut().values_mut().for_each(|step| *step += ticks);
+pub(super) fn step(clock: &Cell<u64>, ticks: u64) {
+    clock.set(clock.get().wrapping_add(ticks));
 }
 
 pub(super) fn spinner_fps() -> f64 {
@@ -40,72 +39,73 @@ pub(super) fn feedback(status: &Status, theme: &Theme) -> Option<Color> {
     (status.unread == Some(Unread::Error)).then_some(theme.text.feedback.error.base)
 }
 
-/// `TabIndicator`'s unread fade, `createAnimatable({ opacity }, tween({ duration: 0.18 }))`: once the session is
-/// viewed, its unread marker stays and dissolves into the tab background instead of vanishing.
+/// A tab's unread marker jumps to full opacity; only its disappearance is animated.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct MarkerFade {
-    from: f64,
-    target: f64,
-    started: Option<Instant>,
-    /// The unread color the marker last showed (`unreadColor`'s latch).
+enum Marker {
+    Hidden,
+    Unread,
+    Fading(Instant),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TabIndicator {
+    marker: Marker,
+    // The unread color is latched while fading.
     color: Color,
+    spin_start: Option<u64>,
 }
 
 const MARKER_FADE: Duration = Duration::from_millis(180);
 
-impl MarkerFade {
+impl TabIndicator {
     pub(super) fn new(status: &Status, color: Color) -> Self {
-        let opacity = f64::from(u8::from(Self::unread(status)));
-        Self { from: opacity, target: opacity, started: None, color }
+        let marker = if Self::unread(status) { Marker::Unread } else { Marker::Hidden };
+        Self { marker, color, spin_start: None }
     }
 
     fn unread(status: &Status) -> bool {
         status.unread.is_some() && !status.busy && status.attention.is_none()
     }
 
-    /// The indicator's `createComputed`: unread jumps to full, pending to none, and anything else eases out from
-    /// where it is. Without animations the tween jumps to its target, as `createAnimatable` does.
     pub(super) fn set(&mut self, status: &Status, color: Color, animations: bool, now: Instant) {
         if Self::unread(status) {
             self.color = color;
-            return self.jump(1.0);
+            self.marker = Marker::Unread;
+        } else if status.busy || status.attention.is_some() || !animations {
+            self.marker = Marker::Hidden;
+        } else if matches!(self.marker, Marker::Unread) {
+            self.marker = Marker::Fading(now);
         }
-        if status.busy || status.attention.is_some() || !animations {
-            return self.jump(0.0);
-        }
-        if self.target == 0.0 {
-            return;
-        }
-        let from = self.opacity(now);
-        self.target = 0.0;
-        if from == 0.0 {
-            return self.jump(0.0);
-        }
-        self.from = from;
-        self.started = Some(now);
     }
 
-    fn jump(&mut self, opacity: f64) {
-        *self = Self { from: opacity, target: opacity, started: None, color: self.color };
+    /// The spinner mounts on paint, not on intermediate status observations. Only elapsed panel ticks matter.
+    pub(super) fn frame(&mut self, spinning: bool, ticks: u64) -> u64 {
+        if !spinning {
+            self.spin_start = None;
+            return 0;
+        }
+        ticks.wrapping_sub(*self.spin_start.get_or_insert(ticks))
     }
 
-    fn progress(&self, now: Instant) -> Option<f64> {
-        self.started
-            .map(|started| (now.saturating_duration_since(started).as_secs_f64() / MARKER_FADE.as_secs_f64()).min(1.0))
-    }
-
-    fn opacity(&self, now: Instant) -> f64 {
-        self.progress(now).map_or(self.from, |p| self.from + (self.target - self.from) * p * p * (3.0 - 2.0 * p))
+    fn progress(&self, now: Instant) -> f64 {
+        match self.marker {
+            Marker::Hidden => 1.0,
+            Marker::Unread => 0.0,
+            Marker::Fading(started) => {
+                (now.saturating_duration_since(started).as_secs_f64() / MARKER_FADE.as_secs_f64()).min(1.0)
+            }
+        }
     }
 
     pub(super) fn moving(&self, now: Instant) -> bool {
-        self.progress(now).is_some_and(|progress| progress < 1.0)
+        matches!(self.marker, Marker::Fading(_)) && self.progress(now) < 1.0
     }
 
     /// The marker's color while it fades out, or `None` when it does not: it brightens toward `flash` over the
     /// first fifth, then dissolves into `background`.
     pub(super) fn color(&self, status: &Status, background: Color, flash: Color, now: Instant) -> Option<Color> {
-        let opacity = self.opacity(now);
+        let p = self.progress(now);
+        let opacity = 1.0 - p * p * (3.0 - 2.0 * p);
         if status.unread.is_some() || opacity <= 0.0 {
             return None;
         }
@@ -201,7 +201,7 @@ mod tests {
 
     use opentui::prelude::Color;
 
-    use super::{MarkerFade, Status, Unread, fade, indicator};
+    use super::{Status, TabIndicator, Unread, fade, indicator};
 
     const BG: Color = Color::rgb(30, 30, 30);
     const FLASH: Color = Color::rgb(238, 238, 238);
@@ -230,7 +230,7 @@ mod tests {
     fn a_viewed_marker_eases_out_over_180_ms_with_smoothstep() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut marker = MarkerFade::new(&unread(), UNREAD);
+        let mut marker = TabIndicator::new(&unread(), UNREAD);
         marker.set(&unread(), UNREAD, true, start);
         assert_eq!(marker.color(&unread(), BG, FLASH, start), None, "an unread marker shows the unread color");
         marker.set(&Status::default(), UNREAD, true, start);
@@ -248,15 +248,25 @@ mod tests {
     }
 
     #[test]
+    fn a_spinner_is_mounted_on_paint_not_on_status_observation() {
+        let mut tab = TabIndicator::new(&Status::default(), UNREAD);
+        assert_eq!(tab.frame(true, u64::MAX - 1), 0);
+        tab.set(&unread(), UNREAD, true, Instant::now());
+        assert_eq!(tab.frame(true, 1), 3);
+        assert_eq!(tab.frame(false, 2), 0);
+        assert_eq!(tab.frame(true, 5), 0);
+    }
+
+    #[test]
     fn busy_or_animations_off_drop_the_marker_at_once() {
         let start = Instant::now();
-        let mut marker = MarkerFade::new(&unread(), UNREAD);
+        let mut marker = TabIndicator::new(&unread(), UNREAD);
         marker.set(&Status::default(), UNREAD, false, start);
         assert_eq!(marker.color(&Status::default(), BG, FLASH, start), None);
-        let mut marker = MarkerFade::new(&unread(), UNREAD);
+        let mut marker = TabIndicator::new(&unread(), UNREAD);
         marker.set(&Status { busy: true, ..unread() }, UNREAD, true, start);
         assert_eq!(marker.color(&Status::default(), BG, FLASH, start), None);
-        let mut marker = MarkerFade::new(&Status::default(), UNREAD);
+        let mut marker = TabIndicator::new(&Status::default(), UNREAD);
         marker.set(&Status::default(), UNREAD, true, start);
         assert!(!marker.moving(start) && marker.color(&Status::default(), BG, FLASH, start).is_none());
     }

@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 
 use crate::core::canvas::{Canvas, SizeError};
+use crate::core::drawing::{CornerStyle, Directions, LineStyle, line_glyph};
 use crate::core::text::{Accessibility, first_meaningful_line, js_trim, meaningful_lines, strip_quotes, width};
 use crate::{Kind, SyntaxError};
 
@@ -331,42 +332,11 @@ fn strip_comment(value: &str) -> &str {
 const LANE_WIDTH: i32 = 2;
 const LABEL_GAP: i32 = 2;
 
-#[derive(Clone, Copy, Default)]
-struct Connections {
-    up: bool,
-    down: bool,
-    left: bool,
-    right: bool,
-    style: Option<Style>,
-}
+// A branch keeps its colour when a later horizontal link crosses it.
+type Cells = IndexMap<i32, (Directions, Style)>;
 
-/// One connection update: `Some` sets a direction, `None` keeps it.
-#[derive(Clone, Copy, Default)]
-struct Additions {
-    up: Option<bool>,
-    down: Option<bool>,
-    left: Option<bool>,
-    right: Option<bool>,
-}
-
-type Cells = IndexMap<i32, Connections>;
-
-fn connect(cells: &mut Cells, x: i32, additions: Additions, style: Style) {
-    let current = cells.get(&x).copied().unwrap_or_default();
-    cells.insert(
-        x,
-        Connections {
-            up: additions.up.unwrap_or(current.up),
-            down: additions.down.unwrap_or(current.down),
-            left: additions.left.unwrap_or(current.left),
-            right: additions.right.unwrap_or(current.right),
-            style: current.style.or(Some(style)),
-        },
-    );
-}
-
-fn true_or_none(value: bool) -> Option<bool> {
-    value.then_some(true)
+fn vertical(cells: &mut Cells, lane: i32, up: bool, down: bool) {
+    cells.insert(lane * LANE_WIDTH, (Directions { up, down, ..Default::default() }, branch_style(lane)));
 }
 
 fn connect_horizontal(cells: &mut Cells, source_lane: i32, target_lane: i32, vertical: [bool; 4], style: Style) {
@@ -377,52 +347,32 @@ fn connect_horizontal(cells: &mut Cells, source_lane: i32, target_lane: i32, ver
     let target = target_lane * LANE_WIDTH;
     let direction = (target - source).signum();
     let [source_up, source_down, target_up, target_down] = vertical;
-    let side = |forward: bool| {
-        if forward {
-            Additions { right: Some(true), ..Default::default() }
-        } else {
-            Additions { left: Some(true), ..Default::default() }
+    let mut x = source;
+    loop {
+        let (links, _) = cells.entry(x).or_insert((Directions::default(), style));
+        links.left |= x > source.min(target);
+        links.right |= x < source.max(target);
+        if x == source {
+            links.up |= source_up;
+            links.down |= source_down;
         }
-    };
-    connect(
-        cells,
-        source,
-        Additions { up: true_or_none(source_up), down: true_or_none(source_down), ..side(direction > 0) },
-        style,
-    );
-    let mut x = source + direction;
-    while x != target {
-        connect(cells, x, Additions { left: Some(true), right: Some(true), ..Default::default() }, style);
+        if x == target {
+            links.up |= target_up;
+            links.down |= target_down;
+            break;
+        }
         x += direction;
-    }
-    connect(
-        cells,
-        target,
-        Additions { up: true_or_none(target_up), down: true_or_none(target_down), ..side(direction < 0) },
-        style,
-    );
-}
-
-fn glyph(connections: &Connections) -> &'static str {
-    match (connections.up, connections.down, connections.left, connections.right) {
-        (true, true, false, false) | (true, false, false, false) | (false, true, false, false) => "│",
-        (false, false, true, true) | (false, false, true, false) | (false, false, false, true) => "─",
-        (false, true, false, true) => "╭",
-        (false, true, true, false) => "╮",
-        (true, false, false, true) => "╰",
-        (true, false, true, false) => "╯",
-        (true, true, false, true) => "├",
-        (true, true, true, false) => "┤",
-        (false, true, true, true) => "┬",
-        (true, false, true, true) => "┴",
-        (true, true, true, true) => "┼",
-        (false, false, false, false) => " ",
     }
 }
 
 fn paint(grid: &mut Grid, cells: &Cells, y: i32) {
-    for (x, connections) in cells {
-        grid.set(*x, y, glyph(connections), connections.style);
+    for (&x, &(links, style)) in cells {
+        let glyph = if links == Directions::default() {
+            " "
+        } else {
+            line_glyph(links, CornerStyle::Rounded, LineStyle::Single)
+        };
+        grid.set(x, y, glyph, Some(style));
     }
 }
 
@@ -496,12 +446,7 @@ pub fn draw(diagram: &Diagram) -> Result<Grid, SizeError> {
                     continue;
                 }
                 let branch_lane = lane_of[branch];
-                connect(
-                    &mut cells,
-                    branch_lane * LANE_WIDTH,
-                    Additions { up: Some(true), down: Some(true), ..Default::default() },
-                    branch_style(branch_lane),
-                );
+                vertical(&mut cells, branch_lane, true, true);
             }
             if let Some(parent) = first_parent(commit)
                 && parent.branch != commit.branch
@@ -519,12 +464,7 @@ pub fn draw(diagram: &Diagram) -> Result<Grid, SizeError> {
                 continue;
             }
             let branch_lane = lane_of[branch.name.as_str()];
-            connect(
-                &mut cells,
-                branch_lane * LANE_WIDTH,
-                Additions { up: Some(index > 0), down: Some(span.1 > index), ..Default::default() },
-                branch_style(branch_lane),
-            );
+            vertical(&mut cells, branch_lane, index > 0, span.1 > index);
         }
         if let Some(parent) = commit.parents.get(1).and_then(|id| by_id.get(id.as_str())) {
             let parent_lane = lane_of[parent.branch.as_str()];

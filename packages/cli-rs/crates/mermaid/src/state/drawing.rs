@@ -1,5 +1,5 @@
 use super::layout::{
-    Layout, NoteBox, create, expand_for_feedback, expand_for_internal_transitions, note_connector_of, separate_external,
+    NoteBox, create, expand_for_feedback, expand_for_internal_transitions, note_connector_of, separate_external,
 };
 use super::routing::{Glyph, RenderOptions, RenderPlan, junction_plans, measure_label, render_plans};
 use super::{Diagram, NoteSide, StateKind, is_hidden_composite_marker, visible};
@@ -180,9 +180,7 @@ pub fn draw(source: &Diagram, max_width: Option<i32>) -> Result<Grid, DrawError>
 fn draw_with(diagram: &Diagram) -> Result<Grid, DrawError> {
     let mut budget = super::MAX_SEARCH_VISITS;
     let mut layout = create(diagram, 5, &mut budget).map_err(DrawError::Layout)?;
-    let bottoms = layout.bounds.values().map(|&i| layout.arena[i]).chain(layout.notes.iter().map(|n| n.bounds));
-    let lane_y = bottoms.clone().map(|b| b.top + b.height).fold(0, i32::max) + 3;
-    let top_y = bottoms.map(|b| b.top).fold(0, i32::min) - 3;
+    let (top_y, lane_y) = layout.feedback_lanes();
     expand_for_feedback(diagram, &mut layout, lane_y);
     let attempts = diagram.states.len() + diagram.composites.len() + 1;
     let mut plans: Vec<RenderPlan> = Vec::new();
@@ -203,28 +201,10 @@ fn draw_with(diagram: &Diagram) -> Result<Grid, DrawError> {
             return Err(DrawError::Layout("State composite separation did not converge".to_string()));
         }
     }
-    let connectors = |layout: &Layout| -> Vec<crate::core::geometry::Point> {
-        layout.notes.iter().flat_map(|n| n.connector.iter().flat_map(|c| c.points.iter().copied())).collect()
-    };
-    let boxes = |layout: &Layout| -> Vec<Bounds> {
-        layout.bounds.values().map(|&i| layout.arena[i]).chain(layout.notes.iter().map(|n| n.bounds)).collect()
-    };
-    let points = connectors(&layout);
-    let all = boxes(&layout);
-    let left =
-        all.iter()
-            .map(|b| b.left)
-            .chain(points.iter().map(|p| p.x))
-            .chain(plans.iter().flat_map(|plan| {
-                plan.cells.iter().map(|c| c.x).chain(plan.label.iter().map(|l| l.x - LABEL_PADDING_X))
-            }))
-            .fold(0, i32::min);
-    let top = all
+    let starts = plans
         .iter()
-        .map(|b| b.top)
-        .chain(points.iter().map(|p| p.y))
-        .chain(plans.iter().flat_map(|plan| plan.cells.iter().map(|c| c.y).chain(plan.label.iter().map(|l| l.y))))
-        .fold(0, i32::min);
+        .flat_map(|p| p.cells.iter().map(|c| (c.x, c.y)).chain(p.label.iter().map(|l| (l.x - LABEL_PADDING_X, l.y))));
+    let (left, top) = layout.origin(starts);
     if left < 0 || top < 0 {
         layout.translate(-left, -top);
         for plan in &mut plans {
@@ -242,28 +222,20 @@ fn draw_with(diagram: &Diagram) -> Result<Grid, DrawError> {
             }
         }
     }
-    let points = connectors(&layout);
-    let all = boxes(&layout);
-    let max_x = all.iter().map(|b| b.left + b.width).chain(points.iter().map(|p| p.x + 1)).fold(0, i32::max);
-    let max_y = all.iter().map(|b| b.top + b.height).chain(points.iter().map(|p| p.y + 1)).fold(0, i32::max);
-    let label_sizes: Vec<_> = diagram.transitions.iter().map(|t| measure_label(&t.label)).collect();
-    let label_width = label_sizes.iter().map(|s| s.width).fold(0, i32::max);
-    let label_lines = label_sizes.iter().map(|s| s.height).fold(0, i32::max);
-    let right = plans
+    let (max_x, max_y) = layout.occupied().fold((0i32, 0i32), |(x, y), b| (x.max(b.right()), y.max(b.bottom())));
+    let (label_width, label_lines) = diagram.transitions.iter().fold((0i32, 0i32), |(w, h), t| {
+        let size = measure_label(&t.label);
+        (w.max(size.width), h.max(size.height))
+    });
+    let (right, bottom) = plans
         .iter()
-        .flat_map(|plan| {
-            plan.cells
-                .iter()
-                .map(|c| c.x + 1)
-                .chain(plan.label.iter().map(|l| l.x + measure_label(&plan.route.label).width + LABEL_PADDING_X))
+        .flat_map(|p| {
+            p.cells.iter().map(|c| (c.x + 1, c.y + 1)).chain(p.label.iter().map(|l| {
+                let w = l.lines.iter().map(|line| width(line)).max().unwrap_or(0);
+                (l.x + w + LABEL_PADDING_X, l.y + l.lines.len() as i32)
+            }))
         })
-        .fold(max_x, i32::max);
-    let bottom = plans
-        .iter()
-        .flat_map(|plan| {
-            plan.cells.iter().map(|c| c.y + 1).chain(plan.label.iter().map(|l| l.y + l.lines.len() as i32))
-        })
-        .fold(max_y, i32::max);
+        .fold((max_x, max_y), |(x, y), (a, b)| (x.max(a), y.max(b)));
     let mut grid = Grid::new(
         (max_x + 24.max(label_width + 4)).max(right + 2),
         (max_y + 8 + label_lines).max(bottom + 2),

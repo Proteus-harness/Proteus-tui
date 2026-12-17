@@ -22,7 +22,7 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
             bind!(tui, |tui, _: &opencode_ui::dialog::Dialogs| fork(&tui, session.clone(), message.clone()))
         };
         let options: Vec<_> = std::iter::once(SelectOption::new("Full session", None).on_select(pick(None)))
-            .chain(prompts.into_iter().rev().map(|(id, title, created)| {
+            .chain(prompts.into_iter().map(|(id, title, created)| {
                 SelectOption::new(title, Some(id.clone())).footer(time(created)).on_select(pick(Some(id)))
             }))
             .collect();

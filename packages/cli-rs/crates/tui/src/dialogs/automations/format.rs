@@ -19,7 +19,12 @@ const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thurs
 /// The schedule in words: "Weekdays at 9:00 AM", "Every 15 minutes", "Once, Dec 2, 10:00 AM", "push from github".
 /// A cron expression with no plain form shows as written after "Cron".
 pub fn schedule(automation: &AutomationInfo, zone: Zone) -> String {
-    match &automation.trigger {
+    row_schedule(automation, zone, None).0
+}
+
+/// One schedule read serves both the full search text and an optional shorter column.
+pub(super) fn row_schedule(automation: &AutomationInfo, zone: Zone, width: Option<usize>) -> (String, Option<String>) {
+    let full = match &automation.trigger {
         AutomationTrigger::At(at) => {
             // The due time, else the trigger's own (an instant, or a wall clock in the automation's zone), else when it
             // ran: "in 10 minutes" says nothing once it is due.
@@ -35,26 +40,32 @@ pub fn schedule(automation: &AutomationInfo, zone: Zone) -> String {
             }
         }
         AutomationTrigger::Every(every) => interval(every.every.as_str()),
-        AutomationTrigger::Cron(cron) => match cron_words(&cron.cron) {
-            Some(phrases) => phrases[0].clone(),
-            None => format!("Cron {}", cron.cron.trim()),
-        },
+        AutomationTrigger::Cron(cron) => {
+            if let Some(mut phrases) = cron_words(&cron.cron) {
+                let shorter = width.and_then(|width| {
+                    let at =
+                        phrases.iter().position(|phrase| phrase.chars().count() <= width).unwrap_or(phrases.len() - 1);
+                    (at != 0).then(|| phrases.swap_remove(at))
+                });
+                return (phrases.swap_remove(0), shorter);
+            }
+            format!("Cron {}", cron.cron.trim())
+        }
         AutomationTrigger::Event(event) => format!("{} from {}", event.event, event.server),
         AutomationTrigger::Unknown(_) => match automation.trigger.tag() {
             "" => "Unknown schedule".to_owned(),
             tag => format!("On {tag}"),
         },
-    }
+    };
+    (full, None)
 }
 
-/// The schedule in at most `width` characters where it has a shorter phrase, as the list's column shows it; else as
-/// [`schedule`] says it.
+/// The schedule in at most `width` characters when a shorter phrase is available.
 pub fn schedule_in(automation: &AutomationInfo, zone: Zone, width: usize) -> String {
-    let AutomationTrigger::Cron(cron) = &automation.trigger else { return schedule(automation, zone) };
-    let Some(phrases) = cron_words(&cron.cron) else { return schedule(automation, zone) };
-    let fits = phrases.iter().find(|phrase| phrase.chars().count() <= width);
-    fits.or(phrases.last()).cloned().unwrap_or_default()
+    let (full, shorter) = row_schedule(automation, zone, Some(width));
+    shorter.unwrap_or(full)
 }
+
 /// `at` against `now`, both in milliseconds: "in 12m", "in 14h", "3m ago", "just now", and the date a week or more
 /// away.
 fn relative(at: f64, now: f64, zone: Zone) -> String {
@@ -595,6 +606,9 @@ pub(super) mod tests {
             row.trigger = AutomationTrigger::Cron(AutomationTriggerCron { cron: cron.clone(), ..Default::default() });
             let width = rng.below(40) as usize + 8;
             let fits = phrases.iter().find(|phrase| length(phrase) <= width).unwrap_or(phrases.last().unwrap());
+            let (full, shorter) = row_schedule(&row, Zone::Fixed(0), Some(width));
+            assert_eq!(full, phrases[0], "{cron:?} at {width}");
+            assert_eq!(&shorter.unwrap_or(full), fits, "{cron:?} at {width}");
             assert_eq!(&schedule_in(&row, Zone::Fixed(0), width), fits, "{cron:?} at {width}");
         }
         // Every weekday range the server takes (`a` not after `b`, 7 is Sunday), and each single day, is worded as exactly
@@ -686,7 +700,7 @@ pub(super) mod tests {
             row.trigger =
                 AutomationTrigger::Cron(AutomationTriggerCron { cron: cron.to_owned(), ..Default::default() });
             assert_eq!(schedule(&row, Zone::Fixed(0)), format!("Cron {cron}"));
-            assert_eq!(schedule_in(&row, Zone::Fixed(0), 24), format!("Cron {cron}"));
+            assert_eq!(row_schedule(&row, Zone::Fixed(0), Some(24)), (format!("Cron {cron}"), None));
         }
     }
 

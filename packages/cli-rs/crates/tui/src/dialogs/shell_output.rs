@@ -3,7 +3,7 @@
 use opencode_api::client::Client;
 use opencode_api::error::Error;
 use opencode_api::generated::{
-    LocationQueryInput, SessionMessageShellOutput, SessionMessageShellStatus, ShellGetInput, ShellInfo,
+    LocationQueryInput, SessionMessageShellOutput, SessionMessageShellStatus, ShellGetInput, ShellID, ShellInfo,
     ShellOutputInput,
 };
 use opencode_store::Location;
@@ -20,8 +20,10 @@ const END: i64 = 9_007_199_254_740_991;
 
 pub fn show(tui: &Tui, shell: ShellInfo, location: Location) {
     let weak = tui.weak();
+    let phase = ShellPhase::from_info(&shell);
+    let ShellInfo { id, command, .. } = shell;
     tui.dialogs.replace(
-        move |cx| build(&weak, cx, shell.clone(), location.clone()),
+        move |cx| build(&weak, cx, &id, &command, phase, location.clone()),
         None,
         DialogOptions::new(DialogSize::XLarge).key("shell-output"),
     );
@@ -34,7 +36,7 @@ struct Poll {
     id: opencode_api::generated::ShellID,
     command: String,
     location: Location,
-    info: RefCell<ShellInfo>,
+    phase: Cell<ShellPhase>,
     output: RefCell<Option<String>>,
     omitted: Cell<bool>,
     error: RefCell<String>,
@@ -56,6 +58,35 @@ enum Copied {
     Output,
 }
 
+#[derive(Clone, Copy)]
+enum ShellPhase {
+    Running,
+    Timeout,
+    Killed,
+    Exited(Option<f64>),
+}
+
+impl ShellPhase {
+    fn from_info(info: &ShellInfo) -> Self {
+        match &info.status {
+            SessionMessageShellStatus::Running => Self::Running,
+            SessionMessageShellStatus::Timeout => Self::Timeout,
+            SessionMessageShellStatus::Killed => Self::Killed,
+            _ => Self::Exited(info.exit),
+        }
+    }
+
+    fn caption(self) -> String {
+        match self {
+            Self::Running => "Running".to_owned(),
+            Self::Timeout => "Timed out".to_owned(),
+            Self::Killed => "Killed".to_owned(),
+            Self::Exited(Some(code)) => format!("Exited · code {code}"),
+            Self::Exited(None) => "Exited".to_owned(),
+        }
+    }
+}
+
 /// What one load read: the info while the shell ran, the first cursor on the first load, and a page.
 struct Loaded {
     info: Option<ShellInfo>,
@@ -63,7 +94,14 @@ struct Loaded {
     page: SessionMessageShellOutput,
 }
 
-fn build(tui: &Weak<Tui>, cx: &Rc<DialogCx>, shell: ShellInfo, location: Location) -> View {
+fn build(
+    tui: &Weak<Tui>,
+    cx: &Rc<DialogCx>,
+    id: &ShellID,
+    command: &str,
+    phase: ShellPhase,
+    location: Location,
+) -> View {
     let app = &cx.app;
     let theme = &cx.theme;
     let height = (i32::from(app.size().1) * 6 / 10 - 6).max(3) as u32;
@@ -91,7 +129,7 @@ fn build(tui: &Weak<Tui>, cx: &Rc<DialogCx>, shell: ShellInfo, location: Locatio
     let failure = Text::new(app, "").fg(theme.text.feedback.error.base).visible(false);
     let body = View::new(app)
         .gap(1)
-        .child(&Text::new(app, shell.command.clone()).fg(theme.text.muted).max_height(3).wrap(WrapMode::Word))
+        .child(&Text::new(app, command.to_owned()).fg(theme.text.muted).max_height(3).wrap(WrapMode::Word))
         .child(&note)
         .child(&scroll)
         .child(&failure);
@@ -99,10 +137,10 @@ fn build(tui: &Weak<Tui>, cx: &Rc<DialogCx>, shell: ShellInfo, location: Locatio
     let poll = Rc::new(Poll {
         tui: tui.clone(),
         cx: Rc::downgrade(cx),
-        id: shell.id.clone(),
-        command: shell.command.clone(),
+        id: id.clone(),
+        command: command.to_owned(),
         location,
-        info: RefCell::new(shell),
+        phase: Cell::new(phase),
         output: RefCell::new(None),
         omitted: Cell::new(false),
         error: RefCell::new(String::new()),
@@ -118,11 +156,11 @@ fn build(tui: &Weak<Tui>, cx: &Rc<DialogCx>, shell: ShellInfo, location: Locatio
         foot: View::new(app),
     });
     let kept = cx.keep(bind!(poll, |poll| {
-        let read = (poll.info.borrow().clone(), poll.output.borrow().clone(), poll.omitted.get());
+        let read = (poll.phase.get(), poll.output.borrow().clone(), poll.omitted.get());
         Some((read, poll.error.borrow().clone(), poll.cursor.get(), poll.copied.get(), poll.scroll.scroll_position()))
     }));
-    if let Some(((info, output, omitted), error, cursor, copied, (x, y))) = kept.flatten() {
-        *poll.info.borrow_mut() = info;
+    if let Some(((phase, output, omitted), error, cursor, copied, (x, y))) = kept.flatten() {
+        poll.phase.set(phase);
         *poll.output.borrow_mut() = output;
         poll.omitted.set(omitted);
         *poll.error.borrow_mut() = error;
@@ -182,7 +220,7 @@ impl Poll {
     fn poll(self: &Rc<Self>) {
         let Some(tui) = self.tui.upgrade() else { return };
         let client = tui.data.client().clone();
-        let running = self.info.borrow().status == SessionMessageShellStatus::Running;
+        let running = matches!(self.phase.get(), ShellPhase::Running);
         let future = load(client, self.id.clone(), self.location.directory.clone(), running, self.cursor.get());
         let poll = self.clone();
         tui.app.spawn(future, move |cx, result| {
@@ -214,7 +252,7 @@ impl Poll {
     /// Takes a load in; returns whether more output is waiting.
     fn apply(&self, loaded: Loaded) -> bool {
         if let Some(info) = loaded.info {
-            *self.info.borrow_mut() = info;
+            self.phase.set(ShellPhase::from_info(&info));
         }
         if let Some(start) = loaded.start {
             self.omitted.set(start > 0);
@@ -237,17 +275,7 @@ impl Poll {
     }
 
     fn render(&self) {
-        let info = self.info.borrow();
-        let status = match &info.status {
-            SessionMessageShellStatus::Running => "Running".to_owned(),
-            SessionMessageShellStatus::Timeout => "Timed out".to_owned(),
-            SessionMessageShellStatus::Killed => "Killed".to_owned(),
-            _ => match info.exit {
-                Some(code) => format!("Exited · code {code}"),
-                None => "Exited".to_owned(),
-            },
-        };
-        self.status.set_text(status);
+        self.status.set_text(self.phase.get().caption());
         self.note.visible(self.omitted.get());
         let text = self.shown();
         self.text.set_text(if !text.is_empty() {

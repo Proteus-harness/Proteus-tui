@@ -70,22 +70,25 @@ impl ToastOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Clock {
+    Idle,
+    Running { id: TimerId, started: Instant, duration: Duration },
+    Paused(Duration),
+}
+
 struct Inner {
     app: App,
     theme: RefCell<Theme>,
     parent: View,
-    surface: RefCell<Option<View>>,
-    /// The surface's `+N more` line.
-    more: RefCell<Option<Text>>,
+    /// Mounted together: the toast and its `+N more` line.
+    surface: RefCell<Option<(View, Text)>>,
     current: RefCell<Option<ToastOptions>>,
     /// TS's queue: the toasts shown while one is paused.
     queue: RefCell<VecDeque<ToastOptions>>,
     /// Host notices have priority over queued plugin toasts.
     waiting: RefCell<VecDeque<ToastOptions>>,
-    timer: Cell<Option<TimerId>>,
-    started: Cell<Instant>,
-    remaining: Cell<Duration>,
-    paused: Cell<bool>,
+    clock: Cell<Clock>,
     hovered: Cell<bool>,
 }
 
@@ -102,19 +105,15 @@ impl Toasts {
             theme: RefCell::new(theme),
             parent: parent.clone(),
             surface: RefCell::new(None),
-            more: RefCell::new(None),
             current: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
             waiting: RefCell::new(VecDeque::new()),
-            timer: Cell::new(None),
-            started: Cell::new(app.now()),
-            remaining: Cell::new(Duration::ZERO),
-            paused: Cell::new(false),
+            clock: Cell::new(Clock::Idle),
             hovered: Cell::new(false),
         }));
         // TS sizes the toast by `useTerminalDimensions()`.
         app.on_resize(bind!(toasts.0, |inner, _cx, width, _| {
-            if let Some(surface) = inner.surface.borrow().as_ref() {
+            if let Some((surface, _)) = inner.surface.borrow().as_ref() {
                 surface.max_width(max_width(width));
             }
         }));
@@ -128,18 +127,18 @@ impl Toasts {
 
     /// Shows a toast now, or queues it while one is paused or others wait.
     pub fn show(&self, options: ToastOptions) {
-        if self.0.current.borrow().is_some() && (self.0.paused.get() || !self.0.queue.borrow().is_empty()) {
+        if self.0.current.borrow().is_some() && (self.paused() || !self.0.queue.borrow().is_empty()) {
             self.0.queue.borrow_mut().push_back(options);
             return self.more();
         }
-        self.present(options);
+        self.present(Some(options));
     }
 
     /// A plugin's toast: [`Toasts::show`], but it waits while the toast on screen is kept or others wait, behind every
     /// toast of the host. Of the plugins' toasts that wait the oldest goes when a [`PLUGIN_WAITING`]th more comes.
     pub fn show_behind_kept(&self, options: ToastOptions) {
         let current = self.0.current.borrow().as_ref().map(|current| current.keep);
-        let held = self.0.paused.get() || !self.0.queue.borrow().is_empty() || !self.0.waiting.borrow().is_empty();
+        let held = self.paused() || !self.0.queue.borrow().is_empty() || !self.0.waiting.borrow().is_empty();
         if current == Some(true) || current.is_some() && held {
             let mut waiting = self.0.waiting.borrow_mut();
             if waiting.len() == PLUGIN_WAITING {
@@ -150,19 +149,23 @@ impl Toasts {
             drop(waiting);
             return self.more();
         }
-        self.present(options);
+        self.present(Some(options));
     }
 
-    fn present(&self, options: ToastOptions) {
-        let duration = options.length();
-        *self.0.current.borrow_mut() = Some(options);
-        self.start(duration);
+    fn present(&self, options: Option<ToastOptions>) {
+        let duration = options.as_ref().map(ToastOptions::length);
+        *self.0.current.borrow_mut() = options;
+        match duration {
+            None => self.0.clock.set(Clock::Idle),
+            Some(duration) if self.paused() => self.0.clock.set(Clock::Paused(duration)),
+            Some(duration) => self.start(duration),
+        }
         self.paint();
     }
 
     /// TS keeps the surface mounted and updates `+N more`; a new surface would drop a selection on it.
     fn more(&self) {
-        if let Some(more) = self.0.more.borrow().as_ref() {
+        if let Some((_, more)) = self.0.surface.borrow().as_ref() {
             more.set_text(format!("+{} more", self.pending())).visible(true);
         }
     }
@@ -183,37 +186,26 @@ impl Toasts {
     pub fn dismiss(&self) {
         self.clear_timer();
         let next = self.0.queue.borrow_mut().pop_front().or_else(|| self.0.waiting.borrow_mut().pop_front());
-        let duration = next.as_ref().map(ToastOptions::length);
-        *self.0.current.borrow_mut() = next;
-        match duration {
-            None => self.0.paused.set(false),
-            Some(duration) => {
-                self.0.remaining.set(duration);
-                if !self.0.paused.get() {
-                    self.start(duration);
-                }
-            }
-        }
-        self.paint();
+        self.present(next);
+    }
+
+    fn paused(&self) -> bool {
+        matches!(self.0.clock.get(), Clock::Paused(_))
     }
 
     /// Stops the timer, keeping the time left.
     pub fn pause(&self) {
-        if self.0.current.borrow().is_none() || self.0.paused.get() {
-            return;
+        if let Clock::Running { id, started, duration } = self.0.clock.get() {
+            let elapsed = self.0.app.now().saturating_duration_since(started);
+            self.0.clock.set(Clock::Paused(duration.saturating_sub(elapsed)));
+            self.0.app.cancel_timer(id);
         }
-        self.0.paused.set(true);
-        let elapsed = self.0.app.now().saturating_duration_since(self.0.started.get());
-        self.0.remaining.set(self.0.remaining.get().saturating_sub(elapsed));
-        self.clear_timer();
     }
 
     pub fn resume(&self) {
-        if self.0.current.borrow().is_none() || !self.0.paused.get() {
-            return;
+        if let Clock::Paused(remaining) = self.0.clock.get() {
+            self.start(remaining);
         }
-        self.0.paused.set(false);
-        self.start(self.0.remaining.get());
     }
 
     /// Dismisses the toast and runs its action, as a click does.
@@ -236,34 +228,37 @@ impl Toasts {
 
     fn start(&self, duration: Duration) {
         self.clear_timer();
-        self.0.remaining.set(duration);
-        self.0.started.set(self.0.app.now());
-        let timer = self.0.app.set_timeout(
+        let started = self.0.app.now();
+        let id = self.0.app.set_timeout(
             duration,
             bind!(self.0, |inner, _cx| {
-                inner.timer.set(None);
-                Toasts(inner).dismiss();
+                let toasts = Toasts(inner);
+                // This timer has fired, not been cancelled. Keep a pending pause across the handoff.
+                if !toasts.paused() {
+                    toasts.0.clock.set(Clock::Idle);
+                }
+                toasts.dismiss();
             }),
         );
-        self.0.timer.set(Some(timer));
+        self.0.clock.set(Clock::Running { id, started, duration });
     }
 
     fn clear_timer(&self) {
-        if let Some(timer) = self.0.timer.take() {
-            self.0.app.cancel_timer(timer);
+        if let Clock::Running { id, .. } = self.0.clock.get() {
+            self.0.clock.set(Clock::Idle);
+            self.0.app.cancel_timer(id);
         }
     }
 
     fn paint(&self) {
-        if let Some(old) = self.0.surface.borrow_mut().take() {
+        if let Some((old, _)) = self.0.surface.borrow_mut().take() {
             old.detach();
         }
         let current = self.0.current.borrow().clone();
         let Some(toast) = current else { return };
         let (surface, more) = surface(self, &toast, self.pending());
         self.0.parent.add(&surface);
-        *self.0.surface.borrow_mut() = Some(surface);
-        *self.0.more.borrow_mut() = Some(more);
+        *self.0.surface.borrow_mut() = Some((surface, more));
     }
 }
 

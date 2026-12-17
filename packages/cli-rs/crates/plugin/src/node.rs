@@ -152,8 +152,8 @@ impl Mount {
         let input = self.input.borrow().clone();
         let node = match (self.render)(host, &input, changed) {
             // A render that keeps what it showed still takes a new theme: its colors are tokens.
-            abi::Render::Keep => match self.shown.borrow().clone() {
-                Some(shown) if !self.tree.borrow().styled_in(&host.theme()) => shown,
+            abi::Render::Keep => match self.shown.borrow().as_ref() {
+                Some(shown) if !self.tree.borrow().styled_in(&host.theme()) => shown.clone(),
                 _ => return,
             },
             abi::Render::Hide => None,

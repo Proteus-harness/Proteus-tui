@@ -23,12 +23,11 @@ pub struct Compaction {
     stale: Cell<bool>,
 }
 
-#[derive(Clone, PartialEq)]
 struct Rendered {
     status: Status,
     title: &'static str,
     usage: Option<String>,
-    content: String,
+    content: Rc<str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,16 +88,17 @@ impl Compaction {
             }
             SessionMessageCompaction::Unknown(_) => return,
         };
-        let rendered = Rendered {
-            status,
-            title: if native { "Provider compaction" } else { "Compaction" },
-            usage: (status != Status::Running).then(|| tokens.and_then(usage)).flatten(),
-            content: text.trim().to_owned(),
-        };
+        let title = if native { "Provider compaction" } else { "Compaction" };
+        let usage = (status != Status::Running).then(|| tokens.and_then(usage)).flatten();
+        let content = text.trim();
         self.markdown.conceal(cx.conceal);
-        if !self.stale.replace(false) && self.rendered.borrow().as_ref() == Some(&rendered) {
-            if !rendered.content.is_empty() {
-                self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, &rendered.content);
+        let unchanged = !self.stale.replace(false)
+            && self.rendered.borrow().as_ref().is_some_and(|old| {
+                old.status == status && old.title == title && old.usage == usage && old.content.as_ref() == content
+            });
+        if unchanged {
+            if !content.is_empty() {
+                self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
             }
             return;
         }
@@ -116,31 +116,31 @@ impl Compaction {
             }
             _ => {}
         }
-        self.label.add(&Text::new(cx.app, rendered.title).fg(color));
+        self.label.add(&Text::new(cx.app, title).fg(color));
         if status == Status::Cancelled {
             self.label.add(&Text::new(cx.app, "· cancelled").fg(color));
         }
-        if let Some(usage) = &rendered.usage {
+        if let Some(usage) = &usage {
             self.label.add(&Text::new(cx.app, format!("· {usage}")).fg(color));
         }
         // Streams only while it runs, so a finished summary's last line is final (#63989).
         self.markdown.streaming(status == Status::Running);
-        let previous = self.rendered.borrow().as_ref().map(|r| r.content.clone());
-        let defer_feed =
-            cx.find.is_some() && !rendered.content.is_empty() && self.markdown.with_markdown(str::is_empty);
-        if !defer_feed && previous.as_deref() != Some(rendered.content.as_str()) {
-            self.find.feed(&self.markdown, rendered.content.as_str(), cx.find.is_some());
+        let content_changed =
+            self.rendered.borrow().as_ref().is_none_or(|previous| previous.content.as_ref() != content);
+        let defer_feed = cx.find.is_some() && !content.is_empty() && self.markdown.with_markdown(str::is_empty);
+        if !defer_feed && content_changed {
+            self.find.feed(&self.markdown, content, cx.find.is_some());
         }
-        self.body.visible(!rendered.content.is_empty());
-        if !rendered.content.is_empty() {
-            self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, &rendered.content);
+        self.body.visible(!content.is_empty());
+        if !content.is_empty() {
+            self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
         }
-        *self.rendered.borrow_mut() = Some(rendered);
+        *self.rendered.borrow_mut() = Some(Rendered { status, title, usage, content: Rc::from(content) });
     }
 
     pub fn update_find(&self, cx: &Context<'_>, message_id: &str) {
-        let content = self.rendered.borrow().as_ref().map(|r| r.content.clone()).unwrap_or_default();
-        if !content.is_empty() {
+        let content = self.rendered.borrow().as_ref().map(|r| r.content.clone());
+        if let Some(content) = content.filter(|content| !content.is_empty()) {
             self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, &content);
         }
     }
@@ -179,14 +179,6 @@ impl Queued {
     pub fn root(&self) -> &View {
         &self.root
     }
-}
-
-/// Running compactions follow the other rows because they wait for the turn. Each message comes with its position.
-pub fn running_last(messages: &[SessionMessageInfo]) -> impl Iterator<Item = (usize, &SessionMessageInfo)> {
-    let running = |(_, message): &(usize, &SessionMessageInfo)| {
-        matches!(message, SessionMessageInfo::Compaction(SessionMessageCompaction::Running(_)))
-    };
-    messages.iter().enumerate().filter(move |item| !running(item)).chain(messages.iter().enumerate().filter(running))
 }
 
 fn rule(cx: &Context<'_>) -> (View, View, View) {

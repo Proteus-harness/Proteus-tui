@@ -5,7 +5,7 @@ use opencode_api::generated::{
 };
 use opencode_store::{Catalog, Location};
 use opencode_ui::select::{FooterHint, Group, Select, SelectAction};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use super::error_details;
 use super::session_list::dialog_theme;
@@ -124,20 +124,13 @@ impl Mcp {
         }
     }
 
-    fn servers(&self) -> Vec<McpServer> {
-        let Some(tui) = self.tui.upgrade() else { return Vec::new() };
-        let mut servers = tui.data.read(|state| {
-            state
-                .location(Some(&self.location))
-                .and_then(|data| data.mcp_server.as_deref().map(<[_]>::to_vec))
-                .unwrap_or_default()
-        });
-        servers.sort_by(|a, b| a.name.cmp(&b.name));
-        servers
+    fn servers(&self) -> Option<Arc<[McpServer]>> {
+        let tui = self.tui.upgrade()?;
+        tui.data.read(|state| state.location(Some(&self.location))?.mcp_server.clone())
     }
 
     fn server(&self, name: &str) -> Option<McpServer> {
-        self.servers().into_iter().find(|server| server.name == name)
+        self.servers()?.iter().find(|server| server.name == name).cloned()
     }
 
     fn focused(&self) -> Option<McpServer> {
@@ -147,12 +140,15 @@ impl Mcp {
 
     fn options(&self, theme: &Theme) -> Vec<SelectOption<String>> {
         let loading = self.loading.borrow();
-        self.servers()
+        let Some(snapshot) = self.servers() else { return Vec::new() };
+        let mut servers: Vec<_> = snapshot.iter().collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        servers
             .into_iter()
             .map(|server| {
                 let status = kind(&server.status);
                 let pending = loading.contains(&server.name) || status == "pending";
-                let mut option = SelectOption::new(server.name.clone(), server.name);
+                let mut option = SelectOption::new(server.name.clone(), server.name.clone());
                 option.footer = Some(status_label(status, pending).to_owned());
                 option.footer_color = Some(if pending { theme.text.muted } else { status_color(theme, status) });
                 option

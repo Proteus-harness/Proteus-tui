@@ -94,6 +94,25 @@ pub struct Look {
     pub hunk_header_bg: Color,
 }
 
+impl Look {
+    fn display(&self, diff: Diff, gutter: DiffGutter, patch: impl Into<String>) -> Diff {
+        let diff = diff.colors(self.colors).gutter(gutter).set_diff(patch);
+        let (left, right) = diff.code_views();
+        for code in [left, right] {
+            code.fg(self.text).focusable(false);
+        }
+        finish(&diff)
+    }
+
+    fn restyle(&self, diff: &Diff, syntax: &Arc<SyntaxTheme>) {
+        diff.syntax_theme(syntax.clone()).colors(self.colors);
+        let (left, right) = diff.code_views();
+        for code in [left, right] {
+            code.fg(self.text);
+        }
+    }
+}
+
 /// A patch with line numbers, highlighted as `filetype`: a column of one [`Diff`] per hunk, with the `@@` line of
 /// each later hunk in a row of its own. The hunks share one gutter width, with `gutter_padding` extra cells before
 /// the line numbers (`PatchDiff`'s `gutterPadding`).
@@ -208,13 +227,7 @@ impl Patch {
                     row.bg(look.hunk_header_bg);
                     text.fg(look.hunk_header).bg(look.hunk_header_bg);
                 }
-                Part::Diff(diff) => {
-                    diff.syntax_theme(syntax.clone()).colors(look.colors);
-                    let (left, right) = diff.code_views();
-                    for code in [left, right] {
-                        code.fg(look.text);
-                    }
-                }
+                Part::Diff(diff) => look.restyle(diff, syntax),
             }
         }
     }
@@ -383,11 +396,7 @@ impl Chunked {
         self.look.set(look);
         *self.syntax.borrow_mut() = syntax.clone();
         for diff in self.mounted.borrow().iter().flatten() {
-            diff.syntax_theme(syntax.clone()).colors(look.colors);
-            let (left, right) = diff.code_views();
-            for code in [left, right] {
-                code.fg(look.text);
-            }
+            look.restyle(diff, syntax);
         }
     }
 
@@ -397,15 +406,8 @@ impl Chunked {
             .view(DiffView::Unified)
             .filetype(self.filetype.as_deref())
             .syntax_theme(self.syntax.borrow().clone())
-            .wrap(WrapMode::None)
-            .colors(look.colors)
-            .gutter(self.gutter.get())
-            .set_diff(patch);
-        let (left, right) = diff.code_views();
-        for code in [left, right] {
-            code.fg(look.text).focusable(false);
-        }
-        finish(&diff)
+            .wrap(WrapMode::None);
+        look.display(diff, self.gutter.get(), patch)
     }
 
     /// Mounts the chunks that rows `top..top + height` of the file overlap, and one on each side, and unmounts the
@@ -499,19 +501,8 @@ fn fill(
             column.add(&row);
             parts.push(Part::Header(row, header));
         }
-        let diff = Diff::new(app)
-            .view(view)
-            .filetype(filetype)
-            .syntax_theme(syntax.clone())
-            .wrap(wrap)
-            .colors(look.colors)
-            .gutter(gutter)
-            .set_diff(hunk.patch);
-        let (left, right) = diff.code_views();
-        for code in [left, right] {
-            code.fg(look.text).focusable(false);
-        }
-        let diff = finish(&diff);
+        let diff = Diff::new(app).view(view).filetype(filetype).syntax_theme(syntax.clone()).wrap(wrap);
+        let diff = look.display(diff, gutter, hunk.patch);
         column.add(&diff);
         parts.push(Part::Diff(diff));
     }

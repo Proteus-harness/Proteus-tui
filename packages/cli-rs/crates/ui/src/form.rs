@@ -335,12 +335,14 @@ pub fn date_time(text: &str) -> bool {
 
 /// `field.when`: every condition holds on the answers of the fields before it that show.
 pub fn active(field: &FormField, answers: &HashMap<String, FormValue>) -> bool {
+    active_with(field, |key| answers.get(key))
+}
+
+fn active_with<'a>(field: &FormField, answer: impl Fn(&str) -> Option<&'a FormValue>) -> bool {
     conditions(field).iter().all(|when| {
-        let Some(value) = answers.get(&when.key) else { return false };
+        let Some(value) = answer(&when.key) else { return false };
         let hit = match value {
-            FormValue::Array(items) => {
-                items.iter().any(|item| equal_when(&FormValue::String(item.clone()), &when.value))
-            }
+            FormValue::Array(items) => matches!(&when.value, FormWhenValue::String(want) if items.contains(want)),
             value => equal_when(value, &when.value),
         };
         if when.op == FormWhenOp::Eq { hit } else { !hit }
@@ -358,22 +360,26 @@ pub fn equal_when(value: &FormValue, want: &FormWhenValue) -> bool {
 
 /// The fields that show for `answers`, in order. External fields always show; unknown kinds never do.
 pub fn visible_fields(fields: &[FormField], answers: &IndexMap<String, FormValue>) -> Vec<FormField> {
-    let mut seen = HashMap::new();
+    visible_field_refs(fields, answers).into_iter().cloned().collect()
+}
+
+/// Borrow the visible schema without copying options or previously seen answers.
+pub fn visible_field_refs<'a>(fields: &'a [FormField], answers: &IndexMap<String, FormValue>) -> Vec<&'a FormField> {
+    let mut seen: HashMap<&str, &FormValue> = HashMap::new();
     fields
         .iter()
-        .filter(|field| {
+        .filter(|&field| {
             if matches!(field, FormField::Unknown(_)) {
                 return false;
             }
             if matches!(field, FormField::External(_)) {
                 return true;
             }
-            let shows = active(field, &seen);
+            let shows = active_with(field, |key| seen.get(key).copied());
             if shows && let Some(value) = answers.get(key(field)) {
-                seen.insert(key(field).to_owned(), value.clone());
+                seen.insert(key(field), value);
             }
             shows
         })
-        .cloned()
         .collect()
 }

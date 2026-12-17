@@ -49,14 +49,19 @@ pub(super) fn paint_shaded(
         channels: Channels::Foreground,
     };
     // Trailing cells of a wide glyph keep the strength of its first cell.
-    let mut heads = Vec::new();
-    for glyph in text.chars() {
-        let head = heads.len() as u32;
-        let width = painter.text_width(glyph.encode_utf8(&mut [0; 4]));
-        heads.extend((0..width).map(|_| head));
-    }
+    let mut glyphs = text.chars();
+    let (mut head, mut glyph_end) = (0, 0);
     for column in 0..painter.width() {
-        matrix.strength = strength(heads.get(column as usize).copied().unwrap_or(column), end);
+        if column >= glyph_end {
+            head = column;
+            for glyph in glyphs.by_ref() {
+                glyph_end = column.saturating_add(painter.text_width(glyph.encode_utf8(&mut [0; 4])));
+                if glyph_end > column {
+                    break;
+                }
+            }
+        }
+        matrix.strength = strength(head, end);
         if matrix.strength != 0.0 {
             painter.color_matrix(column as i32, 0, 1, 1, &matrix);
         }

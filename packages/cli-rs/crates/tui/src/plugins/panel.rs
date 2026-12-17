@@ -197,7 +197,9 @@ fn bounded(text: &str) -> &str {
 pub struct Picker {
     key: String,
     owner: RefCell<Owner>,
-    shown: RefCell<abi::Select>,
+    // Each callback can hold the accepted snapshot across a reentrant redraw,
+    // without copying all of its options or keeping the RefCell borrowed.
+    shown: RefCell<Rc<abi::Select>>,
     handle: RefCell<Option<opencode_ui::select::Select<String>>>,
 }
 
@@ -229,7 +231,7 @@ fn pick(tui: &Tui, owner: Owner, select: abi::Select) {
         let handle = picker.as_ref().and_then(|picker| picker.handle.borrow().clone());
         match (picker, handle) {
             (Some(picker), Some(handle)) if same(&picker) => {
-                *picker.shown.borrow_mut() = select;
+                *picker.shown.borrow_mut() = Rc::new(select);
                 *picker.owner.borrow_mut() = owner.clone();
                 *tui.reads.owner.borrow_mut() = Some(owner);
                 let theme = opencode_ui::theme::Theme::clone(&tui.page());
@@ -255,7 +257,7 @@ fn list(tui: &Tui, owner: Owner, select: abi::Select, kept: Option<(String, Opti
     let picker = Rc::new(Picker {
         key: keyed.clone().unwrap_or_default(),
         owner: RefCell::new(owner.clone()),
-        shown: RefCell::new(select),
+        shown: RefCell::new(Rc::new(select)),
         handle: RefCell::default(),
     });
     *tui.reads.select.borrow_mut() = keyed.is_some().then(|| picker.clone());
@@ -278,7 +280,7 @@ fn list(tui: &Tui, owner: Owner, select: abi::Select, kept: Option<(String, Opti
         }));
         tui.dialogs.replace(
             bind!(tui, |tui, cx| {
-                let shown = picker.shown.borrow().clone();
+                let shown = Rc::clone(&picker.shown.borrow());
                 let theme = cx.theme.page();
                 let weak = Rc::downgrade(&picker);
                 let mut props = SelectProps::dynamic(
@@ -313,7 +315,7 @@ fn list(tui: &Tui, owner: Owner, select: abi::Select, kept: Option<(String, Opti
                     let searched = Rc::downgrade(&picker);
                     props.search = Some(Rc::new(bind!(tui.weak(), |tui, query: &str| {
                         let Some(picker) = searched.upgrade() else { return Vec::new() };
-                        let (owner, shown) = (picker.owner.borrow().clone(), picker.shown.borrow().clone());
+                        let (owner, shown) = (picker.owner.borrow().clone(), Rc::clone(&picker.shown.borrow()));
                         let enabled: Vec<abi::SelectOption> =
                             shown.options.iter().filter(|option| !option.disabled).cloned().collect();
                         let host = super::host::host(&tui);
@@ -441,7 +443,7 @@ impl Picker {
 
     /// Picks the row of `value`: a toggle, the row's action, or the select's; a plain select closes first.
     fn choose(self: &Rc<Self>, tui: &Tui, value: &str) {
-        let shown = self.shown.borrow().clone();
+        let shown = Rc::clone(&self.shown.borrow());
         let owner = self.owner.borrow().clone();
         let Some(option) = shown.options.iter().find(|option| option.value == value && !option.disabled) else {
             return;
@@ -486,7 +488,7 @@ impl Picker {
                 // The host's question, after which the list comes back on the row, unless a dialog replaced it.
                 Some((_, Toggle::Ask(target))) => {
                     // Approval replaces the select; reopen the list through its owning plugin to get fresh rows.
-                    let (shown, value) = (picker.shown.borrow().clone(), value.clone());
+                    let (shown, value) = (picker.shown.borrow().as_ref().clone(), value.clone());
                     let then =
                         shown.options.iter().find(|option| option.value == value).and_then(|row| row.action.clone());
                     let filter = picker.handle.borrow().as_ref().map(|handle| handle.filter()).unwrap_or_default();
@@ -592,7 +594,7 @@ fn options(theme: &opencode_ui::theme::Theme, select: &abi::Select) -> Vec<Selec
 /// and what it runs from the select as last shown, so a select shown again with only those changed stays in place.
 fn actions(tui: &Tui, picker: &Rc<Picker>) -> Vec<opencode_ui::select::SelectAction<String>> {
     use opencode_ui::select::{ActionRun, Group, SelectAction};
-    let shown = picker.shown.borrow().clone();
+    let shown = Rc::clone(&picker.shown.borrow());
     shown
         .actions
         .iter()
@@ -691,11 +693,12 @@ fn usable_key(tui: &Tui, key: &str) -> bool {
 }
 
 fn binds(tui: &Tui, picker: &Rc<Picker>) -> Vec<TuiCommand> {
-    let shown = picker.shown.borrow().clone();
+    let shown = Rc::clone(&picker.shown.borrow());
     shown
         .binds
-        .into_iter()
+        .iter()
         .filter(|bind| usable_key(tui, &bind.key))
+        .cloned()
         .map(|bind| {
             let (weak, action) = (Rc::downgrade(picker), bind.action);
             TuiCommand::inline(

@@ -24,7 +24,7 @@ struct Inner {
     this: Weak<Inner>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 struct Props {
     id: String,
     shell: ShellID,
@@ -149,11 +149,15 @@ impl Inner {
     }
 
     fn load(&self, drain: bool) {
-        let Some(props) = self.props.borrow().clone() else { return };
-        if !props.running && self.printed.borrow().is_some() {
-            return;
-        }
-        let pages = self.read.borrow_mut().output.start(self.data.client(), props.shell, props.location, drain);
+        let (shell, location) = {
+            let props = self.props.borrow();
+            let Some(props) = props.as_ref() else { return };
+            if !props.running && self.printed.borrow().is_some() {
+                return;
+            }
+            (props.shell.clone(), props.location.clone())
+        };
+        let pages = self.read.borrow_mut().output.start(self.data.client(), shell, location, drain);
         let Some(pages) = pages else { return };
         self.app.spawn(
             pages,
