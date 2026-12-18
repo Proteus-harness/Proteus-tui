@@ -31,10 +31,14 @@ pub(crate) fn users<'a>(
     state: &'a State,
     session: &SessionID,
 ) -> impl Iterator<Item = &'a SessionInboxUser> + Clone + use<'a> {
-    state.pending(session).iter().filter_map(|item| match item {
+    state.pending(session).iter().filter_map(user)
+}
+
+pub(crate) fn user(item: &SessionInboxInfo) -> Option<&SessionInboxUser> {
+    match item {
         SessionInboxInfo::User(user) if user.delivery == SessionInboxDelivery::Queue => Some(user),
         _ => None,
-    })
+    }
 }
 
 /// The ids of the queued user prompts (`queuedPrompts`).

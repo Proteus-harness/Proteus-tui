@@ -12,5 +12,6 @@ pub mod question;
 pub mod read;
 pub mod shell;
 pub mod subagent;
+pub(crate) mod text;
 pub mod todo;
 pub mod write;

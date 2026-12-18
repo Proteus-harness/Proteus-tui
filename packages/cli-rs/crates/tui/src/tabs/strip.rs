@@ -3,15 +3,15 @@
 use std::time::Instant;
 
 use opencode_ui::theme::tint;
-use opentui::app::{AnimationTick, Tick};
 use opentui::input::{MouseButton, MouseEvent, MouseEventKind};
 use unicode_width::UnicodeWidthStr;
 
 use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
-use super::paint::{TabIndicator, feedback, hold, indicator, paint_pulse, spinner_fps, step};
+use super::motion::Motion;
+use super::paint::{TabIndicator, feedback, indicator, paint_pulse};
 use super::pulse::{self, Pulse};
-use super::{NEW_TAB, Status, observe_markers};
+use super::{NEW_TAB, Status};
 
 use crate::prelude::*;
 
@@ -30,12 +30,7 @@ pub struct Strip {
     /// The last painted slots, for hit tests: `(x, width, session)`.
     slots: RefCell<Vec<(usize, usize, String)>>,
     plus: Cell<Option<usize>>,
-    pulses: RefCell<HashMap<String, Pulse>>,
-    indicators: RefCell<HashMap<String, TabIndicator>>,
-    spin_ticks: Cell<u64>,
-    /// The strip's ticks while a spinner shows and while a pulse moves.
-    spin: RefCell<Option<AnimationTick>>,
-    pulse: RefCell<Option<AnimationTick>>,
+    motion: Motion<String>,
     /// The hovered tab's scrolling title.
     marquee: Marquee,
     /// Per painted tab: its title and the cells it has while hovered.
@@ -62,11 +57,7 @@ pub fn new(app: &App, tui: Weak<Tui>) -> Custom<Strip> {
             preview: None,
             slots: RefCell::default(),
             plus: Cell::new(None),
-            pulses: RefCell::default(),
-            indicators: RefCell::default(),
-            spin_ticks: Cell::default(),
-            spin: RefCell::default(),
-            pulse: RefCell::default(),
+            motion: Motion::default(),
             marquee: Marquee::default(),
             titles: RefCell::default(),
             names: RefCell::default(),
@@ -99,13 +90,12 @@ pub fn leave(app: &App, strip: &Custom<Strip>) {
 /// and its next paint keeps or drops them.
 pub fn forget(strip: &Custom<Strip>) {
     strip.with(|strip| {
-        strip.pulses.borrow_mut().clear();
-        strip.indicators.borrow_mut().clear();
+        strip.motion.forget();
     });
 }
 
 pub fn fading(strip: &Custom<Strip>, now: Instant) -> bool {
-    strip.with(|strip| strip.indicators.borrow().values().any(|marker| marker.moving(now)))
+    strip.with(|strip| strip.motion.fading(now))
 }
 
 pub fn observe(strip: &Custom<Strip>, tui: &Tui, changes: &Changes) {
@@ -113,7 +103,7 @@ pub fn observe(strip: &Custom<Strip>, tui: &Tui, changes: &Changes) {
         if changes.sessions() {
             strip.names.take();
         }
-        observe_markers(&strip.indicators, tui);
+        strip.motion.observe(tui);
     });
 }
 
@@ -208,8 +198,8 @@ impl Component for Strip {
         let mut marquee_titles = self.titles.borrow_mut();
         // The last paint's slots, overwritten in place: a tab painted again keeps its owned ID.
         let mut slots = self.slots.take();
-        let mut pulses = self.pulses.borrow_mut();
-        let mut markers = self.indicators.borrow_mut();
+        let mut pulses = self.motion.pulses.borrow_mut();
+        let mut markers = self.motion.indicators.borrow_mut();
         let mut spin = false;
         let now = tui.app.now();
         for (offset, tab) in items[layout.visible()].iter().enumerate() {
@@ -287,7 +277,7 @@ impl Component for Strip {
             // `TabIndicator` mounts a `<spinner>` while the tab runs with animations on and no numbers.
             let spinner = runs && animations && !numbers;
             spin |= spinner;
-            let step = marker.frame(spinner, self.spin_ticks.get());
+            let step = marker.frame(spinner, self.motion.spin_ticks());
             let (glyph, unread) = indicator(&status, &label, "", numbers, animations, faded.is_some(), step);
             // The strip's `TabIndicator` takes no `selected`, so a selected tab's marker fades too.
             let indicator_color = if numbers {
@@ -349,30 +339,9 @@ impl Component for Strip {
         pulses.retain(|session, _| slots.iter().any(|(_, _, painted)| painted == session));
         let live = pulses.values().any(Pulse::live);
         drop(pulses);
-        // Both tick only while the strip is drawn. The clock shares their frames: 20 a second while a tab runs.
-        hold(&self.spin, spin, || {
-            tui.frame.strip.on_animation_tick(
-                spinner_fps(),
-                bind!(tui.weak(), |tui, _, tick: Tick| {
-                    tui.frame.strip.with(|strip| step(&strip.spin_ticks, tick.ticks));
-                }),
-            )
-        });
-        hold(&self.pulse, live, || {
-            tui.frame.strip.on_animation_tick(
-                pulse::FPS,
-                bind!(tui.weak(), |tui, _, tick: Tick| {
-                    let strip = &tui.frame.strip;
-                    strip.update(|strip| {
-                        strip.pulses.borrow_mut().values_mut().for_each(|pulse| pulse.advance(tick.elapsed))
-                    });
-                }),
-            )
-        });
+        self.motion.animate(&tui, spin, live, |tui| &tui.frame.strip, |strip| &strip.motion);
         markers.retain(|session, _| slots.iter().any(|(_, _, painted)| painted == session));
-        if markers.values().any(|marker| marker.moving(now)) {
-            crate::frame::wake_markers(&tui);
-        }
+        Motion::<String>::wake_markers(&tui, &markers, now);
         drop(markers);
         if layout.after > 0 {
             painter.text(x as i32, 0, &format!(" {}▶", layout.after), Style::new().fg(theme.text.muted));

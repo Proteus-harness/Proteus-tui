@@ -232,11 +232,7 @@ impl<'a> Props<'a> {
 
     /// The text of the content items, one per line: a file by its name, else its URI. A single item is borrowed.
     pub fn output(&self) -> Option<Cow<'_, str>> {
-        let texts: Vec<&str> = texts(self.content.as_deref()?).collect();
-        Some(match texts.as_slice() {
-            [text] => Cow::Borrowed(text),
-            texts => Cow::Owned(texts.join("\n")),
-        })
+        Some(super::text::joined(self.content.as_deref()?, super::text::Files::Label))
     }
 
     /// Whether [`Self::output`] is `shown`, compared item by item without joining them.
@@ -244,7 +240,7 @@ impl<'a> Props<'a> {
         let (Some(content), Some(mut rest)) = (self.content.as_deref(), shown) else {
             return self.content.is_none() && shown.is_none();
         };
-        texts(content).enumerate().all(|(index, text)| {
+        super::text::parts(content, super::text::Files::Label).enumerate().all(|(index, text)| {
             let next = if index == 0 { Some(rest) } else { rest.strip_prefix('\n') };
             next.and_then(|next| next.strip_prefix(text)).inspect(|next| rest = next).is_some()
         }) && rest.is_empty()
@@ -267,14 +263,6 @@ impl<'a> Props<'a> {
             _ => None,
         }
     }
-}
-
-pub(super) fn texts(content: &[ToolContent]) -> impl Iterator<Item = &str> {
-    content.iter().filter_map(|content| match content {
-        ToolContent::Text(text) => Some(text.text.as_str()),
-        ToolContent::File(file) => Some(file.name.as_ref().and_then(Option::as_deref).unwrap_or(&file.uri)),
-        ToolContent::Unknown(_) => None,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

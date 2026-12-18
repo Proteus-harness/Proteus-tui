@@ -1,6 +1,6 @@
 //! Navigate between transcript messages, loading earlier history as needed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use opencode_api::generated::SessionMessageAssistantContentItem;
 use opencode_store::LoadMore;
@@ -28,11 +28,36 @@ pub fn find_boundary(
     user_only: bool,
 ) -> Option<Boundary> {
     let mut seen = HashSet::new();
+    // Point lookup stays cheaper when the first few anchors settle navigation.
+    // Otherwise share one history scan, retaining only mounted anchor IDs.
+    let mut lookups = 0;
+    let mut indexed = None;
     let mut visible = anchors
         .iter()
         .filter(|(id, _)| seen.insert(id.as_str()))
         .filter_map(|(id, y)| {
-            let message = messages.iter().find(|message| message.id() == id)?;
+            lookups += 1;
+            if lookups == 9 {
+                let mut rows: HashMap<&str, Option<&SessionMessageInfo>> =
+                    anchors.iter().map(|(id, _)| (id.as_str(), None)).collect();
+                let mut missing = rows.len();
+                for message in messages {
+                    if let Some(slot) = rows.get_mut(message.id())
+                        && slot.is_none()
+                    {
+                        *slot = Some(message);
+                        missing -= 1;
+                        if missing == 0 {
+                            break;
+                        }
+                    }
+                }
+                indexed = Some(rows);
+            }
+            let message = match &indexed {
+                Some(rows) => rows.get(id.as_str()).copied().flatten(),
+                None => messages.iter().find(|message| message.id() == id),
+            }?;
             let top = match message {
                 SessionMessageInfo::User(user) if !user.text.trim().is_empty() => *y,
                 SessionMessageInfo::Assistant(assistant) if !user_only => {
@@ -178,9 +203,7 @@ impl Inner {
             bind!(self.this, |inner| {
                 let Some(tui) = inner.tui.upgrade() else { return };
                 let Some(session) = inner.transcript.session() else { return };
-                let Some(&(_, y)) = inner.transcript.anchors(&tui).iter().find(|(message, _)| *message == id) else {
-                    return;
-                };
+                let Some(y) = inner.transcript.message_y(&tui, &id) else { return };
                 let assistant = tui.data.read(|state| {
                     state
                         .messages(&session)

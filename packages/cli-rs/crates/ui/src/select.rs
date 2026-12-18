@@ -765,9 +765,18 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     /// under its provider: the copy in `category` where there is one.
     fn index_in(&self, value: &T, category: Option<&str>) -> Option<usize> {
         let state = self.0.state.borrow();
-        let option = |at: usize| &state.filtered[state.flat[at]];
-        let copies: Vec<usize> = (0..state.flat.len()).filter(|&at| option(at).value == *value).collect();
-        copies.iter().copied().find(|&at| option(at).category.as_deref() == category).or(copies.first().copied())
+        let mut first = None;
+        let mut preferred = None;
+        for (at, &index) in state.flat.iter().enumerate() {
+            let option = &state.filtered[index];
+            if option.value == *value {
+                first.get_or_insert(at);
+                if preferred.is_none() && option.category.as_deref() == category {
+                    preferred = Some(at);
+                }
+            }
+        }
+        preferred.or(first)
     }
 
     fn count(&self) -> usize {

@@ -7,7 +7,7 @@ use opencode_api::js::locale_compare;
 use opencode_local::model_pref::Model;
 use opencode_ui::fuzzy;
 use opencode_ui::keymap::Slash;
-use opencode_ui::select::{ActionRun, SelectAction};
+use opencode_ui::select::SelectAction;
 
 use crate::local::{Local, ModelIndex};
 use crate::prelude::*;
@@ -188,17 +188,11 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
             }
         })
     }));
-    let connect = Rc::new(bind!(local, |local| connect(&local)));
-    let provider_title = if connected { "connect integration" } else { "view all integrations" };
     let favorite_title = bind!(local, |local, option: Option<&SelectOption<Model>>| {
         let favorite = option.is_some_and(|option| local.is_favorite(&option.value));
         String::from(if favorite { "unfavorite" } else { "favorite" })
     }, else String::from("favorite"));
     props.actions = vec![
-        SelectAction {
-            run: ActionRun::Dialog(connect),
-            ..SelectAction::new("model.dialog.provider", provider_title, |_| {})
-        },
         SelectAction {
             title: Rc::new(favorite_title),
             ..SelectAction::new("model.dialog.favorite", "Favorite", {
@@ -781,11 +775,6 @@ pub fn install(tui: &Rc<Tui>) {
             Err(error) => log::error!("model keymap layer: {error}"),
         }
     }
-    let listener = local.subscribe(bind!(local, |local| {
-        local.load_served_usage();
-        usage_alerts(&local);
-    }));
-    local.layers.borrow_mut().push(listener);
     local.load();
 }
 
@@ -822,36 +811,8 @@ pub fn startup(local: &Rc<Local>, agent: Option<String>, model: Option<Model>) {
     apply();
 }
 
-/// Warn once per model as it approaches and reaches a limit.
-pub fn usage_alerts(local: &Local) {
-    use crate::dialogs::usage::{Level, format_dollars, format_reset, level};
-    if !crate::features::commands::supported("usage.show") || local.route().is_none() {
-        return;
-    }
-    let Some((model, usage)) = local.current_usage() else { return };
-    let level = level(&usage, &model);
-    if level == Level::Plenty {
-        return;
-    }
-    let reached = level == Level::Reached;
-    let key = format!("{}/{}:{}", model.provider_id.0, model.id, if reached { "reached" } else { "low" });
-    if !local.warned.borrow_mut().insert(key) {
-        return;
-    }
-    let toast = if reached {
-        ToastOptions::new(Variant::Error, format!("Resets {}", format_reset(usage.resets_at)))
-            .title(format!("{} limit reached", model.name))
-            .action("Switch model", bind!(local.this, |local| show(&local, None)))
-    } else {
-        ToastOptions::new(
-            Variant::Warning,
-            format!("{} left · resets {}", format_dollars(usage.left), format_reset(usage.resets_at)),
-        )
-        .title(format!("Running low on {}", model.name))
-        .action("View usage", bind!(local.this, |local| crate::dialogs::usage::show(&local)))
-    };
-    local.toasts.show(toast);
-}
+/// Legacy alert hook. The inline limit label remains independent of OpenCode usage toasts.
+pub fn usage_alerts(_local: &Local) {}
 
 /// The agent and model the prompt shows and submits: what the user chose here (`useLocal`), once this
 /// state has its catalog.

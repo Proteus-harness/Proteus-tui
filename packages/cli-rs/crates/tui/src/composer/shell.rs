@@ -1,6 +1,6 @@
 //! Shell tab and its output dialog.
 
-use super::{Inner, Page, Row, RowState, Tab};
+use super::{Cursor, Inner, Page, Row, RowState, Tab};
 use opencode_api::generated::{LocationQueryInput, SessionMessageShellStatus, ShellRemoveInput};
 use opencode_store::Shell;
 
@@ -9,28 +9,16 @@ use crate::prelude::*;
 #[derive(Default)]
 pub(super) struct State {
     entries: Vec<Shell>,
-    selected: usize,
-    offset: usize,
+    cursor: Cursor,
 }
 
 impl State {
     fn visible_rows(&self) -> std::ops::Range<usize> {
-        super::window(self.entries.len(), self.offset)
+        self.cursor.visible_rows(self.entries.len())
     }
 
     pub(super) fn point(&mut self, slot: usize) -> super::Hit {
-        super::point(self.visible_rows(), slot, &mut self.selected)
-    }
-
-    fn settle(&mut self) {
-        if self.selected >= self.entries.len() {
-            self.selected = self.entries.len().saturating_sub(1);
-        }
-        let height = self.entries.len().min(super::ROWS) as isize;
-        let y = self.selected as isize - self.offset as isize;
-        if y >= height || y < 0 {
-            self.offset = super::clamp_offset(self.offset as isize + y - height / 2, self.entries.len());
-        }
+        self.cursor.point(self.entries.len(), slot)
     }
 }
 
@@ -46,7 +34,9 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
     let mut state = inner.shell.borrow_mut();
     state.entries = entries;
     if inner.is_active(Tab::Shell) {
-        state.settle();
+        let len = state.entries.len();
+        state.cursor.clamp_selection(len);
+        state.cursor.settle(len);
     }
 }
 
@@ -55,24 +45,24 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
         inner.command("composer.shell.up", "Previous shell", |inner, tui| {
             {
                 let mut state = inner.shell.borrow_mut();
-                if state.selected == 0 {
+                if !state.cursor.up() {
                     drop(state);
                     inner.close(tui);
                     return;
                 }
-                state.selected -= 1;
-                state.settle();
+                let len = state.entries.len();
+                state.cursor.clamp_selection(len);
+                state.cursor.settle(len);
             }
             inner.refresh(tui);
         }),
         inner.command("composer.shell.down", "Next shell", |inner, tui| {
             {
                 let mut state = inner.shell.borrow_mut();
-                if state.entries.is_empty() {
+                let len = state.entries.len();
+                if !state.cursor.down(len) {
                     return;
                 }
-                state.selected = (state.selected + 1) % state.entries.len();
-                state.settle();
             }
             inner.refresh(tui);
         }),
@@ -95,7 +85,7 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
 
 fn selected(inner: &Inner) -> Option<Shell> {
     let state = inner.shell.borrow();
-    state.entries.get(state.selected).cloned()
+    state.entries.get(state.cursor.selected).cloned()
 }
 
 fn open(inner: &Inner, tui: &Tui) {
@@ -126,14 +116,14 @@ pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
         .map(|index| {
             let command = state.entries[index].info.command.split('\n').next().unwrap_or_default();
             Row {
-                state: if index == state.selected { RowState::Focused } else { RowState::Base },
+                state: if index == state.cursor.selected { RowState::Focused } else { RowState::Base },
                 text: command.to_owned(),
                 status: None,
                 clickable: true,
             }
         })
         .collect();
-    let has_selection = state.entries.get(state.selected).is_some();
+    let has_selection = state.entries.get(state.cursor.selected).is_some();
     drop(state);
     let hints = if !has_selection {
         Vec::new()

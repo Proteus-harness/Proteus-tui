@@ -22,5 +22,6 @@ pub mod selection;
 pub mod session_links;
 pub mod startup;
 pub mod system_commands;
+pub(crate) mod terminal_text;
 pub mod title;
 pub mod update_notification;

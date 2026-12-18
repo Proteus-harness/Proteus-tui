@@ -374,7 +374,6 @@ impl Tui {
         crate::features::session_links::sync(self, changes);
         crate::frame::sync_app(self, changes);
         crate::features::title::sync(self, changes);
-        crate::features::events::sync(self, changes);
         crate::plugins::host::sync(self);
         self.local.sync(changes);
         crate::tabs::sync(self, changes, statuses);
@@ -661,13 +660,11 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     tui.layers.borrow_mut().extend(system);
     crate::features::links::install(&tui);
     crate::dialogs::settings::install(&tui);
-    crate::dialogs::mcp::install(&tui);
     crate::dialogs::working_directory::install(&tui);
     crate::dialogs::theme_list::install(&tui);
     crate::dialogs::status::install(&tui);
     crate::dialogs::pair::install(&tui);
     crate::dialogs::model::install(&tui);
-    crate::dialogs::integration::install(&tui);
     // Mount the route before registering built-ins to preserve palette order.
     let held = tui.keymap.hold(|| crate::plugins::host::install(&tui));
     tui.startup.aim(&deps.route, deps.continue_);

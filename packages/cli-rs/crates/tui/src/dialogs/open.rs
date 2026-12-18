@@ -9,7 +9,7 @@ use opencode_ui::motion::Spinner;
 use opencode_ui::path::abbreviate_home;
 use opencode_ui::prompt::{Prompt, PromptProps, prompt};
 use opencode_ui::select::{FooterHint, Gutter, Select};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
 use super::session_list::{
@@ -480,46 +480,36 @@ impl Open {
                 .matched
                 .as_ref()
                 .filter(|matched| crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str()));
-            let mut sessions: Vec<&SessionInfo> = store
+            // Carry attention on the ranked row: resolving it walks the whole session family.
+            let mut sessions: Vec<_> = store
                 .sessions()
                 .into_iter()
                 .chain(state.sessions.iter())
                 .chain(matched)
-                .filter(|session| {
+                .filter(|&session| {
                     let exact = Some(&session.id) == matched.map(|matched| &matched.id);
-                    if (session.parent_id.is_some() && !exact) || seen.contains(&session.id) {
-                        return false;
-                    }
-                    if session.time.archived.is_some() && !exact {
-                        return false;
-                    }
-                    seen.insert(session.id.clone());
-                    true
+                    (exact || (session.parent_id.is_none() && session.time.archived.is_none())) && seen.insert(&session.id)
                 })
+                .map(|session| (session, attention(store, &session.id)))
                 .collect();
-            // Each mark walks the session's whole family, so it is read once per session, not per comparison.
-            let marks: HashMap<&SessionID, Option<char>> =
-                sessions.iter().map(|session| (&session.id, attention(store, &session.id))).collect();
-            sessions.sort_by(|a, b| {
-                let (x, y) = (marks[&a.id].is_some(), marks[&b.id].is_some());
-                y.cmp(&x).then(b.time.updated.total_cmp(&a.time.updated))
+            sessions.sort_by(|(a, am), (b, bm)| {
+                bm.is_some().cmp(&am.is_some()).then(b.time.updated.total_cmp(&a.time.updated))
             });
             // With an empty query the recents leave out open tabs, which the strip shows, unless a
             // background tab awaits input; typing searches every session.
             if state.filter.trim().is_empty() {
-                sessions.retain(|session| {
+                sessions.retain(|(session, mark)| {
                     !tabs.contains(&session.id.0)
-                        || (marks[&session.id].is_some() && current.as_deref() != Some(session.id.0.as_str()))
+                        || (mark.is_some() && current.as_deref() != Some(session.id.0.as_str()))
                 });
                 // The sorted attention rows still come first after filtering.
-                let attention_count = sessions.iter().take_while(|session| marks[&session.id].is_some()).count();
+                let attention_count = sessions.iter().take_while(|(_, mark)| mark.is_some()).count();
                 sessions.truncate(RECENT_LIMIT.max(attention_count));
             }
             sessions
                 .into_iter()
-                .map(|session| {
+                .map(|(session, mark)| {
                     let label = session_label(session, store.project(&session.project_id));
-                    let mark = marks[&session.id];
                     let mut option = SelectOption::new(title(session), Target::Session(session.id.clone()))
                         .search_text(format!("{} {}", session.id.0, session.location.directory.0))
                         .category("Sessions")

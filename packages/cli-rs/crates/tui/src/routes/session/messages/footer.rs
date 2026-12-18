@@ -44,7 +44,13 @@ impl Footer {
         let index = cx.lookup.key(message.id.as_str()).and_then(|key| cx.lookup.position(key));
         let interrupted = message.error.as_ref().is_some_and(|error| error.message == "Step interrupted")
             || index.is_some_and(|at| interrupted_after(&cx.lookup.visible[at + 1..]));
-        let duration = turn_duration(cx.lookup.visible, message, index, cx.legacy);
+        let metrics = TurnMetrics {
+            messages: cx.lookup.visible,
+            index,
+            legacy: cx.legacy,
+            input: std::cell::OnceCell::new(),
+        };
+        let duration = metrics.duration(message);
         let width = cx.width;
         let agent = if message.error.is_some() { theme.text.muted } else { cx.agent_color(message.agent.as_str()) };
         let mut spans = vec![Span::styled(titlecase(message.agent.as_str()), Style::new().fg(agent))];
@@ -55,7 +61,7 @@ impl Footer {
             spans.push(Span::styled(format!(" · {}", self::duration(duration)), muted));
         }
         if cx.tps
-            && let Some(value) = tokens_per_second(cx.lookup.visible, index, cx.legacy)
+            && let Some(value) = metrics.tokens_per_second()
         {
             spans.push(Span::styled(format!(" · {value:.1} tok/s"), muted));
         }
@@ -415,57 +421,71 @@ fn summarize<'a>(
     out
 }
 
-/// `SessionTurn.duration`: milliseconds from the prompt that started the turn until `message`
-/// completed, or 0 while it runs.
-pub fn turn_duration(
-    messages: &[SessionMessageInfo],
-    message: &SessionMessageAssistant,
+/// The footer's duration and fallback throughput use the same prompt.
+struct TurnMetrics<'a> {
+    messages: &'a [SessionMessageInfo],
     index: Option<usize>,
     legacy: bool,
-) -> f64 {
-    let Some(completed) = message.time.completed else { return 0.0 };
-    let input = input_index(messages, index.unwrap_or(messages.len()), legacy);
-    let start = input.and_then(|input| messages.get(input)).map_or(message.time.created, created);
-    (completed - start).max(0.0)
+    input: std::cell::OnceCell<Option<usize>>,
 }
 
-/// `SessionTurn.tokensPerSecond`: output and reasoning tokens per second while the provider streamed
-/// them, across the turn's steps up to `message`, or none until every step has streamed. Each step
-/// counts from its first streamed token; steps recorded without one count from request dispatch.
-pub fn tokens_per_second(messages: &[SessionMessageInfo], index: Option<usize>, legacy: bool) -> Option<f64> {
-    // Proteus history attaches the whole turn's output and provider time to
-    // the last fragment. Intermediate fragments have no independent timings.
-    if let Some(SessionMessageInfo::Assistant(step)) = index.and_then(|at| messages.get(at)).or_else(|| messages.last())
-        && let Some(metadata) = &step.metadata
-        && let Some(elapsed) =
-            metadata.get("proteus").and_then(|data| data.get("modelElapsedMs")).and_then(|ms| ms.as_f64())
-        && elapsed > 0.0
-        && let Some(tokens) = &step.tokens
-        && tokens.output > 0.0
-    {
-        return Some(tokens.output * 1000.0 / elapsed);
+impl TurnMetrics<'_> {
+    fn input(&self) -> Option<usize> {
+        *self.input.get_or_init(|| input_index(
+            self.messages, self.index.unwrap_or(self.messages.len()), self.legacy,
+        ))
     }
-    let end = index.map_or(messages.len(), |index| index + 1);
-    let start = input_index(messages, end, legacy).map_or(0, |input| input + 1);
-    // Match f64::sum's initial value and the journal order for each sum.
-    let zero = std::iter::empty::<f64>().sum::<f64>();
-    let (output, total) = messages[start.min(end)..end]
-        .iter()
-        .filter_map(|item| match item {
-            SessionMessageInfo::Assistant(step) => Some(step),
-            _ => None,
-        })
-        .try_fold((zero, zero), |(output, total), step| {
-            let start = step.time.first_token.unwrap_or(step.time.created);
-            // An unfinished step invalidates throughput for the whole turn.
-            let duration = (step.time.streamed? - start).max(0.0);
-            let tokens = step.tokens.as_ref().map_or(0.0, |tokens| tokens.output + tokens.reasoning);
-            Some((output + tokens, total + duration))
-        })?;
-    if output <= 0.0 || total <= 0.0 {
-        return None;
+
+    fn duration(&self, message: &SessionMessageAssistant) -> f64 {
+        let Some(completed) = message.time.completed else { return 0.0 };
+        let start = self.input().and_then(|i| self.messages.get(i)).map_or(message.time.created, created);
+        (completed - start).max(0.0)
     }
-    Some(output / (total / 1000.0))
+
+    fn tokens_per_second(&self) -> Option<f64> {
+        let messages = self.messages;
+        let index = self.index;
+        // Proteus history attaches the whole turn's output and provider time to
+        // the last fragment. Intermediate fragments have no independent timings.
+        if let Some(SessionMessageInfo::Assistant(step)) = index.and_then(|at| messages.get(at)).or_else(|| messages.last())
+            && let Some(metadata) = &step.metadata
+            && let Some(elapsed) =
+                metadata.get("proteus").and_then(|data| data.get("modelElapsedMs")).and_then(|ms| ms.as_f64())
+            && elapsed > 0.0
+            && let Some(tokens) = &step.tokens
+            && tokens.output > 0.0
+        {
+            return Some(tokens.output * 1000.0 / elapsed);
+        }
+        let end = index.map_or(messages.len(), |index| index + 1);
+        // Including the current assistant cannot change the search: a settled
+        // assistant only stops it after a prompt has already been encountered.
+        let input = if index.is_none() || matches!(index.and_then(|i| messages.get(i)), Some(SessionMessageInfo::Assistant(_))) {
+            self.input()
+        } else {
+            input_index(messages, end, self.legacy)
+        };
+        let start = input.map_or(0, |i| i + 1);
+        // Match f64::sum's initial value and the journal order for each sum.
+        let zero = std::iter::empty::<f64>().sum::<f64>();
+        let (output, total) = messages[start.min(end)..end]
+            .iter()
+            .filter_map(|item| match item {
+                SessionMessageInfo::Assistant(step) => Some(step),
+                _ => None,
+            })
+            .try_fold((zero, zero), |(output, total), step| {
+                let start = step.time.first_token.unwrap_or(step.time.created);
+                // An unfinished step invalidates throughput for the whole turn.
+                let duration = (step.time.streamed? - start).max(0.0);
+                let tokens = step.tokens.as_ref().map_or(0.0, |tokens| tokens.output + tokens.reasoning);
+                Some((output + tokens, total + duration))
+            })?;
+        if output <= 0.0 || total <= 0.0 {
+            return None;
+        }
+        Some(output / (total / 1000.0))
+    }
 }
 
 /// The turn's prompt before `end`: the nearest input in legacy sessions, else the first input

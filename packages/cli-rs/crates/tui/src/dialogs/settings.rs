@@ -142,6 +142,7 @@ const fn number(
 
 use Lit::Str as S;
 
+use crate::listeners::Listeners;
 use crate::prelude::*;
 
 /// Settings in display order. Core reports no prices and requires approvals.
@@ -459,8 +460,6 @@ pub const SETTINGS: &[Setting] = &[
     ),
 ];
 
-type Listener = Rc<dyn Fn(&Tui)>;
-
 /// Completion callbacks in write order.
 type Done = Box<dyn FnOnce(&Tui)>;
 
@@ -472,8 +471,7 @@ pub struct Live {
     serial: Option<Serial>,
     done: RefCell<VecDeque<Done>>,
     watch: RefCell<Option<Watch>>,
-    listeners: Rc<RefCell<Vec<(u64, Listener)>>>,
-    next_listener: Cell<u64>,
+    listeners: Listeners<dyn Fn(&Tui)>,
     layers: RefCell<Vec<Disposer>>,
 }
 
@@ -497,8 +495,7 @@ impl Live {
             config,
             done: RefCell::default(),
             watch: RefCell::default(),
-            listeners: Rc::default(),
-            next_listener: Cell::new(0),
+            listeners: Listeners::default(),
             layers: RefCell::default(),
         }
     }
@@ -523,16 +520,12 @@ impl Live {
 
     /// Calls `listener` after each config change, until the disposer is dropped.
     pub fn subscribe(&self, listener: impl Fn(&Tui) + 'static) -> Disposer {
-        let id = self.next_listener.get();
-        self.next_listener.set(id + 1);
-        self.listeners.borrow_mut().push((id, Rc::new(listener)));
-        let listeners = Rc::downgrade(&self.listeners);
-        Disposer::new(bind!(listeners, |listeners| listeners.borrow_mut().retain(|(other, _)| *other != id)))
+        self.listeners.subscribe(Rc::new(listener))
     }
 
     #[doc(hidden)]
     pub fn listener_count(&self) -> usize {
-        self.listeners.borrow().len()
+        self.listeners.len()
     }
 
     #[doc(hidden)]
@@ -649,11 +642,7 @@ fn apply(tui: &Tui, info: Info) {
     }
     crate::tabs::route_changed(tui);
     crate::frame::refresh(tui);
-    let listeners: Vec<Listener> =
-        tui.settings.listeners.borrow().iter().map(|(_, listener)| listener.clone()).collect();
-    for listener in listeners {
-        listener(tui);
-    }
+    tui.settings.listeners.notify(|listener| listener(tui));
     tui.app.request_redraw();
 }
 

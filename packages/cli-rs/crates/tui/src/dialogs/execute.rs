@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use opencode_api::generated::{SessionMessageAssistantTool, SessionMessageAssistantToolState, ToolContent};
+use opencode_api::generated::{SessionMessageAssistantTool, SessionMessageAssistantToolState};
 use opencode_ui::dialog::{DIALOG_INSET, DialogCx, FooterAction, FooterProps, footer};
 use opencode_ui::tool_info::{ToolInput, tool_metadata};
 use opentui::syntax::SyntaxTheme;
@@ -12,6 +12,7 @@ use opencode_ui::locale::duration;
 use opentui::input::strip_ansi_sequences;
 
 use crate::prelude::*;
+use crate::routes::session::tools::text::{self, Files};
 
 pub struct Live {
     part: RefCell<Option<SessionMessageAssistantTool>>,
@@ -279,19 +280,10 @@ impl Shown {
             SessionMessageAssistantToolState::Error(state) => {
                 Some(strip_ansi_sequences(&state.error.message)).filter(|text| !text.is_empty())
             }
-            SessionMessageAssistantToolState::Completed(state) => Some(strip_ansi_sequences(
-                state
-                    .content
-                    .iter()
-                    .filter_map(|item| match item {
-                        ToolContent::Text(text) => Some(text.text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim(),
-            ))
-            .filter(|text| !text.is_empty()),
+            SessionMessageAssistantToolState::Completed(state) => {
+                Some(strip_ansi_sequences(text::joined(&state.content, Files::Omit).trim()))
+                    .filter(|text| !text.is_empty())
+            }
             _ => None,
         };
         let failed = match state {

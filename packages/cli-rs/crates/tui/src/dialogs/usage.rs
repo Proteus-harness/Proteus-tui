@@ -44,33 +44,61 @@ pub fn served_by_console(provider: Option<&ProviderInfo>) -> bool {
     })
 }
 
-pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<ModelUsage> {
-    if crate::dialogs::model::is_free(model) {
-        return None;
-    }
-    let limit = |budget: &UsageLimitsBudget, spent: f64| ModelLimit {
-        budget: budget.clone(),
+struct MatchedLimit<'a> {
+    budget: &'a UsageLimitsBudget,
+    spent: f64,
+    left: f64,
+}
+
+/// One budget matcher for compact overview rows and the explicit model detail.
+fn matching_limits<'a>(
+    info: &'a UsageLimitsInfo,
+    model: &'a ModelInfo,
+    provider: Option<&'a ProviderInfo>,
+) -> impl Iterator<Item = MatchedLimit<'a>> {
+    let budgets: &[_] = if crate::dialogs::model::is_free(model) { &[] } else { &info.budgets };
+    let limit = |budget: &'a UsageLimitsBudget, spent: f64| MatchedLimit {
+        budget,
         spent,
         left: (budget.limit - spent).max(0.0),
     };
-    let mut limits: Vec<ModelLimit> = info
-        .budgets
-        .iter()
-        .filter_map(|budget| {
-            if matches!(budget.coverage, UsageLimitsBudgetCoverage::All) {
-                return served_by_console(provider).then(|| limit(budget, budget.spent));
-            }
-            let entry = budget
-                .models
-                .iter()
-                .find(|item| item.provider_id.0 == model.provider_id.0 && item.model_id == model.id)?;
-            let spent = if matches!(budget.per, UsageLimitsBudgetPer::Model) {
-                entry.spent.unwrap_or(0.0)
-            } else {
-                budget.spent
-            };
-            Some(limit(budget, spent))
-        })
+    budgets.iter().filter_map(move |budget| {
+        if matches!(budget.coverage, UsageLimitsBudgetCoverage::All) {
+            return served_by_console(provider).then(|| limit(budget, budget.spent));
+        }
+        let entry = budget
+            .models
+            .iter()
+            .find(|item| item.provider_id.0 == model.provider_id.0 && item.model_id == model.id)?;
+        let spent = if matches!(budget.per, UsageLimitsBudgetPer::Model) {
+            entry.spent.unwrap_or(0.0)
+        } else {
+            budget.spent
+        };
+        Some(limit(budget, spent))
+    })
+}
+
+struct Summary {
+    left: f64,
+    reached: bool,
+    resets_at: f64,
+}
+
+fn model_summary(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<Summary> {
+    let mut limits: Vec<_> = matching_limits(info, model, provider).collect();
+    limits.sort_by(|a, b| a.left.total_cmp(&b.left));
+    let binding = limits.first()?;
+    Some(Summary {
+        left: binding.left,
+        reached: limits.iter().any(|item| item.spent >= item.budget.limit),
+        resets_at: limits.iter().map(|item| item.budget.resets_at).fold(f64::INFINITY, f64::min),
+    })
+}
+
+pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<ModelUsage> {
+    let mut limits: Vec<_> = matching_limits(info, model, provider)
+        .map(|item| ModelLimit { budget: item.budget.clone(), spent: item.spent, left: item.left })
         .collect();
     limits.sort_by(|a, b| a.left.total_cmp(&b.left));
     let binding = limits.first()?;
@@ -83,14 +111,18 @@ pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&
 }
 
 pub fn level(usage: &ModelUsage, model: &ModelInfo) -> Level {
-    if usage.reached || usage.left <= 0.0 {
+    usage_level(usage.left, usage.reached, model)
+}
+
+fn usage_level(left: f64, reached: bool, model: &ModelInfo) -> Level {
+    if reached || left <= 0.0 {
         return Level::Reached;
     }
     let request = model.limit.context as f64 / 1_000_000.0 * model.cost.first().map_or(0.0, |cost| cost.input);
-    if usage.left < request {
+    if left < request {
         return Level::Out;
     }
-    if usage.left < request * 3.0 {
+    if left < request * 3.0 {
         return Level::Low;
     }
     Level::Plenty
@@ -198,10 +230,9 @@ pub fn show(local: &Rc<Local>) {
     );
 }
 
-#[derive(Clone)]
 struct Row {
     model: ModelInfo,
-    usage: ModelUsage,
+    usage: Summary,
     level: Level,
 }
 
@@ -218,8 +249,8 @@ fn rows(local: &Local) -> Vec<Row> {
                 .iter()
                 .filter_map(|model| {
                     let provider = providers.iter().find(|provider| provider.id.0 == model.provider_id.0);
-                    let usage = model_usage(&info, model, provider)?;
-                    let level = level(&usage, model);
+                    let usage = model_summary(&info, model, provider)?;
+                    let level = usage_level(usage.left, usage.reached, model);
                     Some(Row { model: model.clone(), usage, level })
                 })
                 .collect()
@@ -301,9 +332,9 @@ fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
     let weak = Rc::downgrade(local);
     let chosen = listed.clone();
     props.on_select = Some(Rc::new(bind!(weak, |local, option: &SelectOption<String>| {
-        let row = chosen.borrow().iter().find(|row| key(&row.model) == option.value).cloned();
-        if let Some(row) = row {
-            crate::dialogs::usage_model::show(&local, row.model);
+        let model = chosen.borrow().iter().find(|row| key(&row.model) == option.value).map(|row| row.model.clone());
+        if let Some(model) = model {
+            crate::dialogs::usage_model::show(&local, model);
         }
     })));
     let weak = Rc::downgrade(local);

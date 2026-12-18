@@ -3,7 +3,7 @@
 mod branches;
 pub(crate) use branches::parent;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
@@ -956,15 +956,15 @@ impl GroupView {
         (Some(header), expanded.then_some(Mode::Normal))
     }
 
-    pub fn anchors(&self, out: &mut Vec<(MessageKey, f64)>) {
+    pub(super) fn each_anchor(&self, visit: &mut impl FnMut(MessageKey, f64)) {
         let (children, outside) = (self.0.children.borrow(), self.0.outside_children.borrow());
         for (key, child) in children.iter().chain(outside.iter()) {
             match (key, child) {
-                (ChildKey::Entry(_, message, _), Child::Row(row)) => out.push((*message, row.wrapper.rect().screen_y)),
+                (ChildKey::Entry(_, message, _), Child::Row(row)) => visit(*message, row.wrapper.rect().screen_y),
                 (ChildKey::Entry(_, message, _), Child::Thought(thought)) => {
-                    out.push((*message, thought.root.rect().screen_y))
+                    visit(*message, thought.root.rect().screen_y)
                 }
-                (_, Child::Group(group)) => group.anchors(out),
+                (_, Child::Group(group)) => group.each_anchor(visit),
                 _ => {}
             }
         }
@@ -1034,15 +1034,16 @@ impl Inner {
     ) {
         let waiting = |node: ChildSpec<'_>| matches!(node, ChildSpec::Entry(spec) if pending.contains(spec));
         let mut children = store.borrow_mut();
-        let mut old = std::mem::take(&mut *children);
+        // Usually the same children come back in the same order. Reusing the first one must not shift the rest.
+        let mut old = VecDeque::from(std::mem::take(&mut *children));
         while let Some(node) = nodes.next() {
             if waiting(node) {
                 continue;
             }
             let level = self.level + 1;
             let Some(key) = ChildKey::new(node, mode, level) else { continue };
-            let (key, child) = match old.iter().position(|(other, _)| *other == key) {
-                Some(position) => old.remove(position),
+            let (key, child) = match old.iter().position(|(other, _)| *other == key).and_then(|at| old.remove(at)) {
+                Some(existing) => existing,
                 None => {
                     let child = match node {
                         ChildSpec::Entry(_) if mode == Mode::Thought => Child::Thought(Thought::new(cx)),

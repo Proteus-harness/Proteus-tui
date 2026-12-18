@@ -1,5 +1,6 @@
 //! Track the terminal's editor selection and turn IDE mentions into prompt attachments.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,8 +84,18 @@ impl Range {
         if !self.selects() {
             return None;
         }
+        let mut label = String::new();
+        self.write_label(&mut label);
+        Some(label)
+    }
+
+    fn write_label(&self, output: &mut String) {
         let (start, end) = (self.selection.start.line, self.selection.end.line);
-        Some(if start == end { format!("#{start}") } else { format!("#{start}-{end}") })
+        if start == end {
+            let _ = write!(output, "#{start}");
+        } else {
+            let _ = write!(output, "#{start}-{end}");
+        }
     }
 }
 
@@ -133,16 +144,13 @@ impl Selection {
     }
 
     pub fn key(&self) -> String {
-        let mut parts = vec![self.file_path.clone()];
+        let mut key = self.file_path.clone();
         for range in &self.ranges {
-            let span = range.selection;
-            parts.extend(
-                [span.start.line, span.start.character, span.end.line, span.end.character]
-                    .map(|value| value.to_string()),
-            );
-            parts.push(range.text.clone());
+            let Span { start, end } = range.selection;
+            let _ = write!(key, "\0{}\0{}\0{}\0{}\0", start.line, start.character, end.line, end.character);
+            key.push_str(&range.text);
         }
-        parts.join("\0")
+        key
     }
 
     /// The footer's label: the file name (with its directory for an `index.*`), the first selected range, and
@@ -169,30 +177,28 @@ impl Selection {
 
     /// The synthetic message sent before the prompt (`formatEditorContext`).
     pub fn reminder(&self) -> String {
-        let selected: Vec<&Range> = self.ranges.iter().filter(|range| range.selects()).collect();
-        if selected.is_empty() {
+        let mut selected = self.ranges.iter().filter(|range| range.selects()).peekable();
+        let Some(first) = selected.next() else {
             return format!(
                 "<system-update>Note: The user opened the file \"{}\". This may or may not be relevant to the current task.</system-update>\n",
                 self.file_path
             );
+        };
+        let numbered = selected.peek().is_some();
+        let mut reminder = String::from("<system-update>");
+        for (index, range) in std::iter::once(first).chain(selected).enumerate() {
+            if index != 0 {
+                reminder.push('\n');
+            }
+            reminder.push_str("Note: The user selected ");
+            if numbered {
+                let _ = write!(reminder, "Selection {}: ", index + 1);
+            }
+            range.write_label(&mut reminder);
+            let _ = write!(reminder, " from \"{}\". ```{}```\n\n", self.file_path, range.text);
         }
-        let ranges: Vec<String> = selected
-            .iter()
-            .enumerate()
-            .map(|(index, range)| {
-                let prefix = if selected.len() > 1 { format!("Selection {}: ", index + 1) } else { String::new() };
-                format!(
-                    "Note: The user selected {prefix}{} from \"{}\". ```{}```\n\n",
-                    range.label().unwrap_or_default(),
-                    self.file_path,
-                    range.text
-                )
-            })
-            .collect();
-        format!(
-            "<system-update>{} This may or may not be relevant to the current task.</system-update>\n",
-            ranges.join("\n")
-        )
+        reminder.push_str(" This may or may not be relevant to the current task.</system-update>\n");
+        reminder
     }
 }
 

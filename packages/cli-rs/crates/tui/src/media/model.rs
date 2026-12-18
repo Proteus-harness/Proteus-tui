@@ -1,8 +1,9 @@
 //! The media model (`packages/tui/src/component/media/model.ts`): the images and videos a session shows, and how
 //! the viewer names them.
 
+use indexmap::IndexMap;
 use opencode_api::generated::{
-    LocationRef, PromptFileAttachment, PromptFileSource, SessionMessageAssistantContentItem,
+    LocationRef, PromptFileAttachment, PromptFileSource, SessionInboxInfo, SessionMessageAssistantContentItem,
     SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent,
 };
 use opencode_ui::tool_info::tool_display_content;
@@ -121,22 +122,51 @@ pub fn message_media(
                 _ => Vec::new(),
             })
             .collect(),
-        SessionMessageInfo::Synthetic(synthetic) => generated(synthetic, location, local_server).into_iter().collect(),
+        SessionMessageInfo::Synthetic(synthetic) => {
+            generated(&synthetic.id.0, &synthetic.text, synthetic.metadata.as_ref(), location, local_server)
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
 
+/// Pending entries and transcript rows use the same media projection. Do not
+/// materialize a transcript row just to read its attachments or notice.
+pub(super) fn pending_media(
+    item: &SessionInboxInfo,
+    location: Option<&LocationRef>,
+    local_server: bool,
+) -> Option<Vec<MediaItem>> {
+    Some(match item {
+        SessionInboxInfo::User(user) => user_files(&user.id.0, user.payload.files.as_deref()),
+        SessionInboxInfo::Synthetic(synthetic) => generated(
+            &synthetic.id.0,
+            &synthetic.payload.text,
+            synthetic.payload.metadata.as_ref(),
+            location,
+            local_server,
+        )
+        .into_iter()
+        .collect(),
+        _ => return None,
+    })
+}
+
 /// A user message's attachments, each visible image once.
 pub fn user_media(user: &SessionMessageUser) -> Vec<MediaItem> {
-    let files = user.files.as_deref().unwrap_or_default();
-    visible_files(files)
+    user_files(&user.id.0, user.files.as_deref())
+}
+
+fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem> {
+    visible_files(files.unwrap_or_default())
         .filter_map(|(index, file)| {
             let source = match &file.source {
                 PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
                 _ => None,
             };
             let uri = attachment_uri(file);
-            item(format!("{}:file:{index}", user.id.0), &file.mime, uri, file.name.clone(), source)
+            item(format!("{id}:file:{index}"), &file.mime, uri, file.name.clone(), source)
         })
         .collect()
 }
@@ -160,18 +190,20 @@ pub fn tool_media(message: &str, tool: &SessionMessageAssistantTool) -> Vec<Medi
 }
 
 fn generated(
-    message: &opencode_api::generated::SessionMessageSynthetic,
+    id: &str,
+    text: &str,
+    metadata: Option<&IndexMap<String, serde_json::Value>>,
     location: Option<&LocationRef>,
     local_server: bool,
 ) -> Option<MediaItem> {
-    let metadata = message.metadata.as_ref()?;
+    let metadata = metadata?;
     if !matches!(metadata.get("source")?.as_str()?, "generate_image" | "experimental_image_generate")
         || metadata.get("state")?.as_str()? != "completed"
     {
         return None;
     }
     // The metadata's path lacks the extension; the notice names the saved file, a POSIX or Windows server path.
-    let file = saved_image(&message.text)?;
+    let file = saved_image(text)?;
     let flavor = Flavor::of(file);
     if !(file.starts_with('/') || flavor == Flavor::Windows && !file.starts_with("\\\\")) {
         return None;
@@ -180,7 +212,7 @@ fn generated(
         return None;
     }
     Some(MediaItem {
-        id: format!("{}:generated", message.id.0),
+        id: format!("{id}:generated"),
         kind: MediaKind::Image,
         mime: media_mime(file, flavor).unwrap_or("image/png").to_owned(),
         uri: file_url(file).into(),
@@ -749,4 +781,67 @@ fn file_key(file: String) -> String {
 pub fn media_source(item: &MediaItem) -> std::sync::Arc<str> {
     let file = media_uri_path(item).map(file_key).map(Into::into);
     file.or_else(|| content_key(item)).unwrap_or_else(|| item.uri.clone())
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_inbox_and_transcript_share_one_media_projection() {
+        let mut name = 0;
+        let mut pending = |kind: &str, payload: serde_json::Value| {
+            name += 1;
+            serde_json::from_value::<SessionInboxInfo>(json!({
+                "id": format!("msg_{name}"),
+                "sessionID": "session",
+                "time": { "created": 1 },
+                "delivery": "steer",
+                "type": kind,
+                "payload": payload
+            }))
+            .unwrap()
+        };
+        let location = LocationRef { directory: "/work".into(), workspace_id: None };
+        let attached = json!({
+            "data": "QUJD", "mime": "image/png", "name": "image.png", "source": { "type": "inline" },
+            "mention": { "text": "@image", "start": 0, "end": 6 }
+        });
+        let user = pending("user", json!({
+            "text": "ignored body",
+            "files": [attached, attached, {
+                "data": format!("media:{}", "a4".repeat(32)), "mime": "video/mp4", "name": "clip.mp4",
+                "source": { "type": "uri", "uri": "file:///work/clip.mp4" }
+            }],
+            "metadata": { "largeIgnoredValue": "ignored metadata" }
+        }));
+        let media = pending_media(&user, Some(&location), false).unwrap();
+        assert_eq!(media.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["msg_1:file:0", "msg_1:file:2"]);
+        assert_eq!(&*media[0].uri, "data:image/png;base64,QUJD");
+        assert_eq!(media[1].source.as_deref(), Some("file:///work/clip.mp4"));
+        let mut items = vec![user, pending("user", json!({ "text": "", "files": [] }))];
+        for (text, state) in [
+            ("Saved image: /work/a.png (1 KiB).", "completed"),
+            ("Saved image: /outside/a.png (1 KiB).", "completed"),
+            ("Saved image: C:\\work\\a.png (1 KiB).", "completed"),
+            ("Saved image: /work/a.png (1 KiB).", "failed"),
+            ("Saved image: a.png (1 KiB).", "completed"),
+        ] {
+            items.push(pending("synthetic", json!({
+                "text": text,
+                "metadata": { "source": "generate_image", "state": state }
+            })));
+        }
+        items.push(pending("unknown-future-item", json!({})));
+        for item in &items {
+            for location in [None, Some(&location)] {
+                for local in [false, true] {
+                    let prior =
+                        opencode_store::inbox::row(item).map(|row| message_media(&row, location, local));
+                    assert_eq!(pending_media(item, location, local), prior, "{item:?}");
+                }
+            }
+        }
+    }
 }

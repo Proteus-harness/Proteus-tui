@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use opencode_api::generated::{EventKind, McpServerStatus, V2Event};
+use opencode_api::generated::{EventKind, V2Event};
 use opencode_api::kinds::EventKinds;
 
 use crate::prelude::*;
@@ -10,10 +10,9 @@ use crate::prelude::*;
 type Subscribers = Rc<RefCell<Vec<(u64, Rc<dyn Fn(&Tui, &V2Event)>)>>>;
 type DeltaSubscribers = Rc<RefCell<Vec<(u64, Rc<opencode_store::DeltaListening>, Rc<dyn Fn(&[V2Event])>)>>>;
 
-/// Last reported MCP status per server and subscribers to signals and deltas.
+/// Subscribers to store signals and deltas.
 #[derive(Default)]
 pub struct Events {
-    alerted: RefCell<HashMap<String, &'static str>>,
     subscribers: Subscribers,
     deltas: DeltaSubscribers,
     /// The deltas are handed over before the next frame.
@@ -21,8 +20,6 @@ pub struct Events {
     /// The signals a sync took, kept for their buffer.
     signals: Cell<Vec<V2Event>>,
     next: Cell<u64>,
-    /// The route the usage alerts last looked at.
-    alerted_route: RefCell<Option<Rc<Route>>>,
 }
 
 /// One signal posted to the UI, as a test sends it.
@@ -158,20 +155,8 @@ pub fn deltas(tui: &Tui) {
     tui.app.request_redraw();
 }
 
-pub fn sync(tui: &Tui, changes: &Changes) {
-    if tui.data.read(|state| changes.location(state.default_location())) {
-        mcp_toasts(tui);
-    }
-    // The alerts follow the local selections and catalogs on their own ([`crate::local::Local::sync`] tells of a
-    // catalog change); here they follow the route and the routed session's selection.
-    let route = tui.route();
-    let moved = tui.events.alerted_route.borrow().as_ref().is_none_or(|seen| !Rc::ptr_eq(seen, &route));
-    let session = matches!(&*route, Route::Session { id } if changes.has(id, Touched::INFO | Touched::SELECTED));
-    if moved || session {
-        crate::dialogs::model::usage_alerts(&tui.local);
-    }
-    *tui.events.alerted_route.borrow_mut() = Some(route);
-}
+/// Legacy alert hook. The Proteus host does not publish OpenCode usage or MCP toasts here.
+pub fn sync(_tui: &Tui, _changes: &Changes) {}
 
 fn handle(tui: &Tui, event: &Handled) {
     crate::features::quick_switch::event(tui, event);
@@ -211,12 +196,6 @@ fn handle(tui: &Tui, event: &Handled) {
                 prompt.textarea.set_cursor_offset(prompt.text_end());
             }
         }
-        Handled::SessionExecutionSucceeded(event)
-            if *tui.route() == (Route::Session { id: event.data.session_id.clone() })
-                && matches!(tui.local.usage(), Some(Some(_))) =>
-        {
-            tui.local.load_usage(true);
-        }
         Handled::TuiSessionSelect(event) if here(tui, event.location.as_ref()) => {
             tui.show_session(event.data.session_id.clone());
         }
@@ -253,53 +232,5 @@ fn variant(name: &str) -> Variant {
         "warning" => Variant::Warning,
         "error" => Variant::Error,
         _ => Variant::Info,
-    }
-}
-
-/// Toasts once when an MCP server enters a failed or needs-auth state; a server that recovers can alert
-/// again.
-fn mcp_toasts(tui: &Tui) {
-    if !crate::features::commands::supported("mcp.list") {
-        return;
-    }
-    let servers: Vec<(String, Option<&'static str>)> = tui.data.read(|state| {
-        state
-            .location(None)
-            .and_then(|location| location.mcp_server.as_ref())
-            .map(|servers| {
-                servers
-                    .iter()
-                    .map(|server| {
-                        let status = match server.status {
-                            McpServerStatus::Failed(_) => Some("failed"),
-                            McpServerStatus::NeedsAuth(_) => Some("needs_auth"),
-                            _ => None,
-                        };
-                        (server.name.clone(), status)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    for (name, status) in servers {
-        let Some(status) = status else {
-            tui.events.alerted.borrow_mut().remove(&name);
-            continue;
-        };
-        if tui.events.alerted.borrow_mut().insert(name.clone(), status) == Some(status) {
-            continue;
-        }
-        let toast = if status == "needs_auth" {
-            ToastOptions::new(Variant::Warning, format!("Connect \"{name}\" to use its tools."))
-                .title("MCP server needs authentication")
-        } else {
-            ToastOptions::new(Variant::Error, "Run /mcps to view details.").title(format!("MCP server failed: {name}"))
-        };
-        tui.toasts.show(toast.action(
-            "Open MCP servers",
-            bind!(tui, |tui| {
-                tui.keymap.dispatch("mcp.list", None);
-            }),
-        ));
     }
 }

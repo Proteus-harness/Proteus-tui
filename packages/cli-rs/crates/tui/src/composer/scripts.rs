@@ -1,6 +1,6 @@
 //! Scripts tab: the Code Mode scripts the session runs in the background (`scripts-tab.tsx`).
 
-use super::{Inner, Page, Row, RowState, Tab};
+use super::{Cursor, Inner, Page, Row, RowState, Tab};
 use opencode_api::generated::{
     JobInfo, SessionMessageAssistantContentItem, SessionMessageAssistantToolState, SessionMessageInfo,
 };
@@ -20,27 +20,18 @@ pub(super) struct State {
     running: Vec<JobInfo>,
     /// Their rows, labelled from the transcript only while the tab shows.
     entries: Vec<Entry>,
-    selected: usize,
-    offset: usize,
+    cursor: Cursor,
     /// Ticks the elapsed times while the tab shows.
     timer: Option<TimerId>,
 }
 
 impl State {
     fn visible_rows(&self) -> std::ops::Range<usize> {
-        super::window(self.entries.len(), self.offset)
+        self.cursor.visible_rows(self.entries.len())
     }
 
     pub(super) fn point(&mut self, slot: usize) -> super::Hit {
-        super::point(self.visible_rows(), slot, &mut self.selected)
-    }
-
-    fn settle(&mut self) {
-        let height = self.running.len().min(super::ROWS) as isize;
-        let y = self.selected as isize - self.offset as isize;
-        if y >= height || y < 0 {
-            self.offset = super::clamp_offset(self.offset as isize + y - height / 2, self.running.len());
-        }
+        self.cursor.point(self.entries.len(), slot)
     }
 }
 
@@ -59,9 +50,7 @@ fn running(inner: &Inner, tui: &Tui) -> Vec<JobInfo> {
 pub(super) fn shown(inner: &Rc<Inner>, tui: &Tui) -> bool {
     let running = running(inner, tui);
     let mut state = inner.scripts.borrow_mut();
-    if state.selected >= running.len() {
-        state.selected = running.len().saturating_sub(1);
-    }
+    state.cursor.clamp_selection(running.len());
     state.running = running;
     !state.running.is_empty()
 }
@@ -84,7 +73,8 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
             .map(|job| Entry { id: job.id().to_owned(), label: label(messages, job), started: job.time_started() })
             .collect()
     });
-    state.settle();
+    let len = state.running.len();
+    state.cursor.settle(len);
     if state.timer.is_none() {
         state.timer = Some(tui.app.set_interval(
             std::time::Duration::from_secs(1),
@@ -102,31 +92,30 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
         inner.command("composer.script.up", "Previous script", |inner, tui| {
             {
                 let mut state = inner.scripts.borrow_mut();
-                if state.selected == 0 {
+                if !state.cursor.up() {
                     drop(state);
                     inner.close(tui);
                     return;
                 }
-                state.selected -= 1;
-                state.settle();
+                let len = state.running.len();
+                state.cursor.settle(len);
             }
             inner.refresh(tui);
         }),
         inner.command("composer.script.down", "Next script", |inner, tui| {
             {
                 let mut state = inner.scripts.borrow_mut();
-                if state.running.is_empty() {
+                let len = state.running.len();
+                if !state.cursor.down(len) {
                     return;
                 }
-                state.selected = (state.selected + 1) % state.running.len();
-                state.settle();
             }
             inner.refresh(tui);
         }),
         inner.command("composer.script.cancel", "Cancel script", |inner, tui| {
             let job = {
                 let state = inner.scripts.borrow();
-                state.running.get(state.selected).map(|job| job.id().to_owned())
+                state.running.get(state.cursor.selected).map(|job| job.id().to_owned())
             };
             let Some(job) = job else { return };
             let cancel = tui.data.job_cancel(&job);
@@ -147,14 +136,14 @@ pub(super) fn page(inner: &Rc<Inner>, tui: &Tui) -> Page {
         .map(|index| {
             let entry = &state.entries[index];
             Row {
-                state: if index == state.selected { RowState::Focused } else { RowState::Base },
+                state: if index == state.cursor.selected { RowState::Focused } else { RowState::Base },
                 text: entry.label.clone(),
                 status: Some(elapsed(now - entry.started)),
                 clickable: false,
             }
         })
         .collect();
-    let has_selection = state.entries.get(state.selected).is_some();
+    let has_selection = state.entries.get(state.cursor.selected).is_some();
     drop(state);
     let hints = if !has_selection {
         Vec::new()

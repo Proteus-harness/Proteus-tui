@@ -23,8 +23,14 @@ pub fn prompt_server(url: &url::Url) -> String {
 /// from, `server` unless it was recalled from another. Writes the media files; run it off the UI thread.
 pub fn persistable(prompt: &Value, state: &Path, server: &str) -> Value {
     let mut prompt = prompt.clone();
+    persistable_in_place(&mut prompt, state, server);
+    prompt
+}
+
+/// Use the worker's own prompt when the caller does not need another original to compare against.
+pub(super) fn persistable_in_place(prompt: &mut Value, state: &Path, server: &str) {
     let directory = prompt_media_directory(state);
-    let Some(files) = prompt.get_mut("files").and_then(Value::as_array_mut) else { return prompt };
+    let Some(files) = prompt.get_mut("files").and_then(Value::as_array_mut) else { return };
     for file in files.iter_mut() {
         if server_file(file) == Some(true) {
             if file.get("server").is_none_or(Value::is_null) {
@@ -46,7 +52,6 @@ pub fn persistable(prompt: &Value, state: &Path, server: &str) -> Value {
         file["uri"] = Value::String(url.into());
         file["path"] = Value::String(local);
     }
-    prompt
 }
 
 /// The type and base64 of a `data:video/...;base64,` or `data:image/...;base64,` URI.

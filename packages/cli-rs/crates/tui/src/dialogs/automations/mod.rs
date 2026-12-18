@@ -3,10 +3,10 @@
 
 pub mod format;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use opencode_api::generated::{
-    AutomationAction, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget, CommandListInput,
+    AutomationAction, AutomationID, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget, CommandListInput,
     ExperimentalAutomationDeleteInput, ExperimentalAutomationListInput, ExperimentalAutomationPauseInput,
     ExperimentalAutomationResumeInput, ExperimentalAutomationRunInput, LocationQueryInput,
 };
@@ -54,10 +54,7 @@ struct Automations {
 
 #[derive(Default)]
 struct State {
-    /// The list, or why the server did not give it; `None` until it answers.
-    rows: Option<Result<Vec<AutomationInfo>, String>>,
-    /// The rows' order since the dialog opened, so an action never moves its row.
-    order: Vec<String>,
+    listing: Listing,
     /// The server has the command that creates one.
     creatable: bool,
     /// The rows with a request in flight, and of those the runs.
@@ -69,6 +66,106 @@ struct State {
     refused: Option<(String, String)>,
     /// The automation open in place of the list.
     open: Option<String>,
+}
+
+#[derive(Default)]
+enum Listing {
+    #[default]
+    Loading,
+    Ready(Vec<RowSlot>),
+    // An unsuccessful read hides the rows but remembers their places for the next successful read.
+    Error { message: String, order: Vec<AutomationID> },
+}
+
+enum RowSlot {
+    Visible(AutomationInfo),
+    // The delete succeeded; keep its place until the list read returns.
+    Missing(AutomationID),
+}
+
+impl RowSlot {
+    fn id(&self) -> &AutomationID {
+        match self {
+            Self::Visible(row) => &row.id,
+            Self::Missing(id) => id,
+        }
+    }
+
+    fn into_id(self) -> AutomationID {
+        match self {
+            Self::Visible(row) => row.id,
+            Self::Missing(id) => id,
+        }
+    }
+
+    fn visible(&self) -> Option<&AutomationInfo> {
+        match self {
+            Self::Visible(row) => Some(row),
+            Self::Missing(_) => None,
+        }
+    }
+}
+
+impl Listing {
+    fn ids(&self) -> impl Iterator<Item = &AutomationID> {
+        let (slots, failed) = match self {
+            Self::Loading => (&[][..], &[][..]),
+            Self::Ready(slots) => (slots.as_slice(), &[][..]),
+            Self::Error { order, .. } => (&[][..], order.as_slice()),
+        };
+        slots.iter().map(RowSlot::id).chain(failed)
+    }
+
+    fn into_ids(self) -> Vec<AutomationID> {
+        match self {
+            Self::Loading => Vec::new(),
+            Self::Ready(slots) => slots.into_iter().map(RowSlot::into_id).collect(),
+            Self::Error { order, .. } => order,
+        }
+    }
+
+    fn slots(&self) -> &[RowSlot] {
+        match self {
+            Self::Ready(slots) => slots,
+            _ => &[],
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &AutomationInfo> {
+        self.slots().iter().filter_map(RowSlot::visible)
+    }
+
+    fn accept(&mut self, reply: Result<Vec<AutomationInfo>, String>) {
+        let previous = std::mem::take(self);
+        *self = match reply {
+            Err(message) => Self::Error { message, order: previous.into_ids() },
+            Ok(rows) => {
+                // For duplicate IDs the first server row supplies the payload, but the first
+                // sorted occurrence supplies the order of a newly seen ID.
+                let mut first = HashMap::new();
+                for (index, row) in rows.iter().enumerate() {
+                    first.entry(row.id.as_str()).or_insert(index);
+                }
+                let mut indices = Vec::with_capacity(first.len());
+                indices.extend(previous.ids().filter_map(|id| first.remove(id.as_str())));
+                let mut added: Vec<_> = rows.iter().filter(|row| first.contains_key(row.id.as_str())).collect();
+                added.sort_by(|a, b| format::order(a, b));
+                indices.extend(added.into_iter().filter_map(|row| first.remove(row.id.as_str())));
+                let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+                Self::Ready(indices.into_iter().filter_map(|index| rows[index].take()).map(RowSlot::Visible).collect())
+            }
+        };
+    }
+
+    fn acted(&mut self, id: &str, result: Option<AutomationInfo>) {
+        let Self::Ready(slots) = self else { return };
+        let target = result.as_ref().map_or(id, |row| row.id.as_str());
+        let Some(slot) = slots.iter_mut().find(|slot| slot.visible().is_some_and(|row| row.id.as_str() == target))
+        else {
+            return;
+        };
+        *slot = result.map_or_else(|| RowSlot::Missing(slot.id().clone()), RowSlot::Visible);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,26 +204,12 @@ impl Automations {
 
     /// Takes a read of the list; rows it has not seen go after the ones it keeps in place.
     fn arrived(self: &Rc<Self>, rows: Result<Vec<AutomationInfo>, String>) {
-        {
-            let mut state = self.state.borrow_mut();
-            if let Ok(rows) = &rows {
-                let mut sorted: Vec<&AutomationInfo> = rows.iter().collect();
-                sorted.sort_by(|a, b| format::order(a, b));
-                state.order.retain(|id| rows.iter().any(|row| row.id.as_str() == id));
-                for row in sorted {
-                    if !state.order.iter().any(|id| id == row.id.as_str()) {
-                        state.order.push(row.id.as_str().to_owned());
-                    }
-                }
-            }
-            state.rows = Some(rows);
-        }
+        self.state.borrow_mut().listing.accept(rows);
         self.refresh();
     }
 
     fn row(&self, id: &str) -> Option<AutomationInfo> {
-        let state = self.state.borrow();
-        state.rows.as_ref()?.as_ref().ok()?.iter().find(|row| row.id.as_str() == id).cloned()
+        self.row_in(&self.state.borrow(), id).cloned()
     }
 
     /// Runs `act` on the row if it offers it. A delete runs on the second press on the same row.
@@ -194,16 +277,7 @@ impl Automations {
             state.busy.remove(id);
             state.running.remove(id);
             match result {
-                Ok(info) => {
-                    if let Some(Ok(rows)) = &mut state.rows {
-                        match info {
-                            Some(info) => {
-                                rows.iter_mut().filter(|row| row.id == info.id).for_each(|row| *row = info.clone())
-                            }
-                            None => rows.retain(|row| row.id.as_str() != id),
-                        }
-                    }
-                }
+                Ok(info) => state.listing.acted(id, info),
                 Err(error) => state.refused = Some((id.to_owned(), first_line(&error).to_owned())),
             }
             state.open.as_deref() == Some(id) && self.row_in(&state, id).is_none()
@@ -217,7 +291,7 @@ impl Automations {
     }
 
     fn row_in<'a>(&self, state: &'a State, id: &str) -> Option<&'a AutomationInfo> {
-        state.rows.as_ref()?.as_ref().ok()?.iter().find(|row| row.id.as_str() == id)
+        state.listing.rows().find(|row| row.id.as_str() == id)
     }
 
     /// Draws the list or the open automation again, while the dialog is open.
@@ -403,18 +477,20 @@ impl Automations {
     /// Whether "new" applies: the server has the command, and has not turned automations off.
     fn creatable(&self) -> bool {
         let state = self.state.borrow();
-        state.creatable && !matches!(&state.rows, Some(Err(error)) if disabled(error))
+        state.creatable && !matches!(&state.listing, Listing::Error { message, .. } if disabled(message))
     }
 
     /// What an empty list says, and whether it is an error.
     fn empty(&self, matching: bool) -> (String, bool) {
         let state = self.state.borrow();
-        match &state.rows {
-            None => ("Loading automations…".to_owned(), false),
-            Some(Ok(rows)) if matching && !rows.is_empty() => ("No automation matches".to_owned(), false),
-            Some(Ok(_)) => ("No automations in this project yet".to_owned(), false),
-            Some(Err(error)) if disabled(error) => ("Automations are turned off on the server".to_owned(), false),
-            Some(Err(error)) => (format!("Could not load automations: {}", first_line(error)), true),
+        match &state.listing {
+            Listing::Loading => ("Loading automations…".to_owned(), false),
+            Listing::Ready(_) if matching && state.listing.rows().next().is_some() => {
+                ("No automation matches".to_owned(), false)
+            }
+            Listing::Ready(_) => ("No automations in this project yet".to_owned(), false),
+            Listing::Error { message, .. } if disabled(message) => ("Automations are turned off on the server".to_owned(), false),
+            Listing::Error { message, .. } => (format!("Could not load automations: {}", first_line(message)), true),
         }
     }
 
@@ -430,37 +506,33 @@ impl Automations {
         let spinner: Gutter = Rc::new(|app: &App, color: Color| Spinner::new(app).color(color).as_any());
         let delete_key = "ctrl+d";
         let state = self.state.borrow();
-        let rows = {
-            let Some(Ok(rows)) = &state.rows else { return Vec::new() };
-            state.order.iter().filter_map(|id| rows.iter().find(|row| row.id.as_str() == id)).collect::<Vec<_>>()
-        };
-        rows.into_iter()
-            .map(|row| {
-                let id = row.id.as_str();
-                let cells = cells(row, text, now, zone);
-                let mut option = SelectOption::new(cells.name, id.to_owned());
-                option.truncate = Truncate::None;
-                option.search_text = Some(cells.search);
-                option.description_spans = (!cells.middle.is_empty())
-                    .then(|| cells.middle.into_iter().map(|(cell, tone)| (cell, tone_color(&theme, tone))).collect());
-                option.footer_fg = cells.right.as_ref().and_then(|(_, tone)| tone_color(&theme, *tone));
-                option.footer = cells.right.map(|(cell, _)| cell);
-                if state.running.contains(id) {
-                    option.gutter = Some(spinner.clone());
-                }
-                if state.armed.as_deref() == Some(id) {
-                    option.title = format!("Press {delete_key} again to confirm");
-                    option.description_spans = None;
-                    option.bg = Some(theme.background.action.destructive.focused);
-                    option.fg = Some(theme.text.action.destructive.focused);
-                }
-                if let Some((_, refused)) = state.refused.as_ref().filter(|(refused, _)| refused == id) {
-                    option.description_spans = Some(vec![(refused.clone(), Some(theme.text.feedback.error.base))]);
-                    option.footer = None;
-                }
-                option
-            })
-            .collect()
+        let mut options = Vec::with_capacity(state.listing.slots().len());
+        options.extend(state.listing.rows().map(|row| {
+            let id = row.id.as_str();
+            let cells = cells(row, text, now, zone);
+            let mut option = SelectOption::new(cells.name, id.to_owned());
+            option.truncate = Truncate::None;
+            option.search_text = Some(cells.search);
+            option.description_spans = (!cells.middle.is_empty())
+                .then(|| cells.middle.into_iter().map(|(cell, tone)| (cell, tone_color(&theme, tone))).collect());
+            option.footer_fg = cells.right.as_ref().and_then(|(_, tone)| tone_color(&theme, *tone));
+            option.footer = cells.right.map(|(cell, _)| cell);
+            if state.running.contains(id) {
+                option.gutter = Some(spinner.clone());
+            }
+            if state.armed.as_deref() == Some(id) {
+                option.title = format!("Press {delete_key} again to confirm");
+                option.description_spans = None;
+                option.bg = Some(theme.background.action.destructive.focused);
+                option.fg = Some(theme.text.action.destructive.focused);
+            }
+            if let Some((_, refused)) = state.refused.as_ref().filter(|(refused, _)| refused == id) {
+                option.description_spans = Some(vec![(refused.clone(), Some(theme.text.feedback.error.base))]);
+                option.footer = None;
+            }
+            option
+        }));
+        options
     }
 
     /// One automation in the dialog's frame: its last run, its schedule and next run, what it does, and its last

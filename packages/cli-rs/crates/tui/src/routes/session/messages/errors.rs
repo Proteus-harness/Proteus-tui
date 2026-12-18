@@ -228,12 +228,19 @@ impl Drop for Retry {
 
 impl RetryInner {
     fn render(&self) -> u64 {
-        let Some(retry) = self.retry.borrow().clone() else { return 0 };
-        let seconds = ((retry.at - now()) / 1000.0).ceil().max(0.0) as u64;
-        let when = if seconds > 0 { format!("Retrying in {seconds}s") } else { "Retry due".to_owned() };
-        self.text.set_text(format!("⚠ {when} · attempt {} · {}", retry.attempt, retry.error.message));
+        let Some((seconds, text)) = self.retry.borrow().as_ref().map(|retry| retry_text(retry, now())) else {
+            return 0;
+        };
+        self.text.set_text(text);
         seconds
     }
+}
+
+/// Draw from the retained retry without copying the structured error payload.
+fn retry_text(retry: &SessionMessageAssistantRetry, now: f64) -> (u64, String) {
+    let seconds = ((retry.at - now) / 1000.0).ceil().max(0.0) as u64;
+    let when = if seconds > 0 { format!("Retrying in {seconds}s") } else { "Retry due".to_owned() };
+    (seconds, format!("⚠ {when} · attempt {} · {}", retry.attempt, retry.error.message))
 }
 
 /// Keep the provider's time window and offer the model picker available in

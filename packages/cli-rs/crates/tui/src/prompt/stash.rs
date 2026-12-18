@@ -73,9 +73,8 @@ impl Stash {
         let (send, persisted) = oneshot::channel();
         let written = entry.clone();
         let saved = self.write(move |state| {
-            let prompt = super::media::persistable(&written["prompt"], state, &server);
-            let mut persisted = written.clone();
-            persisted["prompt"] = prompt;
+            let mut persisted = written;
+            super::media::persistable_in_place(&mut persisted["prompt"], state, &server);
             let result = jsonl::save_stash(state, &persisted);
             let _ = send.send(persisted);
             result

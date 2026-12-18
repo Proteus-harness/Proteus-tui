@@ -632,6 +632,53 @@ pub(crate) fn busy_tab(scripts: usize, subagents: usize, shells: usize) -> &'sta
     }
 }
 
+/// The Shell and Scripts lists close from the first row, wrap going down and only recenter when focus leaves
+/// the visible window. Each tab provides its own count (running jobs versus rows already built).
+#[derive(Default)]
+struct Cursor {
+    selected: usize,
+    offset: usize,
+}
+
+impl Cursor {
+    fn up(&mut self) -> bool {
+        if self.selected == 0 {
+            return false;
+        }
+        self.selected -= 1;
+        true
+    }
+
+    fn down(&mut self, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        self.selected = (self.selected + 1) % len;
+        self.settle(len);
+        true
+    }
+
+    fn clamp_selection(&mut self, len: usize) {
+        self.selected = self.selected.min(len.saturating_sub(1));
+    }
+
+    fn settle(&mut self, len: usize) {
+        let height = len.min(ROWS) as isize;
+        let y = self.selected as isize - self.offset as isize;
+        if y >= height || y < 0 {
+            self.offset = clamp_offset(self.offset as isize + y - height / 2, len);
+        }
+    }
+
+    fn visible_rows(&self, len: usize) -> std::ops::Range<usize> {
+        window(len, self.offset)
+    }
+
+    fn point(&mut self, len: usize, slot: usize) -> Hit {
+        point(self.visible_rows(len), slot, &mut self.selected)
+    }
+}
+
 fn window(len: usize, offset: usize) -> std::ops::Range<usize> {
     let start = offset.min(len.saturating_sub(ROWS));
     start..(start + ROWS).min(len)

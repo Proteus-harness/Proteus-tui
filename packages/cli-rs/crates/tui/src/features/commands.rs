@@ -125,15 +125,13 @@ impl Menu {
         matches!(name, "clear" | "help" | "exit" | "quit" | "q" | "models" | "model") || self.names.contains(name)
     }
 
+    fn server_name(&self, name: &str) -> bool {
+        !name.is_empty() && !name.chars().any(|c| c == '/' || c.is_whitespace() || c.is_control()) && !self.reserved(name)
+    }
+
     pub fn server<'a>(&'a self, catalog: &'a [CommandInfo]) -> impl Iterator<Item = &'a CommandInfo> {
         let mut seen = HashSet::new();
-        catalog.iter().filter(move |&item| {
-            let name = item.name.as_str();
-            !name.is_empty()
-                && !name.chars().any(|c| c == '/' || c.is_whitespace() || c.is_control())
-                && !self.reserved(name)
-                && seen.insert(name)
-        })
+        catalog.iter().filter(move |item| self.server_name(&item.name) && seen.insert(item.name.as_str()))
     }
 
     pub fn submit<'a>(&self, text: &'a str, catalog: &[CommandInfo]) -> Option<Submission<'a>> {
@@ -143,7 +141,7 @@ impl Menu {
             if name == "model" && slash_head(text).is_some_and(|(_, args)| !args.trim().is_empty()) {
                 return catalog.iter().any(|item| item.name == name);
             }
-            self.server(catalog).any(|item| item.name == name)
+            self.server_name(name) && catalog.iter().any(|item| item.name == name)
         })
     }
 }

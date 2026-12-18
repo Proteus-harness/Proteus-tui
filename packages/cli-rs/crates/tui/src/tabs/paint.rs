@@ -1,11 +1,9 @@
 //! Rendering primitives shared by the horizontal strip, vertical rail and title marquee.
 //! No dependency on either layout, the app controller or the tab store.
 
-use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use opencode_ui::theme::{Theme, tint};
-use opentui::app::AnimationTick;
 use opentui::prelude::{Color, Painter, Style};
 use unicode_width::UnicodeWidthChar;
 
@@ -14,23 +12,6 @@ use super::{Attention, Status, Unread};
 /// A long title fades out over its last cells.
 pub(super) const FADE_WIDTH: usize = 4;
 const UNREAD_MARKER: &str = "•";
-
-/// Holds `handle` while `wanted`, made by `start` when it is missing; drops it otherwise.
-pub(super) fn hold(handle: &RefCell<Option<AnimationTick>>, wanted: bool, start: impl FnOnce() -> AnimationTick) {
-    if !wanted {
-        drop(handle.take());
-    } else if handle.borrow().is_none() {
-        *handle.borrow_mut() = Some(start());
-    }
-}
-
-pub(super) fn step(clock: &Cell<u64>, ticks: u64) {
-    clock.set(clock.get().wrapping_add(ticks));
-}
-
-pub(super) fn spinner_fps() -> f64 {
-    1.0 / opencode_ui::motion::SPINNER_INTERVAL.as_secs_f64()
-}
 
 pub(super) fn feedback(status: &Status, theme: &Theme) -> Option<Color> {
     if status.attention.is_some() {

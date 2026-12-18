@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use futures_util::StreamExt;
 use opencode_api::client::Client;
 use opencode_api::error::Error;
-use opencode_api::generated::LocationRef;
+use opencode_api::generated::{LocationRef, SessionInboxInfo};
 use opencode_store::State;
 use opencode_ui::prompt_input::attach::data_uri;
 use opentui::app::TaskHandle;
@@ -56,7 +56,7 @@ impl Drop for Scan {
 
 /// [`history::Latest`]'s revert over every message, fed newest first: the staged revert's message and the messages
 /// after it hide by position, as an id sorts nowhere in particular, and a session without that message hides none.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Revert {
     /// The boundary while it is still ahead.
     boundary: Option<String>,
@@ -74,6 +74,16 @@ impl Revert {
         }
     }
 
+    /// The page started at our boundary but did not copy the groups already held here.
+    fn merge(&mut self, page: Self) {
+        self.boundary = page.boundary;
+        if self.boundary.is_some() {
+            self.held.extend(page.held);
+        } else {
+            self.held.clear();
+        }
+    }
+
     /// Every message was fed.
     fn end(&mut self, kept: &mut Vec<Group>) {
         if self.boundary.take().is_some() {
@@ -84,7 +94,7 @@ impl Revert {
 
 impl Scan {
     fn new(state: &State, session: &SessionID) -> Self {
-        let boundary = boundary(state, session);
+        let boundary = boundary(state, session).map(str::to_owned);
         let revert = Revert { boundary: boundary.clone(), held: Vec::new() };
         let mut scan = Self {
             session: session.clone(),
@@ -118,23 +128,27 @@ impl Scan {
     /// Whether it still holds for what the store has: the same revert and transcript window, the loaded messages it met
     /// still loaded, and none missed between its newest and the loaded ones.
     fn current(&self, state: &State) -> bool {
+        let boundary = boundary(state, &self.session);
+        if self.boundary.as_deref() != boundary || self.incarnation != state.incarnation(&self.session) {
+            return false;
+        }
         let loaded: HashSet<&str> = state.messages(&self.session).iter().map(SessionMessageInfo::id).collect();
-        let hidden = hidden(state, &self.session);
         let kept = |id: &String| loaded.contains(id.as_str());
-        let shown = |id: &String| kept(id) && !hidden.contains(id);
-        self.boundary == boundary(state, &self.session)
-            && self.incarnation == state.incarnation(&self.session)
-            && self.groups.iter().chain(&self.revert.held).all(|(id, items)| items.is_some() || kept(id))
+        let shown = |id: &String| {
+            kept(id) && !hidden_ids(state.pending(&self.session), boundary.is_some()).any(|hidden| hidden == id)
+        };
+        self.groups.iter().chain(&self.revert.held).all(|(id, items)| items.is_some() || kept(id))
             && (!history::reaches_tail(state, &self.session) || self.head.as_ref().is_none_or(shown))
     }
 
     /// Its gallery, with the store's media for the loaded messages and the prompts waiting in the inbox.
     fn items(&self, tui: &Tui, state: &State) -> Vec<MediaItem> {
-        let live: Vec<_> = loaded(tui, state, &self.session).collect();
+        let hidden = hidden_ids(state.pending(&self.session), self.boundary.is_some()).collect();
+        let live: Vec<_> = loaded(tui, state, &self.session, &hidden).collect();
         let loaded = live.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
-        let (queued, location) = (queued::queued_ids(state, &self.session), location(state, &self.session));
+        let location = location(state, &self.session);
         let unseen = |id: &str| {
-            !queued.contains(id)
+            !hidden.contains(id)
                 && !loaded.contains(id)
                 && !self.groups.iter().any(|(met, _)| met == id)
         };
@@ -143,8 +157,7 @@ impl Scan {
             .iter()
             .rev()
             .filter(|item| self.boundary.is_none() && unseen(item.id()))
-            .filter_map(opencode_store::inbox::row)
-            .map(|row| model::message_media(&row, location.as_ref(), tui.startup.args.local))
+            .filter_map(|item| model::pending_media(item, location.as_ref(), tui.startup.args.local))
             .collect();
         arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), pending, live, &loaded)
     }
@@ -221,7 +234,9 @@ pub fn open_gallery(tui: &Rc<Tui>, session: &SessionID, item: Option<&MediaItem>
     // A tile of a message the gallery hides, such as a queued prompt, shows its own item at once: no page holds it.
     if let Some(item) = item.filter(|item| {
         let message = item.id.split(':').next().unwrap_or_default();
-        tui.data.read(|state| hidden(state, session).contains(message))
+        tui.data.read(|state| {
+            hidden_ids(state.pending(session), boundary(state, session).is_some()).any(|id| id == message)
+        })
     }) {
         return viewer::open(tui, vec![item.clone()], 0, viewer::Playback::default());
     }
@@ -311,7 +326,7 @@ fn step(tui: &Rc<Tui>, session: &SessionID) {
         known: checks::found_files(tui),
     };
     let client = tui.data.remote().media().clone();
-    let read = read(client, session.clone(), cursor, scan.revert.clone(), place);
+    let read = read(client, session.clone(), cursor, scan.revert.boundary.clone(), place);
     let session = session.clone();
     scan.task = Some(tui.app.spawn(read, bind!(tui, |tui, _, result| merge(&tui, &session, result))));
 }
@@ -324,8 +339,8 @@ struct Place {
     known: HashSet<String>,
 }
 
-/// What a page added: the groups it kept, its newest message, the revert after it, the next page, and the files its
-/// replies name that turned out to exist.
+/// What a page added: the groups it kept, its newest message, its own held groups and remaining revert boundary,
+/// the next page, and the files its replies name that turned out to exist.
 struct Page {
     groups: Vec<Group>,
     head: Option<String>,
@@ -339,9 +354,10 @@ async fn read(
     client: Client,
     session: SessionID,
     cursor: Option<(String, bool)>,
-    mut revert: Revert,
+    boundary: Option<String>,
     place: Place,
 ) -> Result<Page, Error> {
+    let mut revert = Revert { boundary, held: Vec::new() };
     let (messages, next) = history::page(&client, &session, cursor, None).await?;
     let (location, home) = (place.location.as_ref(), place.home.as_deref());
     // The videos replies name are checked first, so that a group holds those that exist.
@@ -466,7 +482,8 @@ fn merge(tui: &Rc<Tui>, session: &SessionID, result: Result<Page, Error>) {
     };
     scan.groups.extend(page.groups);
     scan.head = scan.head.take().or(page.head);
-    scan.revert = page.revert;
+    // One page at a time; replacing or pausing a scan aborts its task and removes this completion.
+    scan.revert.merge(page.revert);
     scan.next = page.next.map(Some);
     if scan.next.is_none() {
         scan.revert.end(&mut scan.groups);
@@ -514,9 +531,11 @@ fn show(tui: &Rc<Tui>, session: &SessionID) {
 
 /// The media of the loaded messages of `session`, as far as `limit` messages with some from the newest.
 fn window(tui: &Tui, state: &State, session: &SessionID, limit: usize) -> Vec<MediaItem> {
-    let mut revert = Revert { boundary: boundary(state, session), held: Vec::new() };
+    let boundary = boundary(state, session);
+    let hidden = hidden_ids(state.pending(session), boundary.is_some()).collect();
+    let mut revert = Revert { boundary: boundary.map(str::to_owned), held: Vec::new() };
     let mut kept = Vec::new();
-    for (id, items) in loaded(tui, state, session) {
+    for (id, items) in loaded(tui, state, session, &hidden) {
         revert.feed((id.to_owned(), Some(items)), &mut kept);
         if kept.len() == limit {
             break;
@@ -533,8 +552,9 @@ fn loaded<'a>(
     tui: &'a Tui,
     state: &'a State,
     session: &SessionID,
+    hidden: &'a HashSet<&'a str>,
 ) -> impl Iterator<Item = (&'a str, Vec<MediaItem>)> + 'a {
-    let (location, hidden, local) = (location(state, session), hidden(state, session), tui.startup.args.local);
+    let (location, local) = (location(state, session), tui.startup.args.local);
     let messages = state.messages(session).iter().rev().filter(move |message| !hidden.contains(message.id()));
     messages.map(move |message| {
         let mut items = model::message_media(message, location.as_ref(), local);
@@ -548,15 +568,14 @@ fn loaded<'a>(
 }
 
 /// The prompts waiting in the inbox the transcript hides: the queued ones, or all while a revert is staged.
-fn hidden(state: &State, session: &SessionID) -> HashSet<String> {
-    match boundary(state, session) {
-        Some(_) => state.pending(session).iter().map(|item| item.id().to_owned()).collect(),
-        None => queued::queued_ids(state, session),
-    }
+fn hidden_ids(pending: &[SessionInboxInfo], staged: bool) -> impl Iterator<Item = &str> {
+    pending.iter().filter_map(move |item| {
+        if staged { Some(item.id()) } else { queued::user(item).map(|user| user.id.as_str()) }
+    })
 }
 
-fn boundary(state: &State, session: &SessionID) -> Option<String> {
-    state.session(session)?.revert.as_ref().map(|revert| revert.message_id.0.clone())
+fn boundary<'a>(state: &'a State, session: &SessionID) -> Option<&'a str> {
+    state.session(session)?.revert.as_ref().map(|revert| revert.message_id.as_str())
 }
 
 fn location(state: &State, session: &SessionID) -> Option<LocationRef> {
@@ -566,6 +585,27 @@ fn location(state: &State, session: &SessionID) -> Option<LocationRef> {
 #[cfg(test)]
 mod tests {
     use super::super::model::{MediaItem, MediaKind, viewer_media};
+
+    #[test]
+    fn gallery_hides_only_queued_users_unless_a_revert_is_staged() {
+        use opencode_api::generated::SessionInboxInfo;
+        use serde_json::json;
+
+        let user = |id: &str, delivery: &str| {
+            serde_json::from_value::<SessionInboxInfo>(json!({
+                "type": "user", "id": id, "delivery": delivery,
+                "sessionID": "session", "time": { "created": 1 }, "payload": { "text": "hello" },
+            })).unwrap()
+        };
+        let synthetic = serde_json::from_value::<SessionInboxInfo>(json!({
+            "type": "synthetic", "id": "synthetic", "delivery": "queue",
+            "sessionID": "session", "time": { "created": 1 }, "payload": { "text": "generated" },
+        })).unwrap();
+        assert!(matches!(synthetic, SessionInboxInfo::Synthetic(_)));
+        let pending = [user("queued", "queue"), user("steered", "steer"), synthetic];
+        assert_eq!(super::hidden_ids(&pending, false).collect::<Vec<_>>(), ["queued"]);
+        assert_eq!(super::hidden_ids(&pending, true).collect::<Vec<_>>(), ["queued", "steered", "synthetic"]);
+    }
 
     fn image(id: &str) -> MediaItem {
         let kind = MediaKind::Image;

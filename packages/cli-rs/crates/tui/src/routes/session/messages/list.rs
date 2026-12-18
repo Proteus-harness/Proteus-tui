@@ -880,17 +880,7 @@ impl Transcript {
     /// before the per-message dedupe). Footers and token usage do not anchor.
     pub fn anchors(&self, tui: &Tui) -> Vec<(String, f64)> {
         let mut out = Vec::new();
-        let rows = self.0.rows.borrow();
-        for key in self.0.model.borrow().mounted.iter() {
-            let row = &rows[key];
-            match (key, &row.body) {
-                (_, Body::Group(group)) => group.anchors(&mut out),
-                (RowKey::Message(message) | RowKey::Part(message, _), _) => {
-                    out.push((*message, row.wrapper.rect().screen_y))
-                }
-                _ => {}
-            }
-        }
+        self.each_anchor(|key, y| out.push((key, y)));
         let origin = self.0.scroll.content_view().rect().screen_y;
         out.sort_by(|a, b| a.1.total_cmp(&b.1));
         let Some(session) = self.session() else { return Vec::new() };
@@ -898,6 +888,38 @@ impl Transcript {
             let transcript = state.transcript(&session);
             out.iter().filter_map(|(key, y)| Some((transcript?.by_key(*key)?.id().to_owned(), y - origin))).collect()
         })
+    }
+
+    /// The first mounted row for this ID in the same screen order as [`Self::anchors`], without building its list.
+    pub fn message_y(&self, tui: &Tui, id: &str) -> Option<f64> {
+        let session = self.session()?;
+        let origin = self.0.scroll.content_view().rect().screen_y;
+        tui.data.read(|state| {
+            let transcript = state.transcript(&session)?;
+            let mut first = None;
+            self.each_anchor(|key, y| {
+                if transcript.by_key(key).is_some_and(|message| message.id() == id)
+                    && first.is_none_or(|top| y.total_cmp(&top).is_lt())
+                {
+                    first = Some(y);
+                }
+            });
+            first.map(|y| y - origin)
+        })
+    }
+
+    fn each_anchor(&self, mut visit: impl FnMut(MessageKey, f64)) {
+        let rows = self.0.rows.borrow();
+        for key in self.0.model.borrow().mounted.iter() {
+            let row = &rows[key];
+            match (key, &row.body) {
+                (_, Body::Group(group)) => group.each_anchor(&mut visit),
+                (RowKey::Message(message) | RowKey::Part(message, _), _) => {
+                    visit(*message, row.wrapper.rect().screen_y)
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The row `saveScrollAnchor` keeps: the lowest one that starts at or above the view's top, or one
@@ -1727,7 +1749,9 @@ impl Inner {
                 row.update(cx, spec);
             }
         }
-        if !pinned.is_empty() {
+        // Window-only moves reuse the same specs. Every pinned row already belongs to them,
+        // and their contents did not change.
+        if !pinned.is_empty() && matches!(&plan.rows, Rows::New { .. }) {
             let valid: HashSet<RowKey> = specs.iter().map(Spec::key).collect();
             let before = pinned.len();
             pinned.retain(|key, _| valid.contains(key));

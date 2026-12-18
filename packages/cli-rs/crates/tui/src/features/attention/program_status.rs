@@ -107,12 +107,9 @@ fn title(tui: &Tui, id: &str) -> Option<String> {
 /// `createProgramStatus`'s effect: clears the records of sessions no longer pending, then sends each report that
 /// differs from the one sent. `send` says whether the terminal took the record.
 fn update(sent: &mut Sent, reports: IndexMap<String, Record>, mut deliver: impl FnMut(&Record) -> bool) {
-    let gone: Vec<String> =
-        sent.keys().filter(|key| key.as_str() != ROOT && !reports.contains_key(*key)).cloned().collect();
-    for key in gone {
-        let clear = Record::clear(&key);
-        send(sent, key, clear, &mut deliver);
-    }
+    // Compact in insertion order, but leave a rejected clear in place so the next update retries it.
+    sent.extract_if(.., |key, _| key != ROOT && !reports.contains_key(key) && deliver(&Record::clear(key)))
+        .for_each(drop);
     for (key, record) in reports {
         if sent.get(&key) != Some(&record) {
             send(sent, key, record, &mut deliver);

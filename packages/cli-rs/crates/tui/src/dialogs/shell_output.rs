@@ -11,8 +11,8 @@ use opencode_ui::dialog::{DIALOG_INSET, DialogCx, FooterAction, FooterProps, foo
 use opentui::widget::ScrollEdge;
 
 use opencode_util::text_boundary;
-use opentui::input::strip_ansi_sequences;
 
+use crate::features::terminal_text;
 use crate::prelude::*;
 
 const PAGE_BYTES: i64 = 64 * 1024;
@@ -296,7 +296,7 @@ impl Poll {
     /// The output without ANSI codes and with `\n` line ends.
     fn shown(&self) -> String {
         let output = self.output.borrow();
-        strip_ansi_sequences(output.as_deref().unwrap_or_default()).replace("\r\n", "\n").replace('\r', "\n")
+        terminal_text::plain(output.as_deref().unwrap_or_default())
     }
 
     fn copy(self: &Rc<Self>, kind: Copied) {

@@ -8,8 +8,8 @@ use opencode_api::js::number_to_string;
 use opencode_store::State;
 use opencode_store::forms::{Form, GLOBAL};
 use opencode_store::location::Location;
-use opentui::input::strip_ansi_sequences;
 
+use crate::features::terminal_text;
 use crate::prelude::*;
 
 pub const FORM_MODE: &str = "form";
@@ -259,7 +259,7 @@ impl Drop for FormPrompt {
         if let Some((_, textarea)) = inner.editor.borrow().as_ref()
             && let Some(field) = inner.answer_field()
         {
-            draft.custom.insert(key(&field).to_owned(), textarea.text());
+            draft.custom.insert(key(field).to_owned(), textarea.text());
         }
         DRAFTS.with(|drafts| drafts.borrow_mut().insert(info.id.clone(), draft));
     }
@@ -276,10 +276,6 @@ fn single_choice(fields: &[&FormField]) -> bool {
 }
 
 impl Inner {
-    fn fields(&self) -> Vec<FormField> {
-        visible_fields(&self.form.info.fields, &self.draft.borrow().answers)
-    }
-
     fn display_fields(&self) -> Vec<&FormField> {
         visible_field_refs(&self.form.info.fields, &self.draft.borrow().answers)
     }
@@ -297,17 +293,15 @@ impl Inner {
         self.display_fields().into_iter().nth(self.draft.borrow().tab)
     }
 
-    fn field(&self) -> Option<FormField> {
-        self.display_field().cloned()
+    // The form owns its schema for the lifetime of the prompt. Only the
+    // draft changes, so selecting a field never needs to copy its options.
+    fn answer_field(&self) -> Option<&FormField> {
+        self.display_field().filter(|field| is_answer(field))
     }
 
-    fn answer_field(&self) -> Option<FormField> {
-        self.field().filter(is_answer)
-    }
-
-    fn external_key(&self) -> Option<String> {
-        match self.field() {
-            Some(FormField::External(field)) => Some(field.key),
+    fn external_key(&self) -> Option<&str> {
+        match self.display_field() {
+            Some(FormField::External(field)) => Some(field.key.as_str()),
             _ => None,
         }
     }
@@ -319,10 +313,10 @@ impl Inner {
 
     fn rows(&self) -> Vec<Row> {
         let Some(field) = self.answer_field() else { return Vec::new() };
-        let mut configured = rows(Some(&field));
+        let mut configured = rows(Some(field));
         let draft = self.draft.borrow();
-        if let (FormField::Multiselect(_), Some(FormValue::Array(items))) = (&field, draft.answers.get(key(&field))) {
-            let custom = draft.custom.get(key(&field));
+        if let (FormField::Multiselect(_), Some(FormValue::Array(items))) = (field, draft.answers.get(key(field))) {
+            let custom = draft.custom.get(key(field));
             let extra: Vec<_> = items
                 .iter()
                 .filter(|item| {
@@ -340,11 +334,11 @@ impl Inner {
     }
 
     fn is_textual(&self) -> bool {
-        !self.confirm() && textual(self.answer_field().as_ref())
+        !self.confirm() && textual(self.answer_field())
     }
 
     fn has_custom(&self) -> bool {
-        custom(self.answer_field().as_ref())
+        custom(self.answer_field())
     }
 
     fn multi(&self) -> bool {
@@ -356,8 +350,8 @@ impl Inner {
     }
 
     fn input(&self) -> String {
-        let key = self.answer_field().map(|field| key(&field).to_owned()).unwrap_or_default();
-        self.draft.borrow().custom.get(&key).cloned().unwrap_or_default()
+        let key = self.answer_field().map(key).unwrap_or_default();
+        self.draft.borrow().custom.get(key).cloned().unwrap_or_default()
     }
 
     fn custom_picked(&self) -> bool {
@@ -365,8 +359,8 @@ impl Inner {
         if value.is_empty() {
             return false;
         }
-        let key = self.answer_field().map(|field| key(&field).to_owned()).unwrap_or_default();
-        match self.draft.borrow().answers.get(&key) {
+        let key = self.answer_field().map(key).unwrap_or_default();
+        match self.draft.borrow().answers.get(key) {
             Some(FormValue::Array(items)) => items.contains(&value),
             Some(FormValue::String(text)) => *text == value,
             _ => false,
@@ -407,10 +401,10 @@ impl Inner {
         }
         if let Some(key) = self.external_key() {
             let draft = self.draft.borrow();
-            if draft.answers.get(&key) == Some(&FormValue::Bool(true)) {
+            if draft.answers.get(key) == Some(&FormValue::Bool(true)) {
                 return "continue";
             }
-            return if draft.external_ready.contains(&key) { "I finished" } else { "open link" };
+            return if draft.external_ready.contains(key) { "I finished" } else { "open link" };
         }
         if self.multi() {
             let editing = self.draft.borrow().editing;
@@ -443,7 +437,7 @@ impl Inner {
 
     fn answer(&self, key: &str, value: Option<FormValue>) {
         let optional_multiselect = self
-            .fields()
+            .display_fields()
             .iter()
             .any(|field| matches!(field, FormField::Multiselect(_)) && self::key(field) == key && !required(field));
         let value = value.filter(|value| !(optional_multiselect && *value == FormValue::Array(Vec::new())));
@@ -499,13 +493,13 @@ impl Inner {
 
     fn pick(self: &Rc<Self>, value: FormValue) {
         let Some(field) = self.answer_field() else { return };
-        if let Some(invalid) = validate(&field, Some(&value)) {
+        if let Some(invalid) = validate(field, Some(&value)) {
             self.set_error(invalid);
             return;
         }
-        self.answer(key(&field), Some(value.clone()));
+        self.answer(key(field), Some(value.clone()));
         if self.single() {
-            self.reply(IndexMap::from([(key(&field).to_owned(), value)]));
+            self.reply(IndexMap::from([(key(field).to_owned(), value)]));
             return;
         }
         let tab = self.draft.borrow().tab;
@@ -514,8 +508,8 @@ impl Inner {
 
     fn toggle(&self, value: &str) {
         let Some(field) = self.answer_field() else { return };
-        let next = toggle_multiselect(self.draft.borrow().answers.get(key(&field)), value);
-        self.answer(key(&field), Some(FormValue::Array(next)));
+        let next = toggle_multiselect(self.draft.borrow().answers.get(key(field)), value);
+        self.answer(key(field), Some(FormValue::Array(next)));
     }
 
     fn update_custom(&self, field: &FormField, value: &str) {
@@ -535,9 +529,9 @@ impl Inner {
     }
 
     fn select_tab(&self, index: usize) {
-        let next = self.fields().into_iter().nth(index).filter(is_answer);
+        let next = self.display_fields().into_iter().nth(index).filter(|field| is_answer(field));
         let mut draft = self.draft.borrow_mut();
-        let selected = next.as_ref().map_or(0, |field| selected_row(Some(field), draft.answers.get(key(field))));
+        let selected = next.map_or(0, |field| selected_row(Some(field), draft.answers.get(key(field))));
         draft.tab = index;
         draft.selected = selected;
         draft.editing = false;
@@ -588,14 +582,14 @@ impl Inner {
             return false;
         }
         self.draft.borrow_mut().selected = self.rows().len();
-        self.update_custom(&field, &(self.input() + value));
+        self.update_custom(field, &(self.input() + value));
         self.draft.borrow_mut().editing = true;
         true
     }
 
     fn commit_input(&self, text: &str) -> bool {
         let Some(field) = self.answer_field() else { return false };
-        let key = key(&field);
+        let key = key(field);
         let is_textual = self.is_textual();
         let is_multi = self.multi();
         if text.is_empty() {
@@ -608,7 +602,7 @@ impl Inner {
                 ))
             });
             if (is_textual || !is_multi)
-                && let Some(invalid) = validate(&field, value.as_ref())
+                && let Some(invalid) = validate(field, value.as_ref())
             {
                 self.set_error(invalid);
                 return false;
@@ -619,7 +613,7 @@ impl Inner {
             draft.editing = false;
             return true;
         }
-        let value = match (&field, is_textual, is_multi) {
+        let value = match (field, is_textual, is_multi) {
             (FormField::Number(_) | FormField::Integer(_), true, _) => {
                 Some(FormValue::Number(text.parse().unwrap_or(f64::NAN)))
             }
@@ -635,13 +629,13 @@ impl Inner {
             _ => None,
         };
         if let Some(value) = value {
-            if let Some(invalid) = validate(&field, Some(&value)) {
+            if let Some(invalid) = validate(field, Some(&value)) {
                 self.set_error(invalid);
                 return false;
             }
             self.answer(key, Some(value));
         }
-        let configured = matches!(&field, FormField::String(field)
+        let configured = matches!(field, FormField::String(field)
             if field.options.as_ref().is_some_and(|options| options.iter().any(|option| option.value == text)));
         let mut draft = self.draft.borrow_mut();
         draft.custom.insert(key.to_owned(), if configured { String::new() } else { text.to_owned() });
@@ -662,7 +656,7 @@ impl Inner {
     }
 
     fn select_tab_from_mouse(self: &Rc<Self>, target: Option<usize>) {
-        let target = target.unwrap_or(self.fields().len());
+        let target = target.unwrap_or_else(|| self.display_fields().len());
         if !self.is_textual() && !self.draft.borrow().editing {
             self.select_tab(target);
             return;
@@ -678,15 +672,15 @@ impl Inner {
     }
 
     fn open_external(self: &Rc<Self>) {
-        let Some(FormField::External(field)) = self.field() else { return };
+        let Some(FormField::External(field)) = self.display_field() else { return };
         self.set_error("");
         let Some(tui) = self.tui.upgrade() else { return };
-        let url = field.url.clone();
+        let (url, key) = (field.url.clone(), field.key.clone());
         tui.app.spawn(
             async move { tokio::task::spawn_blocking(move || open_url(&url)).await.unwrap_or(false) },
             bind!(self, |inner, _, opened| {
                 if opened {
-                    inner.draft.borrow_mut().external_ready.insert(field.key.clone());
+                    inner.draft.borrow_mut().external_ready.insert(key);
                 } else {
                     inner.set_error("Could not open the browser. Copy the URL and continue manually.");
                 }
@@ -696,7 +690,7 @@ impl Inner {
     }
 
     fn copy_external(self: &Rc<Self>) {
-        let (Some(FormField::External(field)), Some(tui)) = (self.field(), self.tui.upgrade()) else { return };
+        let (Some(FormField::External(field)), Some(tui)) = (self.display_field(), self.tui.upgrade()) else { return };
         if !tui.app.copy_to_clipboard(&field.url) {
             tui.toasts.error("Failed to copy to clipboard");
             return;
@@ -708,20 +702,20 @@ impl Inner {
     fn acknowledge_external(self: &Rc<Self>) {
         let Some(key) = self.external_key() else { return };
         let tab = self.draft.borrow().tab;
-        if self.draft.borrow().answers.get(&key) == Some(&FormValue::Bool(true)) {
+        if self.draft.borrow().answers.get(key) == Some(&FormValue::Bool(true)) {
             self.select_tab(tab + 1);
             return;
         }
-        if !self.draft.borrow().external_ready.contains(&key) {
+        if !self.draft.borrow().external_ready.contains(key) {
             self.open_external();
             return;
         }
-        self.answer(&key, Some(FormValue::Bool(true)));
+        self.answer(key, Some(FormValue::Bool(true)));
         self.select_tab(tab + 1);
     }
 
     fn submit(self: &Rc<Self>) {
-        let fields = self.fields();
+        let fields = self.display_fields();
         let draft = self.draft.borrow().clone();
         if let Some(field) = fields.iter().find(|field| {
             matches!(field, FormField::External(_)) && draft.answers.get(key(field)) != Some(&FormValue::Bool(true))
@@ -749,7 +743,7 @@ impl Inner {
         let Some(tui) = self.tui.upgrade() else { return };
         tui.app.read_clipboard(bind!(self, |inner, _, content| {
             let Some(content) = content else { return };
-            let value = strip_ansi_sequences(&content).replace("\r\n", "\n").replace('\r', "\n");
+            let value = terminal_text::plain(content);
             if inner.draft.borrow().editing || inner.is_textual() {
                 if let Some((_, textarea)) = inner.editor.borrow().as_ref() {
                     textarea.insert(&value);
@@ -783,7 +777,7 @@ impl Inner {
                     return;
                 }
                 let Some(field) = inner.answer_field() else { return };
-                inner.update_custom(&field, &format!("{}{c}", inner.input()));
+                inner.update_custom(field, &format!("{}{c}", inner.input()));
                 inner.draft.borrow_mut().editing = true;
                 context.consume();
                 inner.changed();
@@ -793,7 +787,7 @@ impl Inner {
             if !inner.is_live() {
                 return;
             }
-            let value = strip_ansi_sequences(text).replace("\r\n", "\n").replace('\r', "\n");
+            let value = terminal_text::plain(text);
             if inner.paste_custom(&value) {
                 inner.changed();
             }
@@ -916,7 +910,7 @@ impl Inner {
                             return;
                         }
                         if inner.single() {
-                            inner.reply(IndexMap::from([(key(&field).to_owned(), FormValue::String(text.to_owned()))]));
+                            inner.reply(IndexMap::from([(key(field).to_owned(), FormValue::String(text.to_owned()))]));
                             return;
                         }
                         let tab = inner.draft.borrow().tab;
@@ -937,9 +931,9 @@ impl Inner {
             ];
             if let Some(key) = self.external_key() {
                 let draft = self.draft.borrow();
-                let title = if draft.answers.get(&key) == Some(&FormValue::Bool(true)) {
+                let title = if draft.answers.get(key) == Some(&FormValue::Bool(true)) {
                     "Continue"
-                } else if draft.external_ready.contains(&key) {
+                } else if draft.external_ready.contains(key) {
                     "Confirm completion"
                 } else {
                     "Open link"
@@ -1050,9 +1044,9 @@ impl Inner {
             return None;
         }
         if self.is_textual() {
-            return Some(Editor::Answer(key(&field).to_owned()));
+            return Some(Editor::Answer(key(field).to_owned()));
         }
-        (self.has_custom() && self.draft.borrow().editing).then(|| Editor::Custom(key(&field).to_owned()))
+        (self.has_custom() && self.draft.borrow().editing).then(|| Editor::Custom(key(field).to_owned()))
     }
 
     fn textarea(self: &Rc<Self>, tui: &Tui, theme: &Theme, kind: Editor) -> Textarea {
@@ -1067,7 +1061,7 @@ impl Inner {
             Editor::Answer(key) => {
                 let input = self.input();
                 let initial = if input.is_empty() {
-                    field.as_ref().map_or_else(String::new, |field| {
+                    field.map_or_else(String::new, |field| {
                         display_value(field, self.draft.borrow().answers.get(key), "(none)")
                     })
                 } else {
@@ -1088,7 +1082,7 @@ impl Inner {
         if matches!(kind, Editor::Custom(_)) {
             textarea.on_change(bind!(self, |inner, _, text| {
                 let Some(field) = inner.answer_field() else { return };
-                inner.update_custom(&field, text);
+                inner.update_custom(field, text);
                 inner.render_soon();
             }));
         }
@@ -1163,7 +1157,7 @@ impl Inner {
             }));
             body.add(&view);
         }
-        if !confirm && let Some(field) = self.display_field().filter(|field| is_answer(field)) {
+        if !confirm && let Some(field) = fields.get(draft.tab).copied().filter(|field| is_answer(field)) {
             body.add(&self.field_view(tui, theme, field, &draft));
         }
         if confirm {

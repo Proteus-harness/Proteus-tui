@@ -19,6 +19,7 @@ use opencode_store::{Data, Parts, Selected};
 use opencode_ui::dialog::Dialogs;
 use opencode_ui::toast::Toasts;
 
+use crate::listeners::Listeners;
 use crate::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +66,6 @@ pub struct Files {
 }
 
 type Job = Box<dyn FnOnce() + Send>;
-type Listeners = Rc<RefCell<Vec<(u64, Rc<dyn Fn()>)>>>;
 pub type OpenUrl = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 /// The location's catalog and the user's selections (`useLocal().model`, `useLocal().agent`).
@@ -85,10 +85,7 @@ pub struct Local {
     writes: Cell<u64>,
     written: Arc<AtomicU64>,
     state: RefCell<State>,
-    listeners: Listeners,
-    next_listener: Cell<u64>,
-    /// Usage warnings already shown by model and severity.
-    pub(crate) warned: RefCell<HashSet<String>>,
+    listeners: Listeners<dyn Fn()>,
     /// Startup agent selection when a session has no agent draft.
     pub(crate) startup_agent: RefCell<Option<String>>,
     /// First model to try when falling back.
@@ -117,6 +114,15 @@ struct State {
 }
 
 struct PreferencesChanged;
+
+fn cycle_index(len: usize, index: Option<usize>, direction: i64) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let len = len as i64;
+    let next = index.map_or_else(|| if direction == 1 { 0 } else { len - 1 }, |index| index as i64 + direction);
+    Some(if next < 0 { len - 1 } else if next >= len { 0 } else { next } as usize)
+}
 
 impl Local {
     pub fn new(
@@ -153,9 +159,7 @@ impl Local {
             writes: Cell::new(0),
             written: Arc::default(),
             state: RefCell::new(State::default()),
-            listeners: Rc::default(),
-            next_listener: Cell::new(0),
-            warned: RefCell::default(),
+            listeners: Listeners::default(),
             startup_agent: RefCell::default(),
             startup_model: RefCell::default(),
             model_index: RefCell::default(),
@@ -239,7 +243,10 @@ impl Local {
             task,
             bind!(self.this, |local, _, result| {
                 match result {
-                    Ok(()) => local.notify(),
+                    // In the TUI the store's location change is the only publication.
+                    // In particular, a reused model catalog did not change at all.
+                    Ok(()) if local.tui.upgrade().is_none() => local.notify(),
+                    Ok(()) => {}
                     Err(error) => log::warn!("model catalog: {error}"),
                 }
             }),
@@ -285,18 +292,8 @@ impl Local {
         matches!(*route, Route::Session { .. }).then(|| Routed(route))
     }
 
-    /// `useUsageLimits().load`: loads the current location's limits into the store once, or again with `refresh`,
-    /// keeping the loaded ones meanwhile.
-    pub fn load_usage(&self, refresh: bool) {
-        if !crate::features::commands::supported("usage.show") {
-            return;
-        }
-        let location = self.catalog_location();
-        if refresh {
-            self.data.catalog_invalidate(Catalog::UsageLimits, Some(&location));
-        }
-        self.read(Catalog::UsageLimits, &location);
-    }
+    /// Legacy OpenCode quota refresh. Proteus reads limits supplied by the store without a client-side refresh.
+    pub fn load_usage(&self, _refresh: bool) {}
 
     pub(crate) fn catalog_location(&self) -> Location {
         let location = self.state.borrow().location.clone();
@@ -305,18 +302,11 @@ impl Local {
 
     /// Calls `listener` after the catalog, the preferences, or a selection change.
     pub fn subscribe(&self, listener: impl Fn() + 'static) -> Disposer {
-        let id = self.next_listener.get();
-        self.next_listener.set(id + 1);
-        self.listeners.borrow_mut().push((id, Rc::new(listener)));
-        let listeners = Rc::downgrade(&self.listeners);
-        Disposer::new(bind!(listeners, |listeners| listeners.borrow_mut().retain(|(other, _)| *other != id)))
+        self.listeners.subscribe(Rc::new(listener))
     }
 
     fn notify(&self) {
-        let listeners: Vec<_> = self.listeners.borrow().iter().map(|(_, listener)| listener.clone()).collect();
-        for listener in listeners {
-            listener();
-        }
+        self.listeners.notify(|listener| listener());
         self.app.request_redraw();
     }
 
@@ -467,16 +457,6 @@ impl Local {
             Level::Plenty => None,
             Level::Reached => Some(("Limit reached".to_owned(), true)),
             level => Some((format!("{} left", format_dollars(usage.left)), level == Level::Out)),
-        }
-    }
-
-    /// Load limits when OpenCode Console serves the selected model.
-    pub(crate) fn load_served_usage(&self) {
-        let served = self
-            .current()
-            .is_some_and(|model| crate::dialogs::usage::served_by_console(self.provider(&model.provider_id).as_ref()));
-        if served && self.usage().is_none() {
-            self.load_usage(false);
         }
     }
 
@@ -841,20 +821,9 @@ impl Local {
     pub fn cycle(&self, direction: i64) {
         let Some(current) = self.selection() else { return };
         let recent: Vec<Model> = self.recent().into_iter().filter(|item| self.is_valid(item)).collect();
-        let len = recent.len() as i64;
-        let next = match recent.iter().position(|item| *item == current.model) {
-            None if direction == 1 => 0,
-            None => len - 1,
-            Some(index) => index as i64 + direction,
-        };
-        let next = if next < 0 {
-            len - 1
-        } else if next >= len {
-            0
-        } else {
-            next
-        };
-        let Some(model) = usize::try_from(next).ok().and_then(|next| recent.get(next)) else { return };
+        let index = recent.iter().position(|item| *item == current.model);
+        let Some(next) = cycle_index(recent.len(), index, direction) else { return };
+        let model = &recent[next];
         self.select_model(model);
         self.notify();
     }
@@ -871,23 +840,9 @@ impl Local {
                 );
                 return;
             }
-            let len = favorites.len() as i64;
             let index = self.selection().and_then(|current| favorites.iter().position(|item| **item == current.model));
-            let index = match index {
-                None if direction == 1 => 0,
-                None => len - 1,
-                Some(index) => {
-                    let next = index as i64 + direction;
-                    if next < 0 {
-                        len - 1
-                    } else if next >= len {
-                        0
-                    } else {
-                        next
-                    }
-                }
-            };
-            (*favorites[index as usize]).clone()
+            let next = cycle_index(favorites.len(), index, direction).expect("non-empty favorites");
+            (*favorites[next]).clone()
         };
         if !self.select_model(&next) {
             return;

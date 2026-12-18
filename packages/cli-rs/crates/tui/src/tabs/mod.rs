@@ -1,6 +1,7 @@
 //! Session tab state, persistence, and navigation.
 
 mod marquee;
+mod motion;
 pub mod model;
 mod paint;
 pub mod pulse;
@@ -71,22 +72,6 @@ impl Status {
     /// The running sweep shows while busy and nothing waits on the user.
     pub fn runs(&self) -> bool {
         self.busy && self.attention.is_none()
-    }
-}
-
-/// `TabIndicator`'s `createComputed` runs on every status change, not on paint: a marker that a `session.view`
-/// clears before the next paint still fades out.
-fn observe_markers(markers: &RefCell<HashMap<String, paint::TabIndicator>>, tui: &Tui) {
-    let theme = tui.page();
-    let animations = opencode_ui::motion::enabled(tui.config().info.animations);
-    let now = tui.app.now();
-    let mut markers = markers.borrow_mut();
-    for (session, marker) in markers.iter_mut().filter(|(session, _)| *session != NEW_TAB) {
-        let status = tui.tabs.status(tui, session);
-        marker.set(&status, paint::feedback(&status, &theme).unwrap_or(theme.accent().step(200)), animations, now);
-    }
-    if markers.values().any(|marker| marker.moving(now)) {
-        crate::frame::wake_markers(tui);
     }
 }
 
@@ -798,18 +783,29 @@ pub fn status(state: &State, session: &(impl AsRef<str> + ?Sized), prompt_pulse:
             Unread::Activity
         })
     });
-    let attention = if members().any(|id| !state.permissions(id).is_empty()) {
-        Some(Attention::Permission)
-    } else if members().any(|id| !state.forms(id, None).is_empty()) {
-        Some(Attention::Question)
-    } else {
-        None
-    };
+    let attention = family_attention(state, root, family);
     let busy = members().any(|id| {
         state.status(id) == SessionStatus::Running
             || state.pending(id).iter().any(|item| !matches!(item, SessionInboxInfo::Synthetic(_)))
     });
     Status { unread, prompt_pulse, attention, busy }
+}
+
+// Pickers only need attention, not unread state or pending inbox work.
+pub(crate) fn session_attention(state: &State, session: &SessionID) -> Option<Attention> {
+    let root = state.root(session);
+    family_attention(state, root, state.family(root))
+}
+
+fn family_attention(state: &State, root: &str, family: &[SessionID]) -> Option<Attention> {
+    let members = || std::iter::once(root).chain(family.iter().map(SessionID::as_str).filter(|id| *id != root));
+    if members().any(|id| !state.permissions(id).is_empty()) {
+        Some(Attention::Permission)
+    } else if members().any(|id| !state.forms(id, None).is_empty()) {
+        Some(Attention::Question)
+    } else {
+        None
+    }
 }
 
 /// Posts `session.view` for the open root session once per idle watermark, while the terminal has focus.

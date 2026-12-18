@@ -116,27 +116,29 @@ impl MediaFiles {
 /// one removes first is skipped.
 pub fn prune(directory: &Path, limits: Limits, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(directory) else { return };
-    let mut files: Vec<(PathBuf, bool, u64, SystemTime)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let info = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            let temporary = entry.file_name().to_string_lossy().ends_with(".tmp");
-            Some((entry.path(), temporary, info.len(), info.modified().ok()?))
-        })
-        .collect();
-    files.sort_by_key(|file| std::cmp::Reverse(file.3));
     let age = |used: SystemTime| now.duration_since(used).unwrap_or_default();
-    let mut total = 0;
-    for (file, temporary, size, used) in files {
-        let remove = if temporary {
-            age(used) > limits.temporary
-        } else if age(used) > limits.unused {
-            true
-        } else {
-            total += size;
-            total > limits.bytes
-        };
-        if remove {
+    let mut files = Vec::new();
+    let mut total: u128 = 0;
+    for entry in entries.flatten() {
+        let Some(info) = entry.metadata().ok().filter(std::fs::Metadata::is_file) else { continue };
+        let Ok(used) = info.modified() else { continue };
+        let temporary = entry.file_name().to_string_lossy().ends_with(".tmp");
+        if age(used) > if temporary { limits.temporary } else { limits.unused } {
+            drop(std::fs::remove_file(entry.path()));
+        } else if !temporary {
+            total += u128::from(info.len());
+            files.push((entry.path(), info.len(), used));
+        }
+    }
+    if total <= u128::from(limits.bytes) {
+        return;
+    }
+    // Only files that compete for the byte budget need an eviction order.
+    files.sort_by_key(|file| std::cmp::Reverse(file.2));
+    let mut kept = 0_u128;
+    for (file, size, _) in files {
+        kept += u128::from(size);
+        if kept > u128::from(limits.bytes) {
             drop(std::fs::remove_file(file));
         }
     }

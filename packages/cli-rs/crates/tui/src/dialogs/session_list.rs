@@ -438,16 +438,13 @@ impl List {
         let theme = dialog_theme(&tui);
         let tabs = tui.config().tabs.enabled;
         let pinned_ids = if tabs { Vec::new() } else { pins::list(&tui) };
-        let slots: HashMap<SessionID, usize> = if tabs {
-            HashMap::new()
-        } else {
-            pins::slots(&tui).into_iter().enumerate().map(|(index, id)| (id, index + 1)).collect()
-        };
         let delete_key = tui.keymap.shortcut("session.delete").unwrap_or_default();
         let picker = picker_location(&tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
             let state = self.state.borrow();
+            let slots: HashMap<&SessionID, usize> =
+                pins::visible_slots(&pinned_ids, store).enumerate().map(|(index, id)| (id, index + 1)).collect();
             let exact_id = crate::features::session_links::parse_id(&state.filter);
             let sessions = session_rows(&state, store, location)
                 .filter(|session| session.parent_id.is_none() || exact_id == Some(session.id.as_str()));
@@ -704,7 +701,7 @@ pub fn session_label(session: &SessionInfo, project: Option<&Project>) -> String
 /// `sessionTabs.status(id).attention` as `sessionStatusGutter` marks it: `!` while a family member waits on a
 /// permission, else `?` while one waits on a form.
 pub fn attention(store: &Store, id: &SessionID) -> Option<char> {
-    crate::tabs::status(store, id, 0).attention.map(|attention| match attention {
+    crate::tabs::session_attention(store, id).map(|attention| match attention {
         crate::tabs::Attention::Permission => '!',
         crate::tabs::Attention::Question => '?',
     })
@@ -778,14 +775,16 @@ pub mod pins {
         with_pins(&tui.state_dir(), |list| list.clone())
     }
 
+    pub(super) fn visible_slots<'a, 's>(
+        pinned: &'a [SessionID],
+        state: &'s Store,
+    ) -> impl Iterator<Item = &'a SessionID> + use<'a, 's> {
+        pinned.iter().filter(move |id| state.session(id).is_some_and(|session| session.parent_id.is_none())).take(9)
+    }
+
     pub fn slots(tui: &Tui) -> Vec<SessionID> {
-        let pinned = list(tui);
-        tui.data.read(|state| {
-            pinned
-                .into_iter()
-                .filter(|id| state.session(id).is_some_and(|session| session.parent_id.is_none()))
-                .take(9)
-                .collect()
+        with_pins(&tui.state_dir(), |pinned| {
+            tui.data.read(|state| visible_slots(pinned, state).cloned().collect())
         })
     }
 

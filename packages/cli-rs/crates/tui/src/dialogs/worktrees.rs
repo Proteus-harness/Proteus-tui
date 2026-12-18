@@ -1,5 +1,7 @@
 //! Select, create, or remove a project worktree.
 
+use std::collections::HashSet;
+
 use opencode_api::generated::{
     AbsolutePath, LocationGetInput, LocationQueryInput, ProjectID, SessionMoveInput, VcsStatusInput, WorktreeDirectory,
     WorktreeListInput, WorktreeRefreshInput, WorktreeRemoveInput,
@@ -289,29 +291,26 @@ impl Workspaces {
                 .map(|(index, _)| index)
         };
         let project = &self.props.project_id;
-        let mut subdirectories: Vec<String> = Vec::new();
+        let mut list: Vec<_> = roots.iter().enumerate().map(|(index, root)| (root.directory.0.clone(), index)).collect();
         tui.data.read(|store| {
+            let mut seen = HashSet::new();
             for session in store.sessions() {
                 let sub = session.subpath.as_ref().map(|sub| sub.0.as_str());
                 if session.project_id != *project || matches!(sub, None | Some("" | "." | "/")) {
                     continue;
                 }
-                let location = session.location.directory.0.clone();
-                if current_root.is_none() && Some(&location) == current_directory.as_ref() {
+                let location = session.location.directory.0.as_str();
+                if current_root.is_none() && Some(location) == current_directory.as_deref() {
                     continue;
                 }
-                if roots.iter().any(|root| root.directory.0 == location) || subdirectories.contains(&location) {
+                if roots.iter().any(|root| root.directory.0 == location) || !seen.insert(location) {
                     continue;
                 }
-                subdirectories.push(location);
+                if let Some(root) = deepest(location) {
+                    list.push((location.to_owned(), root));
+                }
             }
         });
-        let mut list: Vec<(String, usize)> = roots
-            .iter()
-            .enumerate()
-            .map(|(index, root)| (root.directory.0.clone(), index))
-            .chain(subdirectories.into_iter().filter_map(|location| deepest(&location).map(|root| (location, root))))
-            .collect();
         list.sort_by(|a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| {

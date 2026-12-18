@@ -189,6 +189,31 @@ impl Models {
 }
 
 #[test]
+fn catalog_read_completion_does_not_bypass_the_store_flush() {
+    let h = mount();
+    let at = opencode_store::location::Location::new(DIRECTORY);
+    h.wait("all initial catalog writes settled", || {
+        h.tui.synced() && h.tui.data.read(|store| store.location(Some(&at)).is_some_and(|at| at.config.is_some()))
+    });
+    let notices = Rc::new(std::cell::Cell::new(0));
+    let _listen = h.tui.local.subscribe({
+        let notices = notices.clone();
+        move || notices.set(notices.get() + 1)
+    });
+    h.tui.hold_sync(true);
+    let revision = h.tui.data.revision();
+    h.tui.local.load_integrations();
+    h.wait("a completed catalog read in the store", || h.tui.data.revision() > revision);
+    // The held store does not notify listeners. Pump the completion callback,
+    // which used to trigger a second publication independently of the store.
+    assert!(!h.app.wait_until(Duration::from_millis(300), || notices.get() != 0));
+    h.tui.hold_sync(false);
+    assert_eq!(notices.get(), 1);
+    assert!(h.tui.synced());
+    h.no_writes();
+}
+
+#[test]
 fn a_connection_reads_the_catalogs_again_after_the_server_answered_before_its_providers() {
     let h = mount_with(false, preferences());
     let local = &h.tui.local;
