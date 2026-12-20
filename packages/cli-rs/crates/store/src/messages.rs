@@ -84,14 +84,68 @@ pub(crate) enum StreamPart {
     Reasoning(i64),
 }
 
+/// Most lookups are for recently loaded pages and use a direct offset. Only messages
+/// that survive several windows need a sparse entry. Dropped keys are never reused.
+#[derive(Debug, Clone, Default)]
+struct Positions {
+    base: u32,
+    recent: Vec<u32>,
+    older: HashMap<MessageKey, u32>,
+}
+
+impl Positions {
+    fn get(&self, key: MessageKey) -> Option<usize> {
+        let position = match key.0.checked_sub(self.base) {
+            Some(at) => self.recent.get(at as usize)?,
+            None => self.older.get(&key)?,
+        };
+        (*position != u32::MAX).then_some(*position as usize)
+    }
+
+    fn set(&mut self, key: MessageKey, position: u32) {
+        if let Some(at) = key.0.checked_sub(self.base) {
+            self.recent[at as usize] = position;
+        } else if position == u32::MAX {
+            self.older.remove(&key);
+        } else {
+            self.older.insert(key, position);
+        }
+    }
+
+    fn mint(&mut self) -> MessageKey {
+        let key = MessageKey(self.base + self.recent.len() as u32);
+        self.recent.push(u32::MAX);
+        key
+    }
+
+    fn compact(&mut self, live: usize) {
+        let keep = live.max(MAX_MESSAGES);
+        if self.recent.len() <= 4 * keep {
+            return;
+        }
+        let discard = self.recent.len() - keep;
+        for (offset, position) in self.recent.drain(..discard).enumerate() {
+            if position != u32::MAX {
+                self.older.insert(MessageKey(self.base + offset as u32), position);
+            }
+        }
+        self.base += discard as u32;
+        if self.recent.capacity() > 16 * keep {
+            self.recent.shrink_to(4 * keep);
+        }
+        if self.older.capacity() > 4 * keep {
+            self.older.shrink_to_fit();
+        }
+    }
+}
+
 /// One session's loaded messages, oldest first, found by ID or by key.
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
     items: Vec<SessionMessageInfo>,
     /// The key of each item.
     keys: Vec<MessageKey>,
-    /// The position of each key's item, by key; `u32::MAX` once it left. The next key is its length.
-    positions: Vec<u32>,
+    positions: Positions,
     /// Raw IDs name stable keys; `positions` owns their moving offsets.
     index: HashMap<String, MessageKey>,
     /// Parts whose start we saw while their assistant was loaded.
@@ -127,7 +181,7 @@ impl Transcript {
 
     /// Where the message of `key` is.
     pub fn position(&self, key: MessageKey) -> Option<usize> {
-        self.positions.get(key.0 as usize).filter(|position| **position != u32::MAX).map(|position| *position as usize)
+        self.positions.get(key)
     }
 
     pub fn by_key(&self, key: MessageKey) -> Option<&SessionMessageInfo> {
@@ -144,27 +198,23 @@ impl Transcript {
         &mut self.items
     }
 
-    fn mint(&mut self) -> MessageKey {
-        self.positions.push(u32::MAX);
-        MessageKey(self.positions.len() as u32 - 1)
-    }
-
     /// Replaces every item. One that was here by ID keeps its key, so its rows stay.
     pub(crate) fn replace(&mut self, items: Vec<SessionMessageInfo>) {
-        for key in &self.keys {
-            self.positions[key.0 as usize] = u32::MAX;
+        for &key in &self.keys {
+            self.positions.set(key, u32::MAX);
         }
         let mut keys = Vec::with_capacity(items.len());
         for (position, item) in items.iter().enumerate() {
             let kept = self.key(item.id());
-            let key = match kept.filter(|key| self.positions[key.0 as usize] == u32::MAX) {
+            let key = match kept.filter(|key| self.positions.get(*key).is_none()) {
                 Some(key) => key,
-                None => self.mint(),
+                None => self.positions.mint(),
             };
-            self.positions[key.0 as usize] = position as u32;
+            self.positions.set(key, position as u32);
             keys.push(key);
         }
         (self.items, self.keys) = (items, keys);
+        self.positions.compact(self.keys.len());
         self.index.clear();
         self.reindex(0);
     }
@@ -172,23 +222,24 @@ impl Transcript {
     /// Puts older messages not already indexed before the items, each under a new key.
     fn prepend_missing(
         &mut self,
-        older: impl IntoIterator<Item = SessionMessageInfo>,
+        mut older: Vec<SessionMessageInfo>,
         mut prepare: impl FnMut(&mut SessionMessageInfo),
     ) -> usize {
-        let mut older: Vec<_> = older
-            .into_iter()
-            .filter(|item| !self.contains(item.id()))
-            .map(|mut item| {
-                prepare(&mut item);
-                item
-            })
-            .collect();
+        older.retain_mut(|item| {
+            if self.contains(item.id()) {
+                return false;
+            }
+            prepare(item);
+            true
+        });
         let added = older.len();
         let complete = self.index.len() == self.items.len();
-        let mut keys: Vec<MessageKey> = (0..added).map(|_| self.mint()).collect();
-        keys.append(&mut self.keys);
-        older.append(&mut self.items);
-        (self.items, self.keys) = (older, keys);
+        if added == 0 && complete {
+            return 0;
+        }
+        // Reuse both window buffers, including the spare room left by the last trim.
+        self.keys.splice(..0, (0..added).map(|_| self.positions.mint()));
+        self.items.splice(..0, older);
         // A duplicate ID can leave an older occurrence unindexed after a trim.
         // Rebuild those ambiguous cases; otherwise only the new keys need ID bindings.
         self.reindex_with_ids(0, if complete { added } else { self.items.len() });
@@ -201,13 +252,14 @@ impl Transcript {
         self.items.retain(|item| {
             let key = keys.next();
             let keep = retained.contains(item.id());
-            if !keep && let Some(key) = key {
-                self.positions[key.0 as usize] = u32::MAX;
+            if !keep && let Some(&key) = key {
+                self.positions.set(key, u32::MAX);
             }
             keep
         });
-        self.keys.retain(|key| self.positions[key.0 as usize] != u32::MAX);
-        self.streaming.retain(|(key, _)| self.positions[key.0 as usize] != u32::MAX);
+        self.keys.retain(|key| self.positions.get(*key).is_some());
+        self.streaming.retain(|(key, _)| self.positions.get(*key).is_some());
+        self.positions.compact(self.keys.len());
         self.index = HashMap::new();
         self.reindex(0);
         self.items.shrink_to_fit();
@@ -219,8 +271,8 @@ impl Transcript {
         if self.index.contains_key(item.id()) {
             return false;
         }
-        let key = self.mint();
-        self.positions[key.0 as usize] = self.items.len() as u32;
+        let key = self.positions.mint();
+        self.positions.set(key, self.items.len() as u32);
         self.index.insert(item.id().to_owned(), key);
         self.items.push(item);
         self.keys.push(key);
@@ -248,7 +300,8 @@ impl Transcript {
         self.items.remove(position);
         self.keys.remove(position);
         self.streaming.retain(|(stream, _)| *stream != key);
-        self.positions[key.0 as usize] = u32::MAX;
+        self.positions.set(key, u32::MAX);
+        self.positions.compact(self.keys.len());
         self.reindex_with_ids(position, if complete { position } else { self.items.len() });
         Some(position)
     }
@@ -267,19 +320,21 @@ impl Transcript {
     /// Drops the first `count` items.
     fn drain_front(&mut self, count: usize) {
         for (item, key) in self.items.drain(..count).zip(self.keys.drain(..count)) {
-            self.positions[key.0 as usize] = u32::MAX;
+            self.positions.set(key, u32::MAX);
             self.index.remove(item.id());
         }
-        self.streaming.retain(|(key, _)| self.positions[key.0 as usize] != u32::MAX);
-        self.reindex(0);
+        self.streaming.retain(|(key, _)| self.positions.get(*key).is_some());
+        self.positions.compact(self.keys.len());
+        self.reindex_with_ids(0, if self.index.len() == self.items.len() { 0 } else { self.items.len() });
     }
 
     /// Drops every item from `position` on.
     pub(crate) fn truncate(&mut self, position: usize) {
         for key in self.keys.drain(position..) {
-            self.positions[key.0 as usize] = u32::MAX;
+            self.positions.set(key, u32::MAX);
         }
-        self.streaming.retain(|(key, _)| self.positions[key.0 as usize] != u32::MAX);
+        self.streaming.retain(|(key, _)| self.positions.get(*key).is_some());
+        self.positions.compact(self.keys.len());
         for item in self.items.drain(position..) {
             self.index.remove(item.id());
         }
@@ -300,7 +355,7 @@ impl Transcript {
                     }
                 }
             }
-            self.positions[key.0 as usize] = position as u32;
+            self.positions.set(key, position as u32);
         }
     }
 
@@ -651,20 +706,21 @@ impl State {
         let cuts = page_cuts(&pages.data, pages.next.clone(), pages.previous.clone(), false);
         let seq = |id: &str| read.created.iter().find(|(created, _)| created == id).map(|(_, seq)| *seq);
         // The stream saw the whole life of a row it created during the read, deltas included.
-        let mut seen_fetched = HashSet::new();
+        let mut ids = HashSet::with_capacity(pages.data.len());
         let mut fetched: Vec<_> = pages
             .data
             .into_iter()
-            .filter(|item| seen_fetched.insert(item.id().to_owned()))
+            .filter(|item| ids.insert(item.id().to_owned()))
             .map(|item| match seq(item.id()).and_then(|_| self.message(session, item.id())) {
                 Some(local) => local.clone(),
                 None => self.stored(item),
             })
             .collect();
         fetched.reverse();
-        let ids: HashSet<String> = fetched.iter().map(|item| item.id().to_owned()).collect();
-        let mut refreshed: HashMap<String, SessionMessageInfo> =
-            pages.refreshed.into_iter().map(|(id, item)| (id, self.stored(item))).collect();
+        let mut refreshed = pages.refreshed;
+        for item in refreshed.values_mut() {
+            prepare_stored(item, self.omit_file_data);
+        }
         // The pages the reader loaded stay when the fetched messages start inside them: the messages before that point
         // cannot have been removed, since a revert removes from its boundary to the end. `prefix` holds their
         // positions in the transcript, ascending.
@@ -1572,13 +1628,13 @@ impl State {
         moved
     }
 
-    fn prepend_older(&mut self, session: &SessionID, older: Older) {
+    fn prepend_older(&mut self, session: &SessionID, mut older: Older) {
         let omit_files = self.omit_file_data;
         let key = self.sessions.entry(session);
         let record = &mut self.sessions[key];
         let transcript = record.transcript.get_or_insert_default();
-        let added =
-            transcript.prepend_missing(older.fetched.into_iter().rev(), |item| prepare_stored(item, omit_files));
+        older.fetched.reverse();
+        let added = transcript.prepend_missing(older.fetched, |item| prepare_stored(item, omit_files));
         if let Anchor::Prefix(n) = &mut record.anchored {
             *n += added;
         }
@@ -1915,7 +1971,7 @@ mod tests {
         }
         let [a, b, c] = ["a", "b", "c"].map(|id| transcript.key(id).unwrap());
         transcript.remove("a");
-        assert_eq!(transcript.prepend_missing([message("z")], |_| {}), 1);
+        assert_eq!(transcript.prepend_missing(vec![message("z")], |_| {}), 1);
         let z = transcript.key("z").unwrap();
         transcript.replace(vec![message("b"), message("d"), message("c")]);
         assert_eq!((transcript.key("b"), transcript.key("c")), (Some(b), Some(c)));
@@ -1928,6 +1984,34 @@ mod tests {
     }
 
     #[test]
+    fn paging_bounds_positions_even_with_a_long_lived_message() {
+        let mut transcript = Transcript::default();
+        transcript.append(message("anchor"));
+        let anchor = transcript.key("anchor").unwrap();
+        let page: Vec<_> = (0..PAGE_SIZE).map(|i| message(&format!("page-{i}"))).collect();
+        let mut previous = anchor;
+        for _ in 0..100 {
+            assert_eq!(transcript.prepend_missing(page.clone(), |_| {}), page.len());
+            let key = transcript.keys()[0];
+            assert!(key > previous);
+            assert_eq!(transcript.position(anchor), Some(page.len()));
+            transcript.drain_front(page.len());
+            assert_eq!(transcript.position(key), None);
+            assert_eq!(transcript.position(anchor), Some(0));
+            previous = key;
+        }
+        assert!(transcript.positions.recent.len() <= 4 * MAX_MESSAGES);
+        assert_eq!(transcript.positions.older.len(), 1);
+        transcript.replace(vec![message("new"), message("anchor")]);
+        assert_eq!(transcript.key("anchor"), Some(anchor));
+        assert_eq!(transcript.position(anchor), Some(1));
+        transcript.truncate(1);
+        assert!(transcript.positions.older.is_empty());
+        assert_eq!(transcript.position(anchor), None);
+        assert_eq!(transcript.position(previous), None);
+    }
+
+    #[test]
     fn older_rows_restore_an_unindexed_duplicate_survivor() {
         let mut transcript = Transcript::default();
         transcript.replace(vec![message("duplicate"), message("duplicate"), message("tail")]);
@@ -1935,7 +2019,7 @@ mod tests {
         assert_eq!(transcript.key("duplicate"), Some(second));
         transcript.truncate(1);
         assert_eq!(transcript.key("duplicate"), None);
-        assert_eq!(transcript.prepend_missing([], |_| {}), 0);
+        assert_eq!(transcript.prepend_missing(vec![], |_| {}), 0);
         assert_eq!(transcript.key("duplicate"), Some(first));
     }
 
@@ -1944,7 +2028,7 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.append(message("tail"));
         let tail = transcript.key("tail").unwrap();
-        assert_eq!(transcript.prepend_missing([message("new"), message("new"), message("tail")], |_| {}), 2);
+        assert_eq!(transcript.prepend_missing(vec![message("new"), message("new"), message("tail")], |_| {}), 2);
         assert_eq!(transcript.key("new"), Some(transcript.keys()[1]));
         assert_eq!(transcript.key("tail"), Some(tail));
         assert_eq!(transcript.position(tail), Some(2));
