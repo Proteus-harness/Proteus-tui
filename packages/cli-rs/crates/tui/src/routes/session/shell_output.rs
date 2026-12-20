@@ -16,6 +16,8 @@ const LIMIT: usize = 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Output {
     text: String,
+    /// UTF-16 length of the stripped text. Appending a page need not rescan the retained tail.
+    units: usize,
     truncated: bool,
     cursor: i64,
     reading: Reading,
@@ -115,28 +117,43 @@ impl Output {
             // The retained tail has already been stripped: a new page cannot continue an escape from it.
             let chunk = strip_ansi_sequences(&chunk);
             let units = chunk.encode_utf16().take(LIMIT + 1).count();
+            if units == LIMIT {
+                // The page fits exactly. Only discarding earlier text counts as clipping.
+                self.truncated |= !self.text.is_empty();
+                self.text = chunk;
+                // Stripping ANSI can leave a much larger allocation than the visible page.
+                self.text.shrink_to(LIMIT * 3);
+                self.units = LIMIT;
+                continue;
+            }
             if units > LIMIT {
                 self.truncated = true;
                 self.text = text_boundary::tail(&chunk, LIMIT).to_owned();
+                self.units = self.text.encode_utf16().count();
                 continue;
             }
-            let retained = text_boundary::tail(&self.text, LIMIT - units);
-            if retained.len() < self.text.len() {
+            self.units += units;
+            if self.units > LIMIT {
                 self.truncated = true;
-                let mut text = String::with_capacity(retained.len() + chunk.len());
-                text.push_str(retained);
-                text.push_str(&chunk);
-                self.text = text;
-            } else {
-                let capacity = self.text.capacity();
-                let needed = self.text.len() + chunk.len();
-                if needed > capacity {
-                    // Grow amortized, without reserving past the maximum UTF-8 bytes in the UTF-16 budget.
-                    let target = needed.max((capacity * 2).min(LIMIT * 3));
-                    self.text.reserve_exact(target - self.text.len());
+                // Drop whole scalars even when the cut would bisect a surrogate pair.
+                let mut cut = 0;
+                for ch in self.text.chars() {
+                    cut += ch.len_utf8();
+                    self.units -= ch.len_utf16();
+                    if self.units <= LIMIT {
+                        break;
+                    }
                 }
-                self.text.push_str(&chunk);
+                self.text.drain(..cut);
             }
+            let capacity = self.text.capacity();
+            let needed = self.text.len() + chunk.len();
+            if needed > capacity {
+                // Grow amortized, without reserving past the maximum UTF-8 bytes in the UTF-16 budget.
+                let target = needed.max((capacity * 2).min(LIMIT * 3));
+                self.text.reserve_exact(target - self.text.len());
+            }
+            self.text.push_str(&chunk);
         }
         self.truncated |= skipped;
         self.cursor = cursor;
@@ -288,6 +305,35 @@ mod tests {
         output.finish((vec!["😀".into(), rest.clone()], 1, false));
         assert!(output.truncated);
         assert_eq!(output.text, rest);
+        assert_eq!(output.units, LIMIT - 1);
+        output.finish((vec!["ß".into(), "😀".into()], 2, false));
+        assert_eq!(output.units, LIMIT);
+        assert_eq!(output.text, format!("{}ß😀", &rest[2..]));
+    }
+
+    #[test]
+    fn a_full_page_replaces_only_earlier_text_and_preserves_the_clip_flag() {
+        let mut output = Output::default();
+        let full = "😀".repeat(LIMIT / 2);
+        output.finish((vec![format!("\x1b[32m{full}\x1b[0m")], 1, false));
+        assert!(!output.truncated);
+        assert_eq!(output.text, full);
+        assert_eq!(output.units, LIMIT);
+
+        output.finish((vec!["a".repeat(LIMIT), "ß".into()], 2, false));
+        assert!(output.truncated);
+        assert_eq!(output.text, format!("{}ß", "a".repeat(LIMIT - 1)));
+        assert_eq!(output.units, LIMIT);
+
+        output.finish((vec![full.clone(), "x".into()], 3, false));
+        assert_eq!(output.text, format!("{}x", &full['😀'.len_utf8()..]));
+        assert_eq!(output.units, LIMIT - 1);
+        assert!(output.truncated);
+
+        let mut skipped = Output::default();
+        skipped.finish((vec![], 4, true));
+        skipped.finish((vec![full], 5, false));
+        assert!(skipped.truncated);
     }
 
     #[test]
@@ -316,6 +362,7 @@ mod tests {
             let cursor = (i * 17) as i64;
             let finished = output.finish((chunks, cursor, skipped));
             assert_eq!(output.text, text);
+            assert_eq!(output.units, text.encode_utf16().count());
             assert_eq!(output.truncated, clipped);
             assert_eq!(output.cursor, cursor);
             assert_eq!(finished.changed, changed);

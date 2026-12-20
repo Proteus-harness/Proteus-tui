@@ -577,8 +577,12 @@ impl State {
         self.drop_transcript(key);
         let session = &mut self.sessions[key];
         session.reads[SessionRead::Pending].invalidate();
-        session.pending.retain(|item| self.outbox.contains(item.id()));
-        session.pending.shrink_to_fit();
+        if self.outbox.is_empty() {
+            session.pending = Vec::new();
+        } else {
+            session.pending.retain(|item| self.outbox.contains(item.id()));
+            session.pending.shrink_to_fit();
+        }
         self.touch_key(key, Touched::PENDING);
     }
 
@@ -608,7 +612,11 @@ impl State {
         (session.cuts, session.reattaching, session.window_read) = (Vec::new(), false, 0);
         session.anchored = Anchor::None;
         session.loading = false;
-        if let Some(transcript) = &mut session.transcript {
+        // Without pending submissions the whole window goes away. Skip rewriting its
+        // positions, rebuilding its ID index and shrinking allocations just to free them.
+        if self.outbox.is_empty() {
+            session.transcript = None;
+        } else if let Some(transcript) = &mut session.transcript {
             transcript.retain_ids(&self.outbox);
             if transcript.items().is_empty() {
                 session.transcript = None;
@@ -1071,6 +1079,26 @@ mod tests {
         .unwrap();
         state.insert_message(&id(member), message);
         assert_eq!(state.messages(&id(member)).len(), 1);
+    }
+
+    #[test]
+    fn eviction_keeps_unsent_rows_until_acknowledged() {
+        let mut state = State::default();
+        remember_member(&mut state, 0, None);
+        hold_transcript(&mut state, 0);
+        let session = id(0);
+        state.outbox.insert("msg_0".to_owned());
+        let sent = serde_json::from_value(serde_json::json!({
+            "id": "sent", "type": "user", "text": "saved", "time": { "created": 1 }
+        }))
+        .unwrap();
+        state.insert_message(&session, sent);
+        state.evict(&session);
+        assert_eq!(state.messages(&session).len(), 1);
+        assert!(state.message(&session, "msg_0").is_some());
+        state.outbox.clear();
+        state.evict(&session);
+        assert!(state.transcript(&session).is_none());
     }
 
     /// Children may arrive before their parents. Merging the tentative family and repeatedly remembering a child

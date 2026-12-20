@@ -78,6 +78,11 @@ impl Status {
 type Mutation = Arc<dyn Fn(&mut Scope) + Send + Sync>;
 type Write = Arc<dyn Fn(&mut Persisted) + Send + Sync>;
 
+struct CachedStatus {
+    value: Status,
+    seen: bool,
+}
+
 #[derive(Default)]
 pub struct Tabs {
     file: RefCell<Persisted>,
@@ -90,12 +95,10 @@ pub struct Tabs {
     writer: std::cell::OnceCell<opencode_local::serial::Serial>,
     history: RefCell<History>,
     closed: RefCell<Vec<Closed>>,
-    /// Closed tabs that a write still in flight must not bring back (`cancelledTabs`).
-    cancelled: RefCell<HashSet<String>>,
     pulses: RefCell<HashMap<String, u32>>,
     /// Each tab's [`status`] without its prompt pulses, as of the store's last sync: the tab bar reads it on every
     /// frame, and only a sync that changes one asks for a frame.
-    statuses: RefCell<HashMap<String, Status>>,
+    statuses: RefCell<HashMap<String, CachedStatus>>,
     groups: RefCell<HashMap<String, HashMap<String, bool>>>,
     anchors: RefCell<HashMap<String, ScrollAnchor>>,
     new_tab: Cell<bool>,
@@ -175,10 +178,10 @@ impl Tabs {
 
     pub fn status(&self, tui: &Tui, session: &str) -> Status {
         let pulse = self.pulses.borrow().get(session).copied().unwrap_or(0);
-        let cached = self.statuses.borrow().get(session).copied();
+        let cached = self.statuses.borrow().get(session).map(|entry| entry.value);
         let status = cached.unwrap_or_else(|| {
             let status = tui.data.read(|state| status(state, session, 0));
-            self.statuses.borrow_mut().insert(session.to_owned(), status);
+            self.statuses.borrow_mut().insert(session.to_owned(), CachedStatus { value: status, seen: false });
             status
         });
         Status { prompt_pulse: pulse, ..status }
@@ -357,7 +360,6 @@ pub fn route_changed(tui: &Tui) {
     if tabs.routed.replace(Some(root.clone())).as_ref() == Some(&root) {
         return;
     }
-    tabs.cancelled.borrow_mut().remove(&root);
     tabs.history.borrow_mut().record(&root);
     if !open.iter().any(|tab| tab.session_id == root) {
         let fallback = tabs.new_tab.get().then(|| NEW_SESSION_TAB_TITLE.to_owned());
@@ -417,14 +419,30 @@ pub(crate) fn sync_statuses(tui: &Tui, changes: &Changes) -> bool {
         return false;
     }
     let open = tui.tabs.tabs(tui);
-    let mut statuses = tui.tabs.statuses.borrow_mut();
-    statuses.retain(|session, _| open.iter().any(|tab| tab.session_id == *session));
-    tui.data.read(|state| {
-        open.iter().fold(false, |changed, tab| {
-            let next = status(state, &tab.session_id, 0);
-            changed | (statuses.insert(tab.session_id.clone(), next) != Some(next))
-        })
-    })
+    tui.data.read(|state| refresh_statuses(&mut tui.tabs.statuses.borrow_mut(), &open, |id| status(state, id, 0)))
+}
+
+/// Mark entries in the same pass that updates them. This also prunes non-tab
+/// lookups without scanning the open tabs once per cached session.
+fn refresh_statuses(
+    statuses: &mut HashMap<String, CachedStatus>,
+    open: &[Tab],
+    mut read: impl FnMut(&str) -> Status,
+) -> bool {
+    let mut changed = false;
+    for tab in open {
+        let value = read(&tab.session_id);
+        if let Some(entry) = statuses.get_mut(&tab.session_id) {
+            changed |= entry.value != value;
+            entry.value = value;
+            entry.seen = true;
+        } else {
+            statuses.insert(tab.session_id.clone(), CachedStatus { value, seen: true });
+            changed = true;
+        }
+    }
+    statuses.retain(|_, entry| std::mem::take(&mut entry.seen));
+    changed
 }
 
 /// Prefetch tab families and location metadata when tabs change or the connection returns.
@@ -544,7 +562,6 @@ pub(crate) fn event(tui: &Tui, event: &Handled) -> bool {
 fn remove(tui: &Tui, session: &str, navigate: bool) {
     let tabs = &tui.tabs;
     let target = tui.data.read(|state| state.root(session).to_owned());
-    tabs.cancelled.borrow_mut().insert(target.clone());
     let family: Vec<String> = tui.data.read(|state| {
         std::iter::once(target.clone()).chain(state.family(&target).iter().map(|id| id.0.clone())).collect()
     });
@@ -607,7 +624,6 @@ pub fn open(tui: &Tui, session: &str) {
     if tui.tabs.tabs(tui).iter().any(|tab| tab.session_id == root) {
         return;
     }
-    tui.tabs.cancelled.borrow_mut().remove(&root);
     let title = title_of(tui, &root, None, None);
     update(tui, move |scope| {
         if let Some(tabs) = model::open(&scope.tabs, Tab::new(root.clone(), title.clone())) {
@@ -660,7 +676,6 @@ pub fn reopen(tui: &Tui, session: Option<&str>) {
     }
     let open = tui.tabs.tabs(tui);
     let Some((next, session)) = model::reopen(&mut tui.tabs.closed.borrow_mut(), &open, session) else { return };
-    tui.tabs.cancelled.borrow_mut().remove(&session);
     update(tui, move |scope| scope.tabs = next.clone());
     tui.navigate(Route::Session { id: SessionID(session) });
 }
@@ -860,4 +875,24 @@ fn acknowledge(tui: &Tui) {
             )));
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_updates_every_tab_and_prunes_other_statuses_without_a_spurious_redraw() {
+        let mut statuses = HashMap::new();
+        let open = [Tab::new("one", None), Tab::new("two", None)];
+        assert!(refresh_statuses(&mut statuses, &open, |_| Status::default()));
+        assert!(!refresh_statuses(&mut statuses, &open, |_| Status::default()));
+        let busy = Status { busy: true, ..Status::default() };
+        assert!(refresh_statuses(&mut statuses, &open, |_| busy));
+        assert_eq!(statuses["two"].value, busy);
+        assert!(!refresh_statuses(&mut statuses, &open[1..], |_| busy));
+        assert!(!statuses.contains_key("one"));
+        assert!(!refresh_statuses(&mut statuses, &[], |_| unreachable!()));
+        assert!(statuses.is_empty());
+    }
 }

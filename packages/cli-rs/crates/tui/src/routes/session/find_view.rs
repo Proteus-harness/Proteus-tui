@@ -26,6 +26,7 @@ type OnVisibility = Box<dyn Fn(&Tui, bool)>;
 
 /// What a mounted row counted. `text` is a hash of the part's source, which the store already holds.
 struct ShownEntry {
+    seen: bool,
     pattern_key: String,
     text: u64,
     linked: bool,
@@ -56,12 +57,54 @@ struct CachedBlock {
 /// An unmounted part's shown blocks, for the source whose hash is `text`. `linked` parts mention a session, whose
 /// title can change; `sized` ones have a fence a renderer classified at the terminal's width.
 struct CachedBlocks {
+    seen: bool,
+    /// The current query only. Query changes keep the parse and invalidate the count.
+    count: Option<(bool, usize)>,
     text: u64,
     linked: bool,
     sized: bool,
     conceal: bool,
     hyperlinks: bool,
     blocks: Vec<CachedBlock>,
+}
+
+/// Mark even zero-hit parts during the store read. Once that read ends, entries from
+/// earlier pages can be dropped before allocating any new parsed blocks.
+fn markdown_count(
+    source: &str,
+    pattern: &FindPattern,
+    conceal: bool,
+    links: bool,
+    shown: Option<&mut ShownEntry>,
+    parsed: Option<&mut CachedBlocks>,
+) -> PartCount {
+    let text = digest(source);
+    let mut parsed = parsed.filter(|entry| (entry.text, entry.conceal, entry.hyperlinks) == (text, conceal, links));
+    if let Some(entry) = parsed.as_mut() {
+        entry.seen = true;
+    }
+    if let Some(entry) = shown.filter(|entry| entry.matches(pattern, text, conceal, links)) {
+        entry.seen = true;
+        if !entry.has_claimed {
+            return PartCount::Known(entry.count);
+        }
+    }
+    let Some(entry) = parsed else { return PartCount::Pending { text, source: Some(source.to_owned()) } };
+    match *entry.count.get_or_insert_with(|| scan_cached_blocks(&entry.blocks, pattern)) {
+        (false, count) => PartCount::Known(count),
+        (true, _) => PartCount::Pending { text, source: None },
+    }
+}
+
+fn reset_counts(parsed: &mut HashMap<FindPartKey, CachedBlocks>) {
+    for entry in parsed.values_mut() {
+        entry.count = None;
+    }
+}
+
+fn finish_window(parsed: &mut HashMap<FindPartKey, CachedBlocks>, shown: &mut HashMap<FindPartKey, ShownEntry>) {
+    parsed.retain(|_, entry| std::mem::take(&mut entry.seen));
+    shown.retain(|_, entry| std::mem::take(&mut entry.seen));
 }
 
 fn digest(text: &str) -> u64 {
@@ -563,7 +606,16 @@ impl FindInner {
             })
             .collect();
         let result = scan_cached_blocks(&blocks, pattern);
-        let entry = CachedBlocks { text, linked: linked(source), sized, conceal, hyperlinks: links, blocks };
+        let entry = CachedBlocks {
+            seen: false,
+            count: (self.pattern.borrow().as_ref() == Some(pattern)).then_some(result),
+            text,
+            linked: linked(source),
+            sized,
+            conceal,
+            hyperlinks: links,
+            blocks,
+        };
         self.parsed_cache.borrow_mut().insert(key.clone(), entry);
         result
     }
@@ -582,6 +634,7 @@ impl FindInner {
             *self.selected.borrow_mut() = None;
             *self.spot.borrow_mut() = None;
             self.shown.borrow_mut().clear();
+            reset_counts(&mut self.parsed_cache.borrow_mut());
         }
         self.recompute(tui);
         self.paint_counter(tui);
@@ -621,26 +674,21 @@ impl FindInner {
                     let count = if !markdown {
                         PartCount::Known(pattern.count(source))
                     } else {
-                        let text = digest(source);
-                        let shown = self.shown.borrow();
-                        if let Some(entry) = shown
-                            .get(&key)
-                            .filter(|entry| !entry.has_claimed && entry.matches(pattern, text, conceal, links))
-                        {
-                            PartCount::Known(entry.count)
-                        } else {
-                            match self.cached_count(&key, text, pattern, conceal, links) {
-                                Some((false, count)) => PartCount::Known(count),
-                                Some((true, _)) => PartCount::Pending { text, source: None },
-                                None => PartCount::Pending { text, source: Some(source.to_owned()) },
-                            }
-                        }
+                        markdown_count(
+                            source,
+                            pattern,
+                            conceal,
+                            links,
+                            self.shown.borrow_mut().get_mut(&key),
+                            self.parsed_cache.borrow_mut().get_mut(&key),
+                        )
                     };
                     if !matches!(count, PartCount::Known(0)) {
                         plan.push((key, count));
                     }
                 });
 
+                finish_window(&mut self.parsed_cache.borrow_mut(), &mut self.shown.borrow_mut());
                 let mut pinned = Vec::new();
                 for (key, count) in &mut plan {
                     let PartCount::Pending { text, source } = count else { continue };
@@ -668,6 +716,7 @@ impl FindInner {
                 }))
             }
             None => {
+                self.parsed_cache.borrow_mut().clear();
                 self.transcript.clear_find_pinned(tui);
                 FindList::default()
             }
@@ -771,6 +820,7 @@ impl FindInner {
         shown.insert(
             key,
             ShownEntry {
+                seen: false,
                 pattern_key: pattern.key.clone(),
                 text,
                 linked: linked(source),
@@ -1426,4 +1476,67 @@ fn prepare_pass(inner: &mut FindMarkdownInner, parsed: &ParsedMarkdown, pattern:
 
 fn border_chars(vertical: char, bottom_left: char, horizontal: char) -> [char; 11] {
     [' ', ' ', bottom_left, ' ', horizontal, vertical, ' ', ' ', ' ', ' ', ' ']
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn block(source: &str, claimed: bool) -> CachedBlocks {
+        CachedBlocks {
+            seen: false,
+            count: None,
+            text: digest(source),
+            linked: false,
+            sized: false,
+            conceal: true,
+            hyperlinks: false,
+            blocks: vec![CachedBlock { text: source.to_owned(), claimed }],
+        }
+    }
+
+    #[test]
+    fn search_keeps_only_the_loaded_window_including_zero_hits() {
+        let pattern = find_pattern("absent").unwrap();
+        let mut parsed = HashMap::new();
+        let mut shown = HashMap::new();
+        for index in 0..100 {
+            let key = FindPartKey::text(format!("message-{index}"), 0);
+            parsed.insert(key.clone(), block("body", false));
+            shown.insert(
+                key.clone(),
+                ShownEntry {
+                    seen: false,
+                    pattern_key: pattern.key.clone(),
+                    text: digest("body"),
+                    linked: false,
+                    conceal: true,
+                    hyperlinks: false,
+                    has_claimed: false,
+                    count: 0,
+                },
+            );
+            let result = markdown_count("body", &pattern, true, false, shown.get_mut(&key), parsed.get_mut(&key));
+            assert!(matches!(result, PartCount::Known(0)));
+            finish_window(&mut parsed, &mut shown);
+            assert_eq!((parsed.len(), shown.len()), (1, 1));
+            assert!(parsed.contains_key(&key) && shown.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn search_recounts_changed_queries_and_reparses_edits() {
+        let key = FindPartKey::text("a", 0);
+        let mut parsed = HashMap::from([(key.clone(), block("needle", true))]);
+        let first = find_pattern("other").unwrap();
+        let result = markdown_count("needle", &first, true, false, None, parsed.get_mut(&key));
+        assert!(matches!(result, PartCount::Known(0)));
+        assert_eq!(parsed[&key].count, Some((false, 0)));
+        reset_counts(&mut parsed);
+        let next = find_pattern("needle").unwrap();
+        let result = markdown_count("needle", &next, true, false, None, parsed.get_mut(&key));
+        assert!(matches!(result, PartCount::Pending { source: None, .. }));
+        let result = markdown_count("edited", &next, true, false, None, parsed.get_mut(&key));
+        assert!(matches!(result, PartCount::Pending { source: Some(source), .. } if source == "edited"));
+    }
 }

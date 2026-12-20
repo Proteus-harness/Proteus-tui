@@ -2,6 +2,11 @@
 
 /// The last `limit` UTF-16 code units of `text`, without the low surrogate whose pair the limit cut off.
 pub fn tail(text: &str, limit: usize) -> &str {
+    // Every scalar occupies at least as many bytes in UTF-8 as code units in UTF-16.
+    // A growing output buffer that still fits needs no scan of its previous contents.
+    if text.len() <= limit {
+        return text;
+    }
     let mut units = 0;
     for (index, character) in text.char_indices().rev() {
         units += character.len_utf16();

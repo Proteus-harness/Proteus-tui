@@ -803,9 +803,6 @@ impl Deltas {
     fn keep(&self, event: V2Event) -> bool {
         let mut kept = self.kept.borrow_mut();
         if self.cursors.borrow().is_empty() {
-            // The last listener's drop left these.
-            self.first.set(self.first.get() + kept.len() as u64);
-            kept.clear();
             return false;
         }
         if kept.len() == DELTAS {
@@ -861,6 +858,13 @@ impl Drop for DeltaListening {
             let mut cursors = inner.deltas.cursors.borrow_mut();
             cursors.remove(&self.id);
             inner.remote.0.wanted.set(!cursors.is_empty());
+            // A new listener starts at next(), never at a previous listener's backlog.
+            // During a take() callback at least the borrowing listener is still alive.
+            if cursors.is_empty() {
+                let mut kept = inner.deltas.kept.borrow_mut();
+                inner.deltas.first.set(inner.deltas.first.get() + kept.len() as u64);
+                *kept = VecDeque::new();
+            }
         }
     }
 }
@@ -874,6 +878,30 @@ mod tests {
         let client = Client::new("http://opencode.local").unwrap();
         let data = Data::new(client, Options::default(), runtime.handle().clone(), || Ok(()));
         (runtime, data)
+    }
+
+    #[test]
+    fn dropping_the_last_delta_listener_releases_backlog_without_replaying_it() {
+        let (_runtime, data) = data();
+        let first = data.listen_deltas();
+        let second = data.listen_deltas();
+        let delta = || V2Event::SessionTextDelta(Default::default());
+        let deltas = &data.inner.deltas;
+        assert!(deltas.keep(delta()));
+        first.take(|events| {
+            drop(second);
+            assert_eq!(events.len(), 1);
+        });
+        assert!(deltas.keep(delta()));
+        let next = deltas.next();
+        drop(first);
+        assert_eq!(deltas.kept.borrow().capacity(), 0);
+        assert_eq!(deltas.next(), next);
+        assert!(!deltas.keep(delta()));
+        let resumed = data.listen_deltas();
+        assert!(resumed.take(<[_]>::is_empty));
+        assert!(deltas.keep(delta()));
+        assert_eq!(resumed.take(<[_]>::len), 1);
     }
 
     #[test]

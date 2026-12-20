@@ -163,6 +163,11 @@ pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
 
 /// Visit the source in place. Only a caller that needs to keep a part past the store read must copy it.
 pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl FnMut(FindPartKey, &str, bool)) {
+    // Text ordinals usually increase within one assistant message. Resume at the
+    // previous part instead of scanning from the first item for every ordinal.
+    let mut current = None;
+    let mut next = 0;
+    let mut parts = [].iter();
     for spec in specs {
         match spec {
             Spec::Message(key) => {
@@ -186,9 +191,22 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                     _ => {}
                 }
             }
-            Spec::Part { message, part: part @ Part::Text(ordinal) } => {
+            Spec::Part { message, part: Part::Text(ordinal) } => {
                 let Some(assistant) = lookup.assistant(*message) else { continue };
-                let Some(SessionMessageAssistantContentItem::Text(text)) = part.resolve(assistant) else { continue };
+                if current != Some(*message) || *ordinal < next {
+                    current = Some(*message);
+                    next = 0;
+                    parts = assistant.content.iter();
+                }
+                let mut texts = parts.by_ref().filter_map(|part| match part {
+                    SessionMessageAssistantContentItem::Text(text) => Some(text),
+                    _ => None,
+                });
+                let Some(text) = texts.nth(*ordinal - next) else {
+                    current = None;
+                    continue;
+                };
+                next = *ordinal + 1;
                 let trimmed = text.text.trim();
                 if !trimmed.is_empty() {
                     visit(FindPartKey::text(&assistant.id.0, *ordinal), trimmed, true);
@@ -405,6 +423,24 @@ mod tests {
         assert_eq!(find_pattern("  Needle  "), find_pattern("needle"));
         let dotted = find_pattern("İstanbul").unwrap();
         assert_eq!(find_ranges("İstanbul", Some(&dotted)), vec![FindRange { start: 0, end: "İstanbul".len() }]);
+    }
+
+    #[test]
+    fn text_cursor_handles_skipped_repeated_and_out_of_order_ordinals() {
+        let list = messages(json!([{
+            "id": "a1", "type": "assistant", "agent": "build",
+            "model": { "providerID": "p", "id": "m" }, "time": { "created": 1 },
+            "content": [
+                { "type": "text", "text": "one" },
+                { "type": "reasoning", "text": "hidden" },
+                { "type": "text", "text": " " },
+                { "type": "text", "text": "three" }
+            ]
+        }]));
+        let specs = [0, 2, 2, 1, 9, 2, 0].map(|n| Spec::Part { message: MessageKey(0), part: Part::Text(n) });
+        let parts = find_parts(&specs, Messages::of(&list));
+        let texts: Vec<_> = parts.iter().map(|part| part.text.as_str()).collect();
+        assert_eq!(texts, ["one", "three", "three", "three", "one"]);
     }
 
     #[test]
