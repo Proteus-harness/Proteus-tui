@@ -17,7 +17,9 @@ use crate::core::{
 use crate::forms::GLOBAL;
 use crate::inbox::Admission;
 use crate::location::{Catalog, Loaded, Location, SETTLE};
-use crate::messages::{BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, page_cuts};
+use crate::messages::{
+    BRIDGE_PAGE_LIMITS, HeadPages, Keep, Older, PAGE_SIZE, Page, WindowRead, managed_history_cursor, page_cuts,
+};
 use crate::reads::{Read, ReadKey, SessionRead};
 use crate::sessions::{CreateSession, Creation};
 use crate::state::{Error, MESSAGE_PAGE, SessionStatus, State, is_tag};
@@ -504,7 +506,7 @@ impl Data {
         let id = session.clone();
         let task = self.spawn(async move {
             let cancel = options.cancel;
-            let result = load_pages(&remote, &id, page, (options.all, options.keep), cancel.as_ref()).await;
+            let result = load_pages(&remote, &id, token, page, (options.all, options.keep), cancel.as_ref()).await;
             let ended = remote.call(move |data| {
                 data.complete(Completion::OlderEnded { session: id, token }, |tasks| {
                     tasks.loads.remove(&token);
@@ -580,6 +582,7 @@ impl LoadMore {
 async fn load_pages(
     remote: &Remote,
     session: &SessionID,
+    token: u64,
     mut page: Page,
     (all, keep): (bool, Option<Keep>),
     cancel: Option<&CancellationToken>,
@@ -606,8 +609,29 @@ async fn load_pages(
                     response = request => response,
                     _ = token.cancelled() => return Ok(false),
                 },
-            }
-            .map_err(Arc::new)?;
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    if !cancel.is_some_and(CancellationToken::is_cancelled)
+                        && input.cursor.as_deref() == Some(page.cursor.as_str())
+                        && managed_history_cursor(&page.cursor).is_some()
+                        && error.declared().is_some_and(|declared| {
+                            declared.status == 400 && declared.tag.as_deref() == Some("ProteusHistoryCursorStale")
+                        })
+                    {
+                        let (id, rejected) = (session.clone(), page.clone());
+                        let _ = remote
+                            .call(move |data| {
+                                data.write_effects(|store, effects| {
+                                    store.state.stale_history_page(&id, &rejected, token, effects);
+                                })
+                            })
+                            .await;
+                    }
+                    return Err(Arc::new(error));
+                }
+            };
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Ok(false);
             }

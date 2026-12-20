@@ -216,6 +216,7 @@ impl State {
         self.ended.shift_remove(&key);
         self.ended.insert(key);
         self.sessions[key].incarnation = token;
+        self.sessions[key].archive_hint = Default::default();
         if self.ended.len() > DELETED_LIMIT
             && let Some(oldest) = self.ended.shift_remove_index(0)
         {

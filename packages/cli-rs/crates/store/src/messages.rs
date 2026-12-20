@@ -9,8 +9,8 @@ use std::sync::Arc;
 use crate::changes::Touched;
 use crate::core::{Delta, Effect, Head, Ticket};
 use crate::driver::Window;
-use crate::sessions::{Anchor, SessionKey};
-use crate::state::{Error, OVERLAY_LIMIT, State};
+use crate::sessions::{Anchor, ArchiveHint, ArchiveRefresh, Life, SessionKey};
+use crate::state::{Error, OVERLAY_LIMIT, SessionStatus, State};
 
 /// Sizes of the older pages that a new read of the newest page may read to reach the loaded history
 /// (`bridgePageLimits`). They grow: a short gap costs one small page, and the longest gap closed costs three requests.
@@ -653,7 +653,7 @@ impl State {
     /// `durable.seq`).
     fn history_for_head<'a>(&'a self, session: &SessionID, read: &'a HeadRead) -> Option<HeadHistory<'a>> {
         let record = self.sessions.get(session)?;
-        if read.overflowed {
+        if read.overflowed || read.archive_rebase {
             return None;
         }
         let transcript = record.transcript.as_ref()?;
@@ -1427,6 +1427,7 @@ fn last_reasoning(assistant: &mut SessionMessageAssistant) -> Option<&mut Sessio
 #[derive(Default)]
 pub(crate) struct HeadRead {
     ticket: u64,
+    archive_rebase: bool,
     created: Vec<(String, i64)>,
     edits: Vec<Arc<V2Event>>,
     overflowed: bool,
@@ -1480,11 +1481,88 @@ fn edit_session(event: &V2Event) -> Option<&SessionID> {
 }
 
 impl State {
+    /// The managed bridge confirmed an older prefix behind a cursorless or tagged provisional head.
+    /// This is a hint, not a message, and must never create or reset a chat.
+    pub(crate) fn history_archive_ready(&mut self, session: &str, effects: &mut Vec<Effect>) {
+        self.queue_archive_refresh(session, ArchiveRefresh::Boot, effects);
+    }
+
+    fn queue_archive_refresh(&mut self, session: &str, target: ArchiveRefresh, effects: &mut Vec<Effect>) {
+        let Some(record) = self.sessions.get_mut(session).filter(|record| {
+            record.info.is_some()
+                && matches!(&record.life, Life::Known)
+                && ((record.anchored == Anchor::Live && record.transcript.is_some()) || record.head_read.is_some())
+                && target.matches(record.cursor.as_deref())
+                && record.newer.is_none()
+                && !record.reattaching
+                && record.window_read == 0
+        }) else {
+            return;
+        };
+        match record.archive_hint {
+            ArchiveHint::None => {}
+            ArchiveHint::Handled(prior) if matches!(target, ArchiveRefresh::Named(_)) && target != prior => {}
+            _ => return,
+        }
+        record.archive_hint = ArchiveHint::Waiting(target);
+        self.refresh_history_archive(session, effects);
+    }
+
+    /// A client that missed the hint can learn the same fact from the rejection of
+    /// its exact outstanding managed page. Other HTTP errors are not hints.
+    pub(crate) fn stale_history_page(
+        &mut self,
+        session: &SessionID,
+        page: &Page,
+        token: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(scope) = managed_history_cursor(&page.cursor) else { return };
+        if self.sessions.get(session).is_some_and(|record| {
+            record.incarnation == page.incarnation
+                && record.message_load == Some(token)
+                && record.cursor.as_deref() == Some(page.cursor.as_str())
+                && record.cursor_asc == page.asc
+        }) {
+            let target = match scope {
+                HistoryScope::Provisional(_) => ArchiveRefresh::Boot,
+                HistoryScope::Named(epoch) => ArchiveRefresh::Named(epoch),
+            };
+            self.queue_archive_refresh(session.as_str(), target, effects);
+        }
+    }
+
+    pub(crate) fn refresh_history_archive(&mut self, session: &str, effects: &mut Vec<Effect>) {
+        let Some(record) = self.sessions.get_mut(session).filter(|record| {
+            record.status != Some(SessionStatus::Running)
+                && record.newer.is_none()
+                && !record.reattaching
+                && record.window_read == 0
+        }) else {
+            return;
+        };
+        let ArchiveHint::Waiting(target) = record.archive_hint else { return };
+        if !target.matches(record.cursor.as_deref()) {
+            record.archive_hint = ArchiveHint::Handled(target);
+            return;
+        }
+        record.archive_hint = ArchiveHint::Reading(target);
+        record.head_read = None;
+        record.reads[crate::reads::SessionRead::Messages].invalidate();
+        if !effects.iter().any(|effect| matches!(effect, Effect::Messages(id) if id == &record.id)) {
+            effects.push(Effect::Messages(record.id.clone()));
+        }
+    }
+
     /// Begins a read of the newest transcript page of the session of `ticket`, opening a log of what overtakes it.
     pub(crate) fn begin_messages(&mut self, ticket: Ticket) -> Head {
         let read = self.token();
         let record = &mut self.sessions[ticket.session()];
-        record.head_read = Some(HeadRead { ticket: read, ..HeadRead::default() });
+        record.head_read = Some(HeadRead {
+            ticket: read,
+            archive_rebase: matches!(record.archive_hint, ArchiveHint::Reading(_)),
+            ..HeadRead::default()
+        });
         Head { ticket, session: record.id.clone(), read, incarnation: record.incarnation }
     }
 
@@ -1498,6 +1576,30 @@ impl State {
     ) {
         let session = &head.session;
         let read = HeadRead::take(self, session, head.read);
+        if let Some(record) = self.sessions.get_mut(session)
+            && let ArchiveHint::Reading(target) = record.archive_hint
+        {
+            let Some(read) = &read else { return };
+            if read.archive_rebase
+                && (record.status == Some(SessionStatus::Running) || record.window_read != 0 || record.newer.is_some())
+            {
+                record.archive_hint = if record.newer.is_some() || record.window_read != 0 {
+                    ArchiveHint::Handled(target)
+                } else {
+                    ArchiveHint::Waiting(target)
+                };
+                record.reads[crate::reads::SessionRead::Messages].invalidate();
+                return;
+            }
+            if read.archive_rebase {
+                // Neither a false (still cursorless) reply nor a failed read
+                // lets the same retired coordinate space keep asking.
+                record.archive_hint = ArchiveHint::Handled(target);
+                if result.is_ok() {
+                    record.cuts.clear();
+                }
+            }
+        }
         let pages = match result {
             Ok(pages) => pages,
             Err(error) => {
@@ -1596,7 +1698,12 @@ impl State {
     /// Begins an older-page load of `session` from its cursor, if any, registering it for joiners.
     pub(crate) fn begin_older(&mut self, session: &SessionID) -> Option<(u64, Page)> {
         let key = self.sessions.key(session)?;
-        let cursor = self.sessions[key].cursor.clone()?;
+        let record = &self.sessions[key];
+        let cursor = record.cursor.as_ref()?;
+        if record.archive_hint.fences(cursor) && record.newer.is_none() {
+            return None;
+        }
+        let cursor = cursor.clone();
         let token = self.token();
         let record = &mut self.sessions[key];
         // No view reads `messages_loading` (the transcript keeps its own flag), so it logs no change.
@@ -1611,6 +1718,14 @@ impl State {
         let record = self.sessions.get(session);
         let current = record.and_then(|session| session.cursor.as_ref());
         let incarnation = self.incarnation(session);
+        // Do not prepend a retired page or silently chase the new HEAD for
+        // a user gesture made against a retired coordinate space.
+        if let Some(scope) = managed_history_cursor(&page.cursor)
+            && (current.and_then(|cursor| managed_history_cursor(cursor)) != Some(scope)
+                || record.is_some_and(|record| record.archive_hint.fences(&page.cursor) && record.newer.is_none()))
+        {
+            return Some(None);
+        }
         if current == Some(&page.cursor) && incarnation == page.incarnation {
             return None;
         }
@@ -1651,6 +1766,54 @@ impl State {
         let Some(session) = self.sessions.get_mut(session) else { return };
         session.loading = false;
         session.message_load.take_if(|current| *current == token);
+    }
+}
+
+/// The managed bridge's cursor has an opt-in coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryScope {
+    Provisional(u128),
+    Named(u128),
+}
+
+pub(crate) fn managed_history_cursor(cursor: &str) -> Option<HistoryScope> {
+    let (offset, scope) = cursor.split_once('.')?;
+    let (direction, position) = offset.split_once('_')?;
+    if !matches!(direction, "ab" | "aa" | "db" | "da")
+        || position.is_empty()
+        || !position.bytes().all(|byte| byte.is_ascii_digit())
+        || position.parse::<usize>().is_err()
+    {
+        return None;
+    }
+    let epoch = scope.get(1..)?;
+    if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let epoch = epoch.parse().ok().filter(|epoch| *epoch != 0)?;
+    match scope.as_bytes()[0] {
+        b'p' => Some(HistoryScope::Provisional(epoch)),
+        b'n' => Some(HistoryScope::Named(epoch)),
+        _ => None,
+    }
+}
+
+impl ArchiveRefresh {
+    fn matches(self, cursor: Option<&str>) -> bool {
+        match (self, cursor, cursor.and_then(managed_history_cursor)) {
+            (Self::Boot, None, _) | (Self::Boot, Some(_), Some(HistoryScope::Provisional(_))) => true,
+            (Self::Named(expected), Some(_), Some(HistoryScope::Named(epoch))) => expected == epoch,
+            _ => false,
+        }
+    }
+}
+
+impl ArchiveHint {
+    fn fences(self, cursor: &str) -> bool {
+        match self {
+            Self::Waiting(target) | Self::Reading(target) => target.matches(Some(cursor)),
+            _ => false,
+        }
     }
 }
 
@@ -1956,6 +2119,238 @@ mod tests {
         assert!(!state.has_more_messages(&session) && matches!(effects[..], [Effect::Messages(_)]));
     }
 
+    fn archive_hint(session: &str, hint: &str) -> V2Event {
+        serde_json::from_value(serde_json::json!({
+            "id": hint, "type": "proteus.history.archive_ready", "data": { "sessionID": session }
+        }))
+        .unwrap()
+    }
+
+    fn archive_session() -> (State, SessionID, Ticket) {
+        let (mut state, session) = (State::default(), SessionID::from("ses_cold"));
+        state.remember(SessionInfo { id: session.clone(), ..Default::default() });
+        state.transcript_mut(&session).append(message("same"));
+        let key = state.sessions.key(&session).unwrap();
+        state.sessions[key].anchored = Anchor::Live;
+        (
+            state,
+            session,
+            Ticket { key: crate::reads::ReadKey::Session(key, crate::reads::SessionRead::Messages), token: 1 },
+        )
+    }
+
+    #[test]
+    fn archive_hint_installs_fresh_cursor_even_when_head_ids_overlap() {
+        let (mut state, session, ticket) = archive_session();
+        let key = state.transcript(&session).unwrap().key("same").unwrap();
+        let stale = state.begin_messages(ticket);
+        let mut effects = Vec::new();
+        let event = archive_hint(session.as_str(), "evt_archive");
+        state.apply(&event, &mut effects);
+        state.apply(&event, &mut effects);
+        assert!(matches!(&effects[..], [Effect::Messages(id)] if id == &session));
+        let pages = |next| HeadPages { data: vec![message("same")], next, previous: None, refreshed: HashMap::new() };
+        state.complete_messages(stale, Ok(pages(None)), &mut effects);
+        let head = state.begin_messages(ticket);
+        state.complete_messages(head, Ok(pages(Some("db_12".into()))), &mut effects);
+        assert_eq!(state.older_messages(&session), Some(("db_12", false)));
+        assert_eq!(state.transcript(&session).unwrap().key("same"), Some(key));
+        state.apply(&archive_hint(session.as_str(), "evt_different"), &mut effects);
+        assert_eq!(effects.len(), 1);
+    }
+
+    #[test]
+    fn archive_hint_waits_for_idle_and_ignores_other_or_detached_sessions() {
+        let (mut state, session, ticket) = archive_session();
+        let mut effects = Vec::new();
+        state.apply(&archive_hint("ses_foreign", "evt_foreign"), &mut effects);
+        assert!(state.sessions.get("ses_foreign").is_none());
+        let event = archive_hint(session.as_str(), "evt_archive");
+        state.sessions.get_mut(&session).unwrap().newer = Some(("da_5".into(), false));
+        state.apply(&event, &mut effects);
+        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::None);
+        state.sessions.get_mut(&session).unwrap().newer = None;
+        state.set_status(&session, SessionStatus::Running);
+        state.apply(&event, &mut effects);
+        assert!(effects.is_empty());
+        assert!(state.sessions.get(&session).unwrap().archive_hint == ArchiveHint::Waiting(ArchiveRefresh::Boot));
+        state.set_status(&session, SessionStatus::Idle);
+        state.refresh_history_archive(session.as_str(), &mut effects);
+        let fresh = state.begin_messages(ticket);
+        state.set_status(&session, SessionStatus::Running);
+        state.complete_messages(
+            fresh,
+            Ok(HeadPages {
+                data: vec![message("new")],
+                next: Some("db_3".into()),
+                previous: None,
+                refreshed: HashMap::new(),
+            }),
+            &mut effects,
+        );
+        assert!(state.message(&session, "same").is_some());
+        assert!(state.message(&session, "new").is_none());
+        assert!(!state.has_more_messages(&session));
+    }
+
+    #[test]
+    fn archive_hint_fences_the_first_head_before_any_transcript_was_loaded() {
+        let (mut state, session, ticket) = archive_session();
+        let record = state.sessions.get_mut(&session).unwrap();
+        record.transcript = None;
+        record.anchored = Anchor::None;
+        let stale = state.begin_messages(ticket);
+        let mut effects = Vec::new();
+        state.apply(&archive_hint(session.as_str(), "evt_during_first_head"), &mut effects);
+        state.complete_messages(
+            stale,
+            Ok(HeadPages { data: vec![message("provisional")], next: None, previous: None, refreshed: HashMap::new() }),
+            &mut effects,
+        );
+        assert!(state.transcript(&session).is_none());
+        assert!(matches!(&effects[..], [Effect::Messages(id)] if id == &session));
+        let fresh = state.begin_messages(ticket);
+        state.complete_messages(
+            fresh,
+            Ok(HeadPages {
+                data: vec![message("confirmed")],
+                next: Some("db_5".into()),
+                previous: None,
+                refreshed: HashMap::new(),
+            }),
+            &mut effects,
+        );
+        assert!(state.message(&session, "confirmed").is_some());
+        assert_eq!(state.older_messages(&session), Some(("db_5", false)));
+    }
+
+    #[test]
+    fn a_cursorless_archive_reply_does_not_loop_on_distinct_hint_ids() {
+        let (mut state, session, ticket) = archive_session();
+        let mut effects = Vec::new();
+        state.apply(&archive_hint(session.as_str(), "evt_once"), &mut effects);
+        let head = state.begin_messages(ticket);
+        state.complete_messages(
+            head,
+            Ok(HeadPages { data: vec![message("same")], next: None, previous: None, refreshed: HashMap::new() }),
+            &mut effects,
+        );
+        assert!(!state.has_more_messages(&session));
+        state.apply(&archive_hint(session.as_str(), "evt_distinct"), &mut effects);
+        assert_eq!(effects.len(), 1);
+    }
+
+    #[test]
+    fn retired_provisional_page_neither_prepends_nor_retries_a_confirmed_cursor() {
+        let (mut state, session, ticket) = archive_session();
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
+        let (token, old) = state.begin_older(&session).unwrap();
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_2.p7".into());
+        assert_eq!(state.page_moved(&session, &old).flatten().unwrap().cursor, "db_2.p7");
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
+        let mut effects = Vec::new();
+        state.stale_history_page(&session, &old, token + 1, &mut effects);
+        assert!(effects.is_empty());
+        state.apply(&archive_hint(session.as_str(), "evt_new_head"), &mut effects);
+        assert!(state.begin_older(&session).is_none());
+        let page = || Older { fetched: vec![message("old")], cuts: vec![], next: None, keep: None };
+        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
+        let head = state.begin_messages(ticket);
+        state.complete_messages(
+            head,
+            Ok(HeadPages {
+                data: vec![message("same")],
+                next: Some("db_18.n8".into()),
+                previous: None,
+                refreshed: HashMap::new(),
+            }),
+            &mut effects,
+        );
+        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
+        assert!(state.message(&session, "old").is_none());
+        assert_eq!(state.older_messages(&session), Some(("db_18.n8", false)));
+    }
+
+    #[test]
+    fn failed_archive_head_does_not_disable_a_still_valid_provisional_page() {
+        let (mut state, session, ticket) = archive_session();
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.p7".into());
+        let mut effects = Vec::new();
+        state.apply(&archive_hint(session.as_str(), "evt_failed"), &mut effects);
+        assert!(state.begin_older(&session).is_none());
+        let head = state.begin_messages(ticket);
+        state.complete_messages(
+            head,
+            Err(Arc::new(opencode_api::error::Error::Transport("offline".into()))),
+            &mut effects,
+        );
+        let (_, current) = state.begin_older(&session).unwrap();
+        let page = Older { fetched: vec![message("older")], cuts: vec![], next: None, keep: None };
+        assert!(state.complete_older(&session, &current, page).is_none());
+        assert!(state.message(&session, "older").is_some());
+        state.apply(&archive_hint(session.as_str(), "evt_duplicate"), &mut effects);
+        assert_eq!(effects.len(), 1);
+    }
+
+    #[test]
+    fn named_retirement_coalesces_by_epoch_and_fences_an_old_success_while_active() {
+        let (mut state, session, ticket) = archive_session();
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.n8".into());
+        // Boot already succeeded. A named source can still need its own repair.
+        state.sessions.get_mut(&session).unwrap().archive_hint = ArchiveHint::Handled(ArchiveRefresh::Boot);
+        let (token, old) = state.begin_older(&session).unwrap();
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_2.n8".into());
+        assert_eq!(state.page_moved(&session, &old).flatten().unwrap().cursor, "db_2.n8");
+        state.sessions.get_mut(&session).unwrap().cursor = Some("db_3.n8".into());
+        state.set_status(&session, SessionStatus::Running);
+        let mut effects = Vec::new();
+        state.stale_history_page(&session, &old, token, &mut effects);
+        assert!(effects.is_empty());
+        let page = || Older { fetched: vec![message("retired")], cuts: vec![], next: None, keep: None };
+        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
+        assert!(state.message(&session, "same").is_some());
+        state.set_status(&session, SessionStatus::Idle);
+        state.refresh_history_archive(session.as_str(), &mut effects);
+        assert!(matches!(effects.as_slice(), [Effect::Messages(id)] if id == &session));
+        // The real driver drains the prior turn's effect before beginning its read.
+        effects.clear();
+        let head = state.begin_messages(ticket);
+        state.complete_messages(
+            head,
+            Ok(HeadPages {
+                data: vec![message("same")],
+                next: Some("db_8.n9".into()),
+                previous: None,
+                refreshed: HashMap::new(),
+            }),
+            &mut effects,
+        );
+        assert!(matches!(state.complete_older(&session, &old, page()), Some(None)));
+        let (token, current) = state.begin_older(&session).unwrap();
+        state.stale_history_page(&session, &current, token, &mut effects);
+        assert!(matches!(effects.as_slice(), [Effect::Messages(id)] if id == &session));
+        effects.clear();
+        let head = state.begin_messages(ticket);
+        state.complete_messages(
+            head,
+            Ok(HeadPages {
+                data: vec![message("same")],
+                next: Some("db_8.n9".into()),
+                previous: None,
+                refreshed: HashMap::new(),
+            }),
+            &mut effects,
+        );
+        // A false recovery does not lead to polling or forbid explicit reads of a valid token.
+        let (token, current) = state.begin_older(&session).unwrap();
+        state.stale_history_page(&session, &current, token, &mut effects);
+        assert!(effects.is_empty());
+        assert!(matches!(
+            state.sessions.get(&session).unwrap().archive_hint,
+            ArchiveHint::Handled(ArchiveRefresh::Named(9))
+        ));
+    }
+
     fn message(id: &str) -> SessionMessageInfo {
         serde_json::from_value(serde_json::json!({ "id": id, "type": "user", "text": "", "time": { "created": 1 } }))
             .unwrap()
@@ -2039,26 +2434,37 @@ mod tests {
             .iter()
             .map(|&(id, status, uri)| {
                 let content = vec![ToolContent::File(ToolFileContent {
-                    uri: uri.into(), mime: "image/png".into(), ..Default::default()
+                    uri: uri.into(),
+                    mime: "image/png".into(),
+                    ..Default::default()
                 })];
                 let state = match status {
                     "error" => SessionMessageAssistantToolState::Error(SessionMessageToolStateError {
-                        content: Some(content), ..Default::default()
+                        content: Some(content),
+                        ..Default::default()
                     }),
                     "no-file-error" => SessionMessageAssistantToolState::Error(Default::default()),
                     "running" => SessionMessageAssistantToolState::Running(Default::default()),
                     _ => SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
-                        content, ..Default::default()
+                        content,
+                        ..Default::default()
                     }),
                 };
                 SessionMessageAssistantContentItem::Tool(SessionMessageAssistantTool {
-                    r#type: Default::default(), id: id.into(), name: "fixture".into(), executed: None,
-                    native: None, state, time: Default::default(),
+                    r#type: Default::default(),
+                    id: id.into(),
+                    name: "fixture".into(),
+                    executed: None,
+                    native: None,
+                    state,
+                    time: Default::default(),
                 })
             })
             .collect();
         SessionMessageInfo::Assistant(SessionMessageAssistant {
-            id: SessionMessageID("msg_fixture".into()), content, ..Default::default()
+            id: SessionMessageID("msg_fixture".into()),
+            content,
+            ..Default::default()
         })
     }
 
@@ -2071,7 +2477,8 @@ mod tests {
 
     #[test]
     fn restoring_tool_file_data_moves_the_latest_payload_after_its_last_target() {
-        let (mut state, session, message) = (State::default(), SessionID::from("ses_fixture"), SessionMessageID("msg_fixture".into()));
+        let (mut state, session, message) =
+            (State::default(), SessionID::from("ses_fixture"), SessionMessageID("msg_fixture".into()));
         let placeholder = "data:image/png;base64,";
         state.transcript_mut(&session).append(restore_assistant(&[
             ("duplicate", "completed", placeholder),
@@ -2098,12 +2505,15 @@ mod tests {
         assert_eq!(restored_uri(restored, 0), Some(newest.as_str()));
         assert_eq!(restored_uri(restored, 1), Some(newest.as_str()));
         assert_ne!(restored_uri(restored, 0).unwrap().as_ptr(), last_source);
-        assert_eq!(restored_uri(restored, 1).unwrap().as_ptr(), last_source, "last recipient keeps the fetched allocation");
+        assert_eq!(
+            restored_uri(restored, 1).unwrap().as_ptr(),
+            last_source,
+            "last recipient keeps the fetched allocation"
+        );
         assert_eq!(restored_uri(restored, 2), Some("data:image/png;base64,unchanged"));
         assert_eq!(restored_uri(restored, 3), Some(placeholder));
         assert_eq!(restored_uri(restored, 4), Some(placeholder));
         assert_eq!(restored_uri(restored, 5), Some(newest.as_str()));
         assert_eq!(restored_uri(restored, 5).unwrap().as_ptr(), unique_source);
     }
-
 }

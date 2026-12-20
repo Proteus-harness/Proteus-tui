@@ -427,3 +427,235 @@ async fn a_committed_revert_older_than_the_loaded_history_reads_it_again() {
     wait(|| setup.ids() == note_ids(&notes(1, 4))).await;
     assert_eq!(setup.requests(), vec!["message?limit=20&order=desc"]);
 }
+// Append to Store tests/all/history.rs in a disposable source tree.
+// Scripted Transport exercises real Client request encoding and Store driver, not a TCP listener or UI.
+#[tokio::test(flavor = "local")]
+async fn archive_ready_rechecks_one_head_then_the_reader_can_request_an_older_page() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ready = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let input = ready.clone();
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            let input = input.clone();
+            let log = log.clone();
+            async move {
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({ "data": session_json() }));
+                }
+                if req.path != format!("/api/session/{SESSION}/message") {
+                    return ok(json!({ "data": [] }));
+                }
+                let cursor = req.param("cursor").map(str::to_owned);
+                log.lock().unwrap().push((req.path.clone(), cursor.clone()));
+                let (messages, cursor) = if cursor.as_deref() == Some("db_2") {
+                    (notes(1, 2).into_iter().rev().collect::<Vec<_>>(), json!({}))
+                } else if input.load(Ordering::Acquire) {
+                    (notes(3, 4).into_iter().rev().collect::<Vec<_>>(), json!({ "next": "db_2" }))
+                } else {
+                    (notes(3, 4).into_iter().rev().collect::<Vec<_>>(), json!({}))
+                };
+                ok(json!({ "data": messages, "cursor": cursor }))
+            }
+        }),
+        Options::default(),
+    );
+    let session = session_id();
+    data.session_sync(&session, false).await.unwrap();
+    data.message_sync(&session).await.unwrap();
+    assert!(!data.read(|state| state.has_more_messages(&session)));
+    data.message_load_more(&session, Default::default()).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let hint =
+        json!({ "id": "evt_archive", "type": "proteus.history.archive_ready", "data": { "sessionID": SESSION } });
+    ready.store(true, Ordering::Release);
+    emit(&data, hint.clone());
+    emit(&data, hint);
+    wait(|| data.read(|state| state.has_more_messages(&session))).await;
+    data.message_load_more(&session, Default::default()).await.unwrap();
+    let got = data.read(|state| state.messages(&session).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>());
+    assert_eq!(got, note_ids(&notes(1, 4)));
+    assert_eq!(
+        requests.lock().unwrap().iter().map(|(_, c)| c.as_deref()).collect::<Vec<_>>(),
+        [None, None, Some("db_2")]
+    );
+}
+// Append to the exact Store tests/all/history.rs in the W81 disposable source.
+fn cursor_conflict_driver() -> (Data, Arc<std::sync::atomic::AtomicUsize>, Log<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stage = Arc::new(AtomicUsize::new(0));
+    let requests = Log::default();
+    let (stage_for_server, log) = (stage.clone(), requests.clone());
+    let store = data(
+        handler(move |req: Req| {
+            let (stage, log) = (stage_for_server.clone(), log.clone());
+            async move {
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({"data":session_json()}));
+                }
+                if req.path != format!("/api/session/{SESSION}/message") {
+                    return ok(json!({"data":[]}));
+                }
+                let cursor = req.param("cursor");
+                let order = req.param("order");
+                log.push(cursor.or(order).unwrap_or("head").to_owned());
+                let stage = stage.load(Ordering::Acquire);
+                if let Some(cursor) = cursor {
+                    if cursor.ends_with(".p7") {
+                        let tag = if stage == 1 { "OtherBadRequest" } else { "ProteusHistoryCursorStale" };
+                        return Reply::Json(400, json!({"_tag":tag, "message":"History changed; go to End"}));
+                    }
+                    assert_eq!(cursor, "db_2.n8");
+                    return ok(json!({"data":[note(2),note(1)],"cursor":{}}));
+                }
+                if order == Some("asc") {
+                    return ok(json!({"data":notes(1,60), "cursor":{"next":"aa_60.p7"}}));
+                }
+                let cursor = if stage >= 2 { "db_2.n8" } else { "db_2.p7" };
+                ok(json!({"data":[note(4),note(3)],"cursor":{"next":cursor}}))
+            }
+        }),
+        Options::default(),
+    );
+    (store, stage, requests)
+}
+
+#[tokio::test(flavor = "local")]
+async fn only_exact_managed_cursor_rejection_refreshes_the_attached_head() {
+    use std::sync::atomic::Ordering;
+    let (store, stage, requests) = cursor_conflict_driver();
+    let id = session_id();
+    store.session_sync(&id, false).await.unwrap();
+    store.message_sync(&id).await.unwrap();
+    stage.store(1, Ordering::Release);
+    let error = store.message_load_more(&id, Default::default()).await.unwrap_err();
+    assert_eq!(error.reason(), "OtherBadRequest");
+    assert_eq!(store.read(|s| s.older_messages(&id).unwrap().0.to_owned()), "db_2.p7");
+    stage.store(2, Ordering::Release);
+    let error = store.message_load_more(&id, Default::default()).await.unwrap_err();
+    assert_eq!(error.reason(), "ProteusHistoryCursorStale");
+    wait(|| store.read(|s| s.older_messages(&id).is_some_and(|(cursor, _)| cursor == "db_2.n8"))).await;
+    assert_eq!(std::mem::take(&mut *requests.0.lock().unwrap()), ["desc", "db_2.p7", "db_2.p7", "desc"]);
+    store.message_load_more(&id, Default::default()).await.unwrap();
+    let got = store.read(|s| s.messages(&id).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>());
+    assert_eq!(got, note_ids(&notes(1, 4)));
+    assert_eq!(std::mem::take(&mut *requests.0.lock().unwrap()), ["db_2.n8"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn detached_rejection_leaves_the_window_until_explicit_end() {
+    use opencode_store::Window;
+    use std::sync::atomic::Ordering;
+    let (store, stage, requests) = cursor_conflict_driver();
+    let id = session_id();
+    store.session_sync(&id, false).await.unwrap();
+    store.message_sync(&id).await.unwrap();
+    assert!(store.message_window(&id, Window::First, None).await.unwrap());
+    let before = store.read(|s| s.messages(&id).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>());
+    assert_eq!(before, note_ids(&notes(1, 60)));
+    stage.store(2, Ordering::Release);
+    let hint = json!({"type":"proteus.history.archive_ready", "id":"evt_ready","data":{"sessionID":SESSION}});
+    emit(&store, hint);
+    let error = store.message_window(&id, Window::Newer, None).await.unwrap_err();
+    assert_eq!(error.reason(), "ProteusHistoryCursorStale");
+    assert!(store.read(|s| s.has_newer_messages(&id)));
+    assert_eq!(store.read(|s| s.messages(&id).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>()), before);
+    assert_eq!(std::mem::take(&mut *requests.0.lock().unwrap()), ["desc", "asc", "aa_60.p7"]);
+    store.message_latest(&id).await.unwrap();
+    assert!(!store.read(|s| s.has_newer_messages(&id)));
+    assert_eq!(
+        store.read(|s| s.messages(&id).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>()),
+        note_ids(&notes(3, 4))
+    );
+    assert_eq!(std::mem::take(&mut *requests.0.lock().unwrap()), ["desc"]);
+}
+// Append to Store tests/all/history.rs in a disposable exact #191+W82 build.
+fn named_conflict_driver() -> (Data, Arc<std::sync::atomic::AtomicUsize>, Log<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stage = Arc::new(AtomicUsize::new(0));
+    let requests = Log::default();
+    let (remote_stage, log) = (stage.clone(), requests.clone());
+    let store = data(
+        handler(move |req: Req| {
+            let (stage, log) = (remote_stage.clone(), log.clone());
+            async move {
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({"data":session_json()}));
+                }
+                if req.path != format!("/api/session/{SESSION}/message") {
+                    return ok(json!({"data":[]}));
+                }
+                let cursor = req.param("cursor");
+                let order = req.param("order");
+                let stage = stage.load(Ordering::Acquire);
+                log.push(cursor.or(order).unwrap_or("head").to_owned());
+                if let Some(cursor) = cursor {
+                    assert!(matches!(cursor, "db_2.n8" | "db_2.n9" | "aa_60.n8"));
+                    let tag = if stage == 1 { "OtherBadRequest" } else { "ProteusHistoryCursorStale" };
+                    return Reply::Json(400, json!({"_tag":tag, "message":"History changed; go to End"}));
+                }
+                if order == Some("asc") {
+                    return ok(json!({"data":notes(1,60), "cursor":{"next":"aa_60.n8"}}));
+                }
+                let cursor = if stage >= 2 { "db_2.n9" } else { "db_2.n8" };
+                ok(json!({"data":[note(4),note(3)],"cursor":{"next":cursor}}))
+            }
+        }),
+        Options::default(),
+    );
+    (store, stage, requests)
+}
+
+#[tokio::test(flavor = "local")]
+async fn exact_named_cursor_rejection_once_per_current_retired_epoch() {
+    use std::sync::atomic::Ordering;
+    let (store, stage, requests) = named_conflict_driver();
+    let id = session_id();
+    store.session_sync(&id, false).await.unwrap();
+    store.message_sync(&id).await.unwrap();
+    stage.store(1, Ordering::Release);
+    assert_eq!(store.message_load_more(&id, Default::default()).await.unwrap_err().reason(), "OtherBadRequest");
+    assert_eq!(requests.get(), ["desc", "db_2.n8"]);
+    stage.store(2, Ordering::Release);
+    assert_eq!(
+        store.message_load_more(&id, Default::default()).await.unwrap_err().reason(),
+        "ProteusHistoryCursorStale"
+    );
+    wait(|| store.read(|s| s.older_messages(&id).is_some_and(|(cursor, _)| cursor == "db_2.n9"))).await;
+    assert_eq!(requests.get(), ["desc", "db_2.n8", "db_2.n8", "desc"]);
+    assert_eq!(
+        store.message_load_more(&id, Default::default()).await.unwrap_err().reason(),
+        "ProteusHistoryCursorStale"
+    );
+    wait(|| store.read(|s| s.messages_read(&id))).await;
+    assert_eq!(requests.get(), ["desc", "db_2.n8", "db_2.n8", "desc", "db_2.n9", "desc"]);
+    assert_eq!(
+        store.message_load_more(&id, Default::default()).await.unwrap_err().reason(),
+        "ProteusHistoryCursorStale"
+    );
+    assert!(store.read(|s| s.messages_read(&id)));
+    assert_eq!(requests.get(), ["desc", "db_2.n8", "db_2.n8", "desc", "db_2.n9", "desc", "db_2.n9"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn detached_named_cursor_rejection_keeps_the_old_window_until_end() {
+    use opencode_store::Window;
+    use std::sync::atomic::Ordering;
+    let (store, stage, requests) = named_conflict_driver();
+    let id = session_id();
+    store.session_sync(&id, false).await.unwrap();
+    store.message_sync(&id).await.unwrap();
+    assert!(store.message_window(&id, Window::First, None).await.unwrap());
+    let rows = || store.read(|s| s.messages(&id).iter().map(|row| row.id().to_owned()).collect::<Vec<_>>());
+    assert_eq!(rows(), note_ids(&notes(1, 60)));
+    stage.store(2, Ordering::Release);
+    assert_eq!(store.message_window(&id, Window::Newer, None).await.unwrap_err().reason(), "ProteusHistoryCursorStale");
+    assert!(store.read(|s| s.has_newer_messages(&id)));
+    assert_eq!(rows(), note_ids(&notes(1, 60)));
+    assert_eq!(requests.get(), ["desc", "asc", "aa_60.n8"]);
+    store.message_latest(&id).await.unwrap();
+    assert!(!store.read(|s| s.has_newer_messages(&id)));
+    assert_eq!(rows(), note_ids(&notes(3, 4)));
+    assert_eq!(requests.get(), ["desc", "asc", "aa_60.n8", "desc"]);
+}

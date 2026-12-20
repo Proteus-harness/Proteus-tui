@@ -380,6 +380,14 @@ impl State {
 impl State {
     /// Applies one event (newly captured by the driver, or replayed from a completed head read).
     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
+        if let V2Event::Unknown(raw) = event
+            && raw["type"].as_str() == Some("proteus.history.archive_ready")
+        {
+            if let Some(session) = raw["data"]["sessionID"].as_str().filter(|session| !session.is_empty()) {
+                self.history_archive_ready(session, effects);
+            }
+            return;
+        }
         if let Some(delta) = Delta::of(event) {
             return self.apply_delta(delta);
         }

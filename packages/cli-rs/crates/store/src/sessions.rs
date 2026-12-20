@@ -55,6 +55,22 @@ pub(crate) enum Anchor {
     Prefix(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveRefresh {
+    Boot,
+    Named(u128),
+}
+
+/// One recovery at a time, remembering the last completed coordinate space.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ArchiveHint {
+    #[default]
+    None,
+    Waiting(ArchiveRefresh),
+    Reading(ArchiveRefresh),
+    Handled(ArchiveRefresh),
+}
+
 /// Everything the store holds of one session.
 #[derive(Default)]
 pub(crate) struct Session {
@@ -97,6 +113,8 @@ pub(crate) struct Session {
     pub(crate) pending_read: Option<(u64, IndexMap<String, PendingUpdate>)>,
     /// The head read in flight, with what overtook it.
     pub(crate) head_read: Option<HeadRead>,
+    /// A private archive-ready hint waits until the running turn settles.
+    pub(crate) archive_hint: ArchiveHint,
     /// The token of the older-page load in flight.
     pub(crate) message_load: Option<u64>,
     /// The token of the last admission: each admission waits for the previous one to settle.
@@ -229,6 +247,7 @@ impl Session {
             dirty,
             pending_read,
             head_read,
+            archive_hint: _,
             message_load,
             sending,
             compacting,
@@ -856,6 +875,7 @@ impl State {
             self.invalidate(Read::Session(id.as_str(), SessionRead::Messages));
             effects.push(Effect::Messages(id.clone()));
         }
+        self.refresh_history_archive(id.as_str(), effects);
         // An event can overtake the first read; revalidate when that read is still active.
         self.revalidate(id, effects);
     }
