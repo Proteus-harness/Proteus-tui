@@ -860,7 +860,7 @@ impl Transcript {
         let near = grouping::rows_after(&model.weights, model.window_end(), BACKFILL_CHUNK) >= model.specs.len();
         drop(model);
         if near {
-            inner.load_newer(tui, |_, _| {});
+            inner.load_newer(tui, None::<fn(&Tui, bool)>);
         }
         grew
     }
@@ -868,7 +868,7 @@ impl Transcript {
     /// Loads the next newer page while the loaded messages stop short of the tail, or waits for the one loading, then
     /// runs `done` with whether it published. Returns whether a page loads.
     pub fn load_newer(&self, tui: &Tui, done: impl FnOnce(&Tui, bool) + 'static) -> bool {
-        self.0.load_newer(tui, done)
+        self.0.load_newer(tui, Some(done))
     }
 
     /// Forgets the newer read a cancel ended, and the callers waiting for it, so the next [`Self::load_newer`] reads.
@@ -2239,13 +2239,16 @@ impl Inner {
     /// Loads the next newer page while the loaded messages stop short of the tail, or waits for the one loading, then
     /// runs `done` with whether it published (`End`, a cancel or another window read ends it). Returns whether a page
     /// loads. Past [`opencode_store::MAX_MESSAGES`], the oldest pages a page above the mounted rows drop.
-    fn load_newer(&self, tui: &Tui, done: impl FnOnce(&Tui, bool) + 'static) -> bool {
+    fn load_newer(&self, tui: &Tui, done: Option<impl FnOnce(&Tui, bool) + 'static>) -> bool {
         let Some(session) = self.model.borrow().session.clone() else { return false };
         if !tui.data.read(|state| state.has_newer_messages(&session)) {
             return false;
         }
         if let Some((_, waiters)) = &mut self.model.borrow_mut().loading_newer {
-            waiters.push(Box::new(done));
+            // Scroll prefetches have no continuation; do not retain one for every input tick.
+            if let Some(done) = done {
+                waiters.push(Box::new(done));
+            }
             return true;
         }
         let keep = self.keep(tui);
@@ -2269,7 +2272,9 @@ impl Inner {
                     tui.toasts.error(error.tui_message());
                 }
                 let published = result.is_ok_and(|published| published);
-                done(&tui, published);
+                if let Some(done) = done {
+                    done(&tui, published);
+                }
                 waiters.into_iter().for_each(|waiter| waiter(&tui, published));
             }),
         );
@@ -3097,6 +3102,109 @@ mod tests {
             message["tokens"] = json!({ "input": 1, "output": 1, "reasoning": 0, "cache": { "read": 0, "write": 0 } });
         }
         message
+    }
+
+    #[test]
+    fn a_slow_newer_page_keeps_only_real_scroll_continuations() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use opencode_api::client::Client;
+        use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+        use opencode_local::cli_config::{Info, Resolved};
+        use opentui::testing::TestApp;
+        use tokio::sync::Semaphore;
+
+        struct Server {
+            newer: AtomicUsize,
+            gate: Semaphore,
+        }
+        impl Transport for Server {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+                Box::pin(async move {
+                    let mut status = 404;
+                    let mut body = json!({ "_tag": "NotFound", "message": "unused fixture route" });
+                    if request.method == "GET" && request.url.path() == "/api/session/ses_pages/message" {
+                        let page = request.url.query_pairs()
+                            .find_map(|(key, value)| (key == "cursor").then(|| value.into_owned()));
+                        let start = match page.as_deref() {
+                            None => 0,
+                            Some("next") => {
+                                self.newer.fetch_add(1, Ordering::SeqCst);
+                                self.gate.acquire().await.unwrap().forget();
+                                opencode_store::PAGE_SIZE
+                            }
+                            _ => panic!("unexpected page: {page:?}"),
+                        };
+                        let rows: Vec<_> = (start..start + opencode_store::PAGE_SIZE)
+                            .map(|i| json!({ "id": format!("msg_{i}"), "type": "user",
+                                            "text": format!("Row {i}"), "time": { "created": i } }))
+                            .collect();
+                        let next = if start == 0 { "next" } else { "later" };
+                        body = json!({ "data": rows, "cursor": { "next": next } });
+                        status = 200;
+                    }
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    Ok(Response {
+                        status,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: Box::pin(futures_util::stream::once(async move { Ok(bytes.into()) })),
+                    })
+                })
+            }
+        }
+
+        let server = Arc::new(Server { newer: AtomicUsize::new(0), gate: Semaphore::new(0) });
+        let app = TestApp::new(80, 25);
+        let tui = crate::app::mount(
+            &app,
+            crate::app::Deps {
+                client: Client::with_transport("http://localhost:4096", server.clone()).unwrap(),
+                directory: "/work".into(),
+                config: Resolved::new(Info::default(), |_| None),
+                roots: None,
+                route: Route::Home,
+                continue_: false,
+                events: false,
+                builtins: Vec::new(),
+            },
+        );
+        let session = SessionID("ses_pages".into());
+        tui.data.remember(serde_json::from_value(json!({
+            "id": session, "projectID": "project", "cost": 0,
+            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": 1, "updated": 1 }, "location": { "directory": "/work" },
+        })).unwrap());
+        let window = tui.data.message_window(&session, Window::First, None);
+        let opened = Rc::new(Cell::new(false));
+        let published = opened.clone();
+        app.spawn(window, move |_, outcome| published.set(outcome.unwrap()));
+        let wait = Duration::from_secs(5);
+        assert!(app.wait_until(wait, || opened.get()), "first page did not publish");
+        assert!(tui.data.read(|state| state.has_newer_messages(&session)));
+
+        let transcript = Transcript::new(&tui);
+        transcript.0.model.borrow_mut().session = Some(session.clone());
+        transcript.0.render_window(&tui, |_| true);
+        transcript.reveal_newer(&tui);
+        assert!(app.wait_until(wait, || server.newer.load(Ordering::SeqCst) == 1), "next page did not start");
+
+        let continued = Rc::new(RefCell::new(Vec::new()));
+        for intent in 0..2 {
+            let continued = continued.clone();
+            assert!(transcript.load_newer(&tui, move |_, published| continued.borrow_mut().push((intent, published))));
+        }
+        for _ in 0..4096 {
+            transcript.reveal_newer(&tui);
+        }
+        let pending = transcript.0.model.borrow().loading_newer.as_ref().unwrap().1.len();
+        assert_eq!(pending, 2, "prefetch ticks must not retain continuations");
+
+        server.gate.add_permits(1);
+        assert!(app.wait_until(wait, || continued.borrow().len() == 2), "the two real continuations did not finish");
+        assert_eq!(continued.borrow().as_slice(), [(0, true), (1, true)]);
+        assert_eq!(server.newer.load(Ordering::SeqCst), 1);
+        assert_eq!(tui.data.read(|state| state.messages(&session).len()), 2 * opencode_store::PAGE_SIZE as usize);
     }
 
     #[test]

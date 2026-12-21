@@ -233,20 +233,21 @@ pub struct Todo {
 
 /// The items of a `todowrite` input; an unknown status reads as pending.
 pub fn parse_todos(value: &Value) -> Vec<Todo> {
-    let Some(items) = value.as_array() else { return Vec::new() };
-    items
-        .iter()
-        .filter_map(|item| {
-            let content = item.as_object()?.get("content")?.as_str().filter(|content| !content.is_empty())?;
-            let status = match item.get("status").and_then(Value::as_str) {
-                Some("in_progress") => TodoStatus::InProgress,
-                Some("completed") => TodoStatus::Completed,
-                Some("cancelled") => TodoStatus::Cancelled,
-                _ => TodoStatus::Pending,
-            };
-            Some(Todo { content: content.to_owned(), status })
-        })
-        .collect()
+    todo_rows(value).map(|(content, status)| Todo { content: content.to_owned(), status }).collect()
+}
+
+/// The visible todo rows, borrowed so a caller can compare them before retaining an owned list.
+pub fn todo_rows(value: &Value) -> impl Iterator<Item = (&str, TodoStatus)> {
+    value.as_array().into_iter().flatten().filter_map(|item| {
+        let content = item.as_object()?.get("content")?.as_str().filter(|content| !content.is_empty())?;
+        let status = match item.get("status").and_then(Value::as_str) {
+            Some("in_progress") => TodoStatus::InProgress,
+            Some("completed") => TodoStatus::Completed,
+            Some("cancelled") => TodoStatus::Cancelled,
+            _ => TodoStatus::Pending,
+        };
+        Some((content, status))
+    })
 }
 
 /// Read's model content is a JSON page envelope; this unwraps the human-facing text.

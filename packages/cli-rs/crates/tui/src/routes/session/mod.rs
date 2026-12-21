@@ -349,7 +349,13 @@ fn missing(tui: &Tui, id: &SessionID, task: Task<()>) {
             let message = match result {
                 Err(error) => {
                     tui.toasts.error(error.tui_message());
-                    if matches!(*error, opencode_api::error::Error::Transport(_)) {
+                    // The managed bridge reports resume/config/initial-history failures as
+                    // HTTP 400 ProteusError, not the 404 it returns for an absent chat.
+                    if matches!(*error, opencode_api::error::Error::Transport(_))
+                        || error.declared().is_some_and(|error| {
+                            error.status == 400 && error.tag.as_deref() == Some("ProteusError")
+                        })
+                    {
                         return;
                     }
                     None

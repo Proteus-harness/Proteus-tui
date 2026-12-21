@@ -171,9 +171,16 @@ struct RetryInner {
     app: App,
     root: View,
     text: Text,
-    retry: RefCell<Option<SessionMessageAssistantRetry>>,
+    retry: RefCell<Option<RetryDisplay>>,
     timer: Cell<Option<TimerId>>,
     this: Weak<RetryInner>,
+}
+
+/// Only the fields displayed by the countdown; raw response details stay in the transcript.
+struct RetryDisplay {
+    at: f64,
+    attempt: i64,
+    message: String,
 }
 
 impl Retry {
@@ -195,10 +202,21 @@ impl Retry {
     }
 
     fn update(&self, retry: Option<&SessionMessageAssistantRetry>) {
-        if self.0.retry.borrow().as_ref() == retry {
+        let same = match (self.0.retry.borrow().as_ref(), retry) {
+            (Some(current), Some(next)) => {
+                current.at == next.at && current.attempt == next.attempt && current.message == next.error.message
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
             return;
         }
-        *self.0.retry.borrow_mut() = retry.cloned();
+        *self.0.retry.borrow_mut() = retry.map(|retry| RetryDisplay {
+            at: retry.at,
+            attempt: retry.attempt,
+            message: retry.error.message.clone(),
+        });
         if let Some(timer) = self.0.timer.take() {
             self.0.app.cancel_timer(timer);
         }
@@ -236,11 +254,10 @@ impl RetryInner {
     }
 }
 
-/// Draw from the retained retry without copying the structured error payload.
-fn retry_text(retry: &SessionMessageAssistantRetry, now: f64) -> (u64, String) {
+fn retry_text(retry: &RetryDisplay, now: f64) -> (u64, String) {
     let seconds = ((retry.at - now) / 1000.0).ceil().max(0.0) as u64;
     let when = if seconds > 0 { format!("Retrying in {seconds}s") } else { "Retry due".to_owned() };
-    (seconds, format!("⚠ {when} · attempt {} · {}", retry.attempt, retry.error.message))
+    (seconds, format!("⚠ {when} · attempt {} · {}", retry.attempt, retry.message))
 }
 
 /// Keep the provider's time window and offer the model picker available in

@@ -2,6 +2,7 @@
 use freetype::{Face, Library, bitmap::PixelMode, face::LoadFlag};
 use opentui::sys;
 use std::{
+    borrow::Cow,
     cell::OnceCell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -75,9 +76,10 @@ impl Raster {
         })
     }
 
-    pub fn row(&mut self, cells: &[Cell]) -> Option<Vec<u8>> {
+    /// Borrows a cached row for the strip upload; only uncached rows need owned bytes.
+    pub fn row(&mut self, cells: &[Cell]) -> Option<Cow<'_, [u8]>> {
         if cells.is_empty() {
-            return Some(Vec::new());
+            return Some(Cow::Borrowed(&[]));
         }
         let line = self.width * 3;
         let stride = cells.len().checked_mul(line)?;
@@ -87,8 +89,8 @@ impl Raster {
         }
         // A scrolling viewport revisits the same lines with a different crop.
         // Compare complete cells, including colours. No hash can alias a row.
-        if let Some((_, bytes)) = self.rows.iter().rev().find(|(row, _)| row.as_ref() == cells) {
-            return Some(bytes.to_vec());
+        if let Some(index) = self.rows.iter().rposition(|(row, _)| row.as_ref() == cells) {
+            return Some(Cow::Borrowed(&self.rows[index].1));
         }
         let mut rgb = vec![0; len];
         let mut i = 0;
@@ -126,9 +128,10 @@ impl Raster {
                 self.row_bytes -= data.len() + std::mem::size_of_val(old.as_ref());
             }
             self.row_bytes += cost;
-            self.rows.push_back((cells.into(), rgb.as_slice().into()));
+            self.rows.push_back((cells.into(), rgb.into_boxed_slice()));
+            return Some(Cow::Borrowed(&self.rows.back()?.1));
         }
-        Some(rgb)
+        Some(Cow::Owned(rgb))
     }
 
     fn tile(&self, cell: Cell) -> Option<Box<[u8]>> {
@@ -359,14 +362,14 @@ mod tests {
         let Some(mut raster) = Raster::new(10, 21) else { return };
         let plain = Cell { ch: 'A', mark: None, wide: false, style: 0, fg: [220; 3], bg: [0; 3] };
         let accent = Cell { ch: 'е', mark: Some('\u{301}'), ..plain };
-        let reference = raster.row(&[plain, accent]).unwrap();
+        let reference = raster.row(&[plain, accent]).unwrap().into_owned();
         let row_bytes = 10 * 3;
         for ch in ['漢', '🚀', '\u{10ffff}'] {
             let wide = Cell { ch, wide: true, ..plain };
             let cells = [wide, Cell { bg: [254; 3], ..plain }, plain, accent];
-            let data = raster.row(&cells).unwrap();
+            let data = raster.row(&cells).unwrap().into_owned();
             assert_eq!(data.len(), 4 * row_bytes * 21);
-            assert_eq!(data, raster.row(&cells).unwrap());
+            assert_eq!(data, raster.row(&cells).unwrap().as_ref());
             assert!(data.chunks_exact(4 * row_bytes).any(|row| row[..2 * row_bytes].iter().any(|&v| v > 0)));
             for (line, expected) in data.chunks_exact(4 * row_bytes).zip(reference.chunks_exact(2 * row_bytes)) {
                 assert_eq!(&line[2 * row_bytes..], expected);
@@ -375,6 +378,32 @@ mod tests {
             assert_eq!(raster.row(&[wide]).unwrap().len(), row_bytes * 21);
             assert!(raster.tile_bytes <= TILE_BUDGET);
         }
+    }
+
+    #[test]
+    fn strip_row_borrows_the_pixels_kept_in_the_cache() {
+        let mut raster = Raster {
+            fonts: [None, None, None, None],
+            fallback: OnceCell::new(),
+            size: 0,
+            baseline: 0,
+            width: 8,
+            height: 16,
+            tiles: HashMap::new(),
+            fifo: VecDeque::new(),
+            tile_bytes: 0,
+            rows: VecDeque::new(),
+            row_bytes: 0,
+        };
+        let cells = [Cell { ch: ' ', mark: None, wide: false, style: 0, fg: [0; 3], bg: [4, 8, 12] }; 12];
+        // A solid background needs no font. Both the first upload and later
+        // strip uploads point to the one cached allocation.
+        let first = raster.row(&cells).unwrap().as_ptr();
+        let stored = raster.rows.back().unwrap().1.as_ptr();
+        let again = raster.row(&cells).unwrap().as_ptr();
+        assert_eq!(first, stored);
+        assert_eq!(again, stored);
+        assert_eq!(raster.rows.len(), 1);
     }
 
     #[test]

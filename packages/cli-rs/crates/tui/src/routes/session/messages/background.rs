@@ -9,12 +9,15 @@ const DELAY: f64 = 3_000.0;
 
 pub struct Hint(Rc<Inner>);
 
+/// Assistant ID, tool ID, and the tool's start time.
+type Running<T> = (T, T, f64);
+
 struct Inner {
     app: App,
     theme: RefCell<Theme>,
     root: View,
     text: Text,
-    running: RefCell<Option<(String, f64)>>,
+    running: RefCell<Option<Running<String>>>,
     shortcut: RefCell<Option<String>>,
     shown: Cell<bool>,
     timer: Cell<Option<TimerId>>,
@@ -59,16 +62,27 @@ impl Hint {
         if self.0.shortcut.borrow().as_deref() != shortcut {
             *self.0.shortcut.borrow_mut() = shortcut.map(str::to_owned);
         }
-        if *self.0.running.borrow() == running {
-            self.0.paint();
+        let same = self
+            .0
+            .running
+            .borrow()
+            .as_ref()
+            .map(|(message, tool, started)| (message.as_str(), tool.as_str(), *started))
+            == running;
+        if same {
+            // A shown hint may have a text selection that set_text needs to reapply.
+            if self.0.shown.get() {
+                self.0.paint();
+            }
             return;
         }
-        *self.0.running.borrow_mut() = running.clone();
+        *self.0.running.borrow_mut() =
+            running.map(|(message, tool, started)| (message.to_owned(), tool.to_owned(), started));
         if let Some(timer) = self.0.timer.take() {
             self.0.app.cancel_timer(timer);
         }
         self.0.shown.set(false);
-        if let Some((_, started)) = running {
+        if let Some((_, _, started)) = running {
             let remaining = (DELAY - (now - started)).max(0.0);
             if remaining <= 0.0 {
                 self.0.shown.set(true);
@@ -113,7 +127,7 @@ impl Inner {
     }
 }
 
-fn running(messages: &[SessionMessageInfo]) -> Option<(String, f64)> {
+fn running(messages: &[SessionMessageInfo]) -> Option<Running<&str>> {
     let current = messages.iter().rev().find_map(|message| match message {
         SessionMessageInfo::Assistant(assistant) if assistant.time.completed.is_none() => Some(assistant),
         _ => None,
@@ -123,7 +137,7 @@ fn running(messages: &[SessionMessageInfo]) -> Option<(String, f64)> {
             if matches!(tool.state, SessionMessageAssistantToolState::Running(_))
                 && ToolKind::of(&tool.name) == ToolKind::Shell =>
         {
-            Some((format!("{}:{}", current.id.as_str(), tool.id), tool.time.ran.unwrap_or(tool.time.created)))
+            Some((current.id.as_str(), tool.id.as_str(), tool.time.ran.unwrap_or(tool.time.created)))
         }
         _ => None,
     })

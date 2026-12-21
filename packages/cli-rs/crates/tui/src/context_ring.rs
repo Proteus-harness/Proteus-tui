@@ -13,21 +13,34 @@ pub(crate) fn raster(width: u16, height: u16, color: Rgba, page: Option<Rgba>, p
     let outer = w.min(h) * 0.47;
     let inner = outer - (outer * 0.36).max(1.6);
     let (cx, cy) = (w / 2.0, h / 2.0);
-    let sweep = percent.clamp(0, 100) as f64 / 100.0 * std::f64::consts::TAU;
+    let percent = percent.clamp(0, 100);
+    let sweep = percent as f64 / 100.0 * std::f64::consts::TAU;
+    let constant = match percent {
+        0 => Some(TRACK),
+        100 => Some(1.0),
+        _ => None,
+    };
+    // Every sample lives inside its pixel. Pixels beyond the outer ring's bounds have zero coverage.
+    let bounds = |center: f64| (center - outer).floor() as u16..(center + outer).ceil() as u16;
+    let (cols, rows) = (bounds(cx), bounds(cy));
     let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
     for y in 0..height {
         for x in 0..width {
             let mut cover = 0.0;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let dx = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES) - cx;
-                    let dy = f64::from(y) + (f64::from(sy) + 0.5) / f64::from(SAMPLES) - cy;
-                    let distance = dx.hypot(dy);
-                    if distance > outer || distance <= inner {
-                        continue;
+            if rows.contains(&y) && cols.contains(&x) {
+                for sy in 0..SAMPLES {
+                    for sx in 0..SAMPLES {
+                        let dx = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES) - cx;
+                        let dy = f64::from(y) + (f64::from(sy) + 0.5) / f64::from(SAMPLES) - cy;
+                        let distance = dx.hypot(dy);
+                        if distance > outer || distance <= inner {
+                            continue;
+                        }
+                        cover += constant.unwrap_or_else(|| {
+                            let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
+                            if angle < sweep { 1.0 } else { TRACK }
+                        });
                     }
-                    let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
-                    cover += if angle < sweep || percent >= 100 { 1.0 } else { TRACK };
                 }
             }
             let alpha = (f64::from(color.a) * cover / f64::from(SAMPLES * SAMPLES)).round() as u8;

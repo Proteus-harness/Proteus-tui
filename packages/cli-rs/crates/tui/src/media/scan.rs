@@ -39,6 +39,8 @@ pub(crate) struct Scan {
     revert: Revert,
     /// The page to read next, from the newest without a cursor; `None` once all are read.
     next: Option<Option<(String, bool)>>,
+    /// Opaque tokens of pages successfully consumed by this scan. Failed or paused requests don't count.
+    seen: HashSet<String>,
     task: Option<TaskHandle>,
     /// The check of the videos loaded replies name.
     check: Option<TaskHandle>,
@@ -104,6 +106,7 @@ impl Scan {
             head: None,
             revert,
             next: Some(None),
+            seen: HashSet::new(),
             task: None,
             check: None,
             open: None,
@@ -123,6 +126,11 @@ impl Scan {
             scan.revert.end(&mut scan.groups);
         }
         scan
+    }
+
+    /// The server led back to a page already consumed. A later explicit gallery open starts a fresh scan.
+    fn stalled(&self) -> bool {
+        self.next.as_ref().and_then(Option::as_ref).is_some_and(|(token, _)| self.seen.contains(token))
     }
 
     /// Whether it still holds for what the store has: the same revert and transcript window, the loaded messages it met
@@ -269,9 +277,11 @@ fn reading(tui: &Tui, session: &SessionID) -> bool {
 /// Reads on the pages of `session` a current scan has not, one at a time, and checks the videos loaded replies name.
 /// `open`, when given, waits for the viewer to open once media turns up, or says there is none.
 fn start(tui: &Rc<Tui>, session: &SessionID, open: Option<Option<MediaItem>>) {
-    let current = tui
-        .data
-        .read(|state| tui.media.scans.borrow().iter().position(|scan| scan.session == *session && scan.current(state)));
+    let current = tui.data.read(|state| {
+        tui.media.scans.borrow().iter().position(|scan| {
+            scan.session == *session && !scan.stalled() && scan.current(state)
+        })
+    });
     let mut scan = match current {
         Some(index) => tui.media.scans.borrow_mut().remove(index),
         None => {
@@ -407,6 +417,9 @@ fn compact(session: &SessionID, item: MediaItem) -> MediaItem {
 
 /// Whether each of `files` exists, a few checked at a time, leaving out those the server gave no answer for.
 async fn check(client: &Client, files: HashSet<String>, location: &LocationRef, local: bool) -> Vec<(String, bool)> {
+    if !local {
+        return check_remote(client, files, location).await;
+    }
     futures_util::stream::iter(files)
         .map(|file| {
             let exists = checks::server_file_exists(client.clone(), file.clone(), location.clone(), local);
@@ -416,6 +429,43 @@ async fn check(client: &Client, files: HashSet<String>, location: &LocationRef, 
         .filter_map(std::future::ready)
         .collect()
         .await
+}
+
+/// One full remote listing serves every requested file in its directory in this batch.
+async fn check_remote(client: &Client, files: HashSet<String>, location: &LocationRef) -> Vec<(String, bool)> {
+    // Index only requested names. Multiple spellings may resolve to the same target.
+    type Targets = HashMap<String, Vec<String>>;
+    let mut directories: HashMap<String, Targets> = HashMap::new();
+    let mut answers = Vec::new();
+    for file in files {
+        match checks::remote_target(&file, location) {
+            Some((directory, name)) => {
+                directories.entry(directory).or_default().entry(name).or_default().push(file);
+            }
+            None => answers.push((file, false)),
+        }
+    }
+    let listings = futures_util::stream::iter(directories)
+        .map(|(directory, targets)| async move {
+            let entries = checks::remote_directory(client, directory, location).await;
+            (targets, entries)
+        })
+        .buffer_unordered(CHECKS);
+    futures_util::pin_mut!(listings);
+    while let Some((mut targets, entries)) = listings.next().await {
+        if let Ok(entries) = entries {
+            for listed in checks::file_names(&entries, location) {
+                if let Some(files) = targets.remove(listed) {
+                    answers.extend(files.into_iter().map(|file| (file, true)));
+                    if targets.is_empty() {
+                        break;
+                    }
+                }
+            }
+            answers.extend(targets.into_values().flatten().map(|file| (file, false)));
+        }
+    }
+    answers
 }
 
 /// The videos the loaded replies of `session` name that no check has answered for.
@@ -484,16 +534,30 @@ fn merge(tui: &Rc<Tui>, session: &SessionID, result: Result<Page, Error>) {
     scan.head = scan.head.take().or(page.head);
     // One page at a time; replacing or pausing a scan aborts its task and removes this completion.
     scan.revert.merge(page.revert);
-    scan.next = page.next.map(Some);
+    if let Some(Some((token, _))) = std::mem::replace(&mut scan.next, page.next.map(Some)) {
+        scan.seen.insert(token);
+    }
     if scan.next.is_none() {
+        scan.seen = HashSet::new();
         scan.revert.end(&mut scan.groups);
     }
+    let stalled = scan.stalled();
+    let waiting = scan.open.is_some();
     drop(scans);
     for file in page.found {
         checks::note(tui, file, true);
     }
     *tui.media.has_media.borrow_mut() = None;
-    step(tui, session);
+    if stalled {
+        let error = Error::MalformedResponse("media pagination repeated a cursor".into());
+        if waiting {
+            tui.toasts.error(error.tui_message());
+        } else {
+            log::warn!("media scan: {error}");
+        }
+    } else {
+        step(tui, session);
+    }
     show(tui, session);
 }
 
@@ -511,6 +575,7 @@ fn show(tui: &Rc<Tui>, session: &SessionID) {
         return;
     }
     let target = scan.open.clone().flatten();
+    let stalled = scan.stalled();
     drop(scans);
     if !matches!(&*tui.route(), Route::Session { id } if id == session) {
         return;
@@ -521,6 +586,9 @@ fn show(tui: &Rc<Tui>, session: &SessionID) {
     }
     for scan in tui.media.scans.borrow_mut().iter_mut().filter(|scan| scan.session == *session) {
         scan.open = None;
+    }
+    if stalled && index.is_none() {
+        return;
     }
     if items.is_empty() {
         return tui.toasts.show(ToastOptions::new(Variant::Info, "No media in this session"));
@@ -655,6 +723,93 @@ mod tests {
         assert_eq!(super::model::selection(files.to_vec(), Some(&missing)).1, None);
         assert_eq!(viewer_media(&files, Some(&missing)).1, 0);
         assert_eq!(super::model::selection(Vec::new(), None).1, None);
+    }
+
+    #[tokio::test]
+    async fn remote_gallery_checks_share_a_listing_per_directory() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::sync::{Arc, Mutex};
+
+        use opencode_api::client::Client;
+        use opencode_api::generated::LocationRef;
+        use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+        use serde_json::json;
+
+        #[derive(Default)]
+        struct Backend(Mutex<Vec<String>>);
+        impl Transport for Backend {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+                Box::pin(async move {
+                    assert_eq!(request.url.path(), "/api/fs/list");
+                    let relative = request
+                        .url
+                        .query_pairs()
+                        .find_map(|(key, value)| (key == "path").then(|| value.into_owned()))
+                        .unwrap();
+                    self.0.lock().unwrap().push(relative.clone());
+                    let files = match relative.as_str() {
+                        "clips" => (0..64)
+                            .map(|i| json!({"path": format!("clips/{i}.mp4"), "type": "file"}))
+                            .chain([json!({"path":"clips/directory.mp4", "type":"directory"})])
+                            .collect::<Vec<_>>(),
+                        "other" => vec![json!({"path":"other/0.mp4","type":"file"})],
+                        "sparse" => std::iter::once(json!({"path":"sparse/wanted.mp4","type":"file"}))
+                            .chain((0..8192).map(|i| json!({"path":format!("sparse/{i}.log"), "type":"file"})))
+                            .collect(),
+                        "gone" => {
+                            let payload = json!({"_tag":"FileNotFoundError","path":"gone","message":"removed"});
+                            return Ok(reply(404, payload));
+                        }
+                        "offline" => return Err("fixture connection failed".into()),
+                        unexpected => panic!("unexpected listing: {unexpected}"),
+                    };
+                    Ok(reply(200, json!({"location":{"directory":"/work"},"data":files})))
+                })
+            }
+        }
+
+        fn reply(status: u16, payload: serde_json::Value) -> Response {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            Response {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Box::pin(futures_util::stream::once(async move { Ok(bytes.into()) })),
+            }
+        }
+
+        let server = Arc::new(Backend::default());
+        let client = Client::with_transport("http://localhost:4096", server.clone()).unwrap();
+        let place = LocationRef { directory: "/work".into(), workspace_id: None };
+        let mut expected: BTreeMap<String, bool> = (0..64).map(|i| (format!("/work/clips/{i}.mp4"), true)).collect();
+        expected.extend([
+            ("/work/clips/missing.mp4".into(), false),
+            ("/work/clips/directory.mp4".into(), false),
+            ("/work/other/0.mp4".into(), true),
+            ("/work/other/1.mp4".into(), false),
+            ("/work/sparse/wanted.mp4".into(), true),
+            ("/work/sparse/./wanted.mp4".into(), true),
+            ("/work/gone/1.mp4".into(), false),
+            ("/work/gone/2.mp4".into(), false),
+            ("/somewhere-else/outside.mp4".into(), false),
+        ]);
+        let mut files: HashSet<_> = expected.keys().cloned().collect();
+        files.extend(["/work/offline/a.mp4".into(), "/work/offline/b.mp4".into()]);
+
+        let answers: BTreeMap<_, _> = super::check(&client, files, &place, false).await.into_iter().collect();
+        assert_eq!(answers, expected);
+        let mut requests = server.0.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(requests, ["clips", "gone", "offline", "other", "sparse"]);
+
+        let local = opencode_util::temp::tempdir().unwrap();
+        let present = local.path().join("present.mp4");
+        let absent = local.path().join("absent.mp4");
+        std::fs::write(&present, []).unwrap();
+        let local_names = [present, absent].map(|file| file.to_str().unwrap().to_owned());
+        let answers: BTreeMap<_, _> =
+            super::check(&client, local_names.clone().into_iter().collect(), &place, true).await.into_iter().collect();
+        assert_eq!(answers, local_names.into_iter().zip([true, false]).collect());
+        assert_eq!(server.0.lock().unwrap().len(), 5);
     }
 
     /// A staged revert hides its message and those fed before it, by position: `msg_5` sorts after `msg_1` and stays.

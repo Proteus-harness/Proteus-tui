@@ -3,6 +3,7 @@
 
 use opencode_store::location::Catalog;
 use opencode_store::{Error, Location};
+use opentui::app::TaskHandle;
 
 use crate::prelude::*;
 
@@ -13,12 +14,27 @@ const DELAY: Duration = Duration::from_millis(500);
 pub struct LocationState {
     pub(crate) reference: RefCell<Option<Location>>,
     error: RefCell<Option<Location>>,
-    generation: Cell<u64>,
+    sync: RefCell<Option<TaskHandle>>,
     home: RefCell<Option<Location>>,
     target: RefCell<Option<Location>>,
     /// The default location the home follows, `None` while it works where [`navigate_home`] sent it.
     followed: RefCell<Option<Location>>,
     uploaded: RefCell<Option<SessionID>>,
+}
+
+impl LocationState {
+    /// Stops this view's retries, not the keyed store reads it may share with other consumers.
+    fn cancel_sync(&self) {
+        if let Some(task) = self.sync.borrow_mut().take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for LocationState {
+    fn drop(&mut self) {
+        self.cancel_sync();
+    }
 }
 
 /// The location as set, before the server answered (`location.ref`).
@@ -100,11 +116,13 @@ pub(crate) fn connected_again(tui: &Tui) {
 }
 
 pub(crate) fn set(tui: &Tui, location: Location) {
-    *tui.location.reference.borrow_mut() = Some(location.clone());
+    let changed = tui.location.reference.replace(Some(location.clone())).as_ref() != Some(&location);
     tui.local.sync(&opencode_store::Changes::nothing(&tui.data));
     crate::client_mcp::sync(tui);
     if connected(tui) {
         sync(tui, Some(location));
+    } else if changed {
+        tui.location.cancel_sync();
     }
 }
 
@@ -113,15 +131,14 @@ fn connected(tui: &Tui) -> bool {
 }
 
 fn sync(tui: &Tui, location: Option<Location>) {
+    tui.location.cancel_sync();
     let Some(location) = location else { return };
-    let attempt = tui.location.generation.get() + 1;
-    tui.location.generation.set(attempt);
     let target = tui.data.read(|state| (*state.default_location() != location).then(|| location.clone()));
     tui.location.error.borrow_mut().take();
     let remote = tui.data.remote();
     // The first try's read begins now; a retry's, on this thread once its delay ends.
     let mut first = Some(tui.data.location_sync_info(target.as_ref()));
-    tui.app.spawn(
+    let task = tui.app.spawn(
         async move {
             let mut tries = 0;
             loop {
@@ -155,15 +172,16 @@ fn sync(tui: &Tui, location: Option<Location>) {
             }
         },
         bind!(tui, |tui, _, result: Result<(), Error>| {
+            tui.location.sync.borrow_mut().take();
             let Err(error) = result else { return };
-            let current = tui.location.reference.borrow().clone();
-            if !not_found(&error) || tui.location.generation.get() != attempt || current.as_ref() != Some(&location) {
+            if !not_found(&error) || tui.location.reference.borrow().as_ref() != Some(&location) {
                 return;
             }
             *tui.location.error.borrow_mut() = Some(location);
             tui.resync();
         }),
     );
+    *tui.location.sync.borrow_mut() = Some(task);
 }
 
 fn not_found(error: &Error) -> bool {

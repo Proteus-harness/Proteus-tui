@@ -15,60 +15,53 @@ use super::editor::Inner;
 /// The app's prompt history. Without a state directory it lives in memory only.
 #[derive(Clone, Default)]
 pub struct History {
-    memory: Arc<Mutex<Memory>>,
+    memory: Arc<Mutex<jsonl::History>>,
     file: Option<(PathBuf, Serial)>,
-}
-
-#[derive(Default)]
-struct Memory {
-    history: jsonl::History,
-    /// Entries added during the initial read follow the entries loaded from disk.
-    early: Option<Vec<Value>>,
 }
 
 impl History {
     /// Load history on the worker and preserve entries added during the read.
     pub fn load(_app: &App, state: Option<PathBuf>) -> Self {
         let Some(state) = state else { return Self::default() };
-        let memory = Arc::new(Mutex::new(Memory { early: Some(Vec::new()), ..Memory::default() }));
+        let memory = Arc::new(Mutex::new(jsonl::History::default()));
         let writer = Serial::new("prompt-history.jsonl");
         let slot = memory.clone();
         let file = state.clone();
         writer.run(move || {
-            let mut history = jsonl::History::load(&file);
+            let history = jsonl::History::load(&file);
             // The kept videos no entry names go once both files are read and rewritten.
             super::media::prune_prompt_media(&file, std::time::SystemTime::now());
             let Ok(mut memory) = slot.lock() else { return };
-            for entry in memory.early.take().unwrap_or_default() {
-                history.append(entry);
-            }
-            memory.history = history;
+            memory.finish_load(history);
         });
         Self { memory, file: Some((state, writer)) }
     }
 
     pub fn step(&self, cursor: &Cursor, direction: i64, input: &str, current: impl FnOnce() -> Value) -> Option<Value> {
         let memory = self.memory.lock().ok()?;
-        cursor.step(memory.history.entries(), direction, input, current)
+        cursor.step(memory.entries(), direction, input, current)
     }
 
     /// `append(entry)`: in memory at once, and written after the load and every earlier entry. The written entry keeps
     /// its videos as files (`persistablePrompt`), which replaces the one in memory once they are written.
     pub fn append(&self, _app: &App, entry: Value, server: String) {
         let Ok(mut memory) = self.memory.lock() else { return };
-        let added = memory.history.append(entry.clone());
-        if let Some(early) = memory.early.as_mut().filter(|_| added) {
-            early.push(entry.clone());
+        let Some((state, writer)) = &self.file else {
+            memory.append(entry);
+            return;
+        };
+        if !memory.append(entry.clone()) {
+            return;
         }
         drop(memory);
-        let Some((state, writer)) = self.file.clone().filter(|_| added) else { return };
+        let state = state.clone();
         let memory = self.memory.clone();
         writer.run(move || {
             let persisted = super::media::persistable(&entry, &state, &server);
             if persisted != entry
                 && let Ok(mut memory) = memory.lock()
             {
-                memory.history.replace(&entry, persisted.clone());
+                memory.replace(&entry, persisted.clone());
             }
             if let Err(error) = jsonl::save_history(&state, &persisted) {
                 log::warn!("prompt-history.jsonl: {error}");

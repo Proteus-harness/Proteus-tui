@@ -1,6 +1,7 @@
 //! Readers of a whole session that work from the loaded messages and ask the server for older ones only when the
 //! loaded ones cannot answer, a page at a time from the store's cursor, so none needs the whole session loaded.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::ops::ControlFlow;
 
@@ -171,7 +172,13 @@ pub async fn older<T>(
     kind: Option<MessageListInputType>,
     mut feed: impl FnMut(Vec<SessionMessageInfo>) -> ControlFlow<T>,
 ) -> Result<Option<T>, Error> {
+    let mut seen = HashSet::new();
     loop {
+        // Cursors are opaque. A repeated one cannot make progress, even if the
+        // previous response contained messages (or advertised another cycle).
+        if cursor.as_ref().is_some_and(|(token, _)| !seen.insert(token.clone())) {
+            return Err(Error::MalformedResponse("history pagination repeated a cursor".into()));
+        }
         let (data, next) = page(pages, session, cursor, kind.clone()).await?;
         if let ControlFlow::Break(found) = feed(data) {
             return Ok(Some(found));
@@ -244,6 +251,62 @@ mod tests {
                 data,
                 cursor: SessionMessagesResponseCursor { previous: None, next: Some(next) },
             }))
+        }
+    }
+
+    #[test]
+    fn a_repeated_cursor_stops_the_scan_before_repeating_a_request() {
+        use std::sync::Mutex;
+
+        struct Server {
+            calls: Mutex<Vec<String>>,
+            cursors: Vec<&'static str>,
+            asc: bool,
+        }
+
+        impl Pages for Server {
+            fn page(
+                &self,
+                input: MessageListInput,
+            ) -> impl Future<Output = Result<MessageListOutput, Error>> + Send + 'static {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(input.cursor.unwrap());
+                // A finite script makes a baseline failure terminate without a timeout.
+                let next = Some(self.cursors.get(calls.len() - 1).map(|token| (*token).to_owned()));
+                let (previous, next) = if self.asc { (next, None) } else { (None, next) };
+                std::future::ready(Ok(MessageListOutput {
+                    data: vec![message(0, calls.len())],
+                    cursor: SessionMessagesResponseCursor { previous, next },
+                }))
+            }
+        }
+
+        for asc in [false, true] {
+            for cursors in [vec!["a"], vec!["b", "a"]] {
+                let expected = ["a", "b"][..cursors.len()].to_vec();
+                let server = Server { calls: Mutex::new(Vec::new()), cursors, asc };
+                let mut visited = 0;
+                let result = older(&server, &SessionID("ses".into()), Some(("a".into(), asc)), None, |page| {
+                    visited += page.len();
+                    ControlFlow::<()>::Continue(())
+                })
+                .now_or_never()
+                .unwrap();
+
+                assert!(matches!(result, Err(Error::MalformedResponse(_))));
+                assert_eq!(visited, expected.len());
+                assert_eq!(*server.calls.lock().unwrap(), expected);
+            }
+
+            let server = Server { calls: Mutex::new(Vec::new()), cursors: vec!["a"], asc };
+            let result = older(&server, &SessionID("ses".into()), Some(("a".into(), asc)), None, |page| {
+                ControlFlow::Break(page[0].id().to_owned())
+            })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.as_deref(), Some("msg_1"));
+            assert_eq!(*server.calls.lock().unwrap(), ["a"]);
         }
     }
 

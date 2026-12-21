@@ -84,7 +84,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn lines(text: &str) -> impl Iterator<Item = Value> + '_ {
+fn lines(text: &str) -> impl DoubleEndedIterator<Item = Value> + '_ {
     text.split('\n').filter(|line| !line.is_empty()).filter_map(|line| serde_json::from_str(line).ok())
 }
 
@@ -180,6 +180,8 @@ pub fn parse_history(text: &str) -> Vec<Value> {
 #[derive(Debug, Default)]
 pub struct History {
     entries: Vec<Value>,
+    /// Whether an append already displaced the first entry of this in-memory sequence.
+    trimmed: bool,
 }
 
 impl History {
@@ -188,7 +190,10 @@ impl History {
     pub fn load(state: &Path) -> Self {
         let file = history_file(state);
         let entries = load_healed(state, &file, parse_history);
-        Self { entries: entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default())) }
+        Self {
+            entries: entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default())),
+            trimmed: false,
+        }
     }
 
     pub fn entries(&self) -> &[Value] {
@@ -213,8 +218,21 @@ impl History {
             return false;
         }
         self.entries.push(entry);
+        self.trimmed |= self.entries.len() > MAX_HISTORY_ENTRIES;
         self.entries = last(std::mem::take(&mut self.entries), MAX_HISTORY_ENTRIES);
         true
+    }
+
+    /// Adds the disk history before entries recorded while it was loading. A full window still needs its
+    /// boundary deduplicated; only an evicted early entry proves nothing from disk can remain.
+    pub fn finish_load(&mut self, mut loaded: Self) {
+        if self.trimmed {
+            return;
+        }
+        for entry in std::mem::take(&mut self.entries) {
+            loaded.append(entry);
+        }
+        *self = loaded;
     }
 }
 
@@ -333,15 +351,19 @@ fn same_bytes(mut current: impl Read, mut remaining: Option<&[u8]>) -> io::Resul
 
 // `Array.prototype.at`.
 /// `parsePromptStash`: entries rebuilt as `{prompt, timestamp}`.
+/// Scan backward to decode only the newest valid entries, then restore their file order.
 pub fn parse_stash(text: &str) -> Vec<Value> {
-    let entries = lines(text)
+    let mut entries: Vec<_> = lines(text)
+        .rev()
         .filter_map(|mut entry| {
             let prompt = parse_prompt(entry.get_mut("prompt")?.take())?;
             let timestamp = entry.get_mut("timestamp").filter(|t| t.is_number())?.take();
             Some(json!({"prompt": prompt, "timestamp": timestamp}))
         })
+        .take(MAX_STASH_ENTRIES)
         .collect();
-    last(entries, MAX_STASH_ENTRIES)
+    entries.reverse();
+    entries
 }
 
 /// `usePromptStash`: the entries in memory. Each change also goes to the file under its lock
@@ -440,10 +462,18 @@ pub fn parse_frecency(text: &str) -> Vec<Value> {
             latest.insert(path.to_string(), entry);
         }
     }
-    let mut entries: Vec<Value> = latest.into_values().collect();
-    entries.sort_by(|a, b| last_open(b).total_cmp(&last_open(a)));
-    entries.truncate(MAX_FRECENCY_ENTRIES);
-    entries
+    // Rank compact indices, looking up each timestamp once. A path keeps its first position even when
+    // a later line replaces its value; use that position to preserve the stable order of equal ranks.
+    let mut order: Vec<_> = latest.values().map(last_open).enumerate().collect();
+    let newest_first = |(a_pos, a_open): &(usize, f64), (b_pos, b_open): &(usize, f64)| {
+        b_open.total_cmp(a_open).then_with(|| a_pos.cmp(b_pos))
+    };
+    if order.len() > MAX_FRECENCY_ENTRIES {
+        order.select_nth_unstable_by(MAX_FRECENCY_ENTRIES, newest_first);
+        order.truncate(MAX_FRECENCY_ENTRIES);
+    }
+    order.sort_unstable_by(newest_first);
+    order.into_iter().map(|(pos, _)| std::mem::take(&mut latest[pos])).collect()
 }
 
 fn last_open(entry: &Value) -> f64 {
@@ -600,6 +630,20 @@ mod tests {
         assert!(save_stash(state.path(), &stash_entry(prompt("a"), 1)).is_err());
         assert!(save_history(state.path(), &prompt("a")).is_err());
         assert!(save_frecency(state.path(), Path::new("/w"), "a", 1).is_err());
+    }
+
+    #[test]
+    fn stash_parser_keeps_the_newest_valid_entries_in_file_order() {
+        let mut file = String::from("not JSON\n");
+        for i in 0..60 {
+            let entry = stash_entry(prompt(&i.to_string()), i);
+            file.push_str(&jsonc::stringify(&entry));
+            file.push_str("\n{\"prompt\":{\"text\":\"invalid\",\"pasted\":[]},\"timestamp\":\"not numeric\"}\n");
+        }
+        // No final newline; invalid rows do not consume a retained slot.
+        file.push_str(&jsonc::stringify(&stash_entry(prompt("last"), 60)));
+        let expected = (11..60).map(|i| stash_entry(prompt(&i.to_string()), i)).chain([stash_entry(prompt("last"), 60)]);
+        assert_eq!(parse_stash(&file), expected.collect::<Vec<_>>());
     }
 
     #[test]

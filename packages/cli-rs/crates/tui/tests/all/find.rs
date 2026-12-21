@@ -170,6 +170,55 @@ fn bounded_transcript_window_finds_and_reveals_unmounted_matches_and_plain_fence
 }
 
 #[test]
+fn equivalent_find_edits_do_not_rebuild_the_loaded_history_matches() {
+    let mut messages: Vec<_> = (1..=180).map(|index| user_msg(&format!("m{index}"), "one needle", index)).collect();
+    messages.push(assistant_msg("later", "other text", 181));
+    let h = mount_session(100, 30, messages, true);
+    h.wait_for("one needle");
+    h.app.press("ctrl+x");
+    h.app.press("f");
+    h.wait_for("Find in session...");
+    h.app.type_text("needle");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((1, 180))));
+    h.app.press("enter");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((2, 180))));
+
+    let measure = support::heap::measure();
+    for _ in 0..24 {
+        h.app.press("space");
+    }
+    let usage = measure.thread();
+    drop(measure);
+    eprintln!("24 equivalent Find edits on 180 loaded messages: {usage:?}");
+    assert_eq!(find_counter(&h.app.text()), Some((2, 180)));
+
+    // An actual transcript change still refreshes the existing search, without an input edit.
+    h.tui.data.apply(vec![support::event(
+        SESSION,
+        "session.text.ended",
+        1,
+        json!({ "sessionID": SESSION, "assistantMessageID": "later", "ordinal": 0, "text": "new needle in İstanbul" }),
+    )]);
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((2, 181))));
+    h.app.press("space");
+    assert_eq!(find_counter(&h.app.text()), Some((2, 181)));
+
+    for _ in 0..31 {
+        h.app.press("backspace");
+    }
+    h.wait_for("Find in session...");
+    h.app.press("space");
+    assert_eq!(find_counter(&h.app.text()), Some((0, 0)));
+    h.app.press("backspace");
+    h.wait_for("Find in session...");
+    h.app.type_text("İSTANBUL");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((1, 1))));
+    h.app.press("space");
+    assert_eq!(find_counter(&h.app.text()), Some((1, 1)));
+    assert!(usage.bytes < 256 * 1024, "equivalent Find edits rebuilt the search: {usage:?}");
+}
+
+#[test]
 fn preserves_prompt_draft_keeps_match_on_case_or_whitespace_change_and_closes_on_permission() {
     let messages = vec![user_msg("m1", "First needle", 1), user_msg("m2", "Second NEEDLE", 2)];
     let h = mount_session(100, 30, messages, true);

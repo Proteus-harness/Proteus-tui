@@ -802,6 +802,7 @@ impl Component for Rail {
             MouseEventKind::Down(MouseButton::Left) => {
                 let row = self.row_at(compact, y);
                 self.dragged = false;
+                self.preview = None;
                 self.search_pressed = if compact { y == 1 } else { y == 0 };
                 self.add_pressed = row.as_ref().is_some_and(Option::is_none);
                 self.pressed = row.flatten();
@@ -813,16 +814,12 @@ impl Component for Rail {
                 true
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(source) = self.pressed.clone() else { return false };
+                let Some(source) = self.pressed.as_deref() else { return false };
                 self.dragged = true;
-                let count = tui.tabs.tabs(&tui).len();
+                let tabs = tui.tabs.tabs(&tui);
                 let stride = self.stride(compact);
                 let index = (y - self.top(compact) + self.scroll.get() as i32).div_euclid(stride);
-                let target = index.clamp(0, count.saturating_sub(1) as i32) as usize;
-                let from = tui.tabs.tabs(&tui).iter().position(|tab| tab.session_id == source);
-                if from != Some(target) {
-                    self.preview = Some((source, target));
-                }
+                self.preview = model::drag_preview(&tabs, source, index.max(0) as usize);
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {

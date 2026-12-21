@@ -163,29 +163,35 @@ impl PaneResize {
                 (collapse.end)(tui, hidden);
             }
         };
-        match collapsed {
-            // A press on the hidden pane's edge that never brought it out is a click: it shows.
-            Some((true, true)) => {
+        let wanted = self.moved.get().then(|| (self.rules.from_mouse)(tui, x));
+        // The final mouse position can cross the threshold without another Drag event before Up.
+        let collapsed = match (collapsed, wanted, &self.rules.collapse) {
+            (Some((start, _)), Some(wanted), Some(rule)) => Some((start, wanted < rule.below)),
+            _ => collapsed,
+        };
+        match (collapsed, wanted) {
+            // A release at the hidden pane's edge shows it at the existing width, just like a click.
+            (Some((true, true)), _) => {
                 self.preferred.set(self.requested.get());
                 end(false);
             }
             // A click on the shown pane's handle hides it, as its key does; the handle then moves to the screen's edge,
             // so a double click hides the pane and its second click lands where the handle was.
-            Some((false, false)) if !self.moved.get() => end(true),
+            (Some((false, false)), None) => end(true),
             // Hidden by the drag: the width it had stays for its return.
-            Some((false, true)) => {
+            (Some((false, true)), _) => {
                 self.preferred.set(self.requested.get());
                 end(true);
             }
-            _ if !self.moved.get() => {
+            (_, None) => {
                 // A click keeps the preference: committing the size shown would store it clamped to this terminal.
                 self.last_click.set(Some(now));
             }
-            Some(_) => {
-                self.commit(tui, (self.rules.clamp)(tui, (self.rules.from_mouse)(tui, x)));
+            (Some(_), Some(wanted)) => {
+                self.commit(tui, (self.rules.clamp)(tui, wanted));
                 end(false);
             }
-            None => self.commit(tui, (self.rules.clamp)(tui, (self.rules.from_mouse)(tui, x))),
+            (None, Some(wanted)) => self.commit(tui, (self.rules.clamp)(tui, wanted)),
         }
     }
 }

@@ -200,7 +200,7 @@ fn build(
         }),
     ]));
 
-    poll.render();
+    poll.render(true);
     poll.draw_footer();
     let stop = poll.clone();
     let app_for_stop = app.clone();
@@ -227,8 +227,11 @@ impl Poll {
             if poll.disposed.get() {
                 return;
             }
-            let (more, missing) = match result {
-                Ok(loaded) => (poll.apply(loaded), false),
+            let (more, missing, output_changed) = match result {
+                Ok(loaded) => {
+                    let (more, output_changed) = poll.apply(loaded);
+                    (more, false, output_changed)
+                }
                 Err(error) => {
                     let missing = error.reason() == "ShellNotFoundError";
                     *poll.error.borrow_mut() = if missing {
@@ -236,10 +239,10 @@ impl Poll {
                     } else {
                         "Unable to read shell output. Retrying…".to_owned()
                     };
-                    (false, missing)
+                    (false, missing, false)
                 }
             };
-            poll.render();
+            poll.render(output_changed);
             if missing {
                 return;
             }
@@ -249,8 +252,8 @@ impl Poll {
         });
     }
 
-    /// Takes a load in; returns whether more output is waiting.
-    fn apply(&self, loaded: Loaded) -> bool {
+    /// Takes a load in; reports whether more output is waiting and whether the text needs rebuilding.
+    fn apply(&self, loaded: Loaded) -> (bool, bool) {
         if let Some(info) = loaded.info {
             self.phase.set(ShellPhase::from_info(&info));
         }
@@ -261,30 +264,34 @@ impl Poll {
         let advanced = self.cursor.get().or(loaded.start).is_none_or(|cursor| loaded.page.cursor > cursor);
         self.cursor.set(Some(loaded.page.cursor));
         let mut output = self.output.borrow_mut();
-        let mut next = output.take().unwrap_or_default();
-        next.push_str(&loaded.page.output);
-        // The tail limit counts UTF-16 units but must not split a character.
-        let tail = text_boundary::tail(&next, PAGE_BYTES as usize);
-        if tail.len() < next.len() {
-            self.omitted.set(true);
-            next = tail.to_owned();
+        let changed = output.is_none() || !loaded.page.output.is_empty();
+        if changed {
+            let next = output.get_or_insert_with(String::new);
+            next.push_str(&loaded.page.output);
+            // The tail limit counts UTF-16 units but must not split a character.
+            let tail = text_boundary::tail(next, PAGE_BYTES as usize);
+            if tail.len() < next.len() {
+                self.omitted.set(true);
+                *next = tail.to_owned();
+            }
         }
-        *output = Some(next);
         self.error.borrow_mut().clear();
-        advanced && loaded.page.cursor < loaded.page.size
+        (advanced && loaded.page.cursor < loaded.page.size, changed)
     }
 
-    fn render(&self) {
+    fn render(&self, output_changed: bool) {
         self.status.set_text(self.phase.get().caption());
         self.note.visible(self.omitted.get());
-        let text = self.shown();
-        self.text.set_text(if !text.is_empty() {
-            text
-        } else if self.output.borrow().is_none() {
-            "Loading output…".to_owned()
-        } else {
-            "No captured output. Output redirected to files is not shown here.".to_owned()
-        });
+        if output_changed {
+            let text = self.shown();
+            self.text.set_text(if !text.is_empty() {
+                text
+            } else if self.output.borrow().is_none() {
+                "Loading output…".to_owned()
+            } else {
+                "No captured output. Output redirected to files is not shown here.".to_owned()
+            });
+        }
         let error = self.error.borrow();
         self.failure.set_text(error.as_str());
         self.failure.visible(!error.is_empty());

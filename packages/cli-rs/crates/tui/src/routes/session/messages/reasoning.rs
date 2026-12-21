@@ -1,5 +1,7 @@
 //! Expandable assistant reasoning.
 
+use std::borrow::Cow;
+
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
 };
@@ -147,14 +149,7 @@ impl Reasoning {
         if markdown.with_markdown(str::is_empty) || state.done != done {
             markdown.streaming(!done);
         }
-        // Streamed text extends what is shown: only the new text is copied in.
-        match markdown
-            .with_markdown(|shown| (shown != content).then(|| content.starts_with(shown).then_some(shown.len())))
-        {
-            Some(Some(shown)) if !done => drop(markdown.append(&content[shown..])),
-            Some(_) => drop(markdown.set_markdown(content.as_ref())),
-            None => {}
-        }
+        paint_content(markdown, content, !done);
         state.done = done;
         state.duration = done.then(|| duration(end.map_or(0.0, |end| (end - start).max(0.0))));
         state.hide = cx.hide_thinking;
@@ -247,16 +242,32 @@ fn colors(theme: &Theme) -> opentui::widget::MarkdownColors {
     opentui::widget::MarkdownColors { text: theme.text.muted, ..opencode_ui::markdown::colors(theme) }
 }
 
-/// `reasoningContent`: the text without OpenRouter's first `[REDACTED]` placeholder, trimmed.
-pub(crate) fn content(part: &SessionMessageAssistantReasoning) -> String {
-    shown(part).into_owned()
+/// Removes the first OpenRouter placeholder and trims the remaining text. A placeholder at either edge
+/// still leaves a single slice of the original.
+pub(in crate::routes::session) fn shown(part: &SessionMessageAssistantReasoning) -> Cow<'_, str> {
+    let Some((before, after)) = part.text.split_once("[REDACTED]") else { return part.text.trim().into() };
+    let (before, after) = (before.trim_start(), after.trim_end());
+    if before.is_empty() {
+        return after.trim_start().into();
+    }
+    if after.is_empty() {
+        return before.trim_end().into();
+    }
+    let mut content = String::with_capacity(before.len() + after.len());
+    content.push_str(before);
+    content.push_str(after);
+    content.into()
 }
 
-/// [`content`], borrowed from the part unless it holds the placeholder.
-pub(in crate::routes::session) fn shown(part: &SessionMessageAssistantReasoning) -> std::borrow::Cow<'_, str> {
-    match part.text.contains("[REDACTED]") {
-        true => part.text.replacen("[REDACTED]", "", 1).trim().to_owned().into(),
-        false => part.text.trim().into(),
+/// Lets both reasoning views use the Markdown document itself as their current text. Passing a suffix directly
+/// avoids the full string copy that `set_markdown` otherwise makes before finding the same suffix.
+pub(in crate::routes::session) fn paint_content(markdown: &Markdown, content: Cow<'_, str>, streaming: bool) {
+    let change =
+        markdown.with_markdown(|shown| (shown != content).then(|| content.starts_with(shown).then_some(shown.len())));
+    match change {
+        Some(Some(before)) if streaming => drop(markdown.append(&content[before..])),
+        Some(_) => drop(markdown.set_markdown(content.into_owned())),
+        None => {}
     }
 }
 

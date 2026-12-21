@@ -19,7 +19,6 @@ struct Inner {
     hover: Cell<bool>,
 }
 
-#[derive(Clone, PartialEq)]
 struct Props {
     count: usize,
     /// The loaded messages stop short of the tail: `count` is the least the revert takes back.
@@ -29,12 +28,20 @@ struct Props {
     width: usize,
 }
 
-#[derive(Clone, PartialEq)]
 struct FileCaption {
     file: String,
     additions: i64,
     deletions: i64,
     status: &'static str,
+}
+
+impl PartialEq<FileDiffInfo> for FileCaption {
+    fn eq(&self, file: &FileDiffInfo) -> bool {
+        self.file == file.file
+            && self.additions == file.additions
+            && self.deletions == file.deletions
+            && self.status == status_label(&file.status)
+    }
 }
 
 impl From<&FileDiffInfo> for FileCaption {
@@ -117,6 +124,16 @@ impl Banner {
         let count = messages.iter().position(|message| message.id() == boundary).map_or(0, |start| {
             messages[start..].iter().filter(|message| matches!(message, SessionMessageInfo::User(_))).count()
         });
+        self.0.root.visible(true);
+        if self.0.rendered.borrow().as_ref().is_some_and(|props| {
+            props.count == count
+                && props.more == more
+                && props.redo.as_deref() == redo
+                && props.width == width
+                && props.files.as_slice() == files
+        }) {
+            return;
+        }
         let props = Props {
             count,
             more,
@@ -124,10 +141,6 @@ impl Banner {
             redo: redo.map(str::to_owned),
             width,
         };
-        self.0.root.visible(true);
-        if self.0.rendered.borrow().as_ref() == Some(&props) {
-            return;
-        }
         self.0.render(&props);
         *self.0.rendered.borrow_mut() = Some(props);
     }

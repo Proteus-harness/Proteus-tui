@@ -17,9 +17,40 @@ pub struct Links {
     pressed: Cell<Option<(u16, u16)>>,
 }
 
+const SWEEP_FLOOR: usize = 64;
+
 #[derive(Default)]
 pub struct Registry {
     links: RefCell<Vec<Weak<Links>>>,
+    sweep_at: Cell<usize>,
+}
+
+impl Registry {
+    fn track(&self, links: &Rc<Links>) {
+        let mut registered = self.links.borrow_mut();
+        if registered.len() >= self.sweep_at.get() {
+            // Mounting a run of rows should not scan every earlier row at each mount.
+            registered.retain(|entry| entry.strong_count() > 0);
+            self.schedule_sweep(registered.len());
+        }
+        registered.push(Rc::downgrade(links));
+    }
+
+    fn schedule_sweep(&self, live: usize) {
+        self.sweep_at.set(live.saturating_mul(2).max(SWEEP_FLOOR));
+    }
+
+    fn live(&self) -> Vec<Rc<Links>> {
+        let mut live = Vec::new();
+        let mut registered = self.links.borrow_mut();
+        registered.retain(|entry| {
+            let Some(links) = entry.upgrade() else { return false };
+            live.push(links);
+            true
+        });
+        self.schedule_sweep(live.len());
+        live
+    }
 }
 
 /// Makes `markdown`, a view made with `renderers`, show session links: registers the inline hook, after the inline
@@ -46,9 +77,7 @@ pub fn clicks(tui: &Tui, markdown: &Markdown) -> Rc<Links> {
             }));
         }
     });
-    let mut registered = tui.session_links.links.borrow_mut();
-    registered.retain(|links| links.strong_count() > 0);
-    registered.push(Rc::downgrade(&links));
+    tui.session_links.track(&links);
     links
 }
 
@@ -56,8 +85,7 @@ pub fn sync(tui: &Tui, changes: &Changes) {
     if !changes.any(Touched::INFO) {
         return;
     }
-    let live: Vec<Rc<Links>> = tui.session_links.links.borrow().iter().filter_map(Weak::upgrade).collect();
-    for links in live {
+    for links in tui.session_links.live() {
         let changed: HashSet<String> = links
             .used
             .borrow_mut()

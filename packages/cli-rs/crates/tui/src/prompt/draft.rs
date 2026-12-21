@@ -76,7 +76,7 @@ impl Drafts {
 
 impl Restored {
     fn remove(&self, app: &App, prompt: &mut Value) -> bool {
-        let text = prompt["text"].as_str().unwrap_or_default().to_owned();
+        let Some(Value::String(text)) = prompt.get_mut("text") else { return false };
         let mut units = 0;
         let at = text.char_indices().find_map(|(byte, ch)| {
             let matched = units == self.at_utf16;
@@ -84,6 +84,7 @@ impl Restored {
             matched.then_some(byte)
         });
         let Some(at) = at.filter(|&at| text[at..].starts_with(&self.text)) else { return false };
+        let text = std::mem::take(text);
         let prefix = text[..at].strip_suffix("\n\n").unwrap_or(&text[..at]);
         let end = at + self.text.len();
         let suffix = &text[end..];
@@ -92,11 +93,13 @@ impl Restored {
 
         // Parts use editor cells. Recover each later byte index before measuring it in the new text:
         // a tab or grapheme at the join can have a different width after the edit.
-        let from = measure(app, prefix);
-        let to = measure(app, &text[..end]);
+        let cells = std::cell::OnceCell::new();
+        let measure_cells = || (measure(app, prefix), measure(app, &text[..end]));
         let suffix_at = next.len() - suffix.len();
-        let boundaries: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i).chain([text.len()]).collect();
+        let boundaries = std::cell::OnceCell::new();
         let shift = |offset| {
+            let boundaries = boundaries
+                .get_or_init(|| text.grapheme_indices(true).map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>());
             let count = boundaries.partition_point(|&i| measure(app, &text[..i]) <= offset);
             let index = boundaries[count - 1];
             measure(app, &next[..suffix_at + index.saturating_sub(end)])
@@ -107,6 +110,7 @@ impl Restored {
                     let (Some(start), Some(end)) = (part[range]["start"].as_f64(), part[range]["end"].as_f64()) else {
                         return true;
                     };
+                    let (from, to) = *cells.get_or_init(measure_cells);
                     let (start, end) = (start as u32, end as u32);
                     if start < to && end > from {
                         return false;

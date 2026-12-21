@@ -202,6 +202,73 @@ pub fn connect(data: &Data, options: events::Options) -> (Connection, JoinHandle
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_stream_deltas_keep_their_source_bytes_in_the_mailbox_budget() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        struct Once(Option<Vec<Payload>>);
+        impl Source<Payload> for Once {
+            type Error = String;
+
+            fn open(&mut self, _activity: Activity) -> BoxStream<'static, Result<Payload, Self::Error>> {
+                futures_util::stream::iter(self.0.take().unwrap().into_iter().map(Ok))
+                    .chain(futures_util::stream::pending())
+                    .boxed()
+            }
+        }
+
+        let read = |value: serde_json::Value| Payload::read(value.to_string(), &Wanted::default()).unwrap();
+        let hello = read(json!({ "id": "evt_hello", "created": 0, "type": "server.connected", "data": {} }));
+        let part = |id, ordinal, delta| {
+            read(json!({ "id": id, "created": 1, "type": "session.text.delta", "data": {
+                "sessionID": "ses_one", "assistantMessageID": "msg_one", "ordinal": ordinal, "delta": delta,
+            } }))
+        };
+        // Escapes make these take the decoded path with the default listener configuration.
+        let a = part("evt_a", 0, "First line\n");
+        let b = part("evt_b", 0, "\"Second\"");
+        let c = part("evt_c", 1, "Other part\n");
+        let next = part("evt_d", 1, "Its continuation\n");
+        let wire_bytes = hello.1 + a.1 + b.1 + c.1;
+        let next_bytes = next.1;
+        let a_bytes = a.1 + b.1;
+        let c_bytes = c.1;
+        let (_connection, mut rx) = events::connect(
+            Once(Some(vec![hello, a, b, c])),
+            events::Options { flush_interval: Duration::from_millis(5), ..Default::default() },
+        );
+        let batch = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(batch[0].connected());
+        let text = |payload: &Payload| match &payload.0 {
+            crate::payload::Kind::Event(V2Event::SessionTextDelta(event)) => {
+                (event.data.ordinal, event.data.delta.clone())
+            }
+            _ => panic!("expected a decoded text delta"),
+        };
+        assert_eq!(text(&batch[1]), (0, "First line\n\"Second\"".into()));
+        assert_eq!(text(&batch[2]), (1, "Other part\n".into()));
+        assert_eq!(batch[1].1, a_bytes, "a coalesced delta lost its source-byte charge");
+        assert_eq!(batch[2].1, c_bytes, "a nonmatching delta was charged twice");
+
+        // Leave a narrow budget cushion to exercise the boundary without allocating a 32 MiB fixture.
+        let before = HELD_BYTES - wire_bytes - next_bytes;
+        let mut held = Held { bytes: before, ..Held::default() };
+        held.push(Mail::Batch(batch, Some(true)));
+        assert_eq!(held.bytes, before + wire_bytes);
+        assert!(held.room());
+        held.push(Mail::Batch(vec![next], Some(true)));
+        assert_eq!(held.bytes, HELD_BYTES);
+        assert!(!held.room());
+        let Some(Mail::Batch(held_batch, Some(true))) = held.mail.front() else { panic!("missing held batch") };
+        assert_eq!(held.mail.len(), 1);
+        assert_eq!(held_batch.len(), 3);
+        assert_eq!(text(&held_batch[2]), (1, "Other part\nIts continuation\n".into()));
+        assert_eq!(held_batch[2].1, c_bytes + next_bytes, "the hold merge must charge exactly once");
+        assert_eq!(held.mail[0].bytes(), wire_bytes + next_bytes);
+    }
+
     /// A stall while a large result streams stops the reading past [`HELD_BYTES`], as past [`HELD`] events.
     #[test]
     fn the_hold_is_bounded_by_bytes() {

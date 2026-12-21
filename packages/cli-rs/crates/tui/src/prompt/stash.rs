@@ -1,6 +1,7 @@
 //! Persistent prompt stash shared across sessions.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use opencode_local::jsonl::{self, MAX_STASH_ENTRIES};
 use opencode_local::lock;
@@ -16,8 +17,28 @@ use crate::prelude::*;
 /// memory only.
 #[derive(Clone, Default)]
 pub struct Stash {
-    entries: Rc<RefCell<Vec<Value>>>,
+    entries: Rc<RefCell<Vec<Entry>>>,
     file: Option<(PathBuf, Serial)>,
+}
+
+/// The UI can take an entry before its write starts. The ordered writer still owns the
+/// exact disk representation, including any media converted to a file URI.
+#[derive(Clone)]
+pub(crate) struct Entry(Arc<Mutex<Stored>>);
+
+struct Stored {
+    value: Arc<Value>,
+    saved: bool,
+}
+
+impl Entry {
+    fn new(value: Value, saved: bool) -> Self {
+        Self(Arc::new(Mutex::new(Stored { value: Arc::new(value), saved })))
+    }
+
+    pub(crate) fn value(&self) -> Arc<Value> {
+        opencode_util::lock(&self.0).value.clone()
+    }
 }
 
 impl Stash {
@@ -39,7 +60,8 @@ impl Stash {
             let Some(loaded) = loaded else { return };
             // Their writes are queued after the load, so the file gets them in the same order.
             let mut entries = entries.borrow_mut();
-            let early = std::mem::replace(&mut *entries, loaded);
+            let early = std::mem::take(&mut *entries);
+            entries.extend(loaded.into_iter().map(|value| Entry::new(value, true)));
             entries.extend(early);
             let excess = entries.len().saturating_sub(MAX_STASH_ENTRIES);
             entries.drain(..excess);
@@ -48,10 +70,10 @@ impl Stash {
     }
 
     pub fn list(&self) -> Vec<Value> {
-        self.entries.borrow().clone()
+        self.entries.borrow().iter().map(|entry| entry.value().as_ref().clone()).collect()
     }
 
-    pub(crate) fn read<R>(&self, read: impl FnOnce(&[Value]) -> R) -> R {
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&[Entry]) -> R) -> R {
         read(&self.entries.borrow())
     }
 
@@ -61,30 +83,21 @@ impl Stash {
 
     /// Timestamp and append a prompt, evicting the oldest entries beyond the limit. Report persistence errors.
     pub fn push(&self, tui: &Tui, prompt: Value) {
-        let entry = jsonl::stash_entry(prompt, opencode_util::time::now_ms());
+        let entry = Entry::new(jsonl::stash_entry(prompt, opencode_util::time::now_ms()), false);
         {
             let mut entries = self.entries.borrow_mut();
             entries.push(entry.clone());
             let excess = entries.len().saturating_sub(MAX_STASH_ENTRIES);
             entries.drain(..excess);
         }
-        // The written entry keeps its videos as files (`persistablePrompt`), and replaces the one in memory.
+        // Both this write and a quick pop/delete follow each other on the same worker.
         let server = super::media::prompt_server(tui.data.client().base_url());
-        let (send, persisted) = oneshot::channel();
-        let written = entry.clone();
         let saved = self.write(move |state| {
-            let mut persisted = written;
+            let mut persisted = entry.value().as_ref().clone();
             super::media::persistable_in_place(&mut persisted["prompt"], state, &server);
             let result = jsonl::save_stash(state, &persisted);
-            let _ = send.send(persisted);
+            *opencode_util::lock(&entry.0) = Stored { value: Arc::new(persisted), saved: result.is_ok() };
             result
-        });
-        let entries = self.entries.clone();
-        tui.app.spawn(async move { persisted.await.ok() }, move |_, persisted| {
-            let Some(persisted) = persisted.filter(|persisted| *persisted != entry) else { return };
-            if let Some(found) = entries.borrow_mut().iter_mut().rev().find(|known| **known == entry) {
-                *found = persisted;
-            }
         });
         if let Some(saved) = saved {
             tui.request(async move { saved.await.unwrap_or(Ok(())) }, |_, ()| {});
@@ -93,17 +106,34 @@ impl Stash {
 
     pub fn pop(&self, _app: &App) -> Option<Value> {
         let entry = self.entries.borrow_mut().pop()?;
-        let deleted = entry.clone();
-        self.write(move |state| jsonl::delete_stash(state, &deleted));
-        Some(entry)
+        Some(Arc::unwrap_or_clone(self.consume(entry)))
     }
 
     pub fn remove(&self, _app: &App, index: usize) {
-        if index >= self.entries.borrow().len() {
-            return;
-        }
-        let entry = self.entries.borrow_mut().remove(index);
-        self.write(move |state| jsonl::delete_stash(state, &entry));
+        self.take(index);
+    }
+
+    pub(crate) fn take(&self, index: usize) -> Option<Arc<Value>> {
+        let entry = {
+            let mut entries = self.entries.borrow_mut();
+            if index >= entries.len() {
+                return None;
+            }
+            entries.remove(index)
+        };
+        Some(self.consume(entry))
+    }
+
+    fn consume(&self, entry: Entry) -> Arc<Value> {
+        let visible = entry.value();
+        self.write(move |state| {
+            let saved = {
+                let stored = opencode_util::lock(&entry.0);
+                stored.saved.then(|| stored.value.clone())
+            };
+            saved.map_or(Ok(()), |value| jsonl::delete_stash(state, &value))
+        });
+        visible
     }
 
     /// Queues a write after the load and every earlier write; its failure, as the toast text, arrives on
@@ -155,8 +185,8 @@ pub fn layer(inner: &Rc<Inner>) -> KeymapLayer<FocusId> {
         })
         .enabled(when(|prompt, _| !prompt.textarea.text().is_empty())),
         command("prompt.stash.pop", "Stash pop", |prompt, tui| {
-            if let Some(entry) = tui.prompt.stash.pop(&tui.app) {
-                show(prompt, entry["prompt"].clone());
+            if let Some(mut entry) = tui.prompt.stash.pop(&tui.app) {
+                show(prompt, entry["prompt"].take());
             }
             tui.dialogs.clear();
         })

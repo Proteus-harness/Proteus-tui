@@ -1,6 +1,6 @@
 //! Running background jobs of the session trees a view synced (TS `data.job`). Settled jobs leave the store.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use opencode_api::generated::*;
@@ -131,26 +131,37 @@ impl State {
     }
 
     /// Whether a session is `ancestor` or below it, by the parents in loaded session info.
-    fn within_tree(&self, session: &SessionID, ancestor: &SessionID) -> bool {
-        let mut seen = HashSet::new();
-        let mut current = Some(session);
-        while let Some(id) = current {
-            if id == ancestor {
+    fn within_tree(&self, session: &str, ancestor: &str) -> bool {
+        let (mut current, mut checkpoint) = (session, session);
+        let (mut span, mut remaining) = (1usize, 1);
+        loop {
+            if current == ancestor {
                 return true;
             }
-            if !seen.insert(id) {
+            let Some(next) = self.session(current).and_then(|info| info.parent_id.as_ref()).map(SessionID::as_str)
+            else {
+                return false;
+            };
+            // Checkpoints at geometrically growing intervals detect parent cycles without a visited set.
+            // A repeated checkpoint was already tested against the requested ancestor.
+            if next == checkpoint {
                 return false;
             }
-            current = self.session(id).and_then(|info| info.parent_id.as_ref());
+            remaining -= 1;
+            if remaining == 0 {
+                checkpoint = next;
+                span = span.saturating_mul(2);
+                remaining = span;
+            }
+            current = next;
         }
-        false
     }
 
     /// A subagent job's session is the parent of the child it runs, so either places it in a tree.
     fn job_within(&self, job: &JobInfo, ancestor: &SessionID) -> bool {
-        let owner = SessionID(job.session_id().to_owned());
-        self.within_tree(&owner, ancestor)
-            || matches!(job, JobInfo::Subagent(job) if self.within_tree(&job.child_session_id, ancestor))
+        let ancestor = ancestor.as_str();
+        self.within_tree(job.session_id(), ancestor)
+            || matches!(job, JobInfo::Subagent(job) if self.within_tree(job.child_session_id.as_str(), ancestor))
     }
 
     /// Begins a read of the running jobs of the tree under the session of `ticket`. Job events received during the read

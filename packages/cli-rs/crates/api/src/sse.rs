@@ -11,6 +11,8 @@ use serde::de::DeserializeOwned;
 
 /// The largest buffered event, as `maxSseEventBytes` in the TypeScript client.
 pub const MAX_EVENT_UNITS: usize = 16 * 1024 * 1024;
+/// Reuse normal fragmented lines without letting a rare large event set the connection's idle memory.
+const REUSABLE_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -94,7 +96,7 @@ impl Decoder {
         self.dispatch(payloads);
     }
 
-    /// Ends the line made of the buffered bytes and `tail`, keeping the buffer's capacity.
+    /// Ends the line made of the buffered bytes and `tail`, retaining only small scratch buffers.
     fn end_line(&mut self, tail: &[u8], payloads: &mut VecDeque<String>) {
         (self.line_units, self.owed) = (0, 0);
         if self.line.is_empty() {
@@ -103,8 +105,10 @@ impl Decoder {
         let mut line = std::mem::take(&mut self.line);
         line.extend_from_slice(tail);
         self.decode_line(&line, payloads);
-        line.clear();
-        self.line = line;
+        if line.capacity() <= REUSABLE_LINE_BYTES {
+            line.clear();
+            self.line = line;
+        }
     }
 
     /// Decodes a complete line: an empty one ends the block, a `data:` line adds to it.
@@ -246,6 +250,36 @@ mod tests {
     fn push(decoder: &mut Decoder, chunk: &[u8]) -> Result<Vec<String>, Error> {
         let mut payloads = VecDeque::new();
         decoder.push(chunk, &mut payloads).map(|()| payloads.into())
+    }
+
+    #[test]
+    fn a_large_fragmented_event_leaves_no_large_idle_line_buffer() {
+        const CHUNK: usize = 16 * 1024;
+        const CHUNKS: usize = 128;
+        let mut decoder = Decoder::new();
+        let mut payloads = VecDeque::new();
+        decoder.push(b"data: ", &mut payloads).unwrap();
+        for _ in 0..CHUNKS {
+            decoder.push(&[b'x'; CHUNK], &mut payloads).unwrap();
+        }
+        // As in a split network response, the end of the line may also span chunks.
+        decoder.push(b"\r", &mut payloads).unwrap();
+        assert!(payloads.is_empty());
+        decoder.push(b"\n\r\n", &mut payloads).unwrap();
+        let event = payloads.pop_front().unwrap();
+        assert_eq!(event.len(), CHUNK * CHUNKS);
+        assert!(event.bytes().all(|byte| byte == b'x'));
+        drop(event);
+        let retained = decoder.line.capacity();
+
+        decoder.push(b": keepalive\n\ndata: next", &mut payloads).unwrap();
+        decoder.push(b" event\n\n", &mut payloads).unwrap();
+        let reused = decoder.line.capacity();
+        decoder.push(b"data: final", &mut payloads).unwrap();
+        decoder.finish(&mut payloads);
+        assert_eq!(payloads.into_iter().collect::<Vec<_>>(), ["next event", "final"]);
+        assert_eq!(decoder.line.capacity(), reused, "ordinary fragmented lines still reuse scratch");
+        assert!(retained <= 64 * 1024, "an idle decoder retained {retained} bytes after emitting its event");
     }
 
     #[test]

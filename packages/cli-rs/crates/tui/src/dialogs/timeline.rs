@@ -14,11 +14,6 @@ pub type OnMove = Rc<dyn Fn(&Tui, String)>;
 
 const KEY: &str = "timeline";
 
-thread_local! {
-    /// The newest listing of prompts: an older one that answers late shows nothing.
-    static LISTING: Cell<u64> = const { Cell::new(0) };
-}
-
 /// A prompt as `(id, title, created)`; a title is the text on one line.
 pub(crate) type Prompt = (String, String, f64);
 
@@ -31,7 +26,14 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
             .collect();
         // The page of a prompt still loading when the Timeline closes moves nothing.
         let (data, closed) = (tui.data.clone(), session.clone());
-        let on_close: Box<dyn FnOnce()> = Box::new(move || data.message_window_cancel(&closed));
+        let selection = Rc::new(Cell::new(0));
+        let on_close: Box<dyn FnOnce()> = Box::new({
+            let selection = selection.clone();
+            move || {
+                selection.set(selection.get() + 1);
+                data.message_window_cancel(&closed);
+            }
+        });
         tui.dialogs.replace(
             move |cx| {
                 let mut props = SelectProps::new("Timeline", options.clone());
@@ -39,13 +41,13 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
 
                 props.search_in_title = true;
                 props.title_placeholder = Some("Search timeline".to_owned());
-                let (session, move_after_pick) = (session.clone(), on_move.clone());
+                let (session, move_after_pick, selection) = (session.clone(), on_move.clone(), selection.clone());
                 props.on_select = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<String>| open(
                     &tui,
                     session.clone(),
                     option.value.clone(),
                     move_after_pick.clone(),
-                    false
+                    selection.clone()
                 ))));
                 props.on_move = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<String>| on_move(
                     &tui,
@@ -62,28 +64,40 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
 /// Shows the actions of prompt `message` once the store holds it. A prompt outside the loaded messages loads the page
 /// that holds it in their place first, and the transcript then jumps to it (`jump`), as moving onto it would have,
 /// unless the Timeline closed meanwhile.
-fn open(tui: &Tui, session: SessionID, message: String, on_move: OnMove, jump: bool) {
-    if !jump && tui.data.read(|state| state.message(&session, &message).is_none()) {
-        tui.app.spawn(
-            tui.data.message_window(&session, Window::Around(message.clone()), None),
-            bind!(tui, |tui, _, result| match result {
-                Ok(_) if tui.dialogs.key().as_deref() == Some(KEY) => open(&tui, session, message, on_move, true),
-                Ok(_) => {}
-                Err(error) => tui.toasts.error(error.tui_message()),
-            }),
-        );
+fn open(tui: &Tui, session: SessionID, message: String, on_move: OnMove, selection: Rc<Cell<u64>>) {
+    if tui.data.read(|state| state.message(&session, &message).is_some()) {
+        crate::dialogs::message::show(tui, session, message);
         return;
     }
-    if jump {
-        on_move(tui, message.clone());
-    }
-    crate::dialogs::message::show(tui, session, message);
+    let request = selection.get() + 1;
+    selection.set(request);
+    tui.app.spawn(
+        tui.data.message_window(&session, Window::Around(message.clone()), None),
+        bind!(tui, |tui, _, result| {
+            // A new Timeline has the same key. Only this instance's latest selection may replace it.
+            if selection.get() != request
+                || tui.dialogs.key().as_deref() != Some(KEY)
+                || !matches!(&*tui.route(), Route::Session { id } if id == &session)
+            {
+                return;
+            }
+            match result {
+                Ok(true) => {
+                    on_move(&tui, message.clone());
+                    crate::dialogs::message::show(&tui, session, message);
+                }
+                Ok(false) => {}
+                Err(error) => tui.toasts.error(error.tui_message()),
+            }
+        }),
+    );
 }
 
 /// Calls `then` with the prompts of `session`, newest first: at once from the loaded messages when they reach the
 /// first one, or once the server has listed the older ones; every one from the server when the loaded messages do
 /// not reach the newest.
 pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tui, Vec<Prompt>) + 'static) {
+    tui.cancel_timeline_listing();
     let (loaded, cursor) = tui.data.read(|state| match history::reaches_tail(state, session) {
         true => {
             let cursor = state.older_messages(session).map(|(cursor, asc)| Some((cursor.to_owned(), asc)));
@@ -92,18 +106,17 @@ pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tu
         // The prompts in the inbox come after every listed one, as their rows at the tail do.
         false => (pending_prompts(state.pending(session)), Some(None)),
     });
-    let listing = LISTING.with(|newest| newest.replace(newest.get() + 1) + 1);
     let Some(cursor) = cursor else { return then(tui, loaded) };
     // Titles only: the pages keep files as `media:` refs instead of their bytes.
     let (client, session) = (tui.data.remote().media().clone(), session.clone());
     let route = Route::Session { id: session.clone() };
     let shown = (tui.dialogs.len(), tui.dialogs.key());
-    tui.app.spawn(
+    let task = tui.app.spawn(
         async move { older_prompts(&client, &session, cursor, loaded).await },
         bind!(tui, |tui, _, result| {
-            // Not over a dialog opened since, nor once the reader left the session or asked again.
-            let current = LISTING.with(Cell::get) == listing
-                && *tui.route() == route
+            // Aborting removes the completion; keep the dialog and route checks for work that did finish.
+            tui.timeline_listing.borrow_mut().take();
+            let current = *tui.route() == route
                 && (tui.dialogs.is_empty() || (tui.dialogs.len(), tui.dialogs.key()) == shown);
             match result {
                 Ok(prompts) if current => then(&tui, prompts),
@@ -112,6 +125,7 @@ pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tu
             }
         }),
     );
+    *tui.timeline_listing.borrow_mut() = Some(task);
 }
 
 /// Append older server prompts to `loaded`, both newest first. Without a cursor this lists the whole stored session.

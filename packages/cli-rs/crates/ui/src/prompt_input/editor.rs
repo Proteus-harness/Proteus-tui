@@ -180,40 +180,50 @@ pub fn realign_mentions(
 }
 
 /// Pairs mentions with occurrences in order: the most pairs, then the least total distance from the old offsets
-/// (`assignMentions`). TS recurses with a memo; this fills the same table bottom-up, as a deep recursion would
-/// overflow the stack on a text with many occurrences.
+/// (`assignMentions`). Retain the chosen branch for each cell, not its score: only two columns need scores.
 fn assign(mut items: Vec<(usize, &Mention)>, candidates: &[Candidate]) -> Vec<(usize, Candidate)> {
+    #[derive(Clone, Copy)]
+    enum Choice {
+        Pair,
+        SkipItem,
+        SkipCandidate,
+    }
+
     items.sort_by(|left, right| left.1.start.cmp(&right.1.start).then(left.0.cmp(&right.0)));
-    // `best[item][candidate]`: the pairs and distance of the items and candidates from these on.
-    let width = candidates.len() + 1;
-    let mut best = vec![(0usize, 0u64); (items.len() + 1) * width];
-    let at = |item: usize, candidate: usize| item * width + candidate;
-    let matched = |best: &[(usize, u64)], item: usize, candidate: usize| {
-        let (pairs, distance) = best[at(item + 1, candidate + 1)];
-        (pairs + 1, distance + u64::from(candidates[candidate].offset.abs_diff(items[item].1.start)))
-    };
-    // TS's order: the matched pair, then skipping the item, then skipping the candidate, each only when strictly better.
+    let height = items.len();
+    let at = |item: usize, candidate: usize| candidate * height + item;
+    let mut choices = vec![Choice::Pair; height * candidates.len()];
+    let mut right = vec![(0usize, 0u64); height + 1];
+    let mut current = right.clone();
     let better =
         |next: (usize, u64), best: (usize, u64)| if next.0 != best.0 { next.0 > best.0 } else { next.1 < best.1 };
-    for item in (0..items.len()).rev() {
-        for candidate in (0..candidates.len()).rev() {
-            best[at(item, candidate)] = [best[at(item + 1, candidate)], best[at(item, candidate + 1)]]
-                .into_iter()
-                .fold(matched(&best, item, candidate), |best, next| if better(next, best) { next } else { best });
+    for (candidate, occurrence) in candidates.iter().enumerate().rev() {
+        for item in (0..height).rev() {
+            let (pairs, distance) = right[item + 1];
+            let mut best = (pairs + 1, distance + u64::from(occurrence.offset.abs_diff(items[item].1.start)));
+            let mut choice = Choice::Pair;
+            // TS's tie order: match first, then skip the item, then skip the candidate.
+            for (other, score) in [(Choice::SkipItem, current[item + 1]), (Choice::SkipCandidate, right[item])] {
+                if better(score, best) {
+                    best = score;
+                    choice = other;
+                }
+            }
+            current[item] = best;
+            choices[at(item, candidate)] = choice;
         }
+        std::mem::swap(&mut current, &mut right);
     }
-    // A later choice was taken only when strictly better, so the first choice with the best value is the one taken.
     let mut pairs = Vec::new();
     let (mut item, mut candidate) = (0, 0);
-    while item < items.len() && candidate < candidates.len() {
-        let here = best[at(item, candidate)];
-        if here == matched(&best, item, candidate) {
-            pairs.push((items[item].0, candidates[candidate]));
-            (item, candidate) = (item + 1, candidate + 1);
-        } else if here == best[at(item + 1, candidate)] {
-            item += 1;
-        } else {
-            candidate += 1;
+    while item < height && candidate < candidates.len() {
+        match choices[at(item, candidate)] {
+            Choice::Pair => {
+                pairs.push((items[item].0, candidates[candidate]));
+                (item, candidate) = (item + 1, candidate + 1);
+            }
+            Choice::SkipItem => item += 1,
+            Choice::SkipCandidate => candidate += 1,
         }
     }
     pairs

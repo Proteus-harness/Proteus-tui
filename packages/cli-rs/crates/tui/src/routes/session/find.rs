@@ -120,6 +120,11 @@ impl PartialEq for FindPattern {
 impl Eq for FindPattern {}
 
 impl FindPattern {
+    pub(super) fn compile(key: String) -> Option<Self> {
+        let regex = RegexBuilder::new(&regex::escape(&key)).case_insensitive(true).build().ok()?;
+        Some(Self { key, regex: Arc::new(regex) })
+    }
+
     pub(super) fn count(&self, text: &str) -> usize {
         self.regex.find_iter(text).count()
     }
@@ -127,24 +132,28 @@ impl FindPattern {
 
 /// Plain, case-insensitive text; surrounding whitespace in the query is ignored.
 pub fn find_pattern(query: &str) -> Option<FindPattern> {
+    FindPattern::compile(find_key(query)?)
+}
+
+pub(super) fn find_key(query: &str) -> Option<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
     }
     // Lowercased so queries that differ only in case compare equal by key. A character whose
     // lowercase form expands (such as İ -> i + U+0307) stays as typed so case-folding matches it.
-    let key: String = trimmed
-        .chars()
-        .map(|ch| {
-            let mut lower = ch.to_lowercase();
-            match (lower.next(), lower.next()) {
-                (Some(folded), None) => folded,
-                _ => ch,
-            }
-        })
-        .collect();
-    let regex = RegexBuilder::new(&regex::escape(&key)).case_insensitive(true).build().ok()?;
-    Some(FindPattern { key, regex: Arc::new(regex) })
+    Some(
+        trimmed
+            .chars()
+            .map(|ch| {
+                let mut lower = ch.to_lowercase();
+                match (lower.next(), lower.next()) {
+                    (Some(folded), None) => folded,
+                    _ => ch,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Non-overlapping occurrences in UTF-8 byte order.

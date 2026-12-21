@@ -34,6 +34,24 @@ pub struct Choice {
 }
 
 pub type OnConfirm = Rc<dyn Fn(&Tui, Choice)>;
+type OnSubmit = Rc<dyn Fn(&Tui, Choice, Pending)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Ready,
+    Pending,
+    Dismissed,
+}
+
+/// Identity of one accepted confirmation, unaffected by a theme rebuild.
+pub(crate) struct Pending(Rc<Cell<Stage>>);
+
+fn confirm_once(tui: &Tui, stage: &Rc<Cell<Stage>>, on_confirm: &OnSubmit, choice: Choice) {
+    if stage.get() == Stage::Ready {
+        stage.set(Stage::Pending);
+        on_confirm(tui, choice, Pending(stage.clone()));
+    }
+}
 
 struct State {
     format: Cell<Format>,
@@ -66,7 +84,19 @@ enum Row {
 }
 
 pub fn options(tui: &Tui, default_thinking: bool, on_confirm: OnConfirm) {
-    let confirm: Rc<dyn Fn(Choice)> = Rc::new(bind!(tui, |tui, choice| on_confirm(&tui, choice)));
+    render_options(tui, default_thinking, Rc::new(bind!(tui, |tui, choice| on_confirm(&tui, choice))), None);
+}
+
+pub(crate) fn owned_options(tui: &Tui, default_thinking: bool, on_confirm: OnSubmit) {
+    let stage = Rc::new(Cell::new(Stage::Ready));
+    let confirm: Rc<dyn Fn(Choice)> = Rc::new({
+        let stage = stage.clone();
+        bind!(tui, |tui, choice| confirm_once(&tui, &stage, &on_confirm, choice))
+    });
+    render_options(tui, default_thinking, confirm, Some(Box::new(move || stage.set(Stage::Dismissed))));
+}
+
+fn render_options(tui: &Tui, default_thinking: bool, confirm: Rc<dyn Fn(Choice)>, on_close: Option<Box<dyn FnOnce()>>) {
     // Outside the build, so a build in a new theme keeps the values.
     let state = Rc::new(State {
         format: Cell::new(Format::Markdown),
@@ -194,13 +224,35 @@ pub fn options(tui: &Tui, default_thinking: bool, on_confirm: OnConfirm) {
             }));
             view
         },
-        None,
+        on_close,
         DialogOptions::default(),
     );
 }
 
 pub fn result(tui: &Tui, path: String) {
     result_with(tui, path, false);
+}
+
+pub(crate) fn finish(tui: &Tui, pending: &Pending, outcome: Result<Option<String>, ()>) {
+    let open = pending.0.get() == Stage::Pending;
+    match outcome {
+        Ok(Some(path)) if open => result(tui, path),
+        Ok(Some(path)) => {
+            tui.toasts.show(ToastOptions::new(Variant::Success, format!("Session saved to {path}")));
+        }
+        Ok(None) => {
+            if open {
+                tui.dialogs.clear();
+            }
+            tui.toasts.show(ToastOptions::new(Variant::Success, "Copied to clipboard"));
+        }
+        Err(()) => {
+            tui.toasts.error("Failed to export session");
+            if open {
+                tui.dialogs.clear();
+            }
+        }
+    }
 }
 
 fn result_with(tui: &Tui, path: String, copied: bool) {

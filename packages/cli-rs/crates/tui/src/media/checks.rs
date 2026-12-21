@@ -2,7 +2,10 @@
 //! at a time, a file found stays found, and a check that fails without an answer is retried after a delay that
 //! doubles up to a minute.
 
-use opencode_api::generated::{FileListInput, FileNotFoundError, FileSystemEntryType, LocationQueryInput, LocationRef};
+use opencode_api::client::Client;
+use opencode_api::generated::{
+    FileListInput, FileNotFoundError, FileSystemEntry, FileSystemEntryType, LocationQueryInput, LocationRef,
+};
 use opencode_util::path::Flavor;
 
 use super::model::location_path;
@@ -124,8 +127,17 @@ fn finish(tui: &Rc<Tui>, file: String, location: LocationRef, result: Result<boo
             let (weak, file, location) = (tui.weak(), file.clone(), location.clone());
             tui.app.set_timeout(delay, move |_| {
                 let Some(tui) = weak.upgrade() else { return };
-                if let Some(check) = tui.media.checks.borrow_mut().get_mut(&file) {
+                {
+                    let mut checks = tui.media.checks.borrow_mut();
+                    let Some(check) = checks.get_mut(&file) else { return };
                     check.retrying = false;
+                    // The row can leave the transcript during the backoff.
+                    check.waiters.retain(|waiter| waiter.strong_count() > 0);
+                    if check.waiters.is_empty() {
+                        check.failures = 0;
+                        check.stopped = !check.found;
+                        return;
+                    }
                 }
                 start(&tui, file, location);
             });
@@ -145,7 +157,7 @@ fn finish(tui: &Rc<Tui>, file: String, location: LocationRef, result: Result<boo
 /// `serverFileExists`: a local server's file is checked here; a remote server is asked for a listing of its
 /// directory, and only inside `location`, the only place this terminal could read it from.
 pub(super) async fn server_file_exists(
-    client: opencode_api::client::Client,
+    client: Client,
     file: String,
     location: LocationRef,
     local: bool,
@@ -153,23 +165,41 @@ pub(super) async fn server_file_exists(
     if local {
         return Ok(tokio::fs::metadata(&file).await.is_ok_and(|info| info.is_file()));
     }
-    let Some(relative) = location_path(&file, &location.directory.0) else { return Ok(false) };
-    let (directory, name) = match relative.rsplit_once('/') {
+    let Some((directory, name)) = remote_target(&file, &location) else { return Ok(false) };
+    let entries = remote_directory(&client, directory, &location).await?;
+    Ok(file_names(&entries, &location).any(|listed| listed == name))
+}
+
+/// The same location restriction and path semantics for a single check and a gallery batch.
+pub(super) fn remote_target(file: &str, location: &LocationRef) -> Option<(String, String)> {
+    let relative = location_path(file, &location.directory.0)?;
+    Some(match relative.rsplit_once('/') {
         Some((directory, name)) => (directory.to_owned(), name.to_owned()),
         None => (".".to_owned(), relative),
-    };
+    })
+}
+
+pub(super) fn file_names<'a>(entries: &'a [FileSystemEntry], location: &LocationRef) -> impl Iterator<Item = &'a str> {
+    let flavor = Flavor::of(&location.directory.0);
+    entries
+        .iter()
+        .filter(|entry| entry.r#type == FileSystemEntryType::File)
+        .map(move |entry| flavor.basename(&entry.path.0))
+}
+
+/// A missing directory holds no file; another failure leaves every answer unknown.
+pub(super) async fn remote_directory(
+    client: &Client,
+    directory: String,
+    location: &LocationRef,
+) -> Result<Vec<FileSystemEntry>, String> {
     let input = FileListInput {
         location: Some(LocationQueryInput { directory: Some(location.directory.0.clone()) }),
         path: Some(directory),
     };
-    let flavor = Flavor::of(&location.directory.0);
     match client.file_list(&input).await {
-        Ok(listing) => Ok(listing
-            .data
-            .iter()
-            .any(|entry| entry.r#type == FileSystemEntryType::File && flavor.basename(&entry.path.0) == name)),
-        // A missing directory holds no file; another failure leaves the answer unknown.
-        Err(error) if error.declared().is_some_and(|declared| declared.is::<FileNotFoundError>()) => Ok(false),
+        Ok(listing) => Ok(listing.data),
+        Err(error) if error.declared().is_some_and(|declared| declared.is::<FileNotFoundError>()) => Ok(Vec::new()),
         Err(error) => Err(error.to_string()),
     }
 }

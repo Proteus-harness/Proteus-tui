@@ -270,14 +270,21 @@ impl Inner {
         if !self.known(tui) {
             return;
         }
+        tui.dialogs.clear();
+        // An explicit repeat asks for a fresh snapshot too. Abort the older read/UI completion, even when
+        // the app changed sessions. Formatting already on a blocking thread may still finish, without publishing.
+        if let Some(old) = tui.transcript_copy.take() {
+            old.abort();
+        }
         let fetch = transcript(tui, &self.session, None);
-        tui.app.spawn(
+        let copy = tui.app.spawn(
             async move {
                 let transcript = fetch.await.ok()?;
                 let format = move || written(|out| markdown(&transcript, true, true, out));
                 tokio::task::spawn_blocking(format).await.ok().flatten()
             },
             bind!(tui, |tui, _, result: Option<String>| {
+                tui.transcript_copy.take();
                 let copied = result.is_some_and(|text| tui.app.copy_to_clipboard(&text));
                 crate::features::release::freed(&tui.app);
                 toast(
@@ -288,9 +295,9 @@ impl Inner {
                         Err("Failed to copy session transcript")
                     },
                 );
-                tui.dialogs.clear();
             }),
         );
+        *tui.transcript_copy.borrow_mut() = Some(copy);
     }
 
     fn export(&self, tui: &Tui, _: Option<&str>) {
@@ -298,10 +305,10 @@ impl Inner {
             return;
         }
         let session = self.session.clone();
-        export::options(
+        export::owned_options(
             tui,
             true,
-            Rc::new(move |tui, choice| {
+            Rc::new(move |tui, choice, pending| {
                 let json = choice.format == export::Format::Json;
                 let fetch = transcript(tui, &session, json.then_some(choice.sanitize));
                 // Formats on a blocking thread, straight into the file or into one string: a slow disk must not hold up
@@ -318,17 +325,7 @@ impl Inner {
                             Exported::Saved(path) => Ok(Some(path)),
                         });
                         crate::features::release::freed(&tui.app);
-                        match outcome {
-                            Ok(Some(path)) => export::result(&tui, path),
-                            Ok(None) => {
-                                tui.dialogs.clear();
-                                toast(&tui, Ok("Copied to clipboard"));
-                            }
-                            Err(()) => {
-                                toast(&tui, Err("Failed to export session"));
-                                tui.dialogs.clear();
-                            }
-                        }
+                        export::finish(&tui, &pending, outcome);
                     }),
                 );
             }),

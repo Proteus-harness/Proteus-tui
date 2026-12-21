@@ -1,6 +1,8 @@
 //! Connection and data-migration overlays. Delay the first reconnect indication longer than subsequent ones to avoid
 //! flashing during startup.
 
+use std::time::Instant;
+
 use opencode_api::events::{State, Status};
 use opencode_ui::motion::Spinner;
 
@@ -14,7 +16,7 @@ const MIGRATION_RETRIES: u32 = 30;
 #[derive(Default)]
 pub struct Overlays {
     reconnecting: RefCell<Option<View>>,
-    timer: Cell<Option<TimerId>>,
+    timer: Cell<Option<(TimerId, Instant)>>,
     migration: RefCell<Option<View>>,
     migration_failures: Cell<u32>,
     connected: Cell<bool>,
@@ -35,10 +37,10 @@ pub fn install(_tui: &Tui) {}
 /// Shows or hides the reconnecting overlay after its grace period.
 pub fn connection_changed(tui: &Tui, state: &State) {
     let overlays = &tui.overlays;
-    if let Some(timer) = overlays.timer.take() {
+    let connected = state.status == Status::Connected;
+    if connected && let Some((timer, _)) = overlays.timer.take() {
         tui.app.cancel_timer(timer);
     }
-    let connected = state.status == Status::Connected;
     if connected && !overlays.connected.replace(true) {
         // Wait for a connection before polling; a starting server must not look like a failed migration.
         if !overlays.polling.replace(true) {
@@ -56,9 +58,20 @@ pub fn connection_changed(tui: &Tui, state: &State) {
         return;
     }
     overlays.connected.set(false);
+    if overlays.reconnecting.borrow().is_some() {
+        return;
+    }
     let delay =
         if state.status == Status::Reconnecting { Duration::from_millis(1000) } else { Duration::from_millis(5000) };
-    overlays.timer.set(Some(tui.app.set_timeout(
+    let deadline = tui.app.now() + delay;
+    if let Some((timer, pending)) = overlays.timer.get() {
+        // Retry reports can shorten the startup grace period, but never postpone a scheduled overlay.
+        if pending <= deadline {
+            return;
+        }
+        tui.app.cancel_timer(timer);
+    }
+    let timer = tui.app.set_timeout(
         delay,
         bind!(tui, |tui, _| {
             tui.overlays.timer.set(None);
@@ -71,7 +84,8 @@ pub fn connection_changed(tui: &Tui, state: &State) {
             crate::frame::ring::layered(&tui);
             tui.app.request_redraw();
         }),
-    )));
+    );
+    overlays.timer.set(Some((timer, deadline)));
 }
 
 fn reconnecting(tui: &Tui) -> View {

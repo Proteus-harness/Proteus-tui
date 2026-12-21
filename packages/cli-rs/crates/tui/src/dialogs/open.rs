@@ -22,6 +22,50 @@ use crate::routes::session::form::quiet;
 pub const KEY: &str = "open";
 const RECENT_LIMIT: usize = 8;
 
+/// Without a query, keep every attention row and only the best ordinary recents.
+fn ranked_sessions<'a>(
+    sessions: impl Iterator<Item = (&'a SessionInfo, Option<char>)>,
+    recent_only: bool,
+    tabs: &HashSet<String>,
+    current: Option<&str>,
+) -> Vec<(&'a SessionInfo, Option<char>)> {
+    if !recent_only {
+        let mut sessions: Vec<_> = sessions.collect();
+        sessions.sort_by(|(a, am), (b, bm)| {
+            bm.is_some().cmp(&am.is_some()).then(b.time.updated.total_cmp(&a.time.updated))
+        });
+        return sessions;
+    }
+
+    let mut attention = Vec::new();
+    let mut recent: Vec<&SessionInfo> = Vec::new();
+    for (session, mark) in sessions {
+        // Open tabs already have a strip entry; only background tabs needing attention also show here.
+        if tabs.contains(session.id.as_str()) && (mark.is_none() || current == Some(session.id.as_str())) {
+            continue;
+        }
+        if mark.is_some() {
+            attention.push((session, mark));
+            continue;
+        }
+        if attention.len() >= RECENT_LIMIT {
+            continue;
+        }
+        // Equal timestamps keep arrival order, as the stable full sort did.
+        let at = recent.partition_point(|row| row.time.updated.total_cmp(&session.time.updated).is_ge());
+        if at < RECENT_LIMIT {
+            if recent.len() == RECENT_LIMIT {
+                recent.pop();
+            }
+            recent.insert(at, session);
+        }
+    }
+    attention.sort_by(|(a, _), (b, _)| b.time.updated.total_cmp(&a.time.updated));
+    let room = RECENT_LIMIT.saturating_sub(attention.len());
+    attention.extend(recent.into_iter().take(room).map(|session| (session, None)));
+    attention
+}
+
 thread_local! {
     /// Show the last recent-session result immediately on reopen.
     static RECENT: RefCell<Rc<Vec<SessionInfo>>> = RefCell::default();
@@ -71,6 +115,7 @@ pub fn show(tui: &Tui) {
             projects: None,
             matched: None,
             worktrees: None,
+            worktree_read: None,
             refreshed: HashSet::new(),
             back: None,
         }),
@@ -105,8 +150,21 @@ struct State {
     matched: Option<SessionInfo>,
     /// The worktree directories of the open project; `None` while loading.
     worktrees: Option<Vec<String>>,
+    /// The current view's read; its flag asks for one more read after an update raced this one.
+    worktree_read: Option<Rc<Cell<bool>>>,
     refreshed: HashSet<ProjectID>,
     back: Option<Selection>,
+}
+
+impl State {
+    fn enter_view(&mut self, view: OpenView) {
+        if self.view != view {
+            self.worktrees = None;
+        }
+        // A theme rebuild does not enter the view again. Back/reopen must retire its old response.
+        self.worktree_read = None;
+        self.view = view;
+    }
 }
 
 impl Open {
@@ -119,7 +177,7 @@ impl Open {
         let Some(tui) = self.tui() else { return };
         {
             let mut state = self.state.borrow_mut();
-            state.view = selection.view.clone();
+            state.enter_view(selection.view.clone());
             state.moved = false;
             state.filter = selection.filter.clone();
         }
@@ -352,39 +410,64 @@ impl Open {
 
     fn load_worktrees(self: &Rc<Self>, id: ProjectID) {
         let Some(tui) = self.tui() else { return };
-        self.state.borrow_mut().worktrees = None;
+        if self.select.borrow().is_none() || self.worktree_project().as_ref() != Some(&id) {
+            return;
+        }
+        let ticket = {
+            let mut state = self.state.borrow_mut();
+            if let Some(active) = &state.worktree_read {
+                active.set(true);
+                return;
+            }
+            let ticket = Rc::new(Cell::new(false));
+            state.worktree_read = Some(ticket.clone());
+            ticket
+        };
         let client = tui.data.client().clone();
         let input = WorktreeListInput { project_id: id.clone() };
         tui.app.spawn(
             async move { client.worktree_list(&input).await },
             bind!(self, |open, _, result| {
                 let Some(tui) = open.tui() else { return };
-                if open.worktree_project().as_ref() != Some(&id) {
+                let owned = open
+                    .state
+                    .borrow_mut()
+                    .worktree_read
+                    .take_if(|active| Rc::ptr_eq(active, &ticket))
+                    .is_some();
+                if !owned || open.select.borrow().is_none() {
                     return;
                 }
                 let directories = match result {
-                    Ok(list) => list.into_iter().map(|worktree| worktree.directory.0).collect(),
+                    Ok(list) => Some(list.into_iter().map(|worktree| worktree.directory.0).collect()),
                     Err(error) => {
                         tui.toasts.show(
                             ToastOptions::new(Variant::Error, error.to_string()).title("Loading worktrees failed"),
                         );
-                        Vec::new()
+                        None
                     }
                 };
                 let refresh = {
                     let mut state = open.state.borrow_mut();
-                    state.worktrees = Some(directories);
+                    if let Some(directories) = directories {
+                        state.worktrees = Some(directories);
+                    } else {
+                        state.worktrees.get_or_insert_with(Vec::new);
+                    }
                     state.refreshed.insert(id.clone())
                 };
                 // Once per project, ask the server to look for new worktrees.
                 if refresh {
                     let client = tui.data.client().clone();
+                    let input = WorktreeRefreshInput { project_id: id.clone() };
                     tui.app.runtime().spawn(async move {
-                        let input = WorktreeRefreshInput { project_id: id };
                         let _ = client.worktree_refresh(&input).await;
                     });
                 }
                 open.refresh();
+                if ticket.get() {
+                    open.load_worktrees(id);
+                }
             }),
         );
     }
@@ -481,32 +564,18 @@ impl Open {
                 .as_ref()
                 .filter(|matched| crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str()));
             // Carry attention on the ranked row: resolving it walks the whole session family.
-            let mut sessions: Vec<_> = store
+            let sessions = store
                 .sessions()
                 .into_iter()
                 .chain(state.sessions.iter())
                 .chain(matched)
                 .filter(|&session| {
                     let exact = Some(&session.id) == matched.map(|matched| &matched.id);
-                    (exact || (session.parent_id.is_none() && session.time.archived.is_none())) && seen.insert(&session.id)
+                    (exact || (session.parent_id.is_none() && session.time.archived.is_none()))
+                        && seen.insert(&session.id)
                 })
-                .map(|session| (session, attention(store, &session.id)))
-                .collect();
-            sessions.sort_by(|(a, am), (b, bm)| {
-                bm.is_some().cmp(&am.is_some()).then(b.time.updated.total_cmp(&a.time.updated))
-            });
-            // With an empty query the recents leave out open tabs, which the strip shows, unless a
-            // background tab awaits input; typing searches every session.
-            if state.filter.trim().is_empty() {
-                sessions.retain(|(session, mark)| {
-                    !tabs.contains(&session.id.0)
-                        || (mark.is_some() && current.as_deref() != Some(session.id.0.as_str()))
-                });
-                // The sorted attention rows still come first after filtering.
-                let attention_count = sessions.iter().take_while(|(_, mark)| mark.is_some()).count();
-                sessions.truncate(RECENT_LIMIT.max(attention_count));
-            }
-            sessions
+                .map(|session| (session, attention(store, &session.id)));
+            ranked_sessions(sessions, state.filter.trim().is_empty(), &tabs, current.as_deref())
                 .into_iter()
                 .map(|(session, mark)| {
                     let label = session_label(session, store.project(&session.project_id));

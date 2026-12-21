@@ -55,6 +55,8 @@ struct Automations {
 #[derive(Default)]
 struct State {
     listing: Listing,
+    /// Only the newest list read can publish after a newer action's acknowledgement.
+    list_read: Option<Rc<()>>,
     /// The server has the command that creates one.
     creatable: bool,
     /// The rows with a request in flight, and of those the runs.
@@ -180,9 +182,11 @@ impl Automations {
         let Some(tui) = self.tui.upgrade() else { return };
         let client = tui.data.client().clone();
         let input = ExperimentalAutomationListInput { session_id: None, directory: Some(self.directory.clone()) };
+        let read = Rc::new(());
+        self.state.borrow_mut().list_read = Some(read.clone());
         tui.app.spawn(
             async move { client.experimental_automation_list(&input).await.map_err(|error| error.tui_message()) },
-            bind!(self, |dialog, _, rows| dialog.arrived(rows)),
+            bind!(self, |dialog, _, rows| dialog.arrived(&read, rows)),
         );
     }
 
@@ -203,8 +207,13 @@ impl Automations {
     }
 
     /// Takes a read of the list; rows it has not seen go after the ones it keeps in place.
-    fn arrived(self: &Rc<Self>, rows: Result<Vec<AutomationInfo>, String>) {
-        self.state.borrow_mut().listing.accept(rows);
+    fn arrived(self: &Rc<Self>, read: &Rc<()>, rows: Result<Vec<AutomationInfo>, String>) {
+        let mut state = self.state.borrow_mut();
+        if state.list_read.take_if(|latest| Rc::ptr_eq(latest, read)).is_none() {
+            return;
+        }
+        state.listing.accept(rows);
+        drop(state);
         self.refresh();
     }
 

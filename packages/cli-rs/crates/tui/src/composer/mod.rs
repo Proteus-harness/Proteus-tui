@@ -226,7 +226,7 @@ impl Inner {
             Tab::Terminals => self.terminals.borrow_mut().point(slot),
         };
         if hit == Hit::Moved {
-            self.redraw_later(tui);
+            self.later(tui, Self::redraw);
         }
     }
 
@@ -409,7 +409,12 @@ impl Inner {
         terminals::update(self, tui);
         self.root.visible(open);
         // Closed, it shows nothing a store flush can change; `visible` asks for the frame that hides it.
-        if open {
+        self.redraw(tui);
+    }
+
+    /// Redraw row focus from the current entries without refetching their labels or checking which tabs exist.
+    fn redraw(self: &Rc<Self>, tui: &Tui) {
+        if self.open.get() {
             self.draw(tui);
             tui.app.request_redraw();
         }
@@ -426,10 +431,10 @@ impl Inner {
         tui.app.defer(bind!(tui, |tui, _| tui.sync_view()));
     }
 
-    fn redraw_later(self: &Rc<Self>, tui: &Tui) {
+    fn later(self: &Rc<Self>, tui: &Tui, action: fn(&Rc<Self>, &Tui)) {
         tui.app.defer(bind!(self, |inner, _| {
             if let Some(tui) = inner.tui.upgrade() {
-                inner.refresh(&tui);
+                action(&inner, &tui);
             }
         }));
     }
@@ -455,7 +460,7 @@ impl Inner {
                         let Some(tui) = inner.tui.upgrade() else { return };
                         inner.active.set(tab);
                         inner.chosen.set(true);
-                        inner.redraw_later(&tui);
+                        inner.later(&tui, Self::refresh);
                     });
                 }
                 self.tab_bar.add(&label);
@@ -663,11 +668,7 @@ impl Cursor {
     }
 
     fn settle(&mut self, len: usize) {
-        let height = len.min(ROWS) as isize;
-        let y = self.selected as isize - self.offset as isize;
-        if y >= height || y < 0 {
-            self.offset = clamp_offset(self.offset as isize + y - height / 2, len);
-        }
+        self.offset = settle_offset(len, self.offset, self.selected);
     }
 
     fn visible_rows(&self, len: usize) -> std::ops::Range<usize> {
@@ -677,6 +678,13 @@ impl Cursor {
     fn point(&mut self, len: usize, slot: usize) -> Hit {
         point(self.visible_rows(len), slot, &mut self.selected)
     }
+}
+
+/// Keeps the current window unless selection moves off-screen, then centers it as far as possible.
+fn settle_offset(len: usize, offset: usize, selected: usize) -> usize {
+    let height = len.min(ROWS) as isize;
+    let y = selected as isize - offset as isize;
+    if y >= height || y < 0 { clamp_offset(offset as isize + y - height / 2, len) } else { offset }
 }
 
 fn window(len: usize, offset: usize) -> std::ops::Range<usize> {

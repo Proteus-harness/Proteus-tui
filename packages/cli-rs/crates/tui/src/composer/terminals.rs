@@ -11,6 +11,7 @@ pub(super) struct State {
     visible: Option<String>,
     /// An index into the entries and the "+ New terminal" row after them.
     selected: Option<usize>,
+    offset: usize,
     /// Inactive updates keep the entries, but reopening resets the selection.
     was_active: bool,
 }
@@ -24,16 +25,17 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
     let reset = active
         && (!state.was_active
             || state.visible != visible
-            || !state
-                .entries
-                .iter()
-                .map(|terminal| &terminal.id.0)
-                .eq(entries.iter().map(|terminal| &terminal.id.0)));
+            || !state.entries.iter().map(|terminal| &terminal.id.0).eq(entries.iter().map(|terminal| &terminal.id.0)));
     state.entries = entries;
     state.visible = visible;
     state.was_active = active;
     if reset {
         state.selected = state.entries.iter().position(|terminal| Some(&terminal.id.0) == state.visible.as_ref());
+        state.offset = 0;
+    }
+    if active {
+        state.offset =
+            state.selected.map_or(0, |selected| super::settle_offset(state.entries.len() + 1, state.offset, selected));
     }
 }
 
@@ -75,8 +77,7 @@ fn select(inner: &Rc<Inner>, tui: &Tui) {
 
 impl State {
     fn visible_rows(&self) -> std::ops::Range<usize> {
-        // Fixed first page, including the trailing "+ New terminal" action when it fits.
-        super::window(self.entries.len() + 1, 0)
+        super::window(self.entries.len() + 1, self.offset)
     }
 
     pub(super) fn point(&mut self, slot: usize) -> super::Hit {

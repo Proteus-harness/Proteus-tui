@@ -16,7 +16,7 @@ pub(crate) fn show(tui: &Tui, view: &Rc<queued::Inner>) {
             props.title_placeholder = Some("Search queued prompts".to_owned());
             props.on_select =
                 Some(Rc::new(bind!(this, |list, option: &SelectOption<String>| list.steer(&option.value))));
-            let action = |command: &str, title: &str, run: fn(&List, &str)| {
+            let action = |command: &str, title: &str, run: fn(&Rc<List>, &str)| {
                 SelectAction::new(
                     command,
                     title,
@@ -78,32 +78,45 @@ impl List {
     }
 
     /// Enter: steers the prompt and closes the dialog once the server took it.
-    fn steer(&self, inbox: &str) {
+    fn steer(self: &Rc<Self>, inbox: &str) {
         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
-        queued::mutate(&tui, &view.session, Action::Steer, inbox, None, |tui, steered| {
+        let owner = Rc::downgrade(self);
+        queued::mutate(&tui, &view.session, Action::Steer, inbox, None, move |tui, steered| {
             if steered {
-                tui.dialogs.clear();
+                Self::close_owned(&owner, tui);
             }
         });
     }
 
     /// Cancel the prompt and close the dialog if the queue is empty.
-    fn delete(&self, inbox: &str) {
+    fn delete(self: &Rc<Self>, inbox: &str) {
         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
         let last = tui.data.read(|state| {
             let mut ids = queued::ids(state, &view.session);
             ids.next().is_some() && ids.next().is_none()
         });
+        let owner = Rc::downgrade(self);
         queued::mutate(&tui, &view.session, Action::Cancel, inbox, None, move |tui, cancelled| {
             if cancelled && last {
-                tui.dialogs.clear();
+                Self::close_owned(&owner, tui);
             }
         });
     }
 
-    fn undo(&self, inbox: &str) {
+    fn undo(self: &Rc<Self>, inbox: &str) {
         if let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) {
-            view.undo(&tui, inbox);
+            let owner = Rc::downgrade(self);
+            view.undo(&tui, inbox, move |tui| Self::close_owned(&owner, tui));
         }
+    }
+
+    // A theme rebuild installs a new select for this list; dismissal retires the list itself. Neither an
+    // unrelated dialog nor a newly opened instance of the same picker belongs to this completion.
+    fn close_owned(owner: &Weak<Self>, tui: &Tui) -> bool {
+        let open = owner.upgrade().is_some_and(|list| list.select.borrow().is_some());
+        if open {
+            tui.dialogs.clear();
+        }
+        open
     }
 }

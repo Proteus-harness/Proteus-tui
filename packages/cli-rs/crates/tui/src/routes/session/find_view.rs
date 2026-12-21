@@ -11,7 +11,7 @@ use opentui::syntax::SyntaxTheme;
 use opentui::widget::{CodeBlock, InlineContext, InlineSpan, Input, Markdown, MarkdownColors, WeakWidget};
 
 use super::find::{
-    FindList, FindMatch, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, find_pattern, find_ranges,
+    FindList, FindMatch, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, find_key, find_ranges,
     paint_inline_spans, paint_spans, wrapped_row,
 };
 use super::messages::list::{Context, Transcript};
@@ -624,24 +624,22 @@ impl FindInner {
         if !self.open.get() {
             return;
         }
-        let prev_key = self.pattern.borrow().as_ref().map(|pattern| pattern.key.clone());
         value.clone_into(&mut self.query.borrow_mut());
-        let next_pattern = find_pattern(value);
-        let next_key = next_pattern.as_ref().map(|pattern| pattern.key.clone());
-        let same = prev_key == next_key;
-        *self.pattern.borrow_mut() = next_pattern;
-        if !same {
-            *self.selected.borrow_mut() = None;
-            *self.spot.borrow_mut() = None;
-            self.shown.borrow_mut().clear();
-            reset_counts(&mut self.parsed_cache.borrow_mut());
+        let key = find_key(value);
+        if self.pattern.borrow().as_ref().map(|pattern| pattern.key.as_str()) == key.as_deref() {
+            // Equivalent edits just change the displayed input; store changes have their own sync.
+            self.paint_counter(tui);
+            return;
         }
+        *self.pattern.borrow_mut() = key.and_then(FindPattern::compile);
+        *self.selected.borrow_mut() = None;
+        *self.spot.borrow_mut() = None;
+        self.shown.borrow_mut().clear();
+        reset_counts(&mut self.parsed_cache.borrow_mut());
         self.recompute(tui);
         self.paint_counter(tui);
-        if !same {
-            self.transcript.refresh_find(tui);
-            self.reveal(tui, self.current());
-        }
+        self.transcript.refresh_find(tui);
+        self.reveal(tui, self.current());
     }
 
     fn move_match(&self, tui: &Tui, delta: isize) {
@@ -1481,6 +1479,7 @@ fn border_chars(vertical: char, bottom_left: char, horizontal: char) -> [char; 1
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use crate::routes::session::find::find_pattern;
 
     fn block(source: &str, claimed: bool) -> CachedBlocks {
         CachedBlocks {

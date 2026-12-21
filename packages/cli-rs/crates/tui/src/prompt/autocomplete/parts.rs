@@ -182,6 +182,14 @@ pub fn restyle(prompt: &Inner, old: &Theme, new: &Theme) {
 /// (`syncExtmarksWithPromptParts`). Files without a mention stay.
 pub fn sync(prompt: &Inner) {
     let mut marks = prompt.textarea.extmarks();
+    // In an ordinary edit with only mentionless attachments, there are no ranges to move.
+    // Keep the full sync for unnormalized parts and for removed or restored marks.
+    if marks.is_empty()
+        && prompt.parts.marks.borrow().is_empty()
+        && unmarked_parts_already_normalized(&prompt.prompt.borrow())
+    {
+        return;
+    }
     marks.sort_by_key(|mark| mark.id);
     let mut mapped = prompt.parts.marks.borrow().clone();
     let mut info = prompt.prompt.borrow_mut();
@@ -239,7 +247,7 @@ pub fn sync(prompt: &Inner) {
         current
             .into_iter()
             .filter_map(|file| match file {
-                Some(file) if file["mention"]["text"].as_str().is_none_or(str::is_empty) => Some((None, file)),
+                Some(file) if mentionless_file(&file) => Some((None, file)),
                 _ => tracked.next(),
             })
             .collect()
@@ -259,6 +267,19 @@ pub fn sync(prompt: &Inner) {
         }
     }
     *prompt.parts.marks.borrow_mut() = next;
+}
+
+fn unmarked_parts_already_normalized(info: &Value) -> bool {
+    Kind::ALL.into_iter().all(|kind| match info.get(kind.key()) {
+        None => true,
+        Some(Value::Array(files)) if kind == Kind::File => files.iter().all(mentionless_file),
+        Some(Value::Array(parts)) => parts.is_empty(),
+        Some(_) => false,
+    })
+}
+
+fn mentionless_file(file: &Value) -> bool {
+    file["mention"]["text"].as_str().is_none_or(str::is_empty)
 }
 
 pub fn has(prompt: &Inner, kind: Kind, field: &str, value: &Value) -> bool {

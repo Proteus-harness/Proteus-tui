@@ -47,7 +47,8 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
 /// Open the fork with the selected prompt ready to edit. A prompt older than the loaded messages comes from the server
 /// first; when it can't, the fork fails as one the server refused does.
 fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
-    pending(tui);
+    let shown = pending(tui);
+    let source = Route::Session { id: session.clone() };
     let loaded =
         message.as_deref().and_then(|message| tui.data.read(|state| state.message(&session, message).cloned()));
     let get = message
@@ -65,9 +66,12 @@ fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
             client.session_fork(&input).await.map(|info| (info, fetched))
         },
         bind!(tui, |tui, _, result| {
-            tui.dialogs.clear();
-            let (info, prompt) = match result {
-                Ok((info, fetched)) => (info, loaded.or(fetched).as_ref().and_then(|message| prompt(&tui, message))),
+            let shown = shown.get();
+            if shown {
+                tui.dialogs.clear();
+            }
+            let (info, fetched) = match result {
+                Ok(result) => result,
                 Err(error) => {
                     tui.toasts.show(
                         ToastOptions::new(Variant::Error, error.to_string()).duration(Duration::from_millis(5000)),
@@ -77,10 +81,14 @@ fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
             };
             let id = info.id.clone();
             tui.data.remember(info);
-            tui.navigate(Route::Session { id: id.clone() });
-            // After the composer mounts: a prompt with `media:` refs reaches it only once their bytes are read back.
-            if let Some(prompt) = prompt {
-                crate::routes::session::actions::append_prompt(&tui, &id, prompt, false);
+            // The confirmed fork still exists after dismissal. Don't switch tabs or replace the new draft.
+            if shown && *tui.route() == source {
+                let prompt = loaded.or(fetched).as_ref().and_then(|message| prompt(&tui, message));
+                tui.navigate(Route::Session { id: id.clone() });
+                // After the composer mounts: `media:` refs reach it only once their bytes are read back.
+                if let Some(prompt) = prompt {
+                    crate::routes::session::actions::append_prompt(&tui, &id, prompt, false);
+                }
             }
             tui.toasts
                 .show(ToastOptions::new(Variant::Success, "Forked session").duration(Duration::from_millis(4000)));
@@ -101,15 +109,18 @@ fn prompt(tui: &Tui, message: &SessionMessageInfo) -> Option<Value> {
 }
 
 /// The pending view: the header and a spinner, at the list inset.
-fn pending(tui: &Tui) {
+fn pending(tui: &Tui) -> Rc<Cell<bool>> {
+    let shown = Rc::new(Cell::new(true));
+    let closed = shown.clone();
     tui.dialogs.replace(
         move |cx| {
             let spinner = Spinner::new(&cx.app).color(cx.theme.text.muted).label("Forking session…");
             layout_with(cx, &header(cx, HeaderProps::new("Fork session")), &spinner, None, DIALOG_LIST_INSET, 1)
         },
-        None,
+        Some(Box::new(move || closed.set(false))),
         large(),
     );
+    shown
 }
 
 fn large() -> DialogOptions {

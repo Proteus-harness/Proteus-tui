@@ -3,6 +3,7 @@
 use opencode_api::generated::{SessionInfo, SessionInterruptInput};
 use opencode_store::{SessionStatus, State as Store};
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use super::{Inner, Page, Row, RowState, Tab, clamp_offset};
@@ -128,7 +129,7 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
                 return;
             }
             inner.subagents.borrow_mut().move_to(selected - 1, true);
-            inner.refresh(tui);
+            inner.redraw(tui);
         }),
         inner.command("composer.subagent.down", "Next subagent", |inner, tui| {
             {
@@ -139,7 +140,7 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
                 let next = (state.selected + 1) % state.entries.len();
                 state.move_to(next, true);
             }
-            inner.refresh(tui);
+            inner.redraw(tui);
         }),
         inner.command("composer.subagent.select", "Navigate to subagent", |inner, tui| {
             let session = {
@@ -263,13 +264,12 @@ fn entry(session: &SessionInfo, prefix: String, current: &SessionID, running: bo
 /// `sessionFamily`: every descendant of the root of `id`, depth first, each with its tree prefix.
 fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)> {
     let Some(mut root) = store.session(id) else { return Vec::new() };
-    let mut seen = vec![&root.id];
+    let mut seen = HashSet::from([&root.id]);
     // Stop at the last loaded root: pending/unknown parents have no row here.
     while let Some(parent) = root.parent_id.as_ref().and_then(|parent| store.session(parent)) {
-        if seen.contains(&&parent.id) {
+        if !seen.insert(&parent.id) {
             break;
         }
-        seen.push(&parent.id);
         root = parent;
     }
     let mut children: HashMap<&SessionID, Vec<&'a SessionInfo>> = HashMap::new();
@@ -282,33 +282,33 @@ fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)
     for group in children.values_mut() {
         group.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
     }
+    let Some(first) = children.get(&root.id) else { return Vec::new() };
     let mut out = Vec::new();
-    walk(&children, &root.id, &[], &mut out);
-    out
-}
-
-fn walk<'a>(
-    children: &HashMap<&SessionID, Vec<&'a SessionInfo>>,
-    parent: &SessionID,
-    ancestors: &[bool],
-    out: &mut Vec<(&'a SessionInfo, String)>,
-) {
-    let group = children.get(parent).map_or(&[][..], Vec::as_slice);
-    for (index, session) in group.iter().enumerate() {
-        let last = index == group.len() - 1;
-        let prefix = if ancestors.is_empty() {
-            String::new()
-        } else {
-            let lines: String = ancestors[1..].iter().map(|ancestor| if *ancestor { "   " } else { "│  " }).collect();
-            format!("{lines}{}", if last { "└─ " } else { "├─ " })
-        };
-        out.push((session, prefix));
-        // A repeated parent ID ends the walk.
-        if out[..out.len() - 1].iter().any(|(seen, _)| seen.id == session.id) {
+    seen.clear();
+    let mut ancestors = Vec::new();
+    let mut stack = vec![first.iter()];
+    while let Some(siblings) = stack.last_mut() {
+        let Some(session) = siblings.next().copied() else {
+            stack.pop();
+            ancestors.pop();
             continue;
+        };
+        let last = siblings.len() == 0;
+        let mut prefix = String::new();
+        if let Some((_, guides)) = ancestors.split_first() {
+            for &end in guides {
+                prefix.push_str(if end { "   " } else { "│  " });
+            }
+            prefix.push_str(if last { "└─ " } else { "├─ " });
         }
-        let mut next = ancestors.to_vec();
-        next.push(last);
-        walk(children, &session.id, &next, out);
+        out.push((session, prefix));
+        // Keep a repeated ID's row, but never revisit its descendants.
+        if seen.insert(&session.id)
+            && let Some(next) = children.get(&session.id)
+        {
+            ancestors.push(last);
+            stack.push(next.iter());
+        }
     }
+    out
 }

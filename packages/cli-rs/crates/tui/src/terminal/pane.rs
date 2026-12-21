@@ -11,6 +11,9 @@ use tokio::sync::mpsc;
 
 use crate::prelude::*;
 
+/// The socket reader can keep refilling its queue. Return to the UI between bounded batches.
+const RECEIVE_FRAME_BUDGET: usize = 64;
+
 enum Item {
     Output(Vec<u8>),
     Resize { size: Size, reset_and_checkpoint: Option<Vec<u8>> },
@@ -371,10 +374,9 @@ impl Pane {
             },
             move |cx, (mut incoming, first)| {
                 let Some(pane) = weak.upgrade().filter(|pane| !pane.disposed.get()) else { return };
-                let mut items = vec![first.unwrap_or(Incoming::Closed)];
-                while let Ok(item) = incoming.try_recv() {
-                    items.push(item);
-                }
+                let items = std::iter::once(first.unwrap_or(Incoming::Closed))
+                    .chain(std::iter::from_fn(|| incoming.try_recv().ok()))
+                    .take(RECEIVE_FRAME_BUDGET);
                 for item in items {
                     if !pane.handle(item) {
                         return;

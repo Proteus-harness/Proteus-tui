@@ -5,6 +5,7 @@ use opencode_api::generated::{
     SessionMessageID,
 };
 use opencode_store::State;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::prelude::*;
 use crate::prompt::editor::{Inner as PromptInner, Mode};
@@ -103,6 +104,31 @@ pub fn mutate(
         },
     );
     true
+}
+
+/// The dock is a single-line preview, not the searchable list or the prompt itself.
+const DOCK_PREVIEW_BYTES: usize = 1024;
+
+fn dock_preview(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let clipped = text.len() > DOCK_PREVIEW_BYTES;
+    let prefix = if clipped {
+        let bounded = &text[..text.floor_char_boundary(DOCK_PREVIEW_BYTES)];
+        // The last cluster may continue outside this bounded slice.
+        let end = bounded.grapheme_indices(true).next_back().map_or(0, |(at, _)| at);
+        &bounded[..end]
+    } else {
+        text
+    };
+    let separator = " · ";
+    let ellipsis = if clipped { "…" } else { "" };
+    let mut preview = String::with_capacity(separator.len() + prefix.len() + ellipsis.len());
+    preview.push_str(separator);
+    preview.extend(prefix.chars().map(|ch| if ch == '\n' { ' ' } else { ch }));
+    preview.push_str(ellipsis);
+    Some(preview)
 }
 
 pub struct Queued(Rc<Inner>);
@@ -227,20 +253,21 @@ impl Inner {
 
     /// `<count> queued · <first prompt on one line>`, or nothing without queued prompts.
     fn update(&self, tui: &Tui) {
-        let (count, first) = tui.data.read(|state| {
+        let (count, preview) = tui.data.read(|state| {
             let mut users = users(state, &self.session);
-            let first = users.next().map(|user| user.payload.text.replace('\n', " "));
-            (first.iter().count() + users.count(), first)
+            let first = users.next();
+            let count = usize::from(first.is_some()) + users.count();
+            (count, first.and_then(|user| dock_preview(&user.payload.text)))
         });
         self.count.set(count);
-        let Some(first) = first else {
+        if count == 0 {
             self.label.set_text("");
             return;
-        };
+        }
         let theme = tui.page();
         let mut spans = vec![Span::styled(format!("{count} queued"), Style::new().fg(theme.text.base))];
-        if !first.is_empty() {
-            spans.push(Span::raw(format!(" · {first}")));
+        if let Some(preview) = preview {
+            spans.push(Span::raw(preview));
         }
         self.label.set_text(spans);
     }
@@ -252,8 +279,8 @@ impl Inner {
     }
 
     /// `queued_prompt.undo`: takes a queued prompt back into the composer, unless the composer is in shell mode
-    /// with text. The cancel goes first, then the text, then the dialog closes and the composer takes focus.
-    pub(crate) fn undo(&self, tui: &Tui, inbox: &str) {
+    /// with text. The cancel goes first, then the text. Only the originating dialog may return focus to the composer.
+    pub(crate) fn undo(&self, tui: &Tui, inbox: &str, close_owned: impl FnOnce(&Tui) -> bool + 'static) {
         let Some(prompt) = self.prompt.upgrade() else { return };
         let Some(restored) = tui.data.read(|state| {
             users(state, &self.session).find(|user| user.id.as_str() == inbox).map(|user| {
@@ -272,14 +299,16 @@ impl Inner {
             tui.toasts.show(ToastOptions::new(Variant::Error, "Leave shell mode before undoing a queued prompt"));
             return;
         }
-        let session = self.session.clone();
+        let (session, prompt) = (self.session.clone(), Rc::downgrade(&prompt));
         mutate(tui, &self.session, Action::Cancel, inbox, Some("undo"), move |tui, undone| {
             if !undone {
                 return;
             }
             super::actions::append_prompt(tui, &session, restored, false);
-            tui.dialogs.clear();
-            if *tui.route() == (crate::routes::Route::Session { id: session }) {
+            if close_owned(tui)
+                && *tui.route() == (crate::routes::Route::Session { id: session })
+                && let Some(prompt) = prompt.upgrade()
+            {
                 tui.app.focus(&prompt.textarea);
             }
         });

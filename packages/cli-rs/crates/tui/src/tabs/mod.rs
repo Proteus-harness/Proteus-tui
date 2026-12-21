@@ -213,6 +213,15 @@ impl Tabs {
         self.tabs(tui).iter().any(|tab| tab.session_id == root)
     }
 
+    fn clear_view_state<'a>(&self, sessions: impl Iterator<Item = &'a str>) {
+        let mut groups = self.groups.borrow_mut();
+        let mut anchors = self.anchors.borrow_mut();
+        for id in sessions {
+            groups.remove(id);
+            anchors.remove(id);
+        }
+    }
+
     pub fn persisted(&self) -> Persisted {
         self.file.borrow().clone()
     }
@@ -284,7 +293,24 @@ fn reload(tui: &Tui, storage: &Storage) {
         pending.iter().for_each(|(_, write)| write(&mut file));
     }
     if *tui.tabs.file.borrow() != file {
-        tui.tabs.write(|persisted| *persisted = file);
+        let tabs = &tui.tabs;
+        let previous = tabs.tabs(tui);
+        tabs.write(|persisted| *persisted = file);
+        let current = tabs.tabs(tui);
+        // Another window can close a tab without going through this window's `remove`.
+        if !tabs.groups.borrow().is_empty() || !tabs.anchors.borrow().is_empty() {
+            tui.data.read(|state| {
+                let open: HashSet<_> = current.iter().map(|tab| state.root(&tab.session_id)).collect();
+                for tab in &*previous {
+                    let root = state.root(&tab.session_id);
+                    if !open.contains(root) {
+                        tabs.clear_view_state(
+                            std::iter::once(root).chain(state.family(root).iter().map(SessionID::as_str)),
+                        );
+                    }
+                }
+            });
+        }
         changed(tui);
     }
 }
@@ -386,7 +412,8 @@ pub fn route_changed(tui: &Tui) {
 pub fn sync(tui: &Tui, changes: &Changes, statuses: bool) {
     track(tui);
     prefetch(tui, changes);
-    if changes.sessions() {
+    // Resolving the last permission can release a transcript without changing its session info.
+    if changes.sessions() || changes.any(Touched::PERMISSIONS) {
         retain(tui);
     }
     if Tabs::enabled(tui) && changes.sessions() {
@@ -565,10 +592,7 @@ fn remove(tui: &Tui, session: &str, navigate: bool) {
     let family: Vec<String> = tui.data.read(|state| {
         std::iter::once(target.clone()).chain(state.family(&target).iter().map(|id| id.0.clone())).collect()
     });
-    for id in &family {
-        tabs.groups.borrow_mut().remove(id);
-        tabs.anchors.borrow_mut().remove(id);
-    }
+    tabs.clear_view_state(family.iter().map(String::as_str));
     let open = tabs.tabs(tui);
     let known = tabs.viewed.borrow().clone().filter(|(session, _)| *session == target).map(|(_, index)| index);
     let (closed, neighbour) = model::close(&open, &target, known);
@@ -675,9 +699,10 @@ pub fn reopen(tui: &Tui, session: Option<&str>) {
         return;
     }
     let open = tui.tabs.tabs(tui);
-    let Some((next, session)) = model::reopen(&mut tui.tabs.closed.borrow_mut(), &open, session) else { return };
-    update(tui, move |scope| scope.tabs = next.clone());
-    tui.navigate(Route::Session { id: SessionID(session) });
+    let Some(entry) = model::take_closed(&mut tui.tabs.closed.borrow_mut(), &open, session) else { return };
+    let id = SessionID(entry.tab.session_id.clone());
+    update(tui, move |scope| model::restore_closed(&mut scope.tabs, &entry));
+    tui.navigate(Route::Session { id });
 }
 
 pub fn reorder(tui: &Tui, session: &str, index: usize) {
@@ -880,6 +905,74 @@ fn acknowledge(tui: &Tui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_offscreen_permission_reply_releases_its_transcript() {
+        use opencode_api::client::Client;
+        use opencode_api::generated::V2Event;
+        use opencode_api::memory::{Memory, Route as Reply};
+        use opencode_local::cli_config::{Info, Resolved};
+        use opentui::testing::TestApp;
+
+        let id = SessionID::from("ses_away");
+        let info = json!({
+            "id": id, "projectID": "project", "cost": 0,
+            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": 1, "updated": 1 }, "location": { "directory": "/work" },
+        });
+        let messages = json!({ "cursor": {}, "data": [
+            { "id": "msg_away", "type": "user", "text": "older output ".repeat(8192), "time": { "created": 1 } },
+        ] });
+        let memory = Memory::new(vec![
+            Reply::json("GET", "/api/session/ses_away", 200, &json!({ "data": info })),
+            Reply::json("GET", "/api/session/ses_away/message", 200, &messages),
+        ]);
+        let app = TestApp::new(80, 25);
+        let tui = crate::app::mount(&app, crate::app::Deps {
+            client: Client::with_transport("http://localhost:4096", Arc::new(memory.clone())).unwrap(),
+            directory: "/work".into(),
+            config: Resolved::new(Info::default(), |_| None),
+            roots: None,
+            route: Route::Home,
+            continue_: false,
+            events: false,
+            builtins: Vec::new(),
+        });
+        tui.data.remember(serde_json::from_value(info).unwrap());
+        let event = |seq, kind, data| -> V2Event {
+            serde_json::from_value(json!({ "id": format!("evt_{seq}"), "created": seq, "type": kind, "data": data }))
+                .unwrap()
+        };
+        tui.data.apply([(1, "per_first"), (2, "per_last")].map(|(seq, request)| {
+            event(seq, "permission.asked", json!({
+                "id": request, "sessionID": id, "action": "read", "resources": ["note.txt"], "save": [],
+            }))
+        }));
+        let wait = Duration::from_secs(5);
+        let settled = || tui.synced() && memory.in_flight() == 0;
+        let held = || tui.data.read(|state| state.transcript(&id).is_some());
+        let pending = || tui.data.read(|state| state.permissions(&id).len());
+        let loaded = Rc::new(Cell::new(false));
+        let ready = loaded.clone();
+        app.spawn(tui.data.message_sync(&id), move |_, result| ready.set(result.is_ok()));
+        assert!(app.wait_until(wait, || loaded.get() && settled() && pending() == 2), "permissions and page not loaded");
+        assert!(held());
+
+        let replied = |seq, request| {
+            tui.data.apply([event(seq, "permission.replied", json!({
+                "sessionID": id, "requestID": request, "reply": "reject",
+            }))]);
+        };
+        replied(3, "per_first");
+        assert!(app.wait_until(wait, || settled() && pending() == 1), "first reply not consumed");
+        assert!(held(), "the remaining permission still needs this transcript");
+
+        replied(4, "per_last");
+        assert!(app.wait_until(wait, || settled() && pending() == 0), "last reply not consumed");
+        assert!(!held(), "offscreen transcript survived the last reply without a navigation");
+        assert_eq!(*tui.route(), Route::Home);
+        assert!(tui.data.read(|state| state.session(&id).is_some()), "session info remains available");
+    }
 
     #[test]
     fn refresh_updates_every_tab_and_prunes_other_statuses_without_a_spurious_redraw() {

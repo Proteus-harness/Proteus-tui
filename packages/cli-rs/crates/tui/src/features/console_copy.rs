@@ -10,8 +10,9 @@ pub fn install(tui: &Rc<Tui>) {
             return;
         }
         let Some(text) = tui.app.selected_text() else { return };
-        crate::features::selection::copy(&tui, &text, "Copied to clipboard");
-        tui.app.clear_selection();
+        if crate::features::selection::copy(&tui, &text, "Copied to clipboard") {
+            tui.app.clear_selection();
+        }
         cx.prevent_default();
         cx.stop_propagation();
     }));

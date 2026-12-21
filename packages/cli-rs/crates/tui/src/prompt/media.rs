@@ -111,9 +111,13 @@ fn write_media(directory: &Path, base64: &str, mime: &str) -> Option<String> {
 /// `keepPromptMedia`: restarts the grace window of each kept file `prompt` names, for a prompt put back in the
 /// composer: the entry it came from may have been the last to name them.
 pub fn keep(prompt: &Value, state: &Path) {
-    let directory = prompt_media_directory(state);
     let files = prompt["files"].as_array().map(Vec::as_slice).unwrap_or_default();
-    for path in files.iter().filter_map(|file| file["path"].as_str()).map(Path::new) {
+    keep_paths(files.iter().filter_map(|file| file["path"].as_str()), state);
+}
+
+fn keep_paths<'a>(paths: impl Iterator<Item = &'a str>, state: &Path) {
+    let directory = prompt_media_directory(state);
+    for path in paths.map(Path::new) {
         if path.parent() == Some(directory.as_path()) {
             touch(path);
         }
@@ -184,10 +188,14 @@ pub fn sendable(entry: &Value, local: bool, server: Option<&str>) -> (Value, Vec
     (entry, left)
 }
 
-/// `readKeptAttachments`: the bytes of each kept `file://` file with a local path, as `data:` URIs by index; the
-/// files that cannot be read within the attachment limit are left out.
-pub fn read_kept(prompt: &Value) -> Vec<(usize, String, String)> {
-    use base64::Engine;
+/// Only the metadata the restore worker needs. The draft still owns all inline payloads.
+pub(super) struct KeptFile {
+    index: usize,
+    path: String,
+    uri: Option<String>,
+}
+
+pub(super) fn kept_files(prompt: &Value) -> Vec<KeptFile> {
     prompt["files"]
         .as_array()
         .map(Vec::as_slice)
@@ -195,21 +203,47 @@ pub fn read_kept(prompt: &Value) -> Vec<(usize, String, String)> {
         .iter()
         .enumerate()
         .filter_map(|(index, file)| {
-            let uri = file["uri"].as_str().filter(|uri| uri.starts_with("file:"))?;
             let path = file["path"].as_str().filter(|path| !path.is_empty())?;
+            let uri = file["uri"].as_str().filter(|uri| uri.starts_with("file:")).map(str::to_owned);
+            Some(KeptFile { index, path: path.to_owned(), uri })
+        })
+        .collect()
+}
+
+impl KeptFile {
+    pub(super) fn needs_read(&self) -> bool {
+        self.uri.is_some()
+    }
+}
+
+pub(super) fn restore_kept(files: Vec<KeptFile>, state: Option<&Path>) -> Vec<(usize, String, String)> {
+    use base64::Engine;
+    if let Some(state) = state {
+        keep_paths(files.iter().map(|file| file.path.as_str()), state);
+    }
+    files
+        .into_iter()
+        .filter_map(|KeptFile { index, path, uri }| {
+            let uri = uri?;
             let limit = opencode_ui::prompt_input::attach::MAX_LOCAL_ATTACHMENT_BYTES;
-            let info = fs::metadata(path).ok().filter(|info| info.is_file() && info.len() <= limit)?;
-            let bytes = fs::read(path).ok().filter(|bytes| bytes.len() as u64 == info.len())?;
+            let info = fs::metadata(&path).ok().filter(|info| info.is_file() && info.len() <= limit)?;
+            let bytes = fs::read(&path).ok().filter(|bytes| bytes.len() as u64 == info.len())?;
             let extension =
-                Path::new(path).extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+                Path::new(&path).extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
             // The file's type when it is an image's or a video's, else a video type named for its extension.
-            let typed = opencode_util::mime::mime_type(path);
+            let typed = opencode_util::mime::mime_type(&path);
             let media = typed.starts_with("video/") || typed.starts_with("image/");
             let mime = if media { typed.to_owned() } else { format!("video/{extension}") };
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            Some((index, uri.to_owned(), format!("data:{mime};base64,{data}")))
+            Some((index, uri, format!("data:{mime};base64,{data}")))
         })
         .collect()
+}
+
+/// `readKeptAttachments`: the bytes of each kept `file://` file with a local path, as `data:` URIs by index; the
+/// files that cannot be read within the attachment limit are left out.
+pub fn read_kept(prompt: &Value) -> Vec<(usize, String, String)> {
+    restore_kept(kept_files(prompt), None)
 }
 
 /// Puts what [`read_kept`] read into `prompt`, in each file that still has the uri it was read for; whether any.

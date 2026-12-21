@@ -1,5 +1,6 @@
 //! Model selection, favorites, and usage alerts.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use opencode_api::generated::{ModelInfo, ModelInfoStatus, ProviderInfo};
@@ -72,6 +73,8 @@ struct Catalog {
     targets: fuzzy::Targets<4>,
     /// The rows' provider names and IDs, for the left side of a `provider/model` search.
     providers: fuzzy::Targets<2>,
+    /// Variant IDs of the displayed models, prepared only on the first multiword query.
+    known_variants: OnceCell<HashSet<String>>,
     /// Ranked row indices and the requested variant from the last variant search.
     picked: RefCell<Option<(Box<[usize]>, String)>>,
     current: Option<Model>,
@@ -79,6 +82,28 @@ struct Catalog {
     expanded: Rc<RefCell<HashSet<String>>>,
     muted: Color,
     marker: Color,
+}
+
+fn variant_key<'a>(id: &'a str, scratch: &'a mut String) -> &'a str {
+    if !id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return id;
+    }
+    scratch.clear();
+    scratch.push_str(id);
+    scratch.make_ascii_lowercase();
+    scratch
+}
+
+fn known_variants(rows: &[Row]) -> HashSet<String> {
+    let mut known = HashSet::new();
+    let mut scratch = String::new();
+    for id in rows.iter().flat_map(|row| &row.variants) {
+        let key = variant_key(id, &mut scratch);
+        if !known.contains(key) {
+            known.insert(key.to_owned());
+        }
+    }
+    known
 }
 
 /// The provider order, copied from the desktop app's `popularProviders`
@@ -96,22 +121,35 @@ const POPULAR_PROVIDERS: &[&str] = &[
     "vercel",
 ];
 
+/// Compare ASCII case without allocating; callers lowercase non-ASCII first.
+fn lowercase_prefix(text: &str, prefix: &str) -> bool {
+    text.as_bytes().get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
 /// The tier of a search match, best first: the lowercase `search` names the
 /// row's provider (its name or ID starts with it); the title starts with it, or each of its words starts a title word;
 /// the title contains it once punctuation and spaces are dropped; any other match.
-fn tier(row: &Row, search: &str) -> u8 {
-    if [row.provider_name(), row.provider_id()].iter().any(|name| name.to_lowercase().starts_with(search)) {
+fn tier(row: &Row, search: &str, compact_search: &std::cell::OnceCell<String>) -> u8 {
+    if [row.provider_name(), row.provider_id()].iter().any(|name| {
+        if name.is_ascii() { lowercase_prefix(name, search) } else { name.to_lowercase().starts_with(search) }
+    }) {
         return 0;
     }
-    let title = row.title.to_lowercase();
+    // Case folding ASCII needs no owned title. Unicode still uses the full lowercase
+    // conversion, including contextual rules such as the Greek final sigma.
+    let lowered = (!row.title.is_ascii()).then(|| row.title.to_lowercase());
+    let title = lowered.as_deref().unwrap_or(&row.title);
     let words = title.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|word| !word.is_empty());
-    if title.starts_with(search)
-        || search.split_whitespace().all(|part| words.clone().any(|word| word.starts_with(part)))
+    if lowercase_prefix(title, search)
+        || search.split_whitespace().all(|part| words.clone().any(|word| lowercase_prefix(word, part)))
     {
         return 1;
     }
-    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    if squash(&title).contains(&squash(search)) {
+    if squash(title).contains(compact_search.get_or_init(|| squash(search)).as_str()) {
         return 2;
     }
     3
@@ -341,6 +379,7 @@ impl Catalog {
             rows,
             targets,
             providers,
+            known_variants: OnceCell::new(),
             picked: RefCell::default(),
             current: local.current(),
             expanded: Rc::default(),
@@ -397,12 +436,14 @@ impl Catalog {
         if words.len() < 2 {
             return None;
         }
+        let known = self.known_variants.get_or_init(|| known_variants(&self.rows));
         let word_bytes: usize = words.iter().map(|word| word.len()).sum();
         let separators = words.len() - 2;
         let mut rest = String::new();
+        let mut key = String::new();
         for (at, word) in words.iter().enumerate() {
             // There can be no acceptable search result if no displayed model offers this variant.
-            if !self.rows.iter().any(|row| row.variants.iter().any(|variant| variant.eq_ignore_ascii_case(word))) {
+            if !known.contains(variant_key(word, &mut key)) {
                 continue;
             }
             rest.clear();
@@ -447,9 +488,10 @@ impl Catalog {
             };
             let needle = needle.as_str();
             let search = needle.split_once('/').map_or(needle, |(_, model)| model.trim()).to_lowercase();
+            let compact_search = std::cell::OnceCell::new();
             matches.sort_by_cached_key(|&index| {
                 let row = &self.rows[index];
-                (tier(row, &search), !row.priority, row.recent, index)
+                (tier(row, &search, &compact_search), !row.priority, row.recent, index)
             });
             let options = matches
                 .iter()

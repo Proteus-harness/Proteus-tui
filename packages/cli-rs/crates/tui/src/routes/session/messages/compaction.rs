@@ -125,17 +125,23 @@ impl Compaction {
         }
         // Streams only while it runs, so a finished summary's last line is final (#63989).
         self.markdown.streaming(status == Status::Running);
-        let content_changed =
-            self.rendered.borrow().as_ref().is_none_or(|previous| previous.content.as_ref() != content);
+        // A header or theme change can keep the entire existing summary.
+        let previous_content = self
+            .rendered
+            .borrow()
+            .as_ref()
+            .filter(|previous| previous.content.as_ref() == content)
+            .map(|previous| Rc::clone(&previous.content));
         let defer_feed = cx.find.is_some() && !content.is_empty() && self.markdown.with_markdown(str::is_empty);
-        if !defer_feed && content_changed {
+        if !defer_feed && previous_content.is_none() {
             self.find.feed(&self.markdown, content, cx.find.is_some());
         }
         self.body.visible(!content.is_empty());
         if !content.is_empty() {
             self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
         }
-        *self.rendered.borrow_mut() = Some(Rendered { status, title, usage, content: Rc::from(content) });
+        let content = previous_content.unwrap_or_else(|| Rc::from(content));
+        *self.rendered.borrow_mut() = Some(Rendered { status, title, usage, content });
     }
 
     pub fn update_find(&self, cx: &Context<'_>, message_id: &str) {

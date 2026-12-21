@@ -10,6 +10,8 @@ use unicode_width::UnicodeWidthChar;
 
 /// Output retention and request limit, in UTF-16 code units.
 const LIMIT: usize = 1024 * 1024;
+/// Publish progress between bounded batches if a busy shell keeps growing while it drains.
+const DRAIN_PAGE_BUDGET: usize = 4;
 
 /// Retain the tail of shell output across pages. Advance by the server cursor, not the length of the stripped display
 /// text.
@@ -31,12 +33,17 @@ enum Reading {
     ThenDrain,
 }
 
-/// What one [`Output::start`] read: the pages' output, the cursor after them, and whether it skipped ahead.
-pub(crate) type Pages = (Vec<String>, i64, bool);
+/// A completed batch of shell pages.
+pub(crate) struct Pages {
+    chunks: Vec<String>,
+    cursor: i64,
+    skipped: bool,
+    more: bool,
+}
 
 /// What [`Output::finish`] did with a read.
 pub(crate) struct Finished {
-    /// Another drain was asked for while it ran.
+    /// Continue draining after a concurrent request or an exhausted batch budget.
     pub(crate) again: bool,
     /// The text changed: the read found output, or skipped some.
     pub(crate) changed: bool,
@@ -81,24 +88,26 @@ impl Output {
             let mut chunks = Vec::new();
             let mut cursor = start;
             let mut skipped = false;
-            loop {
+            for _ in 0..DRAIN_PAGE_BUDGET {
                 let input = ShellOutputInput {
                     id: id.clone(),
                     location: location.clone(),
                     cursor: Some(cursor),
                     limit: Some(LIMIT as i64),
                 };
-                let Ok(response) = client.shell_output(&input).await else { break };
+                let Ok(response) = client.shell_output(&input).await else {
+                    return Pages { chunks, cursor, skipped, more: false };
+                };
                 let data = response.data;
                 if !data.output.is_empty() {
                     chunks.push(data.output);
                 }
                 if data.cursor <= cursor {
-                    break;
+                    return Pages { chunks, cursor, skipped, more: false };
                 }
                 cursor = data.cursor;
                 if !drain || cursor >= data.size {
-                    break;
+                    return Pages { chunks, cursor, skipped, more: false };
                 }
                 let tail = cursor.max(data.size - LIMIT as i64);
                 if tail > cursor {
@@ -106,12 +115,12 @@ impl Output {
                     skipped = true;
                 }
             }
-            (chunks, cursor, skipped)
+            Pages { chunks, cursor, skipped, more: true }
         })
     }
 
     /// Appends the finished read.
-    pub(crate) fn finish(&mut self, (chunks, cursor, skipped): Pages) -> Finished {
+    pub(crate) fn finish(&mut self, Pages { chunks, cursor, skipped, more }: Pages) -> Finished {
         let changed = !chunks.is_empty() || skipped && !self.truncated;
         for chunk in chunks {
             // The retained tail has already been stripped: a new page cannot continue an escape from it.
@@ -157,7 +166,8 @@ impl Output {
         }
         self.truncated |= skipped;
         self.cursor = cursor;
-        Finished { again: std::mem::take(&mut self.reading) == Reading::ThenDrain, changed }
+        let requested = std::mem::take(&mut self.reading) == Reading::ThenDrain;
+        Finished { again: requested || more, changed }
     }
 }
 
@@ -281,19 +291,73 @@ mod tests {
     #[test]
     fn only_active_clipped_pages_show_the_note_even_while_falling_back_to_printed_text() {
         let mut out = Output::default();
-        out.finish((vec![], 7, true));
+        out.finish(Pages { chunks: vec![], cursor: 7, skipped: true, more: false });
         assert_eq!(out.display(Some("old"), true, || true), "[Начало вывода пропущено]\nold");
-        out.finish((vec!["live".into()], 11, false));
+        out.finish(Pages { chunks: vec!["live".into()], cursor: 11, skipped: false, more: false });
         assert_eq!(out.display(Some("old"), true, || false), "live");
         assert_eq!(out.display(Some("old"), false, || unreachable!()), "old");
         assert_eq!(out.display(None, false, || unreachable!()), "");
+    }
+
+    #[tokio::test]
+    async fn growing_shell_drain_publishes_a_bounded_batch_then_resumes() {
+        use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+        use std::sync::{Arc, Mutex};
+
+        // A producer that emits one short page behind a moving end, then settles.
+        #[derive(Default)]
+        struct Growing(Mutex<Vec<i64>>);
+        impl Transport for Growing {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+                Box::pin(async move {
+                    let cursor: i64 = request
+                        .url
+                        .query_pairs()
+                        .find_map(|(key, value)| (key == "cursor").then(|| value.parse().unwrap()))
+                        .unwrap();
+                    self.0.lock().unwrap().push(cursor);
+                    let next = cursor + 1;
+                    let size = if next < 9 { next + 1 } else { next };
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "location": {"directory": "/workspace"},
+                        "data": {"output": format!("{next}"), "cursor": next, "size": size, "truncated": false}
+                    }))
+                    .unwrap();
+                    Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: Box::pin(futures_util::stream::once(async move { Ok(payload.into()) })),
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(Growing::default());
+        let client = Client::with_transport("http://localhost:4096", transport.clone()).unwrap();
+        let mut output = Output::default();
+
+        let first = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
+        assert!(output.finish(first).again);
+        assert_eq!(output.text, "1234");
+        assert_eq!(*transport.0.lock().unwrap(), [0, 1, 2, 3]);
+
+        let second = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
+        assert!(output.finish(second).again);
+        assert_eq!(output.text, "12345678");
+        assert_eq!(*transport.0.lock().unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
+
+        let last = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
+        assert!(!output.finish(last).again);
+        assert_eq!(output.text, "123456789");
+        assert_eq!(output.cursor, 9);
+        assert!(!output.truncated);
     }
 
     // `tput sgr0` resets the character set before the SGR reset; neither sequence produces text.
     #[test]
     fn the_output_drops_a_charset_reset() {
         let mut output = Output::default();
-        output.finish((vec!["ok\u{1b}(B\u{1b}[mdone".into()], 1, false));
+        output.finish(Pages { chunks: vec!["ok\u{1b}(B\u{1b}[mdone".into()], cursor: 1, skipped: false, more: false });
         assert_eq!(output.text, "okdone");
     }
 
@@ -302,11 +366,11 @@ mod tests {
     fn the_retained_tail_starts_on_a_whole_character() {
         let rest = format!("{}{}", format!("{}\n", "x".repeat(1023)).repeat(1023), "x".repeat(1023));
         let mut output = Output::default();
-        output.finish((vec!["😀".into(), rest.clone()], 1, false));
+        output.finish(Pages { chunks: vec!["😀".into(), rest.clone()], cursor: 1, skipped: false, more: false });
         assert!(output.truncated);
         assert_eq!(output.text, rest);
         assert_eq!(output.units, LIMIT - 1);
-        output.finish((vec!["ß".into(), "😀".into()], 2, false));
+        output.finish(Pages { chunks: vec!["ß".into(), "😀".into()], cursor: 2, skipped: false, more: false });
         assert_eq!(output.units, LIMIT);
         assert_eq!(output.text, format!("{}ß😀", &rest[2..]));
     }
@@ -315,24 +379,24 @@ mod tests {
     fn a_full_page_replaces_only_earlier_text_and_preserves_the_clip_flag() {
         let mut output = Output::default();
         let full = "😀".repeat(LIMIT / 2);
-        output.finish((vec![format!("\x1b[32m{full}\x1b[0m")], 1, false));
+        output.finish(Pages { chunks: vec![format!("\x1b[32m{full}\x1b[0m")], cursor: 1, skipped: false, more: false });
         assert!(!output.truncated);
         assert_eq!(output.text, full);
         assert_eq!(output.units, LIMIT);
 
-        output.finish((vec!["a".repeat(LIMIT), "ß".into()], 2, false));
+        output.finish(Pages { chunks: vec!["a".repeat(LIMIT), "ß".into()], cursor: 2, skipped: false, more: false });
         assert!(output.truncated);
         assert_eq!(output.text, format!("{}ß", "a".repeat(LIMIT - 1)));
         assert_eq!(output.units, LIMIT);
 
-        output.finish((vec![full.clone(), "x".into()], 3, false));
+        output.finish(Pages { chunks: vec![full.clone(), "x".into()], cursor: 3, skipped: false, more: false });
         assert_eq!(output.text, format!("{}x", &full['😀'.len_utf8()..]));
         assert_eq!(output.units, LIMIT - 1);
         assert!(output.truncated);
 
         let mut skipped = Output::default();
-        skipped.finish((vec![], 4, true));
-        skipped.finish((vec![full], 5, false));
+        skipped.finish(Pages { chunks: vec![], cursor: 4, skipped: true, more: false });
+        skipped.finish(Pages { chunks: vec![full], cursor: 5, skipped: false, more: false });
         assert!(skipped.truncated);
     }
 
@@ -360,7 +424,7 @@ mod tests {
             clipped |= skipped;
             output.reading = Reading::ThenDrain;
             let cursor = (i * 17) as i64;
-            let finished = output.finish((chunks, cursor, skipped));
+            let finished = output.finish(Pages { chunks, cursor, skipped, more: false });
             assert_eq!(output.text, text);
             assert_eq!(output.units, text.encode_utf16().count());
             assert_eq!(output.truncated, clipped);

@@ -56,7 +56,7 @@ impl Previews {
         }
         let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview).unwrap_or(false);
         let height = preview::height(&tui.app);
-        let next = (fingerprint(&prompt.prompt.borrow()), height, enabled);
+        let next = preview_key(&prompt.prompt, height, enabled);
         if self.rendered.borrow().as_ref() == Some(&next) {
             return;
         }
@@ -123,7 +123,7 @@ impl Previews {
         }
         let Some((strip, shown, shown_width, shown_height)) = slot.as_mut() else { return };
         // Typing changes no file, so the tiles are only rebuilt and compared when one changed.
-        let next = (fingerprint(&prompt.prompt.borrow()), height, enabled);
+        let next = preview_key(&prompt.prompt, height, enabled);
         if *shown_width == width && self.rendered.borrow().as_ref() == Some(&next) {
             return;
         }
@@ -233,6 +233,12 @@ pub fn has_images(prompt: &Inner) -> bool {
     prompt.prompt.borrow()["files"].as_array().is_some_and(|files| {
         files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| uri.starts_with("data:image/")))
     })
+}
+
+/// A hidden preview depends on its size and setting, not on the draft's files.
+fn preview_key(prompt: &RefCell<Value>, height: u16, enabled: bool) -> Shown {
+    let files = if enabled { fingerprint(&prompt.borrow()) } else { Vec::new() };
+    (files, height, enabled)
 }
 
 /// What the previews depend on, without copying the URIs, which hold whole images: each file's label, name, and a

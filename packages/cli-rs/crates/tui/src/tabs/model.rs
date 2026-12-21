@@ -127,20 +127,31 @@ pub fn record_closed(stack: &mut Vec<Closed>, tab: Tab, index: usize) -> Vec<Clo
 /// `reopenSessionTab`: pops entries (the newest, or `session`'s) until one is not open, and puts it back at its
 /// position. The stack loses every entry it walked past.
 pub fn reopen(stack: &mut Vec<Closed>, tabs: &[Tab], session: Option<&str>) -> Option<(Vec<Tab>, String)> {
+    let entry = take_closed(stack, tabs, session)?;
+    let mut next = tabs.to_vec();
+    restore_closed(&mut next, &entry);
+    Some((next, entry.tab.session_id))
+}
+
+pub(super) fn take_closed(stack: &mut Vec<Closed>, tabs: &[Tab], session: Option<&str>) -> Option<Closed> {
     while !stack.is_empty() {
         let index = match session {
             Some(session) => stack.iter().position(|entry| entry.tab.session_id == session)?,
             None => stack.len() - 1,
         };
         let entry = stack.remove(index);
-        if tabs.iter().any(|tab| tab.session_id == entry.tab.session_id) {
-            continue;
+        if !tabs.iter().any(|tab| tab.session_id == entry.tab.session_id) {
+            return Some(entry);
         }
-        let mut next = tabs.to_vec();
-        next.insert(entry.index.min(tabs.len()), entry.tab.clone());
-        return Some((next, entry.tab.session_id));
     }
     None
+}
+
+/// Replay only this open request on the latest list. A tab reopened elsewhere already owns its title and position.
+pub(super) fn restore_closed(tabs: &mut Vec<Tab>, entry: &Closed) {
+    if !tabs.iter().any(|tab| tab.session_id == entry.tab.session_id) {
+        tabs.insert(entry.index.min(tabs.len()), entry.tab.clone());
+    }
 }
 
 /// Resolve against the current list, including when a pending write is replayed over a reload.
@@ -156,6 +167,11 @@ pub fn reorder(tabs: &[Tab], session: &str, index: usize) -> Option<Vec<Tab>> {
     let tab = next.remove(from);
     next.insert(to, tab);
     Some(next)
+}
+
+/// A new drag sample replaces the previous one, even when it no longer moves a tab.
+pub(super) fn drag_preview(tabs: &[Tab], source: &str, target: usize) -> Option<(String, usize)> {
+    movement(tabs, source, target).map(|(_, to)| (source.to_owned(), to))
 }
 
 /// Both views preview the same order. A synthetic tab belongs to the strip, never to a drag target.

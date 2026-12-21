@@ -120,10 +120,11 @@ impl Last {
             if stale {
                 break;
             }
-            let Some((_, was)) = self.after.iter().find(|(after, _)| after == id) else { continue };
-            if *session == self.session {
-                read.message(&self.session, id, &mut |message| stale = message.map(mark) != Some(*was));
+            if *session != self.session {
+                continue;
             }
+            let Some((_, was)) = self.after.iter().find(|(after, _)| after == id) else { continue };
+            read.message(&self.session, id, &mut |message| stale = message.map(mark) != Some(*was));
         }
         // Away from the tail, the loaded messages are older history: the usage read at the tail stands.
         if stale && read.at_tail(&self.session) {

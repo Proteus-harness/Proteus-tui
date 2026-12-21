@@ -143,6 +143,11 @@ impl Selection {
         })
     }
 
+    /// Match the selected input, independently of which IDE supplied it.
+    pub(super) fn same_content(&self, other: &Self) -> bool {
+        self.file_path == other.file_path && self.ranges == other.ranges
+    }
+
     pub fn key(&self) -> String {
         let mut key = self.file_path.clone();
         for range in &self.ranges {
@@ -233,7 +238,7 @@ pub struct Context(Rc<RefCell<State>>);
 #[derive(Default)]
 struct State {
     status: Status,
-    selection: Option<Selection>,
+    selection: Option<Rc<Selection>>,
     sent: bool,
     server: Option<Value>,
     last_zed_key: Option<String>,
@@ -315,6 +320,10 @@ impl Context {
     }
 
     pub fn selection(&self) -> Option<Selection> {
+        self.0.borrow().selection.as_deref().cloned()
+    }
+
+    pub(super) fn shared_selection(&self) -> Option<Rc<Selection>> {
         self.0.borrow().selection.clone()
     }
 
@@ -414,8 +423,12 @@ impl Context {
     fn set_selection(&self, selection: Option<Selection>) {
         let changed = {
             let mut state = self.0.borrow_mut();
-            let changed = state.selection.as_ref().map(Selection::key) != selection.as_ref().map(Selection::key);
-            state.selection = selection;
+            let changed = match (state.selection.as_deref(), selection.as_ref()) {
+                (Some(previous), Some(next)) => !previous.same_content(next),
+                (None, None) => false,
+                _ => true,
+            };
+            state.selection = selection.map(Rc::new);
             if changed {
                 state.sent = false;
             }

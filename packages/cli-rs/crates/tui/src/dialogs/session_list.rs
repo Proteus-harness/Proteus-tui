@@ -1,6 +1,7 @@
 //! Search and manage sessions in the current location or across projects.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use opencode_api::client::Client;
@@ -16,6 +17,7 @@ use opencode_ui::motion::Spinner;
 use opencode_ui::path::{Flavor, relative};
 use opencode_ui::select::{FooterHint, Gutter, Select, SelectAction};
 use opencode_util::time::{self, Zone};
+use opentui::app::TaskHandle;
 
 use crate::prelude::*;
 
@@ -33,12 +35,13 @@ pub fn show(tui: &Tui) {
             filter: String::new(),
             search: String::new(),
             to_delete: None,
+            deleting: HashSet::new(),
             all_projects,
             loading: true,
             results: None,
-            request: 0,
         }),
         timer: Cell::new(None),
+        search_task: Cell::new(None),
     });
     let current = match &*tui.route() {
         Route::Session { id } => Some(id.clone()),
@@ -143,6 +146,7 @@ pub fn show(tui: &Tui) {
             }
             // The dialog owns the list; handlers hold weak references.
             cx.on_dismiss(move || {
+                list.cancel_search();
                 if let Some(timer) = list.timer.take() {
                     list.app().map(|app| app.cancel_timer(timer));
                 }
@@ -164,6 +168,7 @@ struct List {
     select: RefCell<Option<Select<SessionID>>>,
     state: RefCell<State>,
     timer: Cell<Option<TimerId>>,
+    search_task: Cell<Option<TaskHandle>>,
 }
 
 struct State {
@@ -171,12 +176,12 @@ struct State {
     search: String,
     /// The session the first delete press marked.
     to_delete: Option<SessionID>,
+    /// Submitted removals stay separate from the current row confirmation.
+    deleting: HashSet<SessionID>,
     all_projects: bool,
     loading: bool,
     /// The newest finished read (`searchResults.latest`).
     results: Option<Results>,
-    /// Numbers reads, so only the newest one lands.
-    request: u64,
 }
 
 struct Results {
@@ -211,11 +216,11 @@ impl List {
 
     fn fetch(self: &Rc<Self>) {
         let Some(tui) = self.tui.upgrade() else { return };
-        let (query, all_projects, request) = {
+        self.cancel_search();
+        let (query, all_projects) = {
             let mut state = self.state.borrow_mut();
-            state.request += 1;
             state.loading = true;
-            (state.search.trim().to_owned(), state.all_projects, state.request)
+            (state.search.trim().to_owned(), state.all_projects)
         };
         self.refresh();
         let client = tui.data.client().clone();
@@ -225,14 +230,12 @@ impl List {
             Some(list_input(location, &query, all_projects))
         });
         let read_query = query.clone();
-        tui.app.spawn(
+        let task = tui.app.spawn(
             async move { read(&client, &input?, &read_query).await },
             bind!(self, |list, _, sessions| {
+                list.search_task.take();
                 {
                     let mut state = list.state.borrow_mut();
-                    if state.request != request {
-                        return;
-                    }
                     state.loading = false;
                     state.results = Some(Results {
                         query,
@@ -244,6 +247,15 @@ impl List {
                 list.refresh();
             }),
         );
+        self.search_task.set(Some(task));
+    }
+
+    /// Only this dialog's result read is ours to cancel, not its shared store refreshes.
+    fn cancel_search(&self) {
+        if let Some(task) = self.search_task.take() {
+            // OpenTUI also drops its completion registration, even if it reached the UI queue.
+            task.abort();
+        }
     }
 
     fn debounce_search(self: &Rc<Self>) {
@@ -304,11 +316,21 @@ impl List {
 
     fn delete(self: &Rc<Self>, id: &SessionID) {
         let Some(tui) = self.tui.upgrade() else { return };
-        if self.state.borrow().to_delete.as_ref() != Some(id) {
-            self.state.borrow_mut().to_delete = Some(id.clone());
-            self.refresh_later();
-            return;
+        {
+            let mut state = self.state.borrow_mut();
+            if state.deleting.contains(id) {
+                return;
+            }
+            if state.to_delete.as_ref() != Some(id) {
+                state.to_delete = Some(id.clone());
+                drop(state);
+                self.refresh_later();
+                return;
+            }
+            state.to_delete = None;
+            state.deleting.insert(id.clone());
         }
+        self.refresh_later();
         let client = tui.data.client().clone();
         let input = SessionRemoveInput { session_id: id.clone() };
         let toasts = tui.weak();
@@ -316,6 +338,7 @@ impl List {
         tui.app.spawn(
             async move { client.session_remove(&input).await },
             bind!(self, |list, _, result| {
+                list.state.borrow_mut().deleting.remove(&id);
                 match result {
                     Ok(()) => {
                         if let Some(results) = &mut list.state.borrow_mut().results {
@@ -323,7 +346,6 @@ impl List {
                         }
                     }
                     Err(error) => {
-                        list.state.borrow_mut().to_delete = None;
                         if let Some(tui) = toasts.upgrade() {
                             tui.toasts.show(
                                 ToastOptions::new(Variant::Error, format!("Failed to delete session: {error}"))
@@ -451,14 +473,20 @@ impl List {
             let today = date_string(now_ms());
             let option = |session: &SessionInfo, category: String| {
                 let project = store.project(&session.project_id);
-                let deleting = state.to_delete.as_ref() == Some(&session.id);
+                let confirming = state.to_delete.as_ref() == Some(&session.id);
                 let mut option = SelectOption::new(
-                    if deleting { format!("Press {delete_key} again to confirm") } else { title(session) },
+                    if state.deleting.contains(&session.id) {
+                        "Deleting…".into()
+                    } else if confirming {
+                        format!("Press {delete_key} again to confirm")
+                    } else {
+                        title(session)
+                    },
                     session.id.clone(),
                 )
                 .category(category);
                 option.footer = footer(session, project);
-                if deleting {
+                if confirming {
                     option.bg = Some(theme.background.action.destructive.focused);
                     option.fg = Some(theme.text.action.destructive.focused);
                 }

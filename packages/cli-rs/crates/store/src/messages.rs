@@ -2,6 +2,7 @@
 
 use opencode_api::generated::*;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -38,12 +39,12 @@ struct HeadHistory<'a> {
     items: &'a [SessionMessageInfo],
     outbox: &'a HashSet<String>,
     pending: HashSet<&'a str>,
-    created: HashSet<&'a str>,
+    created: Cow<'a, HashMap<&'a str, i64>>,
 }
 
 impl HeadHistory<'_> {
     fn eligible(&self, id: &str) -> bool {
-        !self.outbox.contains(id) && !self.pending.contains(id) && !self.created.contains(id)
+        !self.outbox.contains(id) && !self.pending.contains(id) && !self.created.contains_key(id)
     }
 
     fn position(&self, id: &str) -> Option<usize> {
@@ -651,7 +652,12 @@ impl State {
     /// when the transcript is not anchored or `read` overflowed, and excluding pending/outbox inputs (which sit where
     /// they were admitted until delivered) and rows events created during `read` (which `publish_head` places by
     /// `durable.seq`).
-    fn history_for_head<'a>(&'a self, session: &SessionID, read: &'a HeadRead) -> Option<HeadHistory<'a>> {
+    fn history_for_head<'a>(
+        &'a self,
+        session: &SessionID,
+        read: &'a HeadRead,
+        created: Option<&'a HashMap<&'a str, i64>>,
+    ) -> Option<HeadHistory<'a>> {
         let record = self.sessions.get(session)?;
         if read.overflowed || read.archive_rebase {
             return None;
@@ -663,7 +669,7 @@ impl State {
             Anchor::Prefix(n) => &transcript.items()[..n.min(transcript.items().len())],
         };
         let pending = self.inputs(session).into_iter().collect();
-        let created = read.created.iter().map(|(id, _)| id.as_str()).collect();
+        let created = created.map_or_else(|| Cow::Owned(read.created_sequences()), Cow::Borrowed);
         Some(HeadHistory { items, outbox: &self.outbox, pending, created })
     }
 
@@ -671,7 +677,7 @@ impl State {
     /// `head` ended, has no anchored history, or already meets it.
     pub(crate) fn head_gap(&self, head: &Head, first: &str) -> Option<String> {
         let read = self.live_head(head)?;
-        let history = self.history_for_head(&head.session, read)?;
+        let history = self.history_for_head(&head.session, read, None)?;
         let oldest = history.items.iter().find(|item| history.eligible(item.id()))?.id();
         history.position(first).is_none().then(|| oldest.to_owned())
     }
@@ -679,7 +685,7 @@ impl State {
     /// Loaded messages older than `first` that are still running and must be read again while `head` is live.
     pub(crate) fn head_unsettled(&self, head: &Head, first: &str) -> Vec<SessionMessageID> {
         let Some(read) = self.live_head(head) else { return Vec::new() };
-        let Some(history) = self.history_for_head(&head.session, read) else { return Vec::new() };
+        let Some(history) = self.history_for_head(&head.session, read, None) else { return Vec::new() };
         let Some(at) = history.position(first) else { return Vec::new() };
         history.items[..at]
             .iter()
@@ -704,7 +710,8 @@ impl State {
     /// The kept messages stay where they are, or move: a long transcript is never copied to be compared.
     fn publish_head(&mut self, session: &SessionID, read: HeadRead, pages: HeadPages) -> bool {
         let cuts = page_cuts(&pages.data, pages.next.clone(), pages.previous.clone(), false);
-        let seq = |id: &str| read.created.iter().find(|(created, _)| created == id).map(|(_, seq)| *seq);
+        let created = read.created_sequences();
+        let seq = |id: &str| created.get(id).copied();
         // The stream saw the whole life of a row it created during the read, deltas included.
         let mut ids = HashSet::with_capacity(pages.data.len());
         let mut fetched: Vec<_> = pages
@@ -725,7 +732,7 @@ impl State {
         // cannot have been removed, since a revert removes from its boundary to the end. `prefix` holds their
         // positions in the transcript, ascending.
         let prefix: Option<Vec<usize>> = fetched.first().and_then(|first| {
-            let history = self.history_for_head(session, &read)?;
+            let history = self.history_for_head(session, &read, Some(&created))?;
             let at = history.position(first.id())?;
             let mut kept = Vec::new();
             for (position, item) in history.items[..at].iter().enumerate() {
@@ -1445,6 +1452,16 @@ impl HeadRead {
         if self.room() {
             self.created.push((id.to_owned(), seq));
         }
+    }
+
+    /// Index the first observed sequence of each ID for page and prefix lookups. The full creation log still
+    /// orders the rows missing from the page, including any later occurrence of an ID.
+    fn created_sequences(&self) -> HashMap<&str, i64> {
+        let mut sequences = HashMap::with_capacity(self.created.len());
+        for (id, seq) in &self.created {
+            sequences.entry(id.as_str()).or_insert(*seq);
+        }
+        sequences
     }
 
     /// False once overflowed; it then records nothing more.

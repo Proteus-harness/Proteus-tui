@@ -108,14 +108,16 @@ impl State {
             return;
         }
         let key = self.sessions.entry(item.session_id());
+        // Pending takes the original; only the transcript projection needs a copy.
+        let projected = projected_row(&item);
         let pending = &mut self.sessions[key].pending;
         match pending.iter().position(|entry| entry.id() == item.id()) {
-            Some(at) => pending[at] = item.clone(),
-            None => pending.push(item.clone()),
+            Some(at) => pending[at] = item,
+            None => pending.push(item),
         }
         self.touch_key(key, Touched::PENDING);
-        if !matches!(item, SessionInboxInfo::Compaction(_)) {
-            self.materialize(&item);
+        if let Some((session, row)) = projected {
+            self.upsert_message(&session, row);
         }
     }
 

@@ -1036,15 +1036,26 @@ impl Inner {
         let mut children = store.borrow_mut();
         // Usually the same children come back in the same order. Reusing the first one must not shift the rest.
         let mut old = VecDeque::from(std::mem::take(&mut *children));
+        let mut reorder = false;
+        let mut append_at = None;
         while let Some(node) = nodes.next() {
             if waiting(node) {
                 continue;
             }
             let level = self.level + 1;
             let Some(key) = ChildKey::new(node, mode, level) else { continue };
-            let (key, child) = match old.iter().position(|(other, _)| *other == key).and_then(|at| old.remove(at)) {
+            let existing = old.iter().position(|(other, _)| *other == key).and_then(|at| {
+                reorder |= at != 0;
+                old.remove(at)
+            });
+            let (key, child) = match existing {
                 Some(existing) => existing,
                 None => {
+                    if old.is_empty() {
+                        append_at.get_or_insert(children.len());
+                    } else {
+                        reorder = true;
+                    }
                     let child = match node {
                         ChildSpec::Entry(_) if mode == Mode::Thought => Child::Thought(Thought::new(cx)),
                         ChildSpec::Entry(spec) => {
@@ -1079,8 +1090,14 @@ impl Inner {
         for (_, child) in &old {
             child_root(child).detach();
         }
-        target.clear();
-        for (_, child) in children.iter() {
+        // Content changes and tail edits don't move the surviving prefix. Clearing it would detach every row.
+        let start = if reorder {
+            target.clear();
+            0
+        } else {
+            append_at.unwrap_or(children.len())
+        };
+        for (_, child) in &children[start..] {
             target.add(child_root(child));
         }
     }
@@ -1276,7 +1293,6 @@ struct Thought {
     root: View,
     bar: View,
     markdown: Markdown,
-    content: RefCell<String>,
     streaming: Cell<bool>,
 }
 
@@ -1292,7 +1308,7 @@ impl Thought {
             .padding_edge(Edge::Left, 1)
             .child(&markdown);
         let root = View::new(cx.app).margin_edge(Edge::Top, 1).shrink(0.0).child(&bar);
-        Self { root, bar, markdown, content: RefCell::default(), streaming: Cell::new(true) }
+        Self { root, bar, markdown, streaming: Cell::new(true) }
     }
 
     fn restyle(&self, cx: &Context<'_>) {
@@ -1301,13 +1317,10 @@ impl Thought {
     }
 
     fn update(&self, message: &SessionMessageAssistant, part: &SessionMessageAssistantReasoning, conceal: bool) {
-        let content = reasoning::content(part);
+        let content = reasoning::shown(part);
         self.root.visible(!content.is_empty());
         self.markdown.conceal(conceal);
-        if *self.content.borrow() != content {
-            self.markdown.set_markdown(content.as_str());
-            *self.content.borrow_mut() = content;
-        }
+        reasoning::paint_content(&self.markdown, content, self.streaming.get());
         let streaming =
             part.time.as_ref().and_then(|time| time.completed).is_none() && message.time.completed.is_none();
         if self.streaming.replace(streaming) != streaming {

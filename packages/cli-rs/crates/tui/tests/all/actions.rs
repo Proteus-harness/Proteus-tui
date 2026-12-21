@@ -2,13 +2,19 @@
 
 use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opencode_api::generated::{SessionID, SessionMessageInfo};
+use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_parity::assert_fixture;
 use opencode_tui::{Deps, Route};
+use opentui::App;
+use opentui::app::{HeadlessOptions, HeadlessWrite};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 const LOCATION: &str = "/project";
 
@@ -231,6 +237,71 @@ fn timeline_lists_prompts_newest_first_and_moving_jumps_the_transcript() {
         kit.app.wait_until(WAIT, || kit.app.text().lines().nth(2).is_some_and(|line| line.contains("First question")));
     assert!(found, "{}", kit.app.text());
     assert!(kit.writes().is_empty(), "{:?}", kit.writes());
+}
+
+#[test]
+fn obsolete_timeline_scans_drop_their_in_flight_page() {
+    use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Cancelled<'a>(&'a AtomicUsize);
+    impl Drop for Cancelled<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Backend {
+        normal: Fake,
+        started: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+    impl Transport for Backend {
+        fn send(&self, req: Request) -> BoxFuture<'_, Result<Response, String>> {
+            if req.url.path() != "/api/session/ses_a/message"
+                || !req.url.query_pairs().any(|(key, value)| key == "type" && value == "user")
+            {
+                return self.normal.send(req);
+            }
+            Box::pin(async move {
+                let request = self.started.fetch_add(1, Ordering::SeqCst);
+                // Hold the first scan and the one later abandoned on route change.
+                if request != 1 {
+                    let _cancelled = Cancelled(&self.cancelled);
+                    return std::future::pending().await;
+                }
+                Ok(support::respond(200, &json!({
+                    "data": [user("msg_older", 1, "Earlier question")],
+                    "cursor": {},
+                })))
+            })
+        }
+    }
+
+    let backend = Arc::new(Backend {
+        normal: fake(session("ses_a", json!({})), turns(), vec![]),
+        started: AtomicUsize::new(0),
+        cancelled: AtomicUsize::new(0),
+    });
+    let harness = support::mount(100, 30, support::deps(backend.clone()));
+    harness.wait_for("Fixed it.");
+    harness.dispatch("session.timeline");
+    harness.wait("first history request started", || backend.started.load(Ordering::SeqCst) == 1);
+    harness.dispatch("session.timeline");
+    harness.wait_for_all(&["Search timeline", "Earlier question"]);
+    assert!(
+        harness.app.wait_until(Duration::from_secs(2), || backend.cancelled.load(Ordering::SeqCst) == 1),
+        "opening a new listing must cancel the previous in-flight page"
+    );
+
+    harness.app.press("escape");
+    harness.dispatch("session.timeline");
+    harness.wait("third history request started", || backend.started.load(Ordering::SeqCst) == 3);
+    harness.tui.navigate(Route::Home);
+    assert!(
+        harness.app.wait_until(Duration::from_secs(2), || backend.cancelled.load(Ordering::SeqCst) == 2),
+        "leaving the session must cancel its in-flight page"
+    );
 }
 
 #[test]
@@ -566,6 +637,113 @@ fn copies_and_the_parent_report_their_outcome() {
     kit.wait_for("No assistant messages found");
 }
 
+struct HeldCopies {
+    base: Fake,
+    requests: Mutex<Vec<(&'static str, Option<oneshot::Sender<()>>)>>,
+}
+
+impl Transport for HeldCopies {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        let id = match request.url.path() {
+            "/api/experimental/session/ses_a/export" => "ses_a",
+            "/api/experimental/session/ses_b/export" => "ses_b",
+            _ => return self.base.send(request),
+        };
+        let (release, answer) = oneshot::channel();
+        let mut pending = self.requests.lock().unwrap();
+        pending.push((id, Some(release)));
+        let ordinal = pending.len();
+        Box::pin(async move {
+            answer.await.map_err(|err| err.to_string())?;
+            let export = json!({
+                "data": {
+                    "info": session(id, json!({})),
+                    "messages": [user("msg_01", 1_772_539_200_000, &format!("export-clipboard-{ordinal}"))],
+                },
+            });
+            Ok(support::respond(200, &export))
+        })
+    }
+}
+
+fn copy_latest_snapshot(switch_session: bool) {
+    let server =
+        Arc::new(HeldCopies { base: fake(session("ses_a", json!({})), turns(), vec![]), requests: Mutex::default() });
+    let app = App::headless(HeadlessOptions::default()).unwrap();
+    let tui = opencode_tui::mount(
+        &app,
+        Deps {
+            config: support::config(support::still()),
+            route: support::session_route("ses_a"),
+            ..support::deps(server.clone())
+        },
+    );
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let writes = copied.clone();
+    app.on_headless_write(move |_, output| {
+        if let HeadlessWrite::Clipboard(text) = output {
+            writes.borrow_mut().push(text.clone());
+        }
+    });
+    let mut stopped = 0;
+    let target = if switch_session { "ses_b" } else { "ses_a" };
+    let weak = Rc::downgrade(&tui);
+    let driver = server.clone();
+    let writes = copied.clone();
+    app.set_interval(Duration::from_millis(2), move |cx| {
+        let tui = weak.upgrade().unwrap();
+        match stopped {
+            0 if tui.data.read(|state| state.session("ses_a").is_some()) => {
+                tui.keymap.dispatch("session.copy", None);
+                stopped = 1;
+            }
+            1 if driver.requests.lock().unwrap().len() == 1 => {
+                if switch_session {
+                    tui.navigate(support::session_route(target));
+                }
+                stopped = 2;
+            }
+            2 if tui.data.read(|state| state.session(target).is_some()) => {
+                tui.keymap.dispatch("session.copy", None);
+                stopped = 3;
+            }
+            3 if driver.requests.lock().unwrap().len() == 2 => {
+                let next = driver.requests.lock().unwrap()[1].1.take().unwrap();
+                next.send(()).unwrap();
+                stopped = 4;
+            }
+            4 if !writes.borrow().is_empty() => {
+                let first = driver.requests.lock().unwrap()[0].1.take().unwrap();
+                if first.send(()).is_err() {
+                    cx.quit();
+                }
+                stopped = 5;
+            }
+            5 if writes.borrow().len() > 1 => cx.quit(),
+            _ => {}
+        }
+    });
+    app.set_timeout(WAIT, |cx| cx.quit());
+    app.run().unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["ses_a", target]);
+    assert!(requests.iter().all(|(_, reply)| reply.is_none()), "the delayed responses were not exercised");
+    let copied = copied.borrow();
+    assert!(copied.first().is_some_and(|text| text.contains("export-clipboard-2")), "latest snapshot did not copy");
+    assert_eq!(copied.len(), 1, "obsolete transcript overwrote the latest clipboard copy");
+}
+
+#[test]
+fn a_repeat_transcript_copy_uses_the_new_snapshot() {
+    copy_latest_snapshot(false);
+}
+
+#[test]
+fn a_copy_from_another_tab_replaces_the_pending_transcript_copy() {
+    copy_latest_snapshot(true);
+}
+
 /// The export written to the working directory for `session`, removed once read.
 fn take_export(extension: &str, session: &str) -> Option<String> {
     take_export_in(&std::env::current_dir().ok()?, extension, session)
@@ -748,4 +926,82 @@ fn check(failed: &mut Vec<&'static str>, kit: &Kit, fixture: &'static str) {
     if compared.is_err() {
         failed.push(fixture);
     }
+}
+
+#[test]
+fn an_archived_selection_cannot_replace_a_new_timeline() {
+    use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    struct Backend {
+        normal: Fake,
+        lookups: AtomicUsize,
+        answered: AtomicUsize,
+        first_page: Semaphore,
+    }
+
+    impl Transport for Backend {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            if request.url.path() != "/api/session/ses_a/message" {
+                return self.normal.send(request);
+            }
+            let typed = request.url.query_pairs().any(|(key, value)| key == "type" && value == "user");
+            let around = request.url.query_pairs().any(|(key, value)| key == "limit" && value == "200");
+            Box::pin(async move {
+                let archived = user("msg_archived", 1000, "Archived prompt");
+                let data = if typed {
+                    json!({ "data": [archived], "cursor": {} })
+                } else if around {
+                    let lookup = self.lookups.fetch_add(1, Ordering::SeqCst);
+                    if lookup == 0 {
+                        self.first_page.acquire().await.unwrap().forget();
+                    }
+                    self.answered.fetch_add(1, Ordering::SeqCst);
+                    json!({ "data": [archived], "cursor": {} })
+                } else {
+                    json!({
+                        "data": [user("msg_recent", 2000, "Recent prompt")],
+                        "cursor": { "next": "older" },
+                    })
+                };
+                Ok(support::respond(200, &data))
+            })
+        }
+    }
+
+    let backend = Arc::new(Backend {
+        normal: fake(session("ses_a", json!({})), vec![], vec![]),
+        lookups: AtomicUsize::new(0),
+        answered: AtomicUsize::new(0),
+        first_page: Semaphore::new(0),
+    });
+    let h = support::mount(100, 30, support::deps(backend.clone()));
+    h.wait_for("Recent prompt");
+    let select_archive = || {
+        h.app.type_text("Archived prompt");
+        h.app.press("return");
+    };
+    h.dispatch("session.timeline");
+    h.wait_for_all(&["Search timeline", "Archived prompt"]);
+    select_archive();
+    h.wait("the requested archive page", || backend.lookups.load(Ordering::SeqCst) == 1);
+    h.app.press("escape");
+    assert!(h.tui.dialogs.is_empty());
+    h.dispatch("session.timeline");
+    h.wait_for_all(&["Search timeline", "Archived prompt"]);
+
+    backend.first_page.add_permits(1);
+    h.wait("the obsolete page to answer", || backend.answered.load(Ordering::SeqCst) == 1);
+    let replaced = h.app.wait_until(Duration::from_millis(250), || h.tui.dialogs.key().as_deref() != Some("timeline"));
+    assert!(!replaced, "an obsolete selection replaced the new Timeline");
+    assert!(
+        h.tui.data.read(|state| state.message(&SessionID::from("ses_a"), "msg_archived").is_none()),
+        "a cancelled page changed the transcript"
+    );
+
+    select_archive();
+    h.wait_for("Search actions");
+    assert_eq!(backend.lookups.load(Ordering::SeqCst), 2);
+    assert!(h.tui.data.read(|state| state.message(&SessionID::from("ses_a"), "msg_archived").is_some()));
 }

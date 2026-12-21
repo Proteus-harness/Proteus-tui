@@ -14,7 +14,7 @@ use crate::prelude::*;
 pub struct Footer {
     root: View,
     line: Text,
-    rendered: RefCell<String>,
+    rendered: RefCell<Vec<Span<'static>>>,
 }
 
 impl Footer {
@@ -35,6 +35,7 @@ impl Footer {
 
     /// The execution was stopped before the first assistant step arrived.
     pub(super) fn interrupted(&self, cx: &Context<'_>) {
+        self.rendered.take();
         self.line.set_text(vec![Span::styled("interrupted", Style::new().fg(cx.theme.text.muted))]);
     }
 
@@ -68,8 +69,8 @@ impl Footer {
         if interrupted {
             spans.push(Span::styled(" · interrupted", muted));
         }
-        let rendered = format!("{agent:?}{spans:?}");
-        if self.rendered.replace(rendered.clone()) != rendered {
+        if *self.rendered.borrow() != spans {
+            *self.rendered.borrow_mut() = spans.clone();
             self.line.set_text(spans);
         }
     }
@@ -146,10 +147,7 @@ impl TurnUsage {
             inner.expanded.flip();
             inner.render();
         }));
-        header.on_hover(bind!(inner, |inner, _, hovered| {
-            inner.hover.set(hovered);
-            inner.render();
-        }));
+        header.on_hover(bind!(inner, |inner, _, hovered| inner.set_hover(hovered)));
         inner.render();
         Self(inner)
     }
@@ -216,6 +214,17 @@ impl TurnUsage {
 }
 
 impl UsageInner {
+    fn set_hover(&self, hovered: bool) {
+        if self.hover.replace(hovered) != hovered {
+            // Pointer movement changes the summary color, not the expanded table.
+            self.summary.fg(self.summary_color(&self.theme.get()));
+        }
+    }
+
+    fn summary_color(&self, theme: &Theme) -> Color {
+        if self.hover.get() { theme.text.base } else { theme.text.muted }
+    }
+
     fn render(&self) {
         let steps = self.steps.borrow();
         self.root.visible(!steps.is_empty());
@@ -241,7 +250,7 @@ impl UsageInner {
                 Style::new().fg(theme.text.feedback.warning.base),
             ));
         }
-        self.summary.fg(if self.hover.get() { theme.text.base } else { theme.text.muted }).set_text(spans);
+        self.summary.fg(self.summary_color(theme)).set_text(spans);
 
         self.table.clear();
         self.table.visible(self.expanded.get());

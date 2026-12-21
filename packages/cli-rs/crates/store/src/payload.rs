@@ -45,12 +45,16 @@ impl Event for Payload {
         matches!(&self.0, Kind::Event(event) if event.connected())
     }
 
-    /// Joins decoded deltas, as [`V2Event`]s join.
+    /// Joins decoded deltas, preserving the source bytes charged to the mailbox.
     fn merge(&mut self, next: &Self) -> bool {
-        match (&mut self.0, &next.0) {
+        let merged = match (&mut self.0, &next.0) {
             (Kind::Event(last), Kind::Event(next)) => last.merge(next),
             _ => false,
+        };
+        if merged {
+            self.1 += next.1;
         }
+        merged
     }
 }
 

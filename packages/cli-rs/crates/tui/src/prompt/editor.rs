@@ -283,7 +283,7 @@ pub struct Inner {
     theme: RefCell<Theme>,
     footer: Text,
     editor_file: Text,
-    dismissed: RefCell<Option<String>>,
+    dismissed: RefCell<Option<Rc<Selection>>>,
     followed: Cell<bool>,
     footer_row: View,
     location_box: View,
@@ -297,7 +297,7 @@ pub struct Inner {
     spinner: RefCell<Option<Spinner>>,
     pub(crate) mode: Cell<Mode>,
     pub(crate) prompt: RefCell<Value>,
-    /// Counts restores and resets, so kept files read again for an earlier draft are not put in this one.
+    /// Counts restores and resets, so asynchronous work for an earlier draft does not change this one.
     restores: Cell<u64>,
     /// While kept files are read again: the restore they belong to, and a submit that waits for them.
     pub(crate) kept: RefCell<Option<(u64, Option<SessionInboxDelivery>)>>,
@@ -614,6 +614,15 @@ impl Inner {
         self.this.upgrade()
     }
 
+    pub(super) fn draft_revision(&self) -> u64 {
+        self.restores.get()
+    }
+
+    fn retire_draft_work(&self) {
+        self.restores.set(self.restores.get() + 1);
+        self.paste.discard_queued();
+    }
+
     pub(crate) fn restore(&self, prompt: Value) {
         let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
         let mode = match prompt.get("mode").and_then(Value::as_str) {
@@ -622,7 +631,7 @@ impl Inner {
         };
         self.textarea.set_text(text);
         *self.prompt.borrow_mut() = prompt;
-        self.restores.set(self.restores.get() + 1);
+        self.retire_draft_work();
         parts::restore(self);
         self.set_mode(mode);
         self.parts_changed();
@@ -633,29 +642,16 @@ impl Inner {
     /// restarts the grace window of the kept media (`keepPromptMedia`). A submit meanwhile waits for them; a file that
     /// cannot be read is left out when the prompt is sent.
     fn read_kept(&self) {
-        // Only the files array belongs to the worker. Keep the original file indices for
-        // put_kept, but do not copy the draft text or any of its collapsed pastes.
-        let (prompt, kept) = {
-            let draft = self.prompt.borrow();
-            let files = draft["files"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if !files.iter().any(|file| file["path"].is_string()) {
-                self.kept.take();
-                return;
-            }
-            let kept = files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| uri.starts_with("file:")));
-            let mut request = json!({});
-            request["files"] = draft["files"].clone();
-            (request, kept)
-        };
+        let files = super::media::kept_files(&self.prompt.borrow());
+        if files.is_empty() {
+            self.kept.take();
+            return;
+        }
         let restore = self.restores.get();
+        let kept = files.iter().any(super::media::KeptFile::needs_read);
         *self.kept.borrow_mut() = kept.then_some((restore, None));
         let (weak, state) = (self.this.clone(), self.tui.upgrade().and_then(|tui| tui.state_dir()));
-        let read = move || {
-            if let Some(state) = state {
-                super::media::keep(&prompt, &state);
-            }
-            if kept { super::media::read_kept(&prompt) } else { Vec::new() }
-        };
+        let read = move || super::media::restore_kept(files, state.as_deref());
         self.app.spawn(async move { tokio::task::spawn_blocking(read).await.unwrap_or_default() }, move |_, read| {
             let Some(inner) = weak.upgrade().filter(|inner| inner.restores.get() == restore) else { return };
             let waiting = inner.kept.take().and_then(|(_, waiting)| waiting);
@@ -692,7 +688,7 @@ impl Inner {
         }
         self.history.reset();
         *self.prompt.borrow_mut() = empty_prompt();
-        self.restores.set(self.restores.get() + 1);
+        self.retire_draft_work();
         self.kept.take();
         self.parts.clear();
         self.textarea.set_text("");
@@ -765,14 +761,15 @@ impl Inner {
         }
     }
 
-    pub(crate) fn editor_context(&self, tui: &Tui) -> Option<Selection> {
+    pub(crate) fn editor_context(&self, tui: &Tui) -> Option<Rc<Selection>> {
         let enabled = tui.config().info.prompt.as_ref().and_then(|prompt| prompt.editor).unwrap_or(true);
-        let selection = tui.prompt.editor.selection().filter(|_| enabled)?;
-        (self.dismissed.borrow().as_deref() != Some(&selection.key())).then_some(selection)
+        let selection = tui.prompt.editor.shared_selection().filter(|_| enabled)?;
+        let dismissed = self.dismissed.borrow().as_deref().is_some_and(|previous| previous.same_content(&selection));
+        (!dismissed).then_some(selection)
     }
 
     fn dismiss_editor_context(&self, tui: &Tui) {
-        *self.dismissed.borrow_mut() = self.editor_context(tui).map(|selection| selection.key());
+        *self.dismissed.borrow_mut() = self.editor_context(tui);
         tui.prompt.editor.clear_selection();
     }
 

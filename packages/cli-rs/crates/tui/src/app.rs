@@ -11,7 +11,7 @@ use opencode_ui::help;
 use opencode_ui::keymap::{COMMAND_PALETTE_COMMAND, Keybinds, Slash};
 use opencode_ui::theme::{Effect, ModeSetting, TerminalColors, ThemeMode, ThemeState, ThemeStateOptions};
 use opencode_ui::toast::Toasts;
-use opentui::app::ProxyError;
+use opentui::app::{ProxyError, TaskHandle};
 use opentui::widget::Textarea;
 
 use crate::features::startup::{Args, Startup};
@@ -82,6 +82,8 @@ pub struct Tui {
     pub(crate) events: crate::features::events::Events,
     pub attention: crate::features::attention::notify::Attention,
     pub tabs: crate::tabs::Tabs,
+    /// Timeline and Fork share one cancellable history listing per TUI.
+    pub(crate) timeline_listing: RefCell<Option<opentui::app::TaskHandle>>,
     pub frame: crate::frame::Frame,
     pub panels: crate::panel::Panels,
     pub terminals: crate::terminal::Terminals,
@@ -96,6 +98,8 @@ pub struct Tui {
     flag_overrides: Option<String>,
     /// Inbox items with a pending action in flight ([`crate::routes::session::queued::mutate`]).
     pub(crate) pending_actions: RefCell<std::collections::HashSet<String>>,
+    /// Only the latest transcript-copy intent may publish to this TUI's clipboard.
+    pub(crate) transcript_copy: RefCell<Option<TaskHandle>>,
     files: Option<Files>,
     route: RefCell<Rc<Route>>,
     /// The routes shown before the plugin routes on screen, the latest last: where the reserved chord goes back to.
@@ -223,6 +227,13 @@ impl Tui {
         self.navigate(route);
     }
 
+    pub(crate) fn cancel_timeline_listing(&self) {
+        let task = self.timeline_listing.borrow_mut().take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
     pub fn navigate(&self, route: Route) {
         // Going home from home to another location is a navigation, not a remount.
         let remount =
@@ -247,6 +258,7 @@ impl Tui {
         let before = self.route.replace(Rc::new(route.clone()));
         // The viewer shows the media of the route it was opened over.
         if *before != route {
+            self.cancel_timeline_listing();
             crate::media::viewer::close(self);
             crate::media::scan::pause(self);
         }
@@ -484,7 +496,11 @@ impl Drop for Tui {
     /// An open dialog holds the dialog stack, which holds the keymap and with it every plugin's commands, so the TUI
     /// frees them as it ends.
     fn drop(&mut self) {
+        self.cancel_timeline_listing();
         self.dialogs.release();
+        if let Some(copy) = self.transcript_copy.take() {
+            copy.abort();
+        }
     }
 }
 
@@ -614,6 +630,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         events: Default::default(),
         attention: Default::default(),
         tabs: Default::default(),
+        timeline_listing: RefCell::default(),
         frame: crate::frame::Frame::new(app, this.clone()),
         panels: Default::default(),
         terminals: Default::default(),
@@ -623,6 +640,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         flag_channel,
         flag_overrides,
         pending_actions: RefCell::default(),
+        transcript_copy: RefCell::default(),
         files,
         route: RefCell::new(Rc::new(Route::Home)),
         before_plugin: RefCell::default(),

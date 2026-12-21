@@ -3,7 +3,9 @@
 use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, list};
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use opencode_api::generated::{SessionID, V2Event};
 use opencode_api::memory::Memory;
@@ -15,6 +17,7 @@ use opencode_tui::{Deps, Route};
 use opencode_ui::path::Flavor;
 use opentui::testing::TestApp;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 fn fake() -> Fake {
     Fake::new(|seen| {
@@ -320,4 +323,134 @@ fn a_save_past_the_limit_keeps_lines_another_client_appended() {
     assert_eq!(texts[0], "2");
     assert_eq!(texts[48..], ["from ts", "from rust"]);
     assert_eq!(setup.file("prompt-history.jsonl").lines().count(), 50);
+}
+
+struct LocationReadFailure {
+    normal: Canonical,
+    reads: Mutex<Vec<Instant>>,
+    answered: AtomicUsize,
+    first: Semaphore,
+}
+
+impl LocationReadFailure {
+    fn read_count(&self) -> usize {
+        self.reads.lock().unwrap().len()
+    }
+
+    fn first_since(&self, start: Instant) -> Option<Instant> {
+        self.reads.lock().unwrap().iter().copied().find(|&now| now >= start)
+    }
+
+    fn retried(&self, after: Instant) -> bool {
+        // A new view may request the shared catalog immediately. That does not prove that its
+        // owner's retry survived the 500ms backoff.
+        self.first_since(after + Duration::from_millis(450)).is_some()
+    }
+}
+
+impl Transport for LocationReadFailure {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        if request.url.path() == "/api/location"
+            && request.url.query_pairs().any(|(key, value)| key == "location[directory]" && value == "/project-b")
+        {
+            return Box::pin(async move {
+                let request = {
+                    let mut reads = self.reads.lock().unwrap();
+                    let index = reads.len();
+                    reads.push(Instant::now());
+                    index
+                };
+                if request == 0 {
+                    self.first.acquire().await.unwrap().forget();
+                }
+                self.answered.fetch_add(1, Ordering::SeqCst);
+                Err("connection reset during location read".to_owned())
+            });
+        }
+        self.normal.send(request)
+    }
+}
+
+fn open_with_failing_location_read() -> (Harness, Arc<LocationReadFailure>) {
+    let backend = Arc::new(LocationReadFailure {
+        normal: Canonical { events: Memory::default(), fake: fake() },
+        reads: Mutex::default(),
+        answered: AtomicUsize::new(0),
+        first: Semaphore::new(0),
+    });
+    let config = support::config(support::decode(r#"{"tabs":{"mode":"off"}}"#));
+    let deps = Deps { config, route: Route::Home, events: true, ..support::deps(backend.clone()) };
+    let h = support::mount(100, 30, deps);
+    h.wait("the default location to connect and load", || {
+        opencode_tui::features::overlays::connected(&h.tui) && h.tui.local.catalog_ready()
+    });
+    assert!(!opencode_tui::tabs::Tabs::enabled(&h.tui));
+    h.tui.navigate(support::session_route("ses_b"));
+    h.wait("the selected location's first read", || backend.read_count() == 1);
+    assert_eq!(opencode_tui::features::location::active(&h.tui).directory, "/project-b");
+    (h, backend)
+}
+
+fn answer_shared_location_read(h: &Harness, backend: &LocationReadFailure) -> Instant {
+    assert_eq!(backend.read_count(), 1, "duplicate before the held read finished");
+    let release = Instant::now();
+    backend.first.add_permits(1);
+    h.wait("the already-started shared read to answer", || backend.answered.load(Ordering::SeqCst) >= 1);
+    release
+}
+
+fn leave_location_before_read_answers(offline: bool) {
+    use opencode_api::events::{State, Status};
+
+    let (h, backend) = open_with_failing_location_read();
+    if offline {
+        opencode_tui::features::overlays::connection_changed(
+            &h.tui,
+            &State { status: Status::Reconnecting, attempt: 1, error: None },
+        );
+    }
+    opencode_tui::features::location::navigate_home(&h.tui, Some(opencode_store::Location::new("/project")));
+    assert_eq!(opencode_tui::features::location::active(&h.tui).directory, "/project");
+    let release = answer_shared_location_read(&h, &backend);
+    let retried = h.app.wait_until(Duration::from_millis(900), || backend.retried(release));
+    assert!(!retried, "the abandoned location started another read (offline={offline})");
+
+    if offline {
+        opencode_tui::features::overlays::connection_changed(
+            &h.tui,
+            &State { status: Status::Connected, attempt: 0, error: None },
+        );
+    }
+    let start = Instant::now();
+    h.tui.navigate(support::session_route("ses_b"));
+    h.wait("a fresh read for the selected location", || backend.first_since(start).is_some());
+    let fresh = backend.first_since(start).unwrap();
+    h.wait("the selected location to retry", || backend.retried(fresh));
+}
+
+#[test]
+fn leaving_a_location_stops_its_retries() {
+    leave_location_before_read_answers(false);
+}
+
+#[test]
+fn leaving_a_location_stops_its_retries_while_offline() {
+    leave_location_before_read_answers(true);
+}
+
+#[test]
+fn same_location_keeps_its_retry_when_the_status_lags() {
+    use opencode_api::events::{State, Status};
+
+    let (h, backend) = open_with_failing_location_read();
+    // The status notification can precede the next event. Home stays in the same directory.
+    opencode_tui::features::overlays::connection_changed(
+        &h.tui,
+        &State { status: Status::Reconnecting, attempt: 1, error: None },
+    );
+    opencode_tui::features::location::navigate_home(&h.tui, Some(opencode_store::Location::new("/project-b")));
+    assert_eq!(opencode_tui::features::location::active(&h.tui).directory, "/project-b");
+    let release = answer_shared_location_read(&h, &backend);
+    let retried = h.app.wait_until(Duration::from_millis(1600), || backend.retried(release));
+    assert!(retried, "the same location lost its already-started refresh");
 }

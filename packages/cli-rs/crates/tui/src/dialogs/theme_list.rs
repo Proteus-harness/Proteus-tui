@@ -1,6 +1,6 @@
 //! Preview themes while browsing; persist the choice only on Enter.
 
-use opencode_ui::select::{Select, select};
+use opencode_ui::select::select;
 
 use crate::dialogs::settings::{set_path, update};
 use crate::prelude::*;
@@ -24,7 +24,6 @@ pub fn show(tui: &Tui, on_close: Option<Rc<dyn Fn()>>) {
         initial: tui.theme.borrow().selected().to_owned(),
         on_close,
         confirmed: Cell::new(false),
-        select: RefCell::new(None),
     });
     list.open();
 }
@@ -35,7 +34,6 @@ struct List {
     initial: String,
     on_close: Option<Rc<dyn Fn()>>,
     confirmed: Cell<bool>,
-    select: RefCell<Option<Select<String>>>,
 }
 
 impl List {
@@ -62,11 +60,15 @@ impl List {
                 }));
                 props.on_filter = Some(Rc::new({
                     let list = Rc::downgrade(&list);
-                    bind!(list, |list, query| list.filtered(query))
+                    bind!(list, |list, query: &str| {
+                        // The select moves to the first match itself; on_move already previews it.
+                        if query.is_empty() {
+                            list.preview(&list.initial);
+                        }
+                    })
                 }));
                 props.on_cancel = list.on_close.clone();
-                let (view, handle) = select(cx, props);
-                *list.select.borrow_mut() = Some(handle);
+                let (view, _) = select(cx, props);
                 // The dialog owns the list; its callbacks hold weak references.
                 let owner = list.clone();
                 cx.on_dismiss(move || owner.closed());
@@ -85,24 +87,6 @@ impl List {
         }
         tui.theme.borrow_mut().config_name(name);
         tui.theme_changed();
-    }
-
-    /// `onFilter`: the first match, or the opening theme once the filter is empty.
-    fn filtered(self: &Rc<Self>, query: &str) {
-        if query.is_empty() {
-            let initial = self.initial.clone();
-            self.preview(&initial);
-            return;
-        }
-        // The select filters the rows after it reports the query.
-        let Some(tui) = self.tui.upgrade() else { return };
-        let list = self.clone();
-        tui.app.defer(move |_| {
-            let first = list.select.borrow().as_ref().and_then(|select| select.first_filtered_value());
-            if let Some(first) = first {
-                list.preview(&first);
-            }
-        });
     }
 
     fn pick(self: &Rc<Self>, name: &str) {

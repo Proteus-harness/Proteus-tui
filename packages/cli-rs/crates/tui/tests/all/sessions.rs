@@ -289,6 +289,102 @@ fn session_list_scope_and_search_match_typescript() {
 }
 
 #[test]
+fn session_list_aborts_obsolete_scope_query_and_dismissed_reads() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+
+    struct SlowSearch {
+        fallback: Fake,
+        started: Mutex<Vec<bool>>,
+        dropped: AtomicUsize,
+    }
+
+    impl Transport for SlowSearch {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let search = request.url.query_pairs().find(|(key, _)| key == "search").map(|(_, value)| value);
+            if request.method == "GET" && request.url.path() == "/api/session" {
+                match search.as_deref() {
+                    Some("slow") => {
+                        let scoped = request.url.query_pairs().any(|(key, _)| key == "project" || key == "directory");
+                        return Box::pin(async move {
+                            struct Active<'a>(&'a AtomicUsize);
+                            impl Drop for Active<'_> {
+                                fn drop(&mut self) {
+                                    self.0.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _active = Active(&self.dropped);
+                            self.started.lock().unwrap().push(scoped);
+                            std::future::pending().await
+                        });
+                    }
+                    Some("docs") => {
+                        return Box::pin(async {
+                            let latest = session("ses_latest", Some("Docs from latest"), noon(2), json!({}));
+                            Ok(support::respond(200, &json!({ "data": [latest], "cursor": {} })))
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            self.fallback.send(request)
+        }
+    }
+
+    let home = opencode_util::temp::tempdir().unwrap();
+    let config = support::decode(r#"{ "tabs": { "mode": "off", "scope": "cwd" } }"#);
+    let server = Arc::new(SlowSearch {
+        fallback: fake(Mode::List, noon(3), 200),
+        started: Mutex::default(),
+        dropped: AtomicUsize::default(),
+    });
+    let harness = support::mount(
+        100,
+        34,
+        Deps {
+            directory: DIRECTORY.into(),
+            config: support::config(config),
+            roots: support::roots(support::home_paths(home.path()), "test"),
+            route: Route::Home,
+            ..support::deps(server.clone())
+        },
+    );
+    harness.tui.keymap.dispatch("session.list", None);
+    harness.wait_for("Fix the parser");
+
+    let type_query = |query| {
+        harness.app.type_text(query);
+        harness.app.advance(Duration::from_millis(200));
+    };
+    let clear_query = || (0..4).for_each(|_| harness.app.press("backspace"));
+    let started = || server.started.lock().unwrap().clone();
+    let dropped = || server.dropped.load(Ordering::SeqCst);
+
+    type_query("slow");
+    harness.wait("scoped search started", || started() == [true]);
+    harness.app.press("ctrl+a");
+    harness.wait("all-project search started", || started() == [true, false]);
+    harness.wait("scoped search future dropped after changing scope", || dropped() == 1);
+
+    clear_query();
+    type_query("docs");
+    harness.wait_for("Docs from latest");
+    harness.wait("old query future dropped after changing search", || dropped() == 2);
+
+    clear_query();
+    type_query("slow");
+    harness.wait("third search started", || started() == [true, false, false]);
+    harness.app.press("escape");
+    assert!(!harness.tui.dialogs.is_open());
+    harness.wait("last search future dropped after dismiss", || dropped() == 3);
+
+    harness.tui.keymap.dispatch("session.list", None);
+    harness.wait_for("Fix the parser");
+}
+
+#[test]
 fn session_list_uses_the_direct_result_for_a_session_id() {
     let kit = Kit::new(Mode::List);
     kit.open_list();

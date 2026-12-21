@@ -26,6 +26,12 @@ pub struct Queue {
     busy: Cell<bool>,
 }
 
+impl Queue {
+    pub(super) fn discard_queued(&self) {
+        self.jobs.borrow_mut().clear();
+    }
+}
+
 enum Job {
     Text(String),
     Clipboard,
@@ -33,16 +39,21 @@ enum Job {
 
 /// What the prompt looked like when a paste started (`enqueuePaste`'s `before`).
 struct Before {
+    draft: u64,
     mode: Mode,
     text: String,
 }
 
 impl Before {
     fn of(prompt: &Inner) -> Self {
-        Self { mode: prompt.mode.get(), text: prompt.textarea.text() }
+        Self { draft: prompt.draft_revision(), mode: prompt.mode.get(), text: prompt.textarea.text() }
     }
 
-    fn changed(&self, prompt: &Inner) -> bool {
+    fn draft_changed(&self, prompt: &Inner) -> bool {
+        prompt.draft_revision() != self.draft
+    }
+
+    fn input_changed(&self, prompt: &Inner) -> bool {
         prompt.mode.get() != self.mode || prompt.textarea.text() != self.text
     }
 }
@@ -121,15 +132,19 @@ fn next(prompt: &Rc<Inner>) {
             read_clipboard(
                 &prompt.app,
                 bind!(prompt, |prompt, outcome| {
+                    if before.draft_changed(&prompt) {
+                        finish(&prompt);
+                        return;
+                    }
                     match content(outcome) {
                         Err(message) => {
                             error(&prompt, &message);
                             finish(&prompt);
                         }
-                        Ok(_) if before.changed(&prompt) => finish(&prompt),
+                        Ok(_) if before.input_changed(&prompt) => finish(&prompt),
                         Ok(Some(Content::Image { mime, data })) => {
                             let uri = format!("data:{mime};base64,{data}");
-                            if let Err(message) = attachment(&prompt, &uri, Some("clipboard"), None) {
+                            if let Err(message) = attachment(&prompt, uri, Some("clipboard"), None) {
                                 error(&prompt, &message);
                             }
                             finish(&prompt);
@@ -187,7 +202,7 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Before) {
             .unwrap_or_default()
         },
         bind!(prompt, |prompt, _, (resolved, oversized)| {
-            if before.changed(&prompt) {
+            if before.draft_changed(&prompt) || before.input_changed(&prompt) {
                 finish(&prompt);
                 return;
             }
@@ -209,7 +224,7 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Before) {
                                 Ok(())
                             }
                             Resolved::File { uri, filename, path } => {
-                                attachment(&prompt, &uri, Some(&filename), Some(&path))
+                                attachment(&prompt, uri, Some(&filename), Some(&path))
                             }
                         };
                         if let Err(message) = result {
@@ -268,9 +283,12 @@ fn paste_text(prompt: &Inner, text: &str, label: &str) {
     prompt.parts.track(mark, Kind::Pasted, pasted.len() - 1);
 }
 
-fn attachment(prompt: &Inner, uri: &str, filename: Option<&str>, path: Option<&str>) -> Result<(), String> {
-    let files = prompt.prompt.borrow()["files"].as_array().cloned().unwrap_or_default();
-    let label = attach::label(&files, uri, filename)?;
+fn attachment(prompt: &Inner, uri: String, filename: Option<&str>, path: Option<&str>) -> Result<(), String> {
+    let label = {
+        let draft = prompt.prompt.borrow();
+        let files = draft["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        attach::label(files, &uri, filename)?
+    };
     let textarea = &prompt.textarea;
     clear_selection(textarea);
     let start = textarea.cursor_offset();
@@ -278,7 +296,7 @@ fn attachment(prompt: &Inner, uri: &str, filename: Option<&str>, path: Option<&s
     let end = prompt_input::after(textarea, start, &label);
     let mark = textarea.add_extmark(start..end, parts::styled(prompt, "extmark.paste"));
     let mut part = Map::new();
-    part.insert("uri".into(), uri.into());
+    part.insert("uri".into(), Value::String(uri));
     if let Some(name) = filename {
         part.insert("name".into(), name.into());
     }

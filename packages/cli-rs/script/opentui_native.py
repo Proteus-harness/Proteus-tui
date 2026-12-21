@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Obtain OpenTUI's static library for Cargo. No package manager or JS host."""
 from argparse import ArgumentParser
+from contextlib import contextmanager
 import errno
 from hashlib import sha256
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 import shutil
@@ -50,30 +52,54 @@ def matches_member(open_member, name, path):
         return not current.read(1)
 
 
+@contextmanager
+def verified_archive(filename, expected, archive, cached, offline):
+    source = archive or cached
+    if source:
+        try:
+            raw = source.read_bytes()
+        except FileNotFoundError:
+            if archive:
+                raise
+        else:
+            if sha256(raw).hexdigest() == expected:
+                yield BytesIO(raw)
+                return
+            if archive or offline:
+                raise SystemExit(f"SHA-256 mismatch for {filename}")
+            # Never install a corrupt cache entry; refresh it only when online.
+            del raw
+    if offline:
+        raise SystemExit(f"Missing OpenTUI archive in offline mode: {cached or filename}")
+
+    url = f"https://github.com/anomalyco/opentui/releases/download/v{VERSION}/{filename}"
+    if cached:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+    # Keep a private, seekable snapshot of the checked bytes without buffering
+    # the full download in every parallel build process.
+    with tempfile.TemporaryDirectory(dir=cached.parent if cached else None) as temp:
+        staged = Path(temp) / filename
+        digest = sha256()
+        with urlopen(url, timeout=120) as response, staged.open("wb") as output:
+            while block := response.read(128 * 1024):
+                digest.update(block)
+                output.write(block)
+        if digest.hexdigest() != expected:
+            raise SystemExit(f"SHA-256 mismatch for {filename}")
+        try:
+            yield staged
+        finally:
+            if cached:
+                # Publish only verified bytes after the ZIP reader closes.
+                staged.replace(cached)
+
+
 def prepare(target, archive, dest, *, cache_dir=None, offline=False):
     platform_name, expected = RELEASES[target]
     filename = f"opentui-native-v{VERSION}-{platform_name}.zip"
     static = "opentui-static.lib" if platform_name.startswith("windows") else "libopentui.a"
     cached = cache_dir / filename if cache_dir else None
-    source = archive or (cached if cached and cached.exists() else None)
-    if source:
-        raw = source.read_bytes()
-    elif offline:
-        raise SystemExit(f"Missing OpenTUI archive in offline mode: {cached or filename}")
-    else:
-        url = f"https://github.com/anomalyco/opentui/releases/download/v{VERSION}/{filename}"
-        with urlopen(url, timeout=120) as response:
-            raw = response.read()
-    if sha256(raw).hexdigest() != expected:
-        raise SystemExit(f"SHA-256 mismatch for {filename}")
-    if cached and not source:
-        # Publish only complete, verified bytes. Cache hits are always rehashed.
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cached.parent) as temp:
-            staged = Path(temp) / filename
-            staged.write_bytes(raw)
-            staged.replace(cached)
-    with ZipFile(BytesIO(raw)) as files:
+    with verified_archive(filename, expected, archive, cached, offline) as source, ZipFile(source) as files:
         header = files.read("opentui.h")
         if header_hash(header) != HEADER_FNV:
             raise SystemExit("OpenTUI header mismatch")
@@ -126,4 +152,5 @@ if __name__ == "__main__":
     if target not in RELEASES:
         raise SystemExit(f"No pinned OpenTUI library for {target}")
     destination = args.dest or ROOT / ".opentui" / ("v" + VERSION) / (args.target or "host")
-    print(prepare(target, args.archive, destination.resolve(), cache_dir=args.cache_dir, offline=args.offline))
+    offline = args.offline or os.environ.get("CARGO_NET_OFFLINE", "").lower() in ("1", "true", "yes", "on")
+    print(prepare(target, args.archive, destination.resolve(), cache_dir=args.cache_dir, offline=offline))

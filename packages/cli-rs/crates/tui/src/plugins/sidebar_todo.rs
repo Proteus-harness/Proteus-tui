@@ -4,7 +4,7 @@ use opencode_api::generated::{SessionMessageAssistantContentItem, SessionMessage
 use opencode_plugin::abi::v2::{Node, Place, Surface};
 use opencode_plugin::abi::{self, Changed, Command, Layout, Placement, Span};
 use opencode_plugin::slot;
-use opencode_ui::tool_info::{Todo, TodoStatus, parse_todos, todo_marker};
+use opencode_ui::tool_info::{Todo, TodoStatus, parse_todos, todo_marker, todo_rows};
 
 use super::sidebar_mcp::{section, unfolded};
 use super::{hidden, kept, recent};
@@ -31,26 +31,25 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         let mut last = last.borrow_mut();
         let fresh = changed.all || changed.local || last.first().is_none_or(|last| last.session != session);
         // A fresh read keeps the list it read at the tail, while the transcript is away from it.
-        let new = || Last { session: session.to_owned(), boundary: None, input: None, source: None };
+        let new = || Last { session: session.to_owned(), boundary: None, items: Vec::new(), source: None };
         let last = recent(&mut last, |last| last.session == session, new);
         if !last.update(cx.read, changed, fresh) && !fresh {
             return kept(ROOT);
         }
-        let list = last.input.as_ref().map(parse_todos).unwrap_or_default();
-        if list.is_empty() {
+        if last.items.is_empty() {
             return hidden(ROOT);
         }
-        view(&list, unfolded(cx.read)).with_id(ROOT)
+        view(&last.items, unfolded(cx.read)).with_id(ROOT)
     });
     setup.surface(surface);
     Ok(())
 }
 
-/// What the section last read for its session: the revert boundary and the input of the `todowrite` call it found.
+/// What the section last drew and the message and revert boundary it came from.
 struct Last {
     session: String,
     boundary: Option<String>,
-    input: Option<Value>,
+    items: Vec<Todo>,
     source: Option<String>,
 }
 
@@ -82,10 +81,14 @@ impl Last {
         let mut same = true;
         read.messages(&self.session, &mut |messages| {
             let found = todo_input(messages, self.boundary.as_deref());
-            self.source = found.map(|(source, _)| source.to_owned());
+            let source = found.map(|(source, _)| source);
+            if self.source.as_deref() != source {
+                self.source = source.map(str::to_owned);
+            }
             let input = found.map(|(_, input)| input);
-            if input != self.input.as_ref() {
-                self.input = input.cloned();
+            let current = self.items.iter().map(|item| (item.content.as_str(), item.status));
+            if !current.eq(input.into_iter().flat_map(todo_rows)) {
+                self.items = input.map(parse_todos).unwrap_or_default();
                 same = false;
             }
         });

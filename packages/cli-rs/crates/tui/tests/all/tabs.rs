@@ -4,12 +4,15 @@ use crate::support::{self, Harness, WAIT, deref_harness};
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use opencode_api::generated::{EventKind, SessionID, V2Event};
 use opencode_api::memory::{Memory, Route as MemoryRoute};
+use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_plugin::abi::{self, v2};
 use opencode_tui::dialogs::settings;
 use opencode_tui::panel::{Presentation, Target};
+use opencode_tui::routes::session::messages::list::{RowKey, ScrollAnchor};
 use opencode_tui::{Deps, Route};
 use serde_json::{Value, json};
 
@@ -679,6 +682,41 @@ fn another_window_can_reorder_tabs_and_change_the_rail_width() {
 }
 
 #[test]
+fn a_tab_closed_in_another_window_forgets_its_local_view_state() {
+    let h = mount(120, json!({ "animations": false, "tabs": { "layout": "vertical" } }));
+    h.open("ses_b");
+    h.open("ses_a");
+    h.settled(&both_tabs());
+
+    // Seed the same view data the transcript writes when changing groups or leaving an anchored viewport.
+    let anchor =
+        |message: &str| ScrollAnchor { message: message.into(), row: RowKey::CompactionQueued(1), screen_y: 2.0 };
+    for (session, group) in [("ses_a", "group-a"), ("ses_b", "group-b")] {
+        h.tui.tabs.set_expanded_groups(session, [(group.to_owned(), true)].into());
+        h.tui.tabs.set_scroll_anchor(&h.tui, session, Some(anchor(session)));
+        assert_eq!(h.tui.tabs.scroll_anchor(&h.tui, session), Some(anchor(session)));
+    }
+
+    let second = opencode_local::storage::Storage::new(&h.state, CHANNEL).unwrap();
+    second
+        .update("tabs", &json!({}), |file| {
+            file["cwd"][cwd()]["tabs"].as_array_mut().unwrap().retain(|tab| tab["sessionID"] != "ses_b");
+        })
+        .unwrap();
+    h.wait_tabs(&["ses_a"], Some("ses_a"));
+    // Reopening in the other window makes any accidentally retained position observable again.
+    second.update("tabs", &json!({}), |file| file["cwd"][cwd()]["tabs"] = both_tabs()).unwrap();
+    h.wait_tabs(&["ses_a", "ses_b"], Some("ses_a"));
+
+    assert_eq!(h.tui.tabs.scroll_anchor(&h.tui, "ses_a"), Some(anchor("ses_a")));
+    assert_eq!(h.tui.tabs.expanded_groups("ses_a").get("group-a"), Some(&true));
+    assert!(
+        h.tui.tabs.scroll_anchor(&h.tui, "ses_b").is_none() && h.tui.tabs.expanded_groups("ses_b").is_empty(),
+        "an externally closed tab recovered obsolete local view state"
+    );
+}
+
+#[test]
 fn a_hovered_tab_scrolls_its_overflowing_title_and_resets_when_left() {
     let title = "Trace the flaky marquee across every terminal";
     let mut routes = routes();
@@ -868,5 +906,59 @@ fn vertical_rail_scrolls_only_on_overflow() {
         assert!(!compact || bottom.lines().nth(1).unwrap().trim_start().starts_with('⌕'), "{bottom}");
         h.app.scroll(2, 3, true);
         assert!(!h.app.needs_frame() && h.app.render().text() == bottom, "compact={compact}: scrolled past end");
+    }
+}
+
+/// The managed bridge uses the same JSON error name for failure, absence and denied access.
+struct BridgeOpen {
+    memory: Memory,
+    status: AtomicU16,
+    message: &'static str,
+}
+
+impl Transport for BridgeOpen {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        let status = self.status.load(Ordering::Relaxed);
+        if status != 200 && request.method == "GET" && request.url.path() == "/api/session/ses_b" {
+            let message = self.message;
+            return Box::pin(async move {
+                Ok(support::respond(status, &json!({
+                    "name": "ProteusError", "message": message, "data": { "message": message },
+                })))
+            });
+        }
+        self.memory.send(request)
+    }
+}
+
+fn managed_open_error(status: u16, message: &'static str) -> (Harness, Arc<BridgeOpen>) {
+    let bridge = Arc::new(BridgeOpen { memory: Memory::new(routes()), status: AtomicU16::new(status), message });
+    let h = support::mount(100, 30, Deps { events: true, ..support::deps(bridge.clone()) });
+    h.wait_for("Fix the parser");
+    h.tui.navigate(support::session_route("ses_b"));
+    h.wait_for(message);
+    (h, bridge)
+}
+
+#[test]
+fn managed_open_error_keeps_the_tab_until_an_ordinary_retry() {
+    let (h, bridge) = managed_open_error(400, "Не получена история сессии");
+    assert_eq!(*h.tui.route(), support::session_route("ses_b"), "the failed read closed the selected tab");
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_a", "ses_b"]);
+
+    h.tui.show_session(SessionID::from("ses_a"));
+    bridge.status.store(200, Ordering::Relaxed);
+    h.tui.show_session(SessionID::from("ses_b"));
+    h.wait_for("Write the docs");
+    assert_eq!(*h.tui.route(), support::session_route("ses_b"));
+    assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_a", "ses_b"]);
+}
+
+#[test]
+fn managed_open_error_still_closes_an_absent_or_unauthorized_tab() {
+    for (status, message) in [(404, "Действие недоступно в этом профиле Proteus"), (401, "Доступ закрыт")] {
+        let (h, _) = managed_open_error(status, message);
+        assert_eq!(*h.tui.route(), support::session_route("ses_a"), "status {status}");
+        assert_eq!(h.tui.tabs.open_ids(&h.tui), ["ses_a"], "status {status}");
     }
 }

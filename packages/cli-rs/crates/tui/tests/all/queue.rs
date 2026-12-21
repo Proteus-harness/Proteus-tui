@@ -5,9 +5,11 @@ use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
 use std::sync::Arc;
 use std::time::Duration;
 
+use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_tui::Deps;
 use opencode_tui::features::links::testing;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 const LOCATION: &str = "/project";
 
@@ -40,6 +42,25 @@ fn fake(messages: Vec<Value>, inbox: Vec<Value>, fail: bool) -> Fake {
             _ => support::not_found(),
         }
     })
+}
+
+/// Delays acknowledgments independently of the dialog, like a busy Core bridge.
+struct HeldInbox {
+    fake: Fake,
+    replies: Semaphore,
+}
+
+impl Transport for HeldInbox {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        let held = matches!(request.method, "PATCH" | "DELETE") && request.url.path().contains("/inbox/");
+        let response = self.fake.send(request);
+        Box::pin(async move {
+            if held {
+                self.replies.acquire().await.unwrap().forget();
+            }
+            response.await
+        })
+    }
 }
 
 fn session(id: &str) -> Value {
@@ -91,7 +112,11 @@ impl Kit {
         let queued = inbox.iter().filter(|item| item["delivery"] == "queue").count();
         let fake = fake(turns(), inbox, fail);
         let seen = fake.log();
-        let deps = Deps { config: support::config(support::still()), ..support::deps(Arc::new(fake)) };
+        Self::mount(Arc::new(fake), seen, queued)
+    }
+
+    fn mount(transport: Arc<dyn Transport>, seen: Log, queued: usize) -> Self {
+        let deps = Deps { config: support::config(support::still()), ..support::deps(transport) };
         let kit = Self { harness: support::mount(100, 30, deps), seen };
         kit.wait_for("Fixed it.");
         kit.wait_for("Model M");
@@ -188,6 +213,73 @@ fn undo_takes_a_queued_prompt_back_into_the_composer() {
     assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
     kit.wait_gone("Search queued prompts");
     assert_eq!(kit.prompt_text(), "draft\n\nFirst queued\nquestion");
+}
+
+fn open_queue(kit: &Kit) {
+    kit.app.press("ctrl+x");
+    kit.app.press("q");
+    kit.wait_for("Search queued prompts");
+}
+
+fn held_queue() -> (Kit, Arc<HeldInbox>) {
+    let fake = fake(turns(), vec![pending("msg_05", "Only queued prompt", "queue")], false);
+    let seen = fake.log();
+    let server = Arc::new(HeldInbox { fake, replies: Semaphore::new(0) });
+    (Kit::mount(server.clone(), seen, 1), server)
+}
+
+fn action_does_not_close_reopened_queue(key: &str, method: &str) {
+    let (kit, server) = held_queue();
+    open_queue(&kit);
+    kit.app.press(key);
+    assert!(kit.wait_writes(1)[0].starts_with(method));
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    open_queue(&kit);
+
+    server.replies.add_permits(1);
+    // The reopened dialog receives a second request only once the first response has released the item's
+    // single-flight lock. Hold that second response so only the first one could have dismissed this dialog.
+    let completed = kit.app.wait_until(WAIT, || {
+        if kit.writes().len() > 1 || !kit.tui.dialogs.is_open() {
+            return true;
+        }
+        kit.app.press(key);
+        false
+    });
+    assert!(completed, "the first request never completed");
+    assert!(kit.tui.dialogs.is_open(), "{method} from an obsolete queue picker dismissed its replacement");
+    let writes = kit.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0], writes[1]);
+}
+
+#[test]
+fn a_late_steer_does_not_close_a_new_queue_picker() {
+    action_does_not_close_reopened_queue("enter", "PATCH");
+}
+
+#[test]
+fn a_late_delete_does_not_close_a_new_queue_picker() {
+    action_does_not_close_reopened_queue("ctrl+d", "DELETE");
+}
+
+#[test]
+fn a_late_undo_restores_the_draft_without_closing_a_new_dialog() {
+    let (kit, server) = held_queue();
+    kit.app.type_text("draft");
+    open_queue(&kit);
+    kit.app.press("ctrl+u");
+    assert_eq!(kit.wait_writes(1), ["DELETE /api/session/ses_a/inbox/msg_05 null"]);
+    kit.app.press("escape");
+    kit.wait_gone("Search queued prompts");
+    kit.app.press("ctrl+p");
+    kit.wait_for("Search commands");
+
+    server.replies.add_permits(1);
+    assert!(kit.app.wait_until(WAIT, || kit.prompt_text() == "draft\n\nOnly queued prompt"));
+    assert!(kit.app.text().contains("Search commands"), "undo dismissed a different dialog");
+    assert_eq!(kit.writes().len(), 1);
 }
 
 #[test]

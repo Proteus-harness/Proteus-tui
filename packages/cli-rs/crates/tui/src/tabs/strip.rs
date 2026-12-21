@@ -1,5 +1,6 @@
 //! Horizontal session tab strip.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use opencode_ui::theme::tint;
@@ -35,12 +36,12 @@ pub struct Strip {
     marquee: Marquee,
     /// Per painted tab: its title and the cells it has while hovered.
     titles: RefCell<HashMap<String, (String, usize)>>,
-    /// The title of each item of the strip, kept until the items or a session's info change.
+    /// Visible titles, kept until the window, items, or a session's info change.
     names: RefCell<Option<Names>>,
 }
 
-/// The items the strip last named, and the title of each.
-type Names = (Rc<[Tab]>, Vec<String>);
+/// The last items, the visible window in them, and that window's titles.
+type Names = (Rc<[Tab]>, Range<usize>, Vec<String>);
 
 pub fn new(app: &App, tui: Weak<Tui>) -> Custom<Strip> {
     let strip = Custom::new(
@@ -131,18 +132,23 @@ impl Strip {
         (model::preview(&tabs, self.preview.as_ref(), extra).map_or(tabs, Rc::from), new_tab)
     }
 
-    /// Each item's title: the store's, else the tab's, else the default.
-    fn names(&self, tui: &Tui, items: &Rc<[Tab]>) -> std::cell::Ref<'_, [String]> {
-        if !self.names.borrow().as_ref().is_some_and(|(named, _)| Rc::ptr_eq(named, items)) {
+    /// Each visible item's title: the store's, else the tab's, else the default.
+    fn names(&self, tui: &Tui, items: &Rc<[Tab]>, visible: Range<usize>) -> std::cell::Ref<'_, [String]> {
+        if !self
+            .names
+            .borrow()
+            .as_ref()
+            .is_some_and(|(named, window, _)| Rc::ptr_eq(named, items) && *window == visible)
+        {
             let titles = tui.data.read(|state| {
-                items
+                items[visible.clone()]
                     .iter()
                     .map(|tab| tab.display_title(state.session(&tab.session_id).and_then(|s| s.title.as_deref())))
                     .collect()
             });
-            *self.names.borrow_mut() = Some((items.clone(), titles));
+            *self.names.borrow_mut() = Some((items.clone(), visible, titles));
         }
-        std::cell::Ref::map(self.names.borrow(), |names| names.as_ref().map_or(&[][..], |(_, titles)| &titles[..]))
+        std::cell::Ref::map(self.names.borrow(), |names| names.as_ref().map_or(&[][..], |(_, _, titles)| &titles[..]))
     }
 
     fn slot_at(&self, x: i32) -> Option<String> {
@@ -181,8 +187,7 @@ impl Component for Strip {
             active_number: theme.interactive().step(200),
             idle_number: tint(theme.text.formfield.base, theme.background.base, 0.55),
         };
-        let names = self.names(&tui, &items);
-        let titles = &names[layout.visible()];
+        let titles = self.names(&tui, &items, layout.visible());
 
         let mut x = 0usize;
         if layout.before > 0 {
@@ -396,6 +401,7 @@ impl Component for Strip {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.dragged = false;
+                self.preview = None;
                 self.plus_pressed = on_plus;
                 self.pressed = slot.clone();
                 if slot.is_some() {
@@ -405,7 +411,7 @@ impl Component for Strip {
                 true
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(source) = self.pressed.clone().filter(|source| source != NEW_TAB) else { return false };
+                let Some(source) = self.pressed.as_deref().filter(|&source| source != NEW_TAB) else { return false };
                 self.dragged = true;
                 let Some(tui) = self.tui.upgrade() else { return false };
                 let tabs = tui.tabs.tabs(&tui);
@@ -416,11 +422,7 @@ impl Component for Strip {
                     .position(|(start, width, _)| x < (start + width) as i32)
                     .unwrap_or(self.slots.borrow().len().saturating_sub(1))
                     + self.start.get();
-                let target = target.min(tabs.len().saturating_sub(1));
-                let from = tabs.iter().position(|tab| tab.session_id == source);
-                if from != Some(target) {
-                    self.preview = Some((source, target));
-                }
+                self.preview = model::drag_preview(&tabs, source, target);
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {

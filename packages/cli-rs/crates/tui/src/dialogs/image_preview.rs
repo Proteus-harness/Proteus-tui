@@ -72,8 +72,8 @@ struct Viewer {
     index: Cell<usize>,
     root: View,
     cx: RefCell<Weak<DialogCx>>,
-    /// Bytes of `media:` refs by URI; `None` for a read that failed.
-    media: RefCell<HashMap<String, Option<Bytes>>>,
+    /// In-flight reads and their results are local to this viewer.
+    media: RefCell<HashMap<String, Load>>,
 }
 
 impl Viewer {
@@ -142,28 +142,33 @@ impl Viewer {
         app.request_redraw();
     }
 
-    /// The image's bytes: a `data:` URI decodes in place, a `media:` ref is read once.
+    /// The image's bytes: a `data:` URI decodes in place, a `media:` ref is read once per viewer.
     fn bytes(self: &Rc<Self>, tui: &Tui, uri: &str) -> Load {
         let Some(hash) = media_hash(uri) else {
             return data_uri(uri).map(Bytes::from).map_or(Load::Failed, Load::Ready);
         };
         if let Some(cached) = self.media.borrow().get(uri) {
-            return cached.clone().map_or(Load::Failed, Load::Ready);
+            return cached.clone();
         }
+        self.media.borrow_mut().insert(uri.to_owned(), Load::Pending);
         let client = tui.data.client().clone();
         let input = ExperimentalMediaGetInput { hash: MediaHash(hash.to_owned()) };
         let (weak, uri) = (Rc::downgrade(self), uri.to_owned());
         tui.app.spawn(
             async move { client.experimental_media_get(&input).await },
             bind!(weak, |viewer, _, result| {
-                viewer.media.borrow_mut().insert(uri, result.ok());
-                viewer.draw();
+                let selected = viewer.images[viewer.index.get()].0 == uri;
+                viewer.media.borrow_mut().insert(uri, result.map_or(Load::Failed, Load::Ready));
+                if selected {
+                    viewer.draw();
+                }
             }),
         );
         Load::Pending
     }
 }
 
+#[derive(Clone)]
 enum Load {
     Pending,
     Ready(Bytes),

@@ -303,6 +303,57 @@ fn clipboard_images_attach_preview_and_open_in_the_dialog() {
 }
 
 #[test]
+fn restoring_identical_text_retires_the_old_drafts_pastes() {
+    let capture = testing::capture();
+    let setup = Setup::new();
+    setup.app.type_text("same draft");
+    let mut replacement = opencode_local::jsonl::empty_prompt();
+    replacement["text"] = json!("same draft");
+    setup.tui.prompt.stash.push(&setup.tui, replacement);
+
+    let text = |data: &[u8]| ClipboardOutcome::Read { mime_type: "text/plain".into(), data: data.to_vec() };
+    capture.0.clipboard.borrow_mut().extend([
+        ClipboardOutcome::Read {
+            mime_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.decode(PNG).unwrap(),
+        },
+        text(b" fresh"),
+        text(b" extra"),
+    ]);
+    // Dispatch without advancing the UI: the clipboard read completes after the restore.
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    assert_eq!(capture.0.clipboard.borrow().len(), 2, "only the first paste has started");
+    setup.tui.keymap.dispatch("prompt.stash.pop", None);
+    assert_eq!(setup.text(), "same draft");
+    assert!(setup.tui.prompt.stash.is_empty(), "the replacement draft was restored");
+    setup.tui.keymap.dispatch("prompt.paste", None);
+
+    assert!(setup.app.wait_until(WAIT, || setup.text().contains(" fresh")));
+    assert_eq!(setup.text(), "same draft fresh", "obsolete clipboard content changed the new draft");
+    assert_eq!(capture.0.clipboard.borrow().len(), 1, "the obsolete queued paste ran");
+    let sent = setup.submit();
+    assert_eq!(sent["text"], "same draft fresh");
+    assert!(sent["files"].as_array().is_none_or(Vec::is_empty), "{sent}");
+}
+
+#[test]
+fn editing_text_still_allows_the_next_queued_paste_in_the_same_draft() {
+    let capture = testing::capture();
+    let setup = Setup::new();
+    setup.app.type_text("draft");
+    let text = |data: &[u8]| ClipboardOutcome::Read { mime_type: "text/plain".into(), data: data.to_vec() };
+    capture.0.clipboard.borrow_mut().extend([text(b" obsolete"), text(b" next")]);
+
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    setup.textarea().insert(" edited");
+    assert!(setup.app.wait_until(WAIT, || setup.text().contains(" next")));
+    assert_eq!(setup.text(), "draft edited next");
+    assert!(capture.0.clipboard.borrow().is_empty());
+}
+
+#[test]
 fn clipboard_text_pastes_and_read_errors_toast() {
     let capture = testing::capture();
     let setup = Setup::new();
@@ -322,6 +373,100 @@ fn clipboard_text_pastes_and_read_errors_toast() {
     setup.app.advance(Duration::from_millis(5));
     assert_eq!(setup.text(), "[Pasted ~3 lines] ");
     assert!(capture.0.clipboard.borrow().is_empty());
+}
+
+#[test]
+fn attaching_another_image_does_not_copy_the_drafts_existing_image_payloads() {
+    let capture = testing::capture();
+    let setup = Setup::with(opencode_util::temp::tempdir().unwrap(), prompt_config(None, false), false);
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+    // Decoders ignore trailing bytes; use three distinct large clipboard images.
+    let large: Vec<_> = (1..=3)
+        .map(|ordinal| {
+            let mut data = png.clone();
+            data.resize(1024 * 1024, ordinal);
+            data
+        })
+        .collect();
+    for (index, data) in large.iter().enumerate() {
+        capture.0.clipboard.borrow_mut().push_back(ClipboardOutcome::Read {
+            mime_type: "image/png".into(),
+            data: data.clone(),
+        });
+        setup.app.press("ctrl+v");
+        let text: String = (1..=index + 1).map(|index| format!("[Image {index}] ")).collect();
+        setup.wait_text(&text);
+    }
+
+    capture.0.clipboard.borrow_mut().push_back(ClipboardOutcome::Read {
+        mime_type: "image/png".into(),
+        data: png,
+    });
+    let measure = support::heap::measure();
+    setup.app.press("ctrl+v");
+    setup.wait_text("[Image 1] [Image 2] [Image 3] [Image 4] ");
+    let usage = measure.thread();
+    drop(measure);
+    eprintln!("fourth image: Rust UI-thread allocations {usage:?}");
+
+    // All attachment payloads and labels remain unchanged on the outgoing prompt.
+    let sent = setup.submit();
+    let files = sent["files"].as_array().unwrap();
+    assert_eq!(files.len(), 4);
+    for (index, (file, data)) in files.iter().zip(&large).enumerate() {
+        let base64 = base64::engine::general_purpose::STANDARD.encode(data);
+        assert!(file["uri"].as_str().unwrap().strip_prefix("data:image/png;base64,") == Some(base64.as_str()));
+        assert_eq!(file["mention"]["text"], format!("[Image {}]", index + 1));
+    }
+    assert_eq!(files[3]["uri"], format!("data:image/png;base64,{PNG}"));
+    assert!(usage.peak < 2 * 1024 * 1024, "pasting a tiny image copied the existing payloads: {usage:?}");
+}
+
+#[test]
+fn restoring_a_kept_image_does_not_copy_unrelated_inline_pdf_to_the_reader() {
+    let setup = Setup::with(opencode_util::temp::tempdir().unwrap(), prompt_config(None, false), false);
+    let file = setup.home.path().join("kept.png");
+    let missing = setup.home.path().join("missing.png");
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+    std::fs::write(&file, png).unwrap();
+    let mut pdf = b"%PDF-1.7\n%%EOF\n".to_vec();
+    pdf.resize(3 * 1024 * 1024, b' ');
+    let pdf_uri = format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(pdf));
+    let image = |path: &Path, index: u32| {
+        let start = 8 + (index - 1) * 10;
+        json!({
+            "uri": url::Url::from_file_path(path).unwrap().as_str(), "name": path.file_name().unwrap().to_str().unwrap(),
+            "path": path, "mention": { "start": start, "end": start + 9, "text": format!("[Image {index}]") },
+        })
+    };
+    let prompt = "[PDF 1] [Image 1] [Image 2] ";
+    let mut draft = opencode_local::jsonl::empty_prompt();
+    draft["text"] = json!(prompt);
+    draft["files"] = json!([
+        { "uri": pdf_uri, "name": "notes.pdf", "mention": { "start": 0, "end": 7, "text": "[PDF 1]" } },
+        image(&file, 1),
+        image(&missing, 2),
+    ]);
+    setup.tui.prompt.stash.push(&setup.tui, draft);
+    setup.wait_stash_file(|text| text.contains("notes.pdf"));
+
+    let measure = support::heap::measure();
+    setup.tui.keymap.dispatch("prompt.stash.pop", None);
+    setup.wait_text(prompt);
+    let usage = measure.thread();
+    drop(measure);
+    eprintln!("restoring mixed attachments: Rust UI-thread allocations {usage:?}");
+
+    let sent = setup.submit();
+    let files = sent["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "a missing kept file must not be sent");
+    assert!(files[0]["uri"].as_str() == Some(pdf_uri.as_str()), "the inline PDF changed");
+    assert_eq!(files[1]["uri"], format!("data:image/png;base64,{PNG}"));
+    assert_eq!(files[1]["mention"]["text"], "[Image 1]");
+    assert!(
+        usage.bytes < 8 * 1024 * 1024,
+        "restoring a kept image copied an unrelated inline PDF: {usage:?}"
+    );
 }
 
 #[test]
@@ -539,4 +684,67 @@ fn a_stash_made_while_the_stash_loads_is_kept() {
     let merged = setup.app.wait_until(WAIT, || texts() == ["old", "early"]);
     assert!(merged, "the stash is {:?}", texts());
     setup.wait_stash_file(|file| file.lines().count() == 2 && file.contains("\"early\""));
+}
+
+#[test]
+fn removing_stashed_media_before_ui_completion_does_not_resurrect_it() {
+    let home = opencode_util::temp::tempdir().unwrap();
+    append_stash(&home.path().join("state"), "independent-draft");
+    let setup = Setup::with(home, Info::default(), false);
+    let stash = &setup.tui.prompt.stash;
+    assert!(setup.app.wait_until(WAIT, || stash.list().len() == 1));
+
+    let image = |text| {
+        let mut prompt = opencode_local::jsonl::empty_prompt();
+        prompt["text"] = json!(text);
+        prompt["files"] = json!([{ "uri": format!("data:image/png;base64,{PNG}"), "name": "pixel.png" }]);
+        prompt
+    };
+
+    // Hold the actual stash writer lock until both entries are taken from the UI.
+    let state = setup.home.path().join("state");
+    let file = state.join("prompt-stash.jsonl");
+    let held =
+        opencode_local::lock::acquire(&state.join("locks"), &file.to_string_lossy(), &Default::default()).unwrap();
+    stash.push(&setup.tui, image("popped"));
+    let restored = stash.pop(&setup.tui.app).unwrap();
+    assert_eq!(restored["prompt"]["text"], "popped");
+    let uri = restored["prompt"]["files"][0]["uri"].as_str().unwrap();
+    assert_eq!(uri, format!("data:image/png;base64,{PNG}"));
+
+    stash.push(&setup.tui, image("removed"));
+    stash.remove(&setup.tui.app, 1);
+    assert_eq!(stash.list().len(), 1);
+    assert!(!setup.stash_file().contains("popped"));
+    held.release().unwrap();
+
+    // An independent client may append the same stored line. Deleting one must leave one copy,
+    // even when IDs by payload and timestamp cannot distinguish the two.
+    stash.push(&setup.tui, image("duplicate"));
+    let line = (0..300)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            setup.stash_file().split_inclusive('\n').find_map(|line| {
+                (line.ends_with('\n') && line.contains("\"duplicate\"")).then(|| line.to_owned())
+            })
+        })
+        .expect("the serialized duplicate was not written");
+    assert!(line.contains("file:"), "{line:?}");
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(file)
+        .unwrap()
+        .write_all(line.as_bytes())
+        .unwrap();
+    assert_eq!(stash.pop(&setup.tui.app).unwrap()["prompt"]["text"], "duplicate");
+
+    let mut marker = opencode_local::jsonl::empty_prompt();
+    marker["text"] = json!("queued-after-removals");
+    stash.push(&setup.tui, marker);
+    // The marker write follows all removals on the same real serial worker.
+    let file = setup.wait_stash_file(|file| file.contains("queued-after-removals"));
+    let drafts = opencode_local::jsonl::parse_stash(&file);
+    let names: Vec<_> = drafts.iter().map(|entry| entry["prompt"]["text"].as_str().unwrap()).collect();
+    assert_eq!(names, ["independent-draft", "duplicate", "queued-after-removals"]);
 }

@@ -26,9 +26,7 @@ pub fn show(tui: &Tui, on_select: OnSelect) {
                     let Some(tui) = list.tui.upgrade() else { return };
                     let (index, on_select) = (option.value, on_select.clone());
                     tui.app.defer(bind!(tui, |tui, _| {
-                        let entry = tui.prompt.stash.read(|entries| entries.get(index).cloned());
-                        if let Some(entry) = entry {
-                            tui.prompt.stash.remove(&tui.app, index);
+                        if let Some(entry) = tui.prompt.stash.take(index) {
                             on_select(&entry);
                         }
                         tui.dialogs.clear();
@@ -72,6 +70,7 @@ impl List {
                 .enumerate()
                 .rev()
                 .map(|(index, entry)| {
+                    let entry = entry.value();
                     let text = entry["prompt"]["text"].as_str().unwrap_or_default();
                     let lines = text.matches('\n').count() + 1;
                     let title =

@@ -3,7 +3,8 @@
 use std::sync::LazyLock;
 
 use opencode_api::generated::{
-    PromptBase64, PromptFileAttachment, PromptFileSource, SessionInboxDelivery, SessionMessageUser,
+    PromptBase64, PromptFileAttachment, PromptFileSource, SessionInboxDelivery, SessionMessageID, SessionMessageUser,
+    SkillName,
 };
 use opencode_ui::theme::ThemeMode;
 use regex::Regex;
@@ -223,10 +224,15 @@ impl User {
     }
 }
 
-/// What a row shows of its message: the message without its files' bytes, which can be megabytes each, and a hash of
-/// each file's bytes in their place.
-#[derive(PartialEq)]
-struct Shown(SessionMessageUser, Vec<u64>);
+/// Paint inputs only. Hidden message metadata and skill bodies stay in the store, and attachment bytes are
+/// represented by their existing fingerprints.
+struct Shown {
+    id: SessionMessageID,
+    text: String,
+    files: Option<Vec<PromptFileAttachment>>,
+    skills: Vec<SkillName>,
+    hashes: Vec<u64>,
+}
 
 impl Shown {
     fn refresh(&self, message: &SessionMessageUser) -> Option<Self> {
@@ -234,9 +240,9 @@ impl Shown {
             return Some(Self::of(message));
         }
         let mut fresh = Self::hashes(message);
-        for (index, (&saved, next)) in self.1.iter().zip(fresh.by_ref()).enumerate() {
+        for (index, (&saved, next)) in self.hashes.iter().zip(fresh.by_ref()).enumerate() {
             if saved != next {
-                let hashes = self.1[..index].iter().copied().chain(std::iter::once(next)).chain(fresh).collect();
+                let hashes = self.hashes[..index].iter().copied().chain(std::iter::once(next)).chain(fresh).collect();
                 return Some(Self::with_hashes(message, hashes));
             }
         }
@@ -244,22 +250,25 @@ impl Shown {
     }
 
     fn same_descriptors(&self, message: &SessionMessageUser) -> bool {
-        let SessionMessageUser { id, metadata, time, text, files, agents, skills, r#type } = message;
-        let saved = &self.0;
-        if &saved.id != id || &saved.metadata != metadata || &saved.time != time || &saved.text != text
-            || &saved.agents != agents || &saved.skills != skills || &saved.r#type != r#type
-        {
+        if self.id != message.id || self.text != message.text || !self.skills.iter().eq(Self::skill_names(message)) {
             return false;
         }
-        match (&saved.files, files) {
+        match (&self.files, &message.files) {
             (None, None) => true,
             (Some(old), Some(new)) if old.len() == new.len() => old.iter().zip(new).all(|(old, new)| {
                 let PromptFileAttachment { data: _, mime, source, name, description, mention } = new;
-                &old.mime == mime && &old.source == source && &old.name == name
-                    && &old.description == description && &old.mention == mention
+                &old.mime == mime
+                    && &old.source == source
+                    && &old.name == name
+                    && &old.description == description
+                    && &old.mention == mention
             }),
             _ => false,
         }
+    }
+
+    fn skill_names(message: &SessionMessageUser) -> impl Iterator<Item = &SkillName> {
+        message.skills.iter().flatten().map(|skill| &skill.name)
     }
 
     fn hashes(message: &SessionMessageUser) -> impl Iterator<Item = u64> + '_ {
@@ -271,30 +280,28 @@ impl Shown {
     }
 
     fn with_hashes(message: &SessionMessageUser, hashes: Vec<u64>) -> Self {
-        let SessionMessageUser { id, metadata, time, text, files, agents, skills, r#type } = message;
-        let files = files.as_ref().map(|files| {
-            files.iter().map(|PromptFileAttachment { data: _, mime, source, name, description, mention }| {
-                PromptFileAttachment {
-                    data: PromptBase64::default(),
-                    mime: mime.clone(),
-                    source: source.clone(),
-                    name: name.clone(),
-                    description: description.clone(),
-                    mention: mention.clone(),
-                }
-            }).collect()
+        let files = message.files.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|PromptFileAttachment { data: _, mime, source, name, description, mention }| {
+                    PromptFileAttachment {
+                        data: PromptBase64::default(),
+                        mime: mime.clone(),
+                        source: source.clone(),
+                        name: name.clone(),
+                        description: description.clone(),
+                        mention: mention.clone(),
+                    }
+                })
+                .collect()
         });
-        let message = SessionMessageUser {
-            id: id.clone(),
-            metadata: metadata.clone(),
-            time: time.clone(),
-            text: text.clone(),
+        Self {
+            id: message.id.clone(),
+            text: message.text.clone(),
             files,
-            agents: agents.clone(),
-            skills: skills.clone(),
-            r#type: *r#type,
-        };
-        Self(message, hashes)
+            skills: Self::skill_names(message).cloned().collect(),
+            hashes,
+        }
     }
 }
 
