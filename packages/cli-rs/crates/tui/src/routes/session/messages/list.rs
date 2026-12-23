@@ -3169,6 +3169,9 @@ mod tests {
                 builtins: Vec::new(),
             },
         );
+        // The transcript under test is driven manually, not by a mounted session route.
+        // Keep Home's tab retention from evicting its pages between store publications.
+        tui.hold_sync(true);
         let session = SessionID("ses_pages".into());
         tui.data.remember(serde_json::from_value(json!({
             "id": session, "projectID": "project", "cost": 0,
@@ -3205,6 +3208,7 @@ mod tests {
         assert_eq!(continued.borrow().as_slice(), [(0, true), (1, true)]);
         assert_eq!(server.newer.load(Ordering::SeqCst), 1);
         assert_eq!(tui.data.read(|state| state.messages(&session).len()), 2 * opencode_store::PAGE_SIZE as usize);
+        tui.hold_sync(false);
     }
 
     #[test]
