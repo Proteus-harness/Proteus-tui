@@ -1,6 +1,9 @@
 //! Fork a session in full or before a selected prompt.
 
-use opencode_api::generated::{SessionForkInput, SessionMessageGetInput, SessionMessageID};
+use opencode_api::generated::{
+    PromptAgentAttachment, PromptFileAttachment, PromptSkillAttachment, SessionForkInput, SessionMessageGetInput,
+    SessionMessageID,
+};
 use opencode_ui::dialog::{DIALOG_LIST_INSET, layout_with};
 use opencode_ui::motion::Spinner;
 
@@ -17,13 +20,9 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
     }
     let weak = tui.weak();
     with_prompts(tui, &session.clone(), move |tui, prompts| {
-        let pick = |message: Option<String>| {
-            let session = session.clone();
-            bind!(tui, |tui, _: &opencode_ui::dialog::Dialogs| fork(&tui, session.clone(), message.clone()))
-        };
-        let options: Vec<_> = std::iter::once(SelectOption::new("Full session", None).on_select(pick(None)))
+        let options: Vec<_> = std::iter::once(SelectOption::new("Full session", None))
             .chain(prompts.into_iter().map(|(id, title, created)| {
-                SelectOption::new(title, Some(id.clone())).footer(time(created)).on_select(pick(Some(id)))
+                SelectOption::new(title, Some(id)).footer(time(created))
             }))
             .collect();
         tui.dialogs.replace(
@@ -32,6 +31,15 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
                 let on_move = on_move.clone();
 
                 props.current = Some(None);
+                // The selected row already owns its message ID. A shared handler also covers the full-session row.
+                props.on_select = Some(Rc::new({
+                    let session = session.clone();
+                    bind!(weak, |tui, option: &SelectOption<Option<String>>| fork(
+                        &tui,
+                        session.clone(),
+                        option.value.clone()
+                    ))
+                }));
                 props.on_move = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<Option<String>>| on_move(
                     &tui,
                     option.value.clone()
@@ -49,8 +57,9 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
 fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
     let shown = pending(tui);
     let source = Route::Session { id: session.clone() };
-    let loaded =
-        message.as_deref().and_then(|message| tui.data.read(|state| state.message(&session, message).cloned()));
+    let loaded = message.as_deref().and_then(|message| {
+        tui.data.read(|state| state.message(&session, message).map(ForkDraft::from_loaded))
+    });
     let get = message
         .clone()
         .filter(|_| loaded.is_none())
@@ -60,7 +69,7 @@ fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
     tui.app.spawn(
         async move {
             let fetched = match get {
-                Some(get) => Some(client.session_message_get(&get).await?),
+                Some(get) => ForkDraft::from_fetched(client.session_message_get(&get).await?),
                 None => None,
             };
             client.session_fork(&input).await.map(|info| (info, fetched))
@@ -83,7 +92,7 @@ fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
             tui.data.remember(info);
             // The confirmed fork still exists after dismissal. Don't switch tabs or replace the new draft.
             if shown && *tui.route() == source {
-                let prompt = loaded.or(fetched).as_ref().and_then(|message| prompt(&tui, message));
+                let prompt = loaded.flatten().or(fetched).map(|draft| draft.restore(&tui.app));
                 tui.navigate(Route::Session { id: id.clone() });
                 // After the composer mounts: `media:` refs reach it only once their bytes are read back.
                 if let Some(prompt) = prompt {
@@ -96,16 +105,39 @@ fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
     );
 }
 
-/// The text of `message`, a user message, as the composer restores it.
-fn prompt(tui: &Tui, message: &SessionMessageInfo) -> Option<Value> {
-    let SessionMessageInfo::User(user) = message else { return None };
-    let projected = crate::routes::session::actions::projected(
-        &user.text,
-        user.files.as_deref(),
-        user.agents.as_deref(),
-        user.skills.as_deref(),
-    );
-    Some(crate::routes::session::actions::restored(&tui.app, projected))
+/// Retain only the composer data while the fork request is pending, never the message's unrelated metadata.
+struct ForkDraft {
+    text: String,
+    files: Option<Vec<PromptFileAttachment>>,
+    agents: Option<Vec<PromptAgentAttachment>>,
+    skills: Option<Vec<PromptSkillAttachment>>,
+}
+
+impl ForkDraft {
+    fn from_loaded(message: &SessionMessageInfo) -> Option<Self> {
+        let SessionMessageInfo::User(user) = message else { return None };
+        Some(Self {
+            text: user.text.clone(),
+            files: user.files.clone(),
+            agents: user.agents.clone(),
+            skills: user.skills.clone(),
+        })
+    }
+
+    fn from_fetched(message: SessionMessageInfo) -> Option<Self> {
+        let SessionMessageInfo::User(user) = message else { return None };
+        Some(Self { text: user.text, files: user.files, agents: user.agents, skills: user.skills })
+    }
+
+    fn restore(self, app: &App) -> Value {
+        let projected = crate::routes::session::actions::projected(
+            &self.text,
+            self.files.as_deref(),
+            self.agents.as_deref(),
+            self.skills.as_deref(),
+        );
+        crate::routes::session::actions::restored(app, projected)
+    }
 }
 
 /// The pending view: the header and a spinner, at the list inset.

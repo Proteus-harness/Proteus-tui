@@ -7,11 +7,15 @@ use crate::routes::session::queued::{self, Action};
 
 pub(crate) fn show(tui: &Tui, view: &Rc<queued::Inner>) {
     let list = Rc::new(List { tui: tui.weak(), view: Rc::downgrade(view), select: RefCell::default() });
-    let options = list.options();
     let this = list.clone();
     tui.dialogs.replace(
         move |cx| {
-            let mut props = SelectProps::new("Queued prompts", options.clone());
+            // Filtering asks the provider again; do not let it resurrect the opening snapshot.
+            let weak = Rc::downgrade(&this);
+            let mut props = SelectProps::dynamic(
+                "Queued prompts",
+                Rc::new(move |_| weak.upgrade().map_or_else(Vec::new, |list| list.options())),
+            );
             props.search_in_title = true;
             props.title_placeholder = Some("Search queued prompts".to_owned());
             props.on_select =
@@ -72,7 +76,7 @@ impl List {
         if changes.has(&view.session, Touched::PENDING) {
             let select = self.select.borrow().clone();
             if let Some(select) = select {
-                select.set_options(self.options());
+                select.reload();
             }
         }
     }
@@ -91,13 +95,11 @@ impl List {
     /// Cancel the prompt and close the dialog if the queue is empty.
     fn delete(self: &Rc<Self>, inbox: &str) {
         let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return };
-        let last = tui.data.read(|state| {
-            let mut ids = queued::ids(state, &view.session);
-            ids.next().is_some() && ids.next().is_none()
-        });
         let owner = Rc::downgrade(self);
+        let (session, removed) = (view.session.clone(), inbox.to_owned());
         queued::mutate(&tui, &view.session, Action::Cancel, inbox, None, move |tui, cancelled| {
-            if cancelled && last {
+            // The store can change during the request, and the HTTP response can precede the inbox event.
+            if cancelled && tui.data.read(|state| queued::ids(state, &session).all(|id| id == removed)) {
                 Self::close_owned(&owner, tui);
             }
         });

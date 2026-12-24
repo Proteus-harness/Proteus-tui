@@ -1,5 +1,7 @@
 //! Built-in manager for local and server plugins.
 
+use std::borrow::Cow;
+
 use opencode_api::client::Client;
 use opencode_api::generated::{
     LocationQueryInput, PluginCheckInput, PluginInfo, PluginListInput, PluginSource, PluginSourcePackage, PluginState,
@@ -314,7 +316,7 @@ fn option(row: &Row, state: &State) -> SelectOption {
     } else {
         "text.muted"
     };
-    SelectOption::new(row.label(), row.key())
+    SelectOption::new(row.label().into_owned(), row.key())
         .category(if matches!(row, Row::Tui(_)) { "TUI" } else { "Server" })
         .search_text(row.source())
         .maybe(if updating { Some("updating".to_owned()) } else { row.footer() }, SelectOption::footer)
@@ -393,16 +395,17 @@ impl Row {
         }
     }
 
-    fn label(&self) -> String {
+    // Sorting both sections repeatedly compares labels; only the displayed options need owned labels.
+    fn label(&self) -> Cow<'_, str> {
         match self {
             // Nothing of a held plugin is opened, so it has no ID: its directory names it.
             Row::Tui(entry) if self.held() => entry
                 .target
                 .as_deref()
                 .and_then(|target| std::path::Path::new(target).file_name())
-                .map_or_else(|| entry.id.clone(), |name| name.to_string_lossy().into_owned()),
-            Row::Tui(entry) => entry.id.clone(),
-            Row::Server { plugin, source } => plugin.id.as_ref().map_or_else(|| source.clone(), |id| id.0.clone()),
+                .map_or_else(|| Cow::Borrowed(entry.id.as_str()), |name| name.to_string_lossy()),
+            Row::Tui(entry) => Cow::Borrowed(&entry.id),
+            Row::Server { plugin, source } => Cow::Borrowed(plugin.id.as_ref().map_or(source, |id| &id.0)),
         }
     }
 

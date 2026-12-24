@@ -189,15 +189,21 @@ fn place(at: i32, cell: i32, height: i32) -> Option<(u32, i32, i32, i32)> {
 
 fn upload(out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) {
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(rgb, 1);
-    let bytes = STANDARD.encode(compressed);
-    for (k, chunk) in bytes.as_bytes().chunks(4096).enumerate() {
+    // Non-final chunks must end on a Base64 quantum, so only the last chunk can be padded.
+    const ENCODED_CHUNK: usize = 4096;
+    let mut encoded = [0; ENCODED_CHUNK];
+    let mut chunks = compressed.chunks(ENCODED_CHUNK / 4 * 3).peekable();
+    let mut first = true;
+    while let Some(chunk) = chunks.next() {
+        let len = STANDARD.encode_slice(chunk, &mut encoded).expect("base64 chunk fits");
         out.push_str("\x1b_G");
-        if k == 0 {
+        if first {
+            first = false;
             let _ = write!(out, "a=t,i={id},o=z,f=24,s={w},v={h},");
         }
-        let more = u8::from((k + 1) * 4096 < bytes.len());
+        let more = u8::from(chunks.peek().is_some());
         let _ = write!(out, "q=2,m={more};");
-        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+        out.push_str(std::str::from_utf8(&encoded[..len]).expect("base64 is ASCII"));
         out.push_str("\x1b\\");
     }
 }
@@ -279,6 +285,8 @@ mod tests {
             data.push_str(payload);
         }
         assert!(data.len() > 4096);
+        // Chunked encoding must be byte-identical to encoding the complete stream once.
+        assert_eq!(data, STANDARD.encode(miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 1)));
         let bytes = STANDARD.decode(data).unwrap();
         assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).unwrap(), rgb);
     }

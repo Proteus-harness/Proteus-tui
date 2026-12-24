@@ -402,12 +402,18 @@ impl Failure {
     }
 }
 
-/// Report submission failure even after unmount; restore the draft only if no new text replaces it.
+/// Report submission failure even after unmount; restore the draft only if no new input replaces it.
 fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, error: &Error, entry: Value) {
     let Some(tui) = tui.upgrade() else { return };
     tui.toasts.show(ToastOptions::new(Variant::Error, error.tui_message()).title(title));
     let Some(prompt) = prompt.upgrade() else { return };
-    if prompt.textarea.text().is_empty() {
+    let attached = {
+        let draft = prompt.prompt.borrow();
+        ["files", "agents", "skills", "pasted"]
+            .iter()
+            .any(|key| draft.get(*key).and_then(Value::as_array).is_some_and(|parts| !parts.is_empty()))
+    };
+    if !attached && prompt.textarea.text().is_empty() {
         prompt.restore(entry);
         prompt.textarea.set_cursor_offset(prompt.text_end());
     }

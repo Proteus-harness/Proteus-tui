@@ -190,11 +190,12 @@ fn not_found(error: &Error) -> bool {
 
 /// `session.environment` with the terminal's variables, once per session and connection.
 fn upload_environment(tui: &Tui, id: &SessionID) {
-    let Some(variables) = tui.startup.args.environment.clone() else { return };
+    let Some(variables) = tui.startup.args.environment.as_ref() else { return };
     if tui.location.uploaded.borrow().as_ref() == Some(id) {
         return;
     }
     *tui.location.uploaded.borrow_mut() = Some(id.clone());
+    let variables = variables.clone();
     let client = tui.data.client().clone();
     let id = id.clone();
     tui.request(async move { opencode_store::environment::upload(&client, &id, variables).await }, |_, ()| {});

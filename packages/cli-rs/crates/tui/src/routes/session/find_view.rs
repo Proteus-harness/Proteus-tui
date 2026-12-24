@@ -105,6 +105,16 @@ fn reset_counts(parsed: &mut HashMap<FindPartKey, CachedBlocks>) {
 fn finish_window(parsed: &mut HashMap<FindPartKey, CachedBlocks>, shown: &mut HashMap<FindPartKey, ShownEntry>) {
     parsed.retain(|_, entry| std::mem::take(&mut entry.seen));
     shown.retain(|_, entry| std::mem::take(&mut entry.seen));
+    // Find can stay open while a long loaded window is replaced with a much shorter one.
+    // Keep normal scratch capacity, but don't keep oversized tables for pages no longer in view.
+    trim_window_cache(parsed);
+    trim_window_cache(shown);
+}
+
+fn trim_window_cache<T>(cache: &mut HashMap<FindPartKey, T>) {
+    if cache.capacity() > cache.len().saturating_mul(4).max(256) {
+        cache.shrink_to_fit();
+    }
 }
 
 fn digest(text: &str) -> u64 {
@@ -668,21 +678,27 @@ impl FindInner {
         let next_list = match pattern.as_ref() {
             Some(pattern) => {
                 let mut plan = Vec::new();
+                let mut markdown_key = FindPartKey::message(String::new());
                 self.transcript.visit_find_parts(tui, |key, source, markdown| {
-                    let count = if !markdown {
-                        PartCount::Known(pattern.count(source))
-                    } else {
-                        markdown_count(
-                            source,
-                            pattern,
-                            conceal,
-                            links,
-                            self.shown.borrow_mut().get_mut(&key),
-                            self.parsed_cache.borrow_mut().get_mut(&key),
-                        )
-                    };
+                    if !markdown {
+                        let count = pattern.count(source);
+                        if count > 0 {
+                            plan.push((key.into_key(), PartCount::Known(count)));
+                        }
+                        return;
+                    }
+                    // Most parts may have no hits. Reuse the ID buffer for lookups and own only retained keys.
+                    key.copy_into(&mut markdown_key);
+                    let count = markdown_count(
+                        source,
+                        pattern,
+                        conceal,
+                        links,
+                        self.shown.borrow_mut().get_mut(&markdown_key),
+                        self.parsed_cache.borrow_mut().get_mut(&markdown_key),
+                    );
                     if !matches!(count, PartCount::Known(0)) {
-                        plan.push((key, count));
+                        plan.push((markdown_key.clone(), count));
                     }
                 });
 

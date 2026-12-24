@@ -91,15 +91,21 @@ fn fork(tui: &Tui, _: &Dialogs, session: &SessionID, message: &str) {
 fn text(message: &SessionMessageInfo) -> String {
     match message {
         SessionMessageInfo::User(user) => user.text.clone(),
-        SessionMessageInfo::Assistant(assistant) => assistant
-            .content
-            .iter()
-            .filter_map(|content| match content {
+        SessionMessageInfo::Assistant(assistant) => {
+            let parts = assistant.content.iter().filter_map(|content| match content {
                 SessionMessageAssistantContentItem::Text(text) => Some(text.text.as_str()),
                 _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+            });
+            let (size, count) = parts.clone().fold((0, 0usize), |(size, count), text| (size + text.len(), count + 1));
+            let mut result = String::with_capacity(size + count.saturating_sub(1));
+            for (index, text) in parts.enumerate() {
+                if index != 0 {
+                    result.push('\n');
+                }
+                result.push_str(text);
+            }
+            result
+        }
         SessionMessageInfo::Synthetic(message) => message.text.clone(),
         SessionMessageInfo::System(message) => message.text.clone(),
         SessionMessageInfo::Skill(message) => message.text.clone(),

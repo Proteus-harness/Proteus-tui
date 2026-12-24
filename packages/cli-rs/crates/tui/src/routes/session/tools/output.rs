@@ -62,15 +62,22 @@ fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
     (text[..end].trim_end(), end < text.len())
 }
 
+fn fade_tail_start(text: &str, width: usize) -> usize {
+    for (offset, (at, ch)) in text.char_indices().rev().enumerate() {
+        if ch == '\n' {
+            return at + 1;
+        }
+        if offset == width.saturating_sub(1) {
+            return at;
+        }
+    }
+    0
+}
+
 fn faded(text: &str, fg: Color, bg: Color, width: usize) -> Vec<Span<'static>> {
     // Fade the last two lines, including the end of a wrapped single line.
-    let cut = |s: &str| {
-        let line = s.rfind('\n').map_or(0, |i| i + 1);
-        let tail = s.char_indices().rev().nth(width.saturating_sub(1)).map_or(0, |(i, _)| i);
-        line.max(tail)
-    };
-    let last = cut(text);
-    let prior = cut(text[..last].trim_end_matches('\n'));
+    let last = fade_tail_start(text, width);
+    let prior = fade_tail_start(text[..last].trim_end_matches('\n'), width);
     vec![
         Span::raw(text[..prior].to_owned()),
         Span::styled(text[prior..last].to_owned(), Style::new().fg(tint(fg, bg, 0.28))),
@@ -147,22 +154,46 @@ impl Panel {
         let code = clean(code.unwrap_or_default());
         let sections = code_sections(result, error, code, failed);
         let width = width.saturating_sub(8).max(1);
-        if self
-            .blocks
-            .borrow()
-            .iter()
-            .map(|b| (b.key.as_str(), b.width, b.part, b.text.as_str(), b.failed))
-            .eq(sections.iter().flatten().map(|(part, text, failed)| (key, width, *part, text.as_ref(), *failed)))
-        {
-            return;
+        let matches = {
+            let blocks = self.blocks.borrow();
+            let matches = sections.each_ref().map(|section| {
+                let (part, text, failed) = section.as_ref()?;
+                blocks.iter().position(|block| {
+                    (block.key.as_str(), block.width, block.part, block.text.as_str(), block.failed)
+                        == (key, width, *part, text.as_ref(), *failed)
+                })
+            });
+            if matches.iter().flatten().copied().eq(0..blocks.len())
+                && sections.iter().flatten().count() == blocks.len()
+            {
+                return;
+            }
+            matches
+        };
+        let mut previous: Vec<_> = self.blocks.take().into_iter().map(Some).collect();
+        let mut blocks = Vec::new();
+        // Section order is fixed and section names are unique. Surviving widgets are already in relative order.
+        for (section, matched) in sections.into_iter().zip(matches) {
+            let Some((part, text, failed)) = section else { continue };
+            let block = matched.and_then(|index| previous[index].take());
+            blocks.push((part, text, failed, block));
         }
-        self.clear();
-        for (part, text, failed) in sections.into_iter().flatten() {
-            let block = Block::new(&tui, key.to_owned(), width, part, compact_section(text), failed, self);
-            self.root.add(&block.root);
-            self.blocks.borrow_mut().push(block);
+        for block in previous.into_iter().flatten() {
+            block.root.detach();
         }
-        self.root.visible(!self.blocks.borrow().is_empty());
+        let blocks: Vec<_> = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(index, (part, text, failed, block))| {
+                block.unwrap_or_else(|| {
+                    let block = Block::new(&tui, key.to_owned(), width, part, compact_section(text), failed, self);
+                    self.root.insert(index, &block.root);
+                    block
+                })
+            })
+            .collect();
+        self.root.visible(!blocks.is_empty());
+        self.blocks.replace(blocks);
     }
 }
 

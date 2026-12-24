@@ -1,7 +1,7 @@
 //! The media model (`packages/tui/src/component/media/model.ts`): the images and videos a session shows, and how
 //! the viewer names them.
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use opencode_api::generated::{
     LocationRef, PromptFileAttachment, PromptFileSource, SessionInboxInfo, SessionMessageAssistantContentItem,
     SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent,
@@ -161,12 +161,13 @@ pub fn user_media(user: &SessionMessageUser) -> Vec<MediaItem> {
 fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem> {
     visible_files(files.unwrap_or_default())
         .filter_map(|(index, file)| {
-            let source = match &file.source {
-                PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
-                _ => None,
-            };
-            let uri = attachment_uri(file);
-            item(format!("{id}:file:{index}"), &file.mime, uri, file.name.clone(), source)
+            item(&file.mime, file.name.as_deref(), || {
+                let source = match &file.source {
+                    PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
+                    _ => None,
+                };
+                (format!("{id}:file:{index}"), attachment_uri(file), source)
+            })
         })
         .collect()
 }
@@ -181,8 +182,9 @@ pub fn tool_media(message: &str, tool: &SessionMessageAssistantTool) -> Vec<Medi
             ToolContent::File(file)
                 if (file.uri.starts_with("data:") && !file.uri.ends_with(',')) || media_hash(&file.uri).is_some() =>
             {
-                let id = format!("{message}:tool:{}:{index}", tool.id);
-                item(id, &file.mime, file.uri.clone(), file.name.clone().flatten(), None)
+                item(&file.mime, file.name.as_ref().and_then(Option::as_deref), || {
+                    (format!("{message}:tool:{}:{index}", tool.id), file.uri.clone(), None)
+                })
             }
             _ => None,
         })
@@ -278,17 +280,21 @@ impl AttachmentDisplay {
     }
 }
 
-fn item(id: String, mime: &str, uri: String, name: Option<String>, source: Option<String>) -> Option<MediaItem> {
-    let kind = media_kind(mime, name.as_deref());
-    (kind != MediaKind::Other).then(|| MediaItem {
-        id,
-        kind,
-        mime: mime.to_owned(),
-        uri: uri.into(),
-        name,
-        path: None,
-        source,
-        location: None,
+/// Only build the display URI after admission. Non-media attachments can carry large inline payloads.
+fn item(mime: &str, name: Option<&str>, build: impl FnOnce() -> (String, String, Option<String>)) -> Option<MediaItem> {
+    let kind = media_kind(mime, name);
+    (kind != MediaKind::Other).then(|| {
+        let (id, uri, source) = build();
+        MediaItem {
+            id,
+            kind,
+            mime: mime.to_owned(),
+            uri: uri.into(),
+            name: name.map(str::to_owned),
+            path: None,
+            source,
+            location: None,
+        }
     })
 }
 
@@ -338,22 +344,22 @@ fn reply_media_selected(
     for (part, text) in texts.enumerate() {
         let videos = mentioned_videos(&text.text, &location.directory.0, mentioned.home);
         for (index, (file, mime)) in videos.into_iter().enumerate() {
-            if !named.insert(file.clone()) || !(mentioned.exists)(&file, location) {
+            if named.contains(&file) {
                 continue;
             }
-            if ordinal.is_some_and(|ordinal| ordinal != part) {
-                continue;
+            if (mentioned.exists)(&file, location) && ordinal.is_none_or(|ordinal| ordinal == part) {
+                items.push(MediaItem {
+                    id: format!("{}:text:{part}:{index}", message.id.0),
+                    kind: MediaKind::Video,
+                    mime: mime.to_owned(),
+                    uri: file_url(&file).into(),
+                    name: Some(Flavor::of(&file).basename(&file).to_owned()),
+                    path: None,
+                    source: None,
+                    location: Some(location.clone()),
+                });
             }
-            items.push(MediaItem {
-                id: format!("{}:text:{part}:{index}", message.id.0),
-                kind: MediaKind::Video,
-                mime: mime.to_owned(),
-                uri: file_url(&file).into(),
-                name: Some(Flavor::of(&file).basename(&file).to_owned()),
-                path: None,
-                source: None,
-                location: Some(location.clone()),
-            });
+            named.insert(file);
         }
     }
     items
@@ -364,14 +370,12 @@ fn reply_media_selected(
 /// `directory`. Most replies name no video, and only the lines that do are scanned.
 pub fn mentioned_videos(text: &str, directory: &str, home: Option<&str>) -> Vec<(String, &'static str)> {
     let flavor = Flavor::of(directory);
-    let mut files: Vec<String> = Vec::new();
+    let mut files = IndexSet::new();
     for line in text.split('\n').filter(|line| names_video(line)) {
         for mention in mentions(line) {
             if let Some(file) = mention_path(&mention, flavor, home) {
                 let file = flavor.resolve(&[directory, &file]);
-                if !files.contains(&file) {
-                    files.push(file);
-                }
+                files.insert(file);
             }
         }
     }
@@ -787,6 +791,24 @@ pub fn media_source(item: &MediaItem) -> std::sync::Arc<str> {
 mod pending_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn non_media_files_are_skipped_without_changing_visible_attachment_indices() {
+        let files: Vec<PromptFileAttachment> = serde_json::from_value(json!([
+            { "data": "QUJD", "mime": "application/pdf", "name": "report.pdf", "source": { "type": "inline" } },
+            {
+                "data": "QUJD", "mime": "application/octet-stream", "name": "clip.MP4",
+                "source": { "type": "uri", "uri": "file:///work/clip.MP4" }
+            }
+        ]))
+        .unwrap();
+        let items = user_files("msg", Some(&files));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "msg:file:1");
+        assert_eq!(items[0].kind, MediaKind::Video);
+        assert_eq!(&*items[0].uri, "data:application/octet-stream;base64,QUJD");
+        assert_eq!(items[0].source.as_deref(), Some("file:///work/clip.MP4"));
+    }
 
     #[test]
     fn the_inbox_and_transcript_share_one_media_projection() {

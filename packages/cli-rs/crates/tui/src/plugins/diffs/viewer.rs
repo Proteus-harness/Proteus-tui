@@ -181,6 +181,8 @@ pub struct Viewer {
     pub single: bool,
     pub view_override: Option<DiffView>,
     pub tree: Tree,
+    /// File indices in path order, breaking ties by their original position.
+    file_order_by_path: Vec<usize>,
     pub expanded: Expanded,
     pub selected: Option<usize>,
     pub reviewed: BTreeSet<String>,
@@ -211,6 +213,12 @@ pub struct Shown {
     single: bool,
     view: Option<DiffView>,
     loads: u64,
+}
+
+fn index_file_paths(files: &[File]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..files.len()).collect();
+    order.sort_unstable_by(|&a, &b| files[a].file.cmp(&files[b].file).then(a.cmp(&b)));
+    order
 }
 
 impl Viewer {
@@ -258,6 +266,7 @@ impl Viewer {
             single: flag("diffs.single", false),
             view_override: stored_view(read),
             tree: Tree::default(),
+            file_order_by_path: Vec::new(),
             expanded: Expanded::new(),
             selected: None,
             reviewed: BTreeSet::new(),
@@ -324,7 +333,14 @@ impl Viewer {
     /// `#` in it is part of the name (a hunk's `#index` is on its anchor's id, never its owner).
     pub fn file_of(&self, id: &str) -> Option<usize> {
         let path = id.split_once(':')?.1;
-        self.files().iter().position(|file| file.file == path)
+        self.file_indices_at_path(path).next()
+    }
+
+    /// All entries with this exact path, in original order (a diff may list a path more than once).
+    pub(super) fn file_indices_at_path<'a>(&'a self, path: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let files = self.files();
+        let index = self.file_order_by_path.partition_point(|&i| files[i].file.as_str() < path);
+        self.file_order_by_path[index..].iter().copied().take_while(move |&i| files[i].file == path)
     }
 
     /// Whether `file`'s card previews its working-tree image.
@@ -641,6 +657,7 @@ impl Viewer {
         }
         self.previews.clear();
         self.tree = tree::build(self.files().iter().map(|file| file.file.as_str()));
+        self.file_order_by_path = index_file_paths(self.files());
         self.expanded = tree::all_expanded(&self.tree);
         self.selected = None;
         self.reviewed.clear();

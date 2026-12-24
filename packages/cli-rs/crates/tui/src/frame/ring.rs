@@ -89,19 +89,7 @@ pub(crate) fn image(tui: &Tui, percent: u8, color: abi::Rgba) -> Option<u32> {
     let id = image_id(std::process::id(), images.next.get());
     images.next.set(images.next.get() + 1);
     let rgba = crate::context_ring::raster(cell.0, cell.1, color, None, percent.into());
-    let payload = base64::engine::general_purpose::STANDARD.encode(rgba);
-    let chunks: Vec<&[u8]> = payload.as_bytes().chunks(4096).collect();
-    let mut bytes = Vec::with_capacity(payload.len() + 256);
-    for (index, chunk) in chunks.iter().enumerate() {
-        let more = u8::from(index + 1 < chunks.len());
-        let control = match index {
-            0 => format!("a=t,q=2,f=32,s={},v={},i={id},m={more}", cell.0, cell.1),
-            _ => format!("m={more}"),
-        };
-        command(&mut bytes, &control, chunk, tmux);
-    }
-    // The virtual placement the placeholders show: one cell.
-    command(&mut bytes, &format!("a=p,U=1,i={id},c=1,r=1,q=2"), b"", tmux);
+    let bytes = encode_image(&rgba, cell, id, tmux);
     tui.app.session().write(&bytes).ok()?;
     images.sent.borrow_mut().insert((percent, color), id);
     Some(id)
@@ -281,15 +269,43 @@ fn forget(tui: &Tui, tmux: bool) {
     }
 }
 
+fn encode_image(rgba: &[u8], cell: (u16, u16), id: u32, tmux: bool) -> Vec<u8> {
+    // A complete nonfinal command encodes 4096 bytes. Splitting at a multiple of three
+    // preserves the base64 stream and only pads the final chunk.
+    const RAW_CHUNK: usize = 3072;
+    let chunks = rgba.chunks(RAW_CHUNK);
+    let count = chunks.len();
+    let encoded_len = base64::encoded_len(rgba.len(), true).expect("bounded cell raster");
+    let mut bytes = Vec::with_capacity(encoded_len + 64 * count + 64);
+    let mut payload = [0; 4096];
+    for (index, chunk) in chunks.enumerate() {
+        let len = base64::engine::general_purpose::STANDARD
+            .encode_slice(chunk, &mut payload)
+            .expect("a 3072-byte chunk fits in 4096 base64 bytes");
+        let more = u8::from(index + 1 < count);
+        let control = if index == 0 {
+            format!("a=t,q=2,f=32,s={},v={},i={id},m={more}", cell.0, cell.1)
+        } else {
+            format!("m={more}")
+        };
+        command(&mut bytes, &control, &payload[..len], tmux);
+    }
+    // The virtual placement the placeholders show: one cell.
+    command(&mut bytes, &format!("a=p,U=1,i={id},c=1,r=1,q=2"), b"", tmux);
+    bytes
+}
+
 /// Appends a kitty graphics command, inside tmux's passthrough when `tmux`.
 fn command(bytes: &mut Vec<u8>, control: &str, payload: &[u8], tmux: bool) {
-    let inner = [b"\x1b_G".as_slice(), control.as_bytes(), b";", payload, b"\x1b\\"].concat();
+    let parts = [b"\x1b_G".as_slice(), control.as_bytes(), b";", payload, b"\x1b\\"];
     if !tmux {
-        bytes.extend(inner);
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
         return;
     }
     bytes.extend(b"\x1bPtmux;");
-    for byte in inner {
+    for &byte in parts.into_iter().flatten() {
         if byte == 0x1b {
             bytes.push(0x1b);
         }

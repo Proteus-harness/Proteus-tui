@@ -7,7 +7,7 @@ use crate::prelude::*;
 
 #[derive(Default)]
 pub(super) struct State {
-    entries: Vec<PersistentPtyInfo>,
+    entries: Rc<Vec<PersistentPtyInfo>>,
     visible: Option<String>,
     /// An index into the entries and the "+ New terminal" row after them.
     selected: Option<usize>,
@@ -18,14 +18,15 @@ pub(super) struct State {
 
 pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
     let session = &inner.session.0;
-    let entries = tui.terminals.list(session);
+    let entries = tui.terminals.list_snapshot(session);
     let visible = crate::frame::terminal_shown(tui).then(|| tui.terminals.selected(session)).flatten();
     let mut state = inner.terminals.borrow_mut();
     let active = inner.is_active(Tab::Terminals);
     let reset = active
         && (!state.was_active
             || state.visible != visible
-            || !state.entries.iter().map(|terminal| &terminal.id.0).eq(entries.iter().map(|terminal| &terminal.id.0)));
+            || (!Rc::ptr_eq(&state.entries, &entries)
+                && !state.entries.iter().map(|terminal| &terminal.id.0).eq(entries.iter().map(|terminal| &terminal.id.0))));
     state.entries = entries;
     state.visible = visible;
     state.was_active = active;
@@ -61,21 +62,43 @@ pub(super) fn commands(inner: &Rc<Inner>) -> Vec<TuiCommand> {
     ]
 }
 
+enum Target {
+    Existing(String),
+    New,
+}
+
 fn select(inner: &Rc<Inner>, tui: &Tui) {
-    let terminal = {
-        let state = inner.terminals.borrow();
-        let Some(index) = state.selected else { return };
-        state.entries.get(index).map(|terminal| terminal.id.0.clone())
-    };
-    let session: SessionID = inner.session.clone();
+    let target = inner.terminals.borrow().target();
+    if let Some(target) = target {
+        activate(inner, tui, target);
+    }
+}
+
+fn activate(inner: &Rc<Inner>, tui: &Tui, target: Target) {
+    let session = inner.session.clone();
+    if let Target::Existing(id) = &target
+        && !tui.terminals.list_snapshot(&session.0).iter().any(|terminal| terminal.id.0 == *id)
+    {
+        // A vanished row is not the command to create a new terminal.
+        return;
+    }
     inner.close(tui);
-    match terminal {
-        Some(id) => crate::terminal::select(tui, &session.0, Some(&id), true),
-        None => crate::terminal::create(tui, &session, true, |_, _| {}),
+    match target {
+        Target::Existing(id) => crate::terminal::select(tui, &session.0, Some(&id), true),
+        Target::New => crate::terminal::create(tui, &session, true, |_, _| {}),
     }
 }
 
 impl State {
+    fn target(&self) -> Option<Target> {
+        let index = self.selected?;
+        if index == self.entries.len() {
+            Some(Target::New)
+        } else {
+            self.entries.get(index).map(|terminal| Target::Existing(terminal.id.0.clone()))
+        }
+    }
+
     fn visible_rows(&self) -> std::ops::Range<usize> {
         super::window(self.entries.len() + 1, self.offset)
     }
@@ -86,15 +109,20 @@ impl State {
 }
 
 pub(super) fn click(inner: &Rc<Inner>, tui: &Tui, slot: usize) {
-    {
+    let target = {
         let mut state = inner.terminals.borrow_mut();
         if state.point(slot) == super::Hit::Outside {
             return;
         }
-    }
+        state.target()
+    };
+    let Some(target) = target else { return };
+    // The list or hovered index can change before this runs. Keep the clicked action, not its position.
     tui.app.defer(bind!(inner, |inner, _| {
-        if let Some(tui) = inner.tui.upgrade() {
-            select(&inner, &tui);
+        if inner.is_active(Tab::Terminals)
+            && let Some(tui) = inner.tui.upgrade()
+        {
+            activate(&inner, &tui, target);
         }
     }));
 }

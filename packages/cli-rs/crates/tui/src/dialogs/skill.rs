@@ -58,13 +58,20 @@ fn open(tui: &Tui, load: Load, on_select: OnSelect) -> Rc<Cell<bool>> {
             props.render_filter = loaded;
             props.locked = !loaded;
             let on_select = on_select.clone();
-            props.on_select = Some(Rc::new(bind!(weak, |tui, option: &SelectOption<SkillID>| {
-                let (id, on_select, weak) = (option.value.clone(), on_select.clone(), tui.weak());
-                tui.app.defer(bind!(weak, |tui, _| {
-                    on_select(&tui, &id);
-                    tui.dialogs.clear();
-                }));
-            })));
+            props.on_select = Some(Rc::new({
+                let flag = flag.clone();
+                bind!(weak, |tui, option: &SelectOption<SkillID>| {
+                    let (id, on_select, weak) = (option.value.clone(), on_select.clone(), tui.weak());
+                    let flag = flag.clone();
+                    tui.app.defer(bind!(weak, |tui, _| {
+                        // The originating picker may close before this event leaves the UI queue.
+                        if flag.replace(false) {
+                            on_select(&tui, &id);
+                            tui.dialogs.clear();
+                        }
+                    }));
+                })
+            }));
             let (app, theme) = (cx.app.clone(), cx.theme.clone());
             let inset = |children: Vec<AnyWidget>| {
                 let view = View::new(&app).padding_x(DIALOG_LIST_INSET);

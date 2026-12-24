@@ -297,7 +297,7 @@ impl Catalog {
             providers.iter().map(|provider| (provider.id.0.as_str(), provider)).collect();
         let provider_of = |id: &str| providers_by_id.get(id).copied();
         let provider_name = |id: &str| provider_of(id).map_or_else(|| id.to_owned(), |provider| provider.name.clone());
-        let (favorite_options, recent_options) = match index {
+        let (mut favorite_options, mut recent_options) = match index {
             Some(index) if connected && integration.is_none() => {
                 let option = |item: &Model, category: &str| {
                     let model = index.get(&item.provider_id, &item.model_id)?;
@@ -367,6 +367,7 @@ impl Catalog {
         } else {
             rows.sort_by_key(|row| !row.free);
         }
+        populate_pinned_facts(&rows, &mut favorite_options, &mut recent_options);
         let targets = fuzzy::Targets::new(&rows, |row| {
             let ids = [row.value.model_id.as_str(), row.provider_id()].map(Some);
             [Some(row.title.as_str()), row.category(), ids[0], ids[1]]
@@ -534,14 +535,7 @@ impl Catalog {
         }
         // A model under Favorites or Recent stays in its provider group too.
         let free = |row: &&Row| row.category() == Some("Free");
-        // A deprecated favorite has no row, and keeps its provider inline.
-        let pinned = |mut option: SelectOption<Model>| {
-            if let Some(row) = self.rows.iter().find(|row| row.value == option.value) {
-                with_facts(&mut option, row);
-            }
-            option
-        };
-        let mut options = self.favorites.iter().chain(&self.recents).cloned().map(pinned).collect();
+        let mut options = self.favorites.iter().chain(&self.recents).cloned().collect();
         self.append_collapsed(&mut options, self.rows.iter().filter(|row| !free(row)), &option);
         self.append_collapsed(&mut options, self.rows.iter().filter(free), &option);
         options.shrink_to_fit();
@@ -589,6 +583,29 @@ impl Catalog {
                 options.push(older);
                 hidden = 0;
             }
+        }
+    }
+}
+
+/// Merge facts into pinned options once per catalog, retaining the first visible row for each model.
+fn populate_pinned_facts(rows: &[Row], favorites: &mut [SelectOption<Model>], recents: &mut [SelectOption<Model>]) {
+    let mut pinned: HashMap<&Model, Option<&Row>> =
+        favorites.iter().chain(recents.iter()).map(|option| (&option.value, None)).collect();
+    let mut remaining = pinned.len();
+    for row in rows {
+        if remaining == 0 {
+            break;
+        }
+        if let Some(slot) = pinned.get_mut(&row.value).filter(|slot| slot.is_none()) {
+            *slot = Some(row);
+            remaining -= 1;
+        }
+    }
+    // Move out the row references before mutating the options whose model IDs the map borrows.
+    let facts: Vec<_> = favorites.iter().chain(recents.iter()).map(|option| pinned[&option.value]).collect();
+    for (option, row) in favorites.iter_mut().chain(recents.iter_mut()).zip(facts) {
+        if let Some(row) = row {
+            with_facts(option, row);
         }
     }
 }

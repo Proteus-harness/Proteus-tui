@@ -42,6 +42,7 @@ pub struct Media {
     has_media: RefCell<Option<(SessionID, u64, usize, bool)>>,
     /// Whether the files replies name exist, by server path.
     pub(crate) checks: RefCell<HashMap<String, checks::Check>>,
+    found_files: Cell<usize>,
     pub(crate) viewer: RefCell<Option<Rc<viewer::Viewer>>>,
     /// The media of the last few sessions beyond their loaded messages.
     pub(crate) scans: RefCell<Vec<scan::Scan>>,
@@ -73,6 +74,7 @@ impl Media {
             durations: RefCell::default(),
             has_media: RefCell::default(),
             checks: RefCell::default(),
+            found_files: Cell::new(0),
             viewer: RefCell::default(),
             scans: RefCell::default(),
             pip: RefCell::default(),

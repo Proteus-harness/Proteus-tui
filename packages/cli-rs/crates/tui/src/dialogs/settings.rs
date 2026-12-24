@@ -2,6 +2,7 @@
 
 use std::cell::Ref;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use opencode_api::js::number_to_string;
 use opencode_local::cli_config::{CliConfig, Info, Permissions, Resolved, merge};
@@ -476,7 +477,6 @@ pub struct Live {
 }
 
 /// A write or reload that finished on the serial worker.
-#[derive(Clone)]
 enum Loaded {
     Written(Result<Info, String>),
     Reloaded(Info),
@@ -569,6 +569,9 @@ pub(super) fn write(tui: &Tui, change: impl FnOnce(&mut Value) + Send + 'static,
 /// Sends `loaded` to the UI from the serial worker, waiting while its queue is full (a suspended terminal), so each
 /// write's `done` runs, in order. Gives up once the app has ended.
 fn deliver(proxy: &opentui::app::AppProxy, loaded: Loaded) {
+    // The proxy consumes each attempt, including a full-queue rejection.
+    // Keep one payload across retries instead of cloning the decoded configuration.
+    let loaded = Arc::new(loaded);
     let mut wait = std::time::Duration::from_millis(1);
     while let Err(opentui::app::ProxyError::Full) = proxy.send(loaded.clone()) {
         std::thread::sleep(wait);
@@ -851,8 +854,8 @@ pub fn install(tui: &Rc<Tui>) {
 /// Applies what the serial worker finished, and reloads `cli.json` after its directory changed, as
 /// `ConfigProvider`'s watch does. A reload runs on the same worker as the writes, so it never lands out of order.
 fn install_reload(tui: &Rc<Tui>) {
-    tui.app.on_message(bind!(tui, |tui, _, loaded: &Loaded| {
-        match loaded {
+    tui.app.on_message(bind!(tui, |tui, _, loaded: &Arc<Loaded>| {
+        match loaded.as_ref() {
             Loaded::Written(result) => {
                 match result {
                     Ok(info) => apply(&tui, info.clone()),

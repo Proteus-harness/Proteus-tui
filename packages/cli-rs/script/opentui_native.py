@@ -57,18 +57,23 @@ def verified_archive(filename, expected, archive, cached, offline):
     source = archive or cached
     if source:
         try:
-            raw = source.read_bytes()
+            original = source.open("rb")
         except FileNotFoundError:
             if archive:
                 raise
         else:
-            if sha256(raw).hexdigest() == expected:
-                yield BytesIO(raw)
-                return
-            if archive or offline:
-                raise SystemExit(f"SHA-256 mismatch for {filename}")
-            # Never install a corrupt cache entry; refresh it only when online.
-            del raw
+            # Never install a different file if the original changes during extraction.
+            with original, tempfile.TemporaryFile() as snapshot:
+                digest = sha256()
+                while block := original.read(128 * 1024):
+                    digest.update(block)
+                    snapshot.write(block)
+                if digest.hexdigest() == expected:
+                    snapshot.seek(0)
+                    yield snapshot
+                    return
+                if archive or offline:
+                    raise SystemExit(f"SHA-256 mismatch for {filename}")
     if offline:
         raise SystemExit(f"Missing OpenTUI archive in offline mode: {cached or filename}")
 

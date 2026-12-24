@@ -28,7 +28,9 @@ pub struct Terminals {
     focus: RefCell<Option<String>>,
     /// Focus the next terminal pane, or the session once none is selected, after a focused terminal disconnected.
     restore: Cell<bool>,
-    lists: RefCell<HashMap<String, Vec<PersistentPtyInfo>>>,
+    lists: RefCell<HashMap<String, Listing>>,
+    next_listing: Cell<u64>,
+    empty_list: Rc<Vec<PersistentPtyInfo>>,
     selection: RefCell<Value>,
     writers: RefCell<HashMap<String, Writer>>,
     pending: RefCell<HashMap<String, Vec<Vec<u8>>>>,
@@ -38,6 +40,23 @@ pub struct Terminals {
     layer: RefCell<Option<(bool, bool, Disposer)>>,
 }
 
+struct Listing {
+    revision: u64,
+    snapshot: Rc<Vec<PersistentPtyInfo>>,
+}
+
+impl Listing {
+    /// A late success cannot replace a newer result for this session.
+    fn publish(&mut self, revision: u64, list: Vec<PersistentPtyInfo>) -> Option<&[PersistentPtyInfo]> {
+        if revision <= self.revision {
+            return None;
+        }
+        self.revision = revision;
+        self.snapshot = Rc::new(list);
+        Some(&self.snapshot)
+    }
+}
+
 impl Default for Terminals {
     fn default() -> Self {
         Self {
@@ -45,6 +64,8 @@ impl Default for Terminals {
             focus: RefCell::default(),
             restore: Cell::new(false),
             lists: RefCell::default(),
+            next_listing: Cell::new(1),
+            empty_list: Rc::default(),
             selection: RefCell::new(json!({ "sessions": {} })),
             writers: RefCell::default(),
             pending: RefCell::default(),
@@ -63,7 +84,12 @@ impl Terminals {
 
     /// The session's terminals as last listed.
     pub fn list(&self, session: &str) -> Vec<PersistentPtyInfo> {
-        self.lists.borrow().get(session).cloned().unwrap_or_default()
+        self.list_snapshot(session).as_ref().clone()
+    }
+
+    /// Immutable snapshot of a list, shared with the composer and lookup paths.
+    pub(crate) fn list_snapshot(&self, session: &str) -> Rc<Vec<PersistentPtyInfo>> {
+        self.lists.borrow().get(session).map(|list| list.snapshot.clone()).unwrap_or_else(|| self.empty_list.clone())
     }
 
     pub fn selected_id(&self, session: &str) -> Option<String> {
@@ -73,7 +99,7 @@ impl Terminals {
     /// The selected terminal of a session, while the server offers terminals and lists it.
     pub fn selected(&self, session: &str) -> Option<String> {
         let id = self.selected_id(session).filter(|_| self.available())?;
-        self.lists.borrow().get(session)?.iter().any(|terminal| terminal.id.0 == id).then_some(id)
+        self.lists.borrow().get(session)?.snapshot.iter().any(|terminal| terminal.id.0 == id).then_some(id)
     }
 
     pub fn set_connector(&self, connector: Arc<dyn Connector>) {
@@ -225,7 +251,13 @@ fn check(tui: &Tui) {
 
 /// Refresh the session's terminals and clear a vanished selection. Commands also toast load errors.
 pub(crate) fn refresh(tui: &Tui, session: &SessionID, toast: bool, then: impl FnOnce(&Tui) + 'static) {
-    tui.terminals.lists.borrow_mut().entry(session.0.clone()).or_default();
+    tui.terminals
+        .lists
+        .borrow_mut()
+        .entry(session.0.clone())
+        .or_insert_with(|| Listing { revision: 0, snapshot: tui.terminals.empty_list.clone() });
+    let revision = tui.terminals.next_listing.get();
+    tui.terminals.next_listing.set(revision + 1);
     let client = tui.data.client().clone();
     let input = ExperimentalPersistentPtyListInput { session_id: session.clone() };
     let session = session.0.clone();
@@ -242,11 +274,18 @@ pub(crate) fn refresh(tui: &Tui, session: &SessionID, toast: bool, then: impl Fn
                     return;
                 }
             };
-            let gone = tui
-                .terminals
-                .selected_id(&session)
-                .is_some_and(|selected| !list.iter().any(|terminal| terminal.id.0 == selected));
-            tui.terminals.lists.borrow_mut().insert(session.clone(), list);
+            let gone = {
+                let mut lists = tui.terminals.lists.borrow_mut();
+                let Some(list) = lists.get_mut(&session).and_then(|listing| listing.publish(revision, list)) else {
+                    drop(lists);
+                    // Explicit commands may still proceed against the already published snapshot.
+                    then(&tui);
+                    return;
+                };
+                tui.terminals
+                    .selected_id(&session)
+                    .is_some_and(|selected| !list.iter().any(|terminal| terminal.id.0 == selected))
+            };
             if gone {
                 select(&tui, &session, None, true);
             }
@@ -261,7 +300,7 @@ pub(crate) fn refresh(tui: &Tui, session: &SessionID, toast: bool, then: impl Fn
 /// `selectTerminal`: a terminal must be listed; `focus: false` shows it without taking focus.
 pub fn select(tui: &Tui, session: &str, pty: Option<&str>, focus: bool) {
     if let Some(pty) = pty
-        && !tui.terminals.list(session).iter().any(|terminal| terminal.id.0 == pty)
+        && !tui.terminals.list_snapshot(session).iter().any(|terminal| terminal.id.0 == pty)
     {
         return;
     }
@@ -341,7 +380,7 @@ fn toggle(tui: &Tui) {
         return;
     }
     let session = id.clone();
-    refresh(tui, &id, true, move |tui| match tui.terminals.list(&session.0).last() {
+    refresh(tui, &id, true, move |tui| match tui.terminals.list_snapshot(&session.0).last() {
         Some(terminal) => select(tui, &session.0, Some(&terminal.id.0), true),
         None => create(tui, &session, true, |_, _| {}),
     });
@@ -412,5 +451,52 @@ fn apply_layer(tui: &Tui) {
     match tui.keymap.layer(layer) {
         Ok(disposer) => *tui.terminals.layer.borrow_mut() = Some((available, shown, disposer)),
         Err(error) => log::error!("terminal keymap layer: {error}"),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_api::generated::{PtyID, PtyStatus};
+
+    #[test]
+    fn repeated_terminal_picker_updates_reuse_the_list_until_refresh() {
+        let terminal = |id: &str| PersistentPtyInfo {
+            id: PtyID(id.to_owned()),
+            title: "terminal".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["ordinary argument".repeat(1_024)],
+            cwd: "/work".to_owned(),
+            status: PtyStatus::Running,
+            pid: 1,
+            exit_code: None,
+            session_id: SessionID("session".to_owned()),
+            user_title: None,
+            foreground_process: None,
+            size: Default::default(),
+            output: Default::default(),
+        };
+        let terminals = Terminals::default();
+        assert!(terminals.list_snapshot("missing").is_empty());
+        terminals.lists.borrow_mut().insert(
+            "session".to_owned(),
+            Listing { revision: 1, snapshot: Rc::new(vec![terminal("one"), terminal("two")]) },
+        );
+        let old = terminals.list_snapshot("session");
+        let next = terminals.list_snapshot("session");
+        assert_eq!(old.last().unwrap().id.0, "two");
+        assert!(Rc::ptr_eq(&old, &next));
+        assert_eq!(old[0].args[0].as_ptr(), next[0].args[0].as_ptr());
+        assert!(Rc::ptr_eq(&terminals.list_snapshot("missing"), &terminals.list_snapshot("other")));
+
+        let mut lists = terminals.lists.borrow_mut();
+        let listing = lists.get_mut("session").unwrap();
+        assert!(listing.publish(3, vec![terminal("three")]).is_some());
+        assert!(listing.publish(2, vec![terminal("stale")]).is_none());
+        drop(lists);
+        assert_eq!(terminals.list_snapshot("session")[0].id.0, "three");
+        assert_eq!(old[0].id.0, "one");
+        assert_eq!(terminals.list("session")[0].id.0, "three");
     }
 }

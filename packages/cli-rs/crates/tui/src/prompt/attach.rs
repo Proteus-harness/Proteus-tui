@@ -56,11 +56,9 @@ impl Previews {
         }
         let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview).unwrap_or(false);
         let height = preview::height(&tui.app);
-        let next = preview_key(&prompt.prompt, height, enabled);
-        if self.rendered.borrow().as_ref() == Some(&next) {
+        if !update_preview_key(&mut self.rendered.borrow_mut(), &prompt.prompt.borrow(), height, enabled) {
             return;
         }
-        *self.rendered.borrow_mut() = Some(next);
         let images = if enabled { images(&prompt.prompt.borrow()) } else { Vec::new() };
         let app = &tui.app;
         let theme = tui.page();
@@ -123,11 +121,10 @@ impl Previews {
         }
         let Some((strip, shown, shown_width, shown_height)) = slot.as_mut() else { return };
         // Typing changes no file, so the tiles are only rebuilt and compared when one changed.
-        let next = preview_key(&prompt.prompt, height, enabled);
-        if *shown_width == width && self.rendered.borrow().as_ref() == Some(&next) {
+        let changed = update_preview_key(&mut self.rendered.borrow_mut(), &prompt.prompt.borrow(), height, enabled);
+        if !changed && *shown_width == width {
             return;
         }
-        *self.rendered.borrow_mut() = Some(next);
         let items = if enabled { draft_media(&prompt.prompt.borrow(), tui.startup.args.local) } else { Vec::new() };
         if **shown == items && *shown_width == width && *shown_height == height {
             return;
@@ -235,35 +232,41 @@ pub fn has_images(prompt: &Inner) -> bool {
     })
 }
 
-/// A hidden preview depends on its size and setting, not on the draft's files.
-fn preview_key(prompt: &RefCell<Value>, height: u16, enabled: bool) -> Shown {
-    let files = if enabled { fingerprint(&prompt.borrow()) } else { Vec::new() };
-    (files, height, enabled)
+/// Only own the file captions when something changed. A hidden preview depends on its size and setting, not files.
+fn update_preview_key(shown: &mut Option<Shown>, prompt: &Value, height: u16, enabled: bool) -> bool {
+    let files = || enabled.then(|| fingerprint(prompt)).into_iter().flatten();
+    if shown.as_ref().is_some_and(|(before, was_height, was_enabled)| {
+        *was_height == height
+            && *was_enabled == enabled
+            && before.iter().map(|(mention, name, hash)| (mention.as_deref(), name.as_deref(), *hash)).eq(files())
+    }) {
+        return false;
+    }
+    *shown = Some((
+        files().map(|(mention, name, hash)| (mention.map(str::to_owned), name.map(str::to_owned), hash)).collect(),
+        height,
+        enabled,
+    ));
+    true
 }
 
 /// What the previews depend on, without copying the URIs, which hold whole images: each file's label, name, and a
 /// hash of its path and its URI's length and ends. Kept files' URIs differ only in their content hash.
-fn fingerprint(prompt: &Value) -> Vec<(Option<String>, Option<String>, u64)> {
+fn fingerprint(prompt: &Value) -> impl Iterator<Item = (Option<&str>, Option<&str>, u64)> {
     use std::hash::{Hash, Hasher};
-    prompt["files"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|file| {
-            (file["mention"]["text"].as_str().map(str::to_owned), file["name"].as_str().map(str::to_owned), {
-                let uri = file["uri"].as_str().unwrap_or_default().as_bytes();
-                let mut hasher = std::hash::DefaultHasher::new();
-                let ends = (&uri[..uri.len().min(512)], &uri[uri.len().saturating_sub(512)..]);
-                (file["path"].as_str(), uri.len(), ends).hash(&mut hasher);
-                hasher.finish()
-            })
+    prompt["files"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|file| {
+        (file["mention"]["text"].as_str(), file["name"].as_str(), {
+            let uri = file["uri"].as_str().unwrap_or_default().as_bytes();
+            let mut hasher = std::hash::DefaultHasher::new();
+            let ends = (&uri[..uri.len().min(512)], &uri[uri.len().saturating_sub(512)..]);
+            (file["path"].as_str(), uri.len(), ends).hash(&mut hasher);
+            hasher.finish()
         })
-        .collect()
+    })
 }
 
 #[test]
 fn kept_files_of_the_same_length_differ() {
     let kept = |hash| serde_json::json!({ "files": [{ "uri": format!("file:///s/prompt-media/{hash}.png") }] });
-    assert_ne!(fingerprint(&kept("aa")), fingerprint(&kept("bb")));
+    assert_ne!(fingerprint(&kept("aa")).next(), fingerprint(&kept("bb")).next());
 }

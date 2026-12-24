@@ -23,6 +23,8 @@ pub(super) struct Inner {
     pub(super) slack_height: Cell<f64>,
     /// The message navigation aligned last (`navigationMessage`).
     pub(super) navigation: RefCell<Option<String>>,
+    /// The active asynchronous previous/next-message search, including follow-up layouts.
+    pub(super) step_navigation: Cell<u64>,
     /// `session.first` is loading the history.
     pub(super) first_jump: Cell<bool>,
     /// Counts `session.first`'s jumps, so the page read of one that ended ends no later one.
@@ -59,6 +61,7 @@ impl Controls {
             slack,
             slack_height: Cell::new(0.0),
             navigation: RefCell::default(),
+            step_navigation: Cell::new(0),
             first_jump: Cell::new(false),
             jumps: Cell::new(0),
             away: Cell::new(false),
@@ -111,7 +114,8 @@ impl Controls {
             return;
         };
         inner.transcript.scroll().sticky(false);
-        inner.restore_step(tui, anchor);
+        let ticket = inner.retire_step_navigation();
+        inner.restore_step(tui, anchor, false, ticket);
     }
 }
 
@@ -183,6 +187,8 @@ impl Inner {
             let Some(inner) = weak.upgrade() else { return };
             if inner.first_jump.get() {
                 inner.clear_navigation();
+            } else {
+                inner.retire_step_navigation();
             }
             cx.set_timeout(Duration::ZERO, bind!(weak, |inner, _| inner.update_away()));
         });
@@ -240,6 +246,8 @@ impl Inner {
         };
         if self.first_jump.get() {
             self.clear_navigation();
+        } else {
+            self.retire_step_navigation();
         }
         if !(up && self.transcript.reveal_older(&tui) || !up && self.transcript.reveal_newer(&tui)) {
             self.transcript.follow(&tui, !up);
@@ -550,16 +558,24 @@ impl Inner {
     }
 
     pub(super) fn to_bottom(&self, tui: &Tui) {
+        self.to_bottom_then(tui, |_, _| {});
+    }
+
+    pub(super) fn to_bottom_then(&self, tui: &Tui, then: impl FnOnce(Rc<Self>, Rc<Tui>) + 'static) {
         self.clear_navigation();
         // A window short of the tail stays so until the newest page lands, and "Jump to latest" with it.
         if let Some(session) = self.transcript.session() {
             tui.app.spawn(
                 tui.data.message_latest(&session),
                 bind!(self.this, |inner, _, result: Result<(), opencode_store::Error>| {
-                    if let (Err(error), Some(tui)) = (result, inner.tui.upgrade()) {
+                    let tui = inner.tui.upgrade();
+                    if let (Err(error), Some(tui)) = (&result, &tui) {
                         tui.toasts.error(error.tui_message());
                     }
                     inner.update_away();
+                    if let (Ok(()), Some(tui)) = (result, tui) {
+                        then(inner, tui);
+                    }
                 }),
             );
         }
@@ -570,11 +586,16 @@ impl Inner {
     }
 
     /// One step of `restoreScrollPosition` after a layout: puts the anchor's row back at its distance
-    /// from the top, mounting newer rows or adding slack below them while the target is past the end.
-    fn restore_step(&self, tui: &Tui, anchor: ScrollAnchor) {
+    /// from the top, mounting newer rows first. If one slack layout cannot reach the saved offset, settle at the
+    /// nearest reachable position rather than repeating the same layout indefinitely.
+    fn restore_step(&self, tui: &Tui, anchor: ScrollAnchor, tried_slack: bool, ticket: u64) {
         after_layout(
             &tui.app,
             bind!(self.this, |inner| {
+                // A reader move may have happened before the saved row finished laying out.
+                if inner.step_navigation.get() != ticket {
+                    return;
+                }
                 let Some(tui) = inner.tui.upgrade() else { return };
                 let Some(y) = inner.transcript.row_y(&tui, &anchor) else {
                     inner.to_bottom(&tui);
@@ -583,14 +604,21 @@ impl Inner {
                 let target = y - anchor.screen_y;
                 let content = f64::from(inner.transcript.scroll().content_view().rect().height);
                 let viewport = inner.height();
-                if target > (content - viewport).max(0.0) {
-                    if !inner.transcript.mount_newer(&tui) {
-                        inner.set_slack(super::navigation::slack(target, viewport, inner.rows_height()));
+                let limit = (content - viewport).max(0.0);
+                if target > limit {
+                    if inner.transcript.mount_newer(&tui) {
+                        inner.restore_step(&tui, anchor, tried_slack, ticket);
+                        return;
                     }
-                    inner.restore_step(&tui, anchor);
-                    return;
+                    let needed = super::navigation::slack(target, viewport, inner.rows_height());
+                    // The slack widget has a u16 height. Do not add a huge empty area for an unreachable old offset.
+                    if !tried_slack && needed > inner.slack_height.get() && needed <= f64::from(u16::MAX) {
+                        inner.set_slack(needed);
+                        inner.restore_step(&tui, anchor, true, ticket);
+                        return;
+                    }
                 }
-                inner.transcript.scroll().scroll_to(0.0, target);
+                inner.transcript.scroll().scroll_to(0.0, target.min(limit));
                 inner.update_away();
             }),
         );
@@ -606,7 +634,15 @@ impl Inner {
         tui.tabs.set_scroll_anchor(tui, &session.0, anchor);
     }
 
+    /// Returns a new ticket and retires continuations from the previous navigation intent.
+    pub(super) fn retire_step_navigation(&self) -> u64 {
+        let next = self.step_navigation.get().wrapping_add(1);
+        self.step_navigation.set(next);
+        next
+    }
+
     pub(super) fn clear_navigation(&self) {
+        self.retire_step_navigation();
         if self.first_jump.replace(false) {
             self.transcript.hint().visible(false);
             // The first page, if it still comes, moves nothing now, and nor does a newer page.

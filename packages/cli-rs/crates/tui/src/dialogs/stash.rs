@@ -4,39 +4,45 @@ use opencode_ui::select::{Select, SelectAction};
 use opencode_util::time::Zone;
 
 use crate::prelude::*;
+use crate::prompt::stash::Entry;
 
 pub type OnSelect = Rc<dyn Fn(&Value)>;
 
 pub fn show(tui: &Tui, on_select: OnSelect) {
-    let list = Rc::new(List { tui: tui.weak(), select: RefCell::new(None), to_delete: Cell::new(None) });
+    let list = Rc::new(List { tui: tui.weak(), select: RefCell::new(None), to_delete: RefCell::new(None) });
     let built = list.clone();
     tui.dialogs.replace(
         move |cx| {
             let list = built.clone();
             let weak = Rc::downgrade(&list);
             let mut props = SelectProps::new("Stash", list.options());
-            props.on_move = Some(Rc::new(bind!(weak, |list, _: &SelectOption<usize>| {
+            props.on_move = Some(Rc::new(bind!(weak, |list, _: &SelectOption<Entry>| {
                 if list.to_delete.take().is_some() {
                     list.refresh_later();
                 }
             })));
             props.on_select = Some(Rc::new({
                 let on_select = on_select.clone();
-                bind!(weak, |list, option: &SelectOption<usize>| {
+                bind!(weak, |list, option: &SelectOption<Entry>| {
                     let Some(tui) = list.tui.upgrade() else { return };
-                    let (index, on_select) = (option.value, on_select.clone());
-                    tui.app.defer(bind!(tui, |tui, _| {
-                        if let Some(entry) = tui.prompt.stash.take(index) {
-                            on_select(&entry);
+                    let entry = option.value.clone();
+                    let on_select = on_select.clone();
+                    tui.app.defer(bind!(list, |list, _| {
+                        if list.select.borrow().is_none() {
+                            return;
                         }
-                        tui.dialogs.clear();
+                        let Some(tui) = list.tui.upgrade() else { return };
+                        if let Some(entry) = tui.prompt.stash.take_entry(&entry) {
+                            on_select(&entry);
+                            tui.dialogs.clear();
+                        }
                     }));
                 })
             }));
             props.actions = vec![SelectAction::new(
                 "stash.delete",
                 "delete",
-                bind!(weak, |list, option: &SelectOption<usize>| list.delete(option.value)),
+                bind!(weak, |list, option: &SelectOption<Entry>| list.delete(&option.value)),
             )];
             let (view, select) = select::select(cx, props);
             *list.select.borrow_mut() = Some(select);
@@ -52,35 +58,35 @@ pub fn show(tui: &Tui, on_select: OnSelect) {
 
 struct List {
     tui: Weak<Tui>,
-    select: RefCell<Option<Select<usize>>>,
+    select: RefCell<Option<Select<Entry>>>,
     /// The entry the first delete press marked.
-    to_delete: Cell<Option<usize>>,
+    to_delete: RefCell<Option<Entry>>,
 }
 
 impl List {
-    fn options(&self) -> Vec<SelectOption<usize>> {
+    fn options(&self) -> Vec<SelectOption<Entry>> {
         let Some(tui) = self.tui.upgrade() else { return Vec::new() };
         let theme = tui.page().surface(opencode_ui::theme::Surface::Dialog);
         let key = tui.keymap.shortcut("stash.delete").unwrap_or_default();
         let now = crate::dialogs::session_list::now_ms();
-        let deleting = self.to_delete.get();
+        let deleting = self.to_delete.borrow();
         tui.prompt.stash.read(|entries| {
             entries
                 .iter()
-                .enumerate()
                 .rev()
-                .map(|(index, entry)| {
-                    let entry = entry.value();
-                    let text = entry["prompt"]["text"].as_str().unwrap_or_default();
+                .map(|entry| {
+                    let confirming = deleting.as_ref().is_some_and(|marked| marked.same(entry));
+                    let value = entry.value();
+                    let text = value["prompt"]["text"].as_str().unwrap_or_default();
                     let lines = text.matches('\n').count() + 1;
                     let title =
-                        if deleting == Some(index) { format!("Press {key} again to confirm") } else { preview(text) };
-                    let mut option = SelectOption::new(title, index)
-                        .description(relative_time(entry["timestamp"].as_f64().unwrap_or(0.0), now));
+                        if confirming { format!("Press {key} again to confirm") } else { preview(text) };
+                    let mut option = SelectOption::new(title, entry.clone())
+                        .description(relative_time(value["timestamp"].as_f64().unwrap_or(0.0), now));
                     if lines > 1 {
                         option.footer = Some(format!("~{lines} lines"));
                     }
-                    if deleting == Some(index) {
+                    if confirming {
                         option.bg = Some(theme.background.action.destructive.focused);
                         option.fg = Some(theme.text.action.destructive.focused);
                     }
@@ -90,13 +96,13 @@ impl List {
         })
     }
 
-    fn delete(self: &Rc<Self>, index: usize) {
+    fn delete(self: &Rc<Self>, selected: &Entry) {
         let Some(tui) = self.tui.upgrade() else { return };
-        if self.to_delete.get() == Some(index) {
-            tui.prompt.stash.remove(&tui.app, index);
-            self.to_delete.set(None);
-        } else {
-            self.to_delete.set(Some(index));
+        let marked = self.to_delete.take();
+        if marked.as_ref().is_some_and(|marked| marked.same(selected)) {
+            tui.prompt.stash.take_entry(selected);
+        } else if tui.prompt.stash.read(|entries| entries.contains(selected)) {
+            self.to_delete.replace(Some(selected.clone()));
         }
         self.refresh_later();
     }

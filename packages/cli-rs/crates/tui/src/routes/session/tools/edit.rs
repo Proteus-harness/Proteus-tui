@@ -14,7 +14,6 @@ pub struct Edit {
     paints: Paints,
 }
 
-#[derive(PartialEq)]
 struct Shown {
     patch: u64,
     path: String,
@@ -59,23 +58,34 @@ impl Edit {
 
         let Some(file) = file else {
             self.block.show_children(false);
-            self.shown.take();
+            if self.shown.take().is_some() {
+                self.block.children().clear();
+                self.paints.clear();
+            }
             return;
         };
         let (view, wrap) = diff_layout(cx, content_width(cx));
         let input_path = input_path.unwrap_or_default();
         let errors = diagnostics::Visible::read(props.metadata.get("diagnostics"), input_path);
+        let patch = fingerprint(&file.patch);
+        if self.shown.borrow().as_ref().is_some_and(|shown| {
+            shown.patch == patch
+                && shown.path == file.relative_path
+                && shown.view == view
+                && shown.wrap == wrap
+                && shown.input_path == input_path
+                && errors.matches_owned(&shown.diagnostics)
+        }) {
+            return;
+        }
         let shown = Shown {
-            patch: fingerprint(&file.patch),
+            patch,
             path: file.relative_path.to_owned(),
             view,
             wrap,
             diagnostics: errors.owned(),
             input_path: input_path.to_owned(),
         };
-        if self.shown.borrow().as_ref() == Some(&shown) {
-            return;
-        }
         let children = self.block.children();
         children.clear();
         self.paints.clear();

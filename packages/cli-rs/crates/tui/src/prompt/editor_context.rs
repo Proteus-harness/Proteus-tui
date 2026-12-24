@@ -806,16 +806,7 @@ pub mod zed {
             Some(text) => text,
             None => std::fs::read_to_string(&buffer).ok()?,
         };
-        let selected = ranges
-            .iter()
-            .map(|&(start, end)| {
-                let (start, end) = (char_end(&text, start), char_end(&text, end));
-                Range {
-                    text: text[start..end].to_owned(),
-                    selection: Span { start: position(&text, start), end: position(&text, end) },
-                }
-            })
-            .collect();
+        let selected = selected_ranges(&text, &ranges);
         let selection = Selection { file_path: buffer.clone(), source: Some(SourceKind::Zed), ranges: selected };
         let version = file.unwrap_or_else(|| Version::Selected(selection.key()));
         seen.read(read(version)).then_some(Some(selection))
@@ -950,21 +941,61 @@ pub mod zed {
             .unwrap_or(0)
     }
 
-    /// The end of the character that holds byte `offset`, clamped to the text (`utf8ByteOffsetToStringIndex`).
+    /// Round an interior byte up to its UTF-8 character's end, leaving a boundary unchanged.
     fn char_end(text: &str, offset: usize) -> usize {
-        if offset == 0 {
-            return 0;
+        let mut at = offset.min(text.len());
+        while !text.is_char_boundary(at) {
+            at += 1;
         }
-        text.char_indices().map(|(index, c)| index + c.len_utf8()).find(|end| *end >= offset).unwrap_or(text.len())
+        at
     }
 
-    /// Convert a byte offset to a one-based line and UTF-16 column.
-    fn position(text: &str, index: usize) -> Position {
-        let before = &text[..index];
-        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-        Position {
-            line: before.matches('\n').count() as i64 + 1,
-            character: before[line_start..].encode_utf16().count() as i64 + 1,
+    fn selected_ranges(text: &str, ranges: &[(usize, usize)]) -> Vec<Range> {
+        let boundaries: Vec<_> =
+            ranges.iter().flat_map(|&(start, end)| [char_end(text, start), char_end(text, end)]).collect();
+        // The ranges are ordered by start, but nested ends may be interleaved.
+        // Visit endpoints in byte order and then return selections in their original order.
+        let mut ordered: Vec<_> = (0..boundaries.len()).collect();
+        ordered.sort_unstable_by_key(|&index| boundaries[index]);
+        let beginning = Position { line: 1, character: 1 };
+        let mut at = 0;
+        let mut position = beginning;
+        let mut positions = vec![beginning; boundaries.len()];
+        for index in ordered {
+            let end = boundaries[index];
+            let between = &text[at..end];
+            let lines = between.matches('\n').count();
+            if lines == 0 {
+                position.character += between.encode_utf16().count() as i64;
+            } else {
+                position.line += lines as i64;
+                let last = between.rsplit('\n').next().unwrap_or_default();
+                position.character = last.encode_utf16().count() as i64 + 1;
+            }
+            at = end;
+            positions[index] = position;
+        }
+        boundaries.chunks_exact(2).zip(positions.chunks_exact(2)).map(|(bounds, points)| Range {
+            text: text[bounds[0]..bounds[1]].to_owned(),
+            selection: Span { start: points[0], end: points[1] },
+        }).collect()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn multiple_editor_selections_keep_utf16_positions_and_boundary_rounding() {
+        let text = "a🦀\n中bé";
+        let selected = selected_ranges(text, &[(0, 99), (2, 2), (5, 8), (10, 10)]);
+        let expected = [
+            ("a🦀\n中bé", (1, 1), (2, 4)),
+            ("", (1, 4), (1, 4)),
+            ("\n中", (1, 4), (2, 2)),
+            ("", (2, 3), (2, 3)),
+        ];
+        for (range, (body, start, end)) in selected.iter().zip(expected) {
+            assert_eq!(range.text, body);
+            assert_eq!((range.selection.start.line, range.selection.start.character), start);
+            assert_eq!((range.selection.end.line, range.selection.end.character), end);
         }
     }
 }

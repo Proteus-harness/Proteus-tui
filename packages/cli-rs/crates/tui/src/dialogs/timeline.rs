@@ -136,7 +136,7 @@ pub(crate) async fn older_prompts(
     mut loaded: Vec<Prompt>,
 ) -> Result<Vec<Prompt>, Error> {
     history::older(pages, session, cursor, Some(MessageListInputType::User), |page| {
-        loaded.extend(page.iter().filter_map(message_prompt));
+        loaded.extend(page.into_iter().filter_map(owned_message_prompt));
         ControlFlow::<()>::Continue(())
     })
     .await?;
@@ -153,6 +153,24 @@ fn message_prompt(message: &SessionMessageInfo) -> Option<Prompt> {
         SessionMessageInfo::User(user) => Some(prompt_title(&user.id, &user.text, user.time.created)),
         _ => None,
     }
+}
+
+fn owned_message_prompt(message: SessionMessageInfo) -> Option<Prompt> {
+    let SessionMessageInfo::User(user) = message else { return None };
+    let title = if user.text.contains('\n') {
+        // A page is already owned. Change only ASCII bytes so the one-line
+        // title can use the same buffer without copying the prompt text.
+        let mut bytes = user.text.into_bytes();
+        for byte in &mut bytes {
+            if *byte == b'\n' {
+                *byte = b' ';
+            }
+        }
+        String::from_utf8(bytes).expect("replacing ASCII preserves UTF-8")
+    } else {
+        user.text
+    };
+    Some((user.id.0, title, user.time.created))
 }
 
 fn pending_prompts(items: &[SessionInboxInfo]) -> Vec<Prompt> {

@@ -76,6 +76,8 @@ pub struct Updates {
     pub(crate) dialog: RefCell<Option<Weak<dyn Fn()>>>,
     /// Ignore results from a check whose dialog has closed.
     pub(crate) generation: Cell<u64>,
+    /// A check may briefly report an install; its completion must not clear a separate apply.
+    check_install_generation: Cell<Option<u64>>,
 }
 
 pub fn set_source(tui: &Rc<Tui>, source: Rc<dyn Source>) {
@@ -179,6 +181,7 @@ pub fn dismiss(tui: &Tui) {
 pub(crate) fn install(tui: &Tui) {
     let Some(source) = tui.updates.source() else { return };
     let Some(UpdateState::Available(version)) = tui.updates.state.borrow().clone() else { return };
+    tui.updates.check_install_generation.set(None);
     set_state(tui, Some(UpdateState::Installing(version.clone())));
     source.apply(
         &version.clone(),
@@ -209,7 +212,11 @@ pub(crate) fn check(tui: &Tui, done: Box<dyn FnOnce(Result<Option<String>, Strin
     let installing = {
         let current = current.clone();
         Box::new(move |version: String| {
-            if let Some(tui) = current() {
+            if let Some(tui) = current()
+                && (!matches!(*tui.updates.state.borrow(), Some(UpdateState::Installing(_)))
+                    || tui.updates.check_install_generation.get() == Some(generation))
+            {
+                tui.updates.check_install_generation.set(Some(generation));
                 set_state(&tui, Some(UpdateState::Installing(version)));
             }
         })
@@ -217,8 +224,11 @@ pub(crate) fn check(tui: &Tui, done: Box<dyn FnOnce(Result<Option<String>, Strin
     source.check(
         installing,
         Box::new(bind!(tui, |tui, result| {
-            if matches!(*tui.updates.state.borrow(), Some(UpdateState::Installing(_))) {
-                set_state(&tui, None);
+            if tui.updates.check_install_generation.get() == Some(generation) {
+                tui.updates.check_install_generation.set(None);
+                if matches!(*tui.updates.state.borrow(), Some(UpdateState::Installing(_))) {
+                    set_state(&tui, None);
+                }
             }
             if current().is_none() {
                 return;

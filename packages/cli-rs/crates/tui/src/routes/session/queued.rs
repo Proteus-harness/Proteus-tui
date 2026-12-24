@@ -279,7 +279,7 @@ impl Inner {
     }
 
     /// `queued_prompt.undo`: takes a queued prompt back into the composer, unless the composer is in shell mode
-    /// with text. The cancel goes first, then the text. Only the originating dialog may return focus to the composer.
+    /// with text. Recover media before canceling; restore the draft only after cancellation succeeds.
     pub(crate) fn undo(&self, tui: &Tui, inbox: &str, close_owned: impl FnOnce(&Tui) -> bool + 'static) {
         let Some(prompt) = self.prompt.upgrade() else { return };
         let Some(restored) = tui.data.read(|state| {
@@ -299,18 +299,32 @@ impl Inner {
             tui.toasts.show(ToastOptions::new(Variant::Error, "Leave shell mode before undoing a queued prompt"));
             return;
         }
-        let (session, prompt) = (self.session.clone(), Rc::downgrade(&prompt));
-        mutate(tui, &self.session, Action::Cancel, inbox, Some("undo"), move |tui, undone| {
-            if !undone {
+        let (session, prompt, inbox) = (self.session.clone(), Rc::downgrade(&prompt), inbox.to_owned());
+        super::actions::read_back(tui, restored, true, move |tui, restored| {
+            // The prompt might have started steering while its attachments were being restored.
+            if !tui.data.read(|state| ids(state, &session).any(|id| id == inbox)) {
                 return;
             }
-            super::actions::append_prompt(tui, &session, restored, false);
-            if close_owned(tui)
-                && *tui.route() == (crate::routes::Route::Session { id: session })
-                && let Some(prompt) = prompt.upgrade()
+            if prompt
+                .upgrade()
+                .is_some_and(|prompt| prompt.mode.get() == Mode::Shell && !prompt.textarea.text().is_empty())
             {
-                tui.app.focus(&prompt.textarea);
+                tui.toasts.show(ToastOptions::new(Variant::Error, "Leave shell mode before undoing a queued prompt"));
+                return;
             }
+            let target = session.clone();
+            mutate(tui, &session, Action::Cancel, &inbox, Some("undo"), move |tui, undone| {
+                if !undone {
+                    return;
+                }
+                super::actions::append_prompt(tui, &target, restored, false);
+                if close_owned(tui)
+                    && *tui.route() == (crate::routes::Route::Session { id: target })
+                    && let Some(prompt) = prompt.upgrade()
+                {
+                    tui.app.focus(&prompt.textarea);
+                }
+            });
         });
     }
 }

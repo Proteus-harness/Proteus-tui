@@ -18,7 +18,7 @@ use opencode_util::time::{self, Zone};
 use crate::dialogs::execute::{self, guttered};
 use crate::dialogs::session_list::{basename, dialog_theme};
 use crate::prelude::*;
-use crate::routes::session::shell_output::{collapse_command, collapse_tail, collapse_tool_output};
+use crate::routes::session::shell_output::{collapse_command, collapse_dense_command, collapse_tail, collapse_tool_output};
 use format::{Offered, Tone};
 
 /// The dialog's key, for the list and the open automation alike.
@@ -80,7 +80,7 @@ enum Listing {
 }
 
 enum RowSlot {
-    Visible(AutomationInfo),
+    Visible(Rc<AutomationInfo>),
     // The delete succeeded; keep its place until the list read returns.
     Missing(AutomationID),
 }
@@ -95,12 +95,12 @@ impl RowSlot {
 
     fn into_id(self) -> AutomationID {
         match self {
-            Self::Visible(row) => row.id,
+            Self::Visible(row) => Rc::try_unwrap(row).map_or_else(|row| row.id.clone(), |row| row.id),
             Self::Missing(id) => id,
         }
     }
 
-    fn visible(&self) -> Option<&AutomationInfo> {
+    fn visible(&self) -> Option<&Rc<AutomationInfo>> {
         match self {
             Self::Visible(row) => Some(row),
             Self::Missing(_) => None,
@@ -134,7 +134,11 @@ impl Listing {
     }
 
     fn rows(&self) -> impl Iterator<Item = &AutomationInfo> {
-        self.slots().iter().filter_map(RowSlot::visible)
+        self.slots().iter().filter_map(RowSlot::visible).map(Rc::as_ref)
+    }
+
+    fn row(&self, id: &str) -> Option<&Rc<AutomationInfo>> {
+        self.slots().iter().filter_map(RowSlot::visible).find(|row| row.id.as_str() == id)
     }
 
     fn accept(&mut self, reply: Result<Vec<AutomationInfo>, String>) {
@@ -154,7 +158,7 @@ impl Listing {
                 added.sort_by(|a, b| format::order(a, b));
                 indices.extend(added.into_iter().filter_map(|row| first.remove(row.id.as_str())));
                 let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
-                Self::Ready(indices.into_iter().filter_map(|index| rows[index].take()).map(RowSlot::Visible).collect())
+                Self::Ready(indices.into_iter().filter_map(|index| rows[index].take()).map(|row| RowSlot::Visible(Rc::new(row))).collect())
             }
         };
     }
@@ -166,7 +170,7 @@ impl Listing {
         else {
             return;
         };
-        *slot = result.map_or_else(|| RowSlot::Missing(slot.id().clone()), RowSlot::Visible);
+        *slot = result.map_or_else(|| RowSlot::Missing(slot.id().clone()), |row| RowSlot::Visible(Rc::new(row)));
     }
 }
 
@@ -217,7 +221,7 @@ impl Automations {
         self.refresh();
     }
 
-    fn row(&self, id: &str) -> Option<AutomationInfo> {
+    fn row(&self, id: &str) -> Option<Rc<AutomationInfo>> {
         self.row_in(&self.state.borrow(), id).cloned()
     }
 
@@ -299,8 +303,8 @@ impl Automations {
         self.fetch();
     }
 
-    fn row_in<'a>(&self, state: &'a State, id: &str) -> Option<&'a AutomationInfo> {
-        state.listing.rows().find(|row| row.id.as_str() == id)
+    fn row_in<'a>(&self, state: &'a State, id: &str) -> Option<&'a Rc<AutomationInfo>> {
+        state.listing.row(id)
     }
 
     /// Draws the list or the open automation again, while the dialog is open.
@@ -374,14 +378,26 @@ impl Automations {
         let Some(tui) = self.tui.upgrade() else { return };
         {
             let mut state = self.state.borrow_mut();
+            if state.open.take().is_none() {
+                return;
+            }
             state.armed = None;
             state.refused = None;
         }
-        tui.app.defer(bind!(self, |dialog, _| dialog.show_list(focus.clone())));
+        tui.app.defer(bind!(self, |dialog, _| {
+            let Some(tui) = dialog.tui.upgrade() else { return };
+            if tui.dialogs.key().as_deref() == Some(KEY) && dialog.state.borrow().open.is_none() {
+                dialog.show_list(focus);
+            }
+        }));
     }
 
     fn show_open(self: &Rc<Self>, id: &str) {
         let Some(tui) = self.tui.upgrade() else { return };
+        // A refresh scheduled by the old detail cannot bring it back after Back or a new selection.
+        if tui.dialogs.key().as_deref() != Some(KEY) || self.state.borrow().open.as_deref() != Some(id) {
+            return;
+        }
         let Some(row) = self.row(id) else { return self.show_list(None) };
         let dialog = self.clone();
         tui.dialogs.replace(move |cx| dialog.opened(cx, &row), None, DialogOptions::new(size(&tui)).key(KEY));
@@ -546,7 +562,7 @@ impl Automations {
 
     /// One automation in the dialog's frame: its last run, its schedule and next run, what it does, and its last
     /// output, with the keys that apply to it. Escape goes back to the list, on its row.
-    fn opened(self: &Rc<Self>, cx: &Rc<DialogCx>, row: &AutomationInfo) -> View {
+    fn opened(self: &Rc<Self>, cx: &Rc<DialogCx>, row: &Rc<AutomationInfo>) -> View {
         let (app, theme) = (&cx.app, &cx.theme);
         let (now, zone) = (time::now_ms() as f64, Zone::Local);
         let id = row.id.as_str().to_owned();
@@ -640,7 +656,7 @@ impl Automations {
         };
         let mut cut = false;
         let tui = self.tui.upgrade();
-        let (label, filetype, body) =
+        let (label, filetype) =
             match &row.action {
                 AutomationAction::Prompt(prompt) => {
                     let to = match &prompt.to {
@@ -661,15 +677,13 @@ impl Automations {
                         AutomationTarget::Unknown(_) => "Prompt".to_owned(),
                     };
                     // Its paragraphs without the blank lines between them, so the lines shown are words.
-                    let dense =
-                        prompt.prompt.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>().join("\n");
-                    let (preview, over, _) = collapse_command(&dense, lines, width);
+                    let (preview, over) = collapse_dense_command(&prompt.prompt, lines, width);
                     cut |= over;
                     let total = prompt.prompt.lines().count();
                     content.add(&View::new(app).child(&heading(to, total, if over { 0 } else { total })).child(
                         &Text::new(app, preview).fg(theme.text.base).wrap(WrapMode::Word).max_height(lines as u32),
                     ));
-                    ("Prompt", None, prompt.prompt.clone())
+                    ("Prompt", None)
                 }
                 AutomationAction::Code(code) => {
                     let total = code.code.lines().count();
@@ -702,15 +716,7 @@ impl Automations {
                         );
                     }
                     content.add(&block);
-                    let body = match &code.args {
-                        Some(args) => format!(
-                            "{}\n\n// args: {}",
-                            code.code.trim_end(),
-                            serde_json::to_string(args).unwrap_or_default()
-                        ),
-                        None => code.code.clone(),
-                    };
-                    ("Code", Some("typescript"), body)
+                    ("Code", Some("typescript"))
                 }
                 AutomationAction::Shell(shell) => {
                     let (preview, over, _) = collapse_command(&format!("$ {}", shell.command), 2, width);
@@ -720,24 +726,19 @@ impl Automations {
                             .child(&Text::new(app, "Shell").fg(theme.text.muted))
                             .child(&Text::new(app, preview).fg(theme.text.base).wrap(WrapMode::Char)),
                     );
-                    ("Command", Some("bash"), shell.command.clone())
+                    ("Command", Some("bash"))
                 }
                 AutomationAction::Unknown(_) => {
                     content.add(&Text::new(app, format!("A {} action", row.action.tag())).fg(theme.text.muted));
-                    ("Action", None, String::new())
+                    ("Action", None)
                 }
             };
         let failed = row.last_outcome == Some(AutomationOutcome::Failed);
-        if let Some(output) = &output {
+        if let Some(output) = output {
             // A shell's log ends with what matters, as the transcript shows it; a script's result or error comes first.
             let shell = matches!(row.action, AutomationAction::Shell(_));
             let total = output.lines().count();
-            let preview = match (shell, lines) {
-                (true, 1) => output.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().to_owned(),
-                (true, _) => collapse_tail(output, lines, lines * width),
-                (false, _) => collapse_tool_output(output, lines, lines * width).0,
-            };
-            let preview = preview.lines().map(|line| select::truncate(line, width)).collect::<Vec<_>>().join("\n");
+            let preview = output_preview(output, shell, lines, width);
             let over = total > lines;
             cut |= over;
             let color = if failed { theme.text.feedback.error.base } else { theme.text.base };
@@ -754,21 +755,21 @@ impl Automations {
             );
         }
         let whole: Option<Rc<dyn Fn()>> = cut.then(|| {
-            let given = execute::Given {
-                title: row.name.clone(),
-                status: format::last_line(row, now, zone).0,
-                label,
-                filetype,
-                body,
-                output: output.clone(),
-                failed,
-            };
+            // Keep the displayed snapshot, but materialize its full output only when the key is pressed.
             // The full view holds the automations while it is open: it replaces the dialog that did.
-            let (dialog, id) = (self.clone(), id.clone());
+            let (dialog, id, row) = (self.clone(), id.clone(), row.clone());
             let tui = self.tui.clone();
             Rc::new(move || {
                 let Some(tui) = tui.upgrade() else { return };
-                let given = given.clone();
+                let given = execute::Given {
+                    title: row.name.clone(),
+                    status: format::last_line(&row, now, zone).0,
+                    label,
+                    filetype,
+                    body: detail_body(&row.action),
+                    output: format::output(&row).map(str::to_owned),
+                    failed,
+                };
                 let (dialog, id) = (dialog.clone(), id.clone());
                 let back: Rc<dyn Fn()> = Rc::new(move || dialog.open(&id));
                 let app = tui.app.clone();
@@ -892,6 +893,37 @@ struct Cells {
     right: Option<(String, Tone)>,
 }
 
+fn output_preview(output: &str, shell: bool, lines: usize, width: usize) -> String {
+    if shell && lines == 1 {
+        // The selected line can be large; copy only its displayed prefix.
+        let line = output.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        return select::truncate(line, width);
+    }
+    let preview = if shell {
+        collapse_tail(output, lines, lines * width)
+    } else {
+        collapse_tool_output(output, lines, lines * width).0
+    };
+    preview.lines().map(|line| select::truncate(line, width)).collect::<Vec<_>>().join("\n")
+}
+
+/// Materialize the full action when the open-details control is activated.
+fn detail_body(action: &AutomationAction) -> String {
+    match action {
+        AutomationAction::Prompt(prompt) => prompt.prompt.clone(),
+        AutomationAction::Code(code) => match &code.args {
+            Some(args) => format!(
+                "{}\n\n// args: {}",
+                code.code.trim_end(),
+                serde_json::to_string(args).unwrap_or_default()
+            ),
+            None => code.code.clone(),
+        },
+        AutomationAction::Shell(shell) => shell.command.clone(),
+        AutomationAction::Unknown(_) => String::new(),
+    }
+}
+
 fn cells(row: &AutomationInfo, text: usize, now: f64, zone: Zone) -> Cells {
     let last = format::last_run(row, now, zone);
     let next = format::next_run(row, now, zone);
@@ -997,6 +1029,28 @@ mod tests {
     use super::*;
     use format::tests::{NOW, automation};
     use opencode_util::rng::SplitMix64;
+
+    #[test]
+    fn detail_snapshot_shares_its_output_until_the_listing_changes() {
+        let mut rng = SplitMix64(31);
+        let mut row = automation(&mut rng, 7);
+        row.last_output = Some("old output\n".repeat(64_000));
+        let mut listing = Listing::default();
+        listing.accept(Ok(vec![row]));
+        let detail = listing.row("aut_7").unwrap().clone();
+        let action = listing.row("aut_7").unwrap().clone();
+        assert!(Rc::ptr_eq(&detail, &action));
+        assert_eq!(detail.last_output.as_ref().unwrap().as_ptr(), action.last_output.as_ref().unwrap().as_ptr());
+
+        let mut changed = automation(&mut rng, 7);
+        changed.last_output = Some("new output".to_owned());
+        listing.acted("aut_7", Some(changed));
+        assert_eq!(listing.row("aut_7").unwrap().last_output.as_deref(), Some("new output"));
+        assert!(detail.last_output.as_deref().unwrap().starts_with("old output"));
+        listing.acted("aut_7", None);
+        assert!(listing.row("aut_7").is_none());
+        assert!(detail.last_output.as_deref().unwrap().starts_with("old output"));
+    }
 
     #[test]
     fn a_rows_cells_fill_their_columns_and_fit_the_row_at_any_width() {

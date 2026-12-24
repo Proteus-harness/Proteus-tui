@@ -419,8 +419,7 @@ impl List {
         let picker = picker_location(tui);
         tui.data.read(|store| {
             let location = store.location(Some(&picker)).and_then(|data| data.info.as_ref());
-            session_row(&self.state.borrow(), store, location, id)
-                .map(|session| Location::from(&session.location))
+            session_row(&self.state.borrow(), store, location, id).map(|session| Location::from(&session.location))
         })
     }
 
@@ -523,14 +522,14 @@ pub fn dialog_theme(tui: &Tui) -> Theme {
 /// Some(empty) is a chosen reply, not a signal to use loaded rows.
 fn remote_session_rows(state: &State) -> Option<&[SessionInfo]> {
     let query = state.filter.trim();
-    let read = state.results.as_ref();
+    // The previous query may be useful while typing, but not after switching project scope.
+    let read = state.results.as_ref().filter(|results| results.all_projects == state.all_projects);
     if query != state.search.trim() {
         read.map(|results| results.sessions.as_slice())
     } else if state.loading {
         Some(read.map(|results| results.sessions.as_slice()).unwrap_or_default())
     } else {
-        read.filter(|results| results.query == query && results.all_projects == state.all_projects && !results.error)
-            .map(|results| results.sessions.as_slice())
+        read.filter(|results| results.query == query && !results.error).map(|results| results.sessions.as_slice())
     }
 }
 
@@ -559,7 +558,7 @@ fn session_row<'a>(
         return (&exact.id == id).then_some(exact);
     }
     let row = store.session(id)?;
-    local_session_matches(row, state, location, &raw.to_lowercase()).then_some(row)
+    local_session_matches(row, state, location, &raw.to_lowercase(), &mut String::new()).then_some(row)
 }
 
 fn picker_options<'a, T>(
@@ -593,7 +592,13 @@ fn local_sessions<'a>(store: &'a Store, state: &State, location: Option<&Locatio
         return vec![exact];
     }
     let query = raw.to_lowercase();
-    store.sessions().into_iter().filter(|session| local_session_matches(session, state, location, &query)).collect()
+    let mut scratch = String::new();
+    let mut matches: Vec<_> = store
+        .loaded_sessions()
+        .filter(|session| local_session_matches(session, state, location, &query, &mut scratch))
+        .collect();
+    matches.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
+    matches
 }
 
 fn local_session_link<'a>(store: &'a Store, raw: &str) -> Option<&'a SessionInfo> {
@@ -605,6 +610,7 @@ fn local_session_matches(
     state: &State,
     location: Option<&LocationPublicInfo>,
     query: &str,
+    scratch: &mut String,
 ) -> bool {
     session.time.archived.is_none()
         && (state.all_projects
@@ -613,7 +619,20 @@ fn local_session_matches(
             }))
         && (query.is_empty()
             || (session.parent_id.is_none()
-                && (title(session).to_lowercase().contains(query) || session.id.0.to_lowercase().contains(query))))
+                && (contains_lowercase(&title_text(session), query, scratch)
+                    || contains_lowercase(&session.id.0, query, scratch))))
+}
+
+// Reuse one buffer across ASCII titles and IDs; preserve full Unicode lowercasing for other titles.
+fn contains_lowercase(text: &str, query: &str, scratch: &mut String) -> bool {
+    if text.is_ascii() {
+        scratch.clear();
+        scratch.push_str(text);
+        scratch.make_ascii_lowercase();
+        scratch.contains(query)
+    } else {
+        text.to_lowercase().contains(query)
+    }
 }
 
 fn list_input(location: &LocationPublicInfo, query: &str, all_projects: bool) -> SessionListInput {
@@ -692,12 +711,16 @@ fn footer(session: &SessionInfo, project: Option<&Project>) -> Option<String> {
 }
 
 pub fn title(session: &SessionInfo) -> String {
+    title_text(session).into_owned()
+}
+
+fn title_text(session: &SessionInfo) -> std::borrow::Cow<'_, str> {
     if let Some(title) = &session.title {
-        return title.clone();
+        return title.as_str().into();
     }
     let kind = if session.parent_id.is_some() { "Child" } else { "New" };
     let created = time::iso(session.time.created as i64).or_else(|| time::iso(0)).unwrap_or_default();
-    format!("{kind} session - {created}")
+    format!("{kind} session - {created}").into()
 }
 
 pub fn project_name(project: Option<&Project>) -> Option<String> {
@@ -811,9 +834,7 @@ pub mod pins {
     }
 
     pub fn slots(tui: &Tui) -> Vec<SessionID> {
-        with_pins(&tui.state_dir(), |pinned| {
-            tui.data.read(|state| visible_slots(pinned, state).cloned().collect())
-        })
+        with_pins(&tui.state_dir(), |pinned| tui.data.read(|state| visible_slots(pinned, state).cloned().collect()))
     }
 
     pub fn toggle(tui: &Tui, id: &SessionID) {
@@ -849,6 +870,41 @@ pub mod pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_fixture() -> State {
+        State {
+            filter: "first".into(),
+            search: "first".into(),
+            to_delete: None,
+            deleting: HashSet::new(),
+            all_projects: false,
+            loading: false,
+            results: Some(Results {
+                query: "first".into(),
+                all_projects: true,
+                sessions: vec![SessionInfo { id: SessionID("other-project".into()), ..SessionInfo::default() }],
+                error: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn project_scope_switch_does_not_show_an_old_reply_while_loading() {
+        let mut state = search_fixture();
+        state.loading = true;
+        assert_eq!(remote_session_rows(&state).map(<[SessionInfo]>::len), Some(0));
+        state.all_projects = true;
+        assert_eq!(remote_session_rows(&state).map(<[SessionInfo]>::len), Some(1));
+    }
+
+    #[test]
+    fn debounced_search_only_reuses_a_reply_from_the_current_scope() {
+        let mut state = search_fixture();
+        state.filter = "second".into();
+        assert!(remote_session_rows(&state).is_none());
+        state.all_projects = true;
+        assert_eq!(remote_session_rows(&state).map(<[SessionInfo]>::len), Some(1));
+    }
 
     // Windows roots, which no test on another system reaches.
     #[test]

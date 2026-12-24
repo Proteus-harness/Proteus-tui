@@ -441,6 +441,10 @@ impl Component for Strip {
                 defer(
                     cx,
                     Box::new(move |tui| {
+                        // A close or session-removal event may have retired the pressed tab.
+                        if source != NEW_TAB && !tui.tabs.is_open(tui, &source) {
+                            return;
+                        }
                         if closing {
                             super::close(tui, (source != NEW_TAB).then_some(source.as_str()));
                             return;

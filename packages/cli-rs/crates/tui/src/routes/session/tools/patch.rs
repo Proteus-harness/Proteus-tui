@@ -46,12 +46,17 @@ pub struct File<'a> {
 
 /// A fingerprint of what [`file_blocks`] shows for `files`.
 pub fn files_fingerprint(files: &[File<'_>]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // The display key uses the file count followed by the same ordered row fields.
+    // Feed them directly rather than building a parallel vector of borrowed tuples.
+    let mut shown = DefaultHasher::new();
+    files.len().hash(&mut shown);
     let counts = |count: Option<f64>| count.map(f64::to_bits);
-    let shown: Vec<_> = files
-        .iter()
-        .map(|file| (file.kind, file.relative_path, file.patch, counts(file.additions), counts(file.deletions)))
-        .collect();
-    fingerprint(&shown)
+    for file in files {
+        (file.kind, file.relative_path, file.patch, counts(file.additions), counts(file.deletions)).hash(&mut shown);
+    }
+    shown.finish()
 }
 
 impl Patch {
@@ -346,6 +351,30 @@ mod tests {
     use serde_json::json;
 
     use super::{applied, parse_files, targets};
+
+    #[test]
+    fn file_display_key_matches_the_ordered_field_sequence() {
+        use super::{File, files_fingerprint, fingerprint};
+
+        let files = [
+            File { kind: "add", relative_path: "a.rs", patch: "+β", additions: Some(-0.0), deletions: None },
+            File {
+                kind: "update",
+                relative_path: "dir/x",
+                patch: "-a\n+b",
+                additions: Some(1.0),
+                deletions: Some(1.0),
+            },
+        ];
+        let rows: Vec<_> = files
+            .iter()
+            .map(|f| (f.kind, f.relative_path, f.patch, f.additions.map(f64::to_bits), f.deletions.map(f64::to_bits)))
+            .collect();
+        for n in 0..=files.len() {
+            assert_eq!(files_fingerprint(&files[..n]), fingerprint(&rows[..n].to_vec()));
+        }
+        assert_ne!(files_fingerprint(&files), files_fingerprint(&[files[1].clone(), files[0].clone()]));
+    }
 
     #[test]
     fn scripts_allow_partial_changes_but_not_patch_aliases() {

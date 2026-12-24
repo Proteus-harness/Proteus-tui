@@ -31,8 +31,20 @@ impl Question {
             return;
         };
         // Answer positions refer to the filtered questions. Ignore any unmatched trailing answers.
-        let rows = questions.enumerate().map(|(i, q)| (q.to_owned(), answer(answers.get(i)))).collect();
-        self.0.show(cx, props, "# Questions", rows, |rows| {
+        let rows = |shown: Option<&[(String, String)]>| {
+            if shown.is_some_and(|shown| {
+                let mut previous = shown.iter();
+                questions.clone().enumerate().all(|(i, question)| {
+                    previous.next().is_some_and(|(old_question, old_answer)| {
+                        question == old_question && answer_matches(answers.get(i), old_answer)
+                    })
+                }) && previous.next().is_none()
+            }) {
+                return None;
+            }
+            Some(questions.enumerate().map(|(i, q)| (q.to_owned(), answer(answers.get(i)))).collect())
+        };
+        self.0.show_with(cx, props, "# Questions", rows, |rows| {
             let list = View::new(cx.app).column().gap(1);
             for (question, answer) in rows {
                 list.add(
@@ -47,12 +59,27 @@ impl Question {
     }
 }
 
-fn questions(items: &[Value]) -> impl Iterator<Item = &str> {
+fn questions(items: &[Value]) -> impl Iterator<Item = &str> + Clone {
     items.iter().filter_map(|item| item.get("question")?.as_str()).filter(|question| !question.is_empty())
 }
 
+fn answer_parts(value: Option<&Value>) -> impl Iterator<Item = &str> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+fn answer_matches(value: Option<&Value>, displayed: &str) -> bool {
+    let mut parts = answer_parts(value);
+    let Some(first) = parts.next() else { return displayed == "(no answer)" };
+    let Some(mut rest) = displayed.strip_prefix(first) else { return false };
+    for part in parts {
+        let Some(suffix) = rest.strip_prefix(", ").and_then(|rest| rest.strip_prefix(part)) else { return false };
+        rest = suffix;
+    }
+    rest.is_empty()
+}
+
 fn answer(value: Option<&Value>) -> String {
-    let mut parts = value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let mut parts = answer_parts(value);
     let Some(first) = parts.next() else { return "(no answer)".to_owned() };
     let mut text = first.to_owned();
     for part in parts {

@@ -1,6 +1,7 @@
 //! Tab model operations return `None` for unchanged lists so callers can skip a write.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,23 +73,51 @@ fn updates_title(current: &Tab, next: &Tab) -> bool {
 
 /// Resolve open tabs to roots, keeping the first position and last nonempty title of each root.
 pub(super) fn normalize(tabs: &[Tab], mapping: &[(String, Tab)]) -> Vec<Tab> {
+    normalized(tabs, mapping).into_iter().cloned().collect()
+}
+
+/// Build the owned replay mapping only when an open tab changes or roots collide.
+pub(super) fn normalization_plan<'a>(
+    tabs: &'a [Tab],
+    mut resolve: impl FnMut(&'a Tab) -> (&'a str, Option<Cow<'a, str>>),
+) -> Option<Vec<(String, Tab)>> {
+    let mut seen = HashSet::with_capacity(tabs.len());
+    let mut mapping = None;
+    for (index, tab) in tabs.iter().enumerate() {
+        let (root, title) = resolve(tab);
+        if mapping.is_none() && root == tab.session_id && title.as_deref() == tab.title.as_deref() && seen.insert(root)
+        {
+            continue;
+        }
+        let mapping = mapping.get_or_insert_with(|| {
+            let mut mapping = Vec::with_capacity(tabs.len());
+            // These tabs already matched their proposals. Preserve their entries for ordered replay.
+            mapping.extend(tabs[..index].iter().map(|tab| (tab.session_id.clone(), tab.clone())));
+            mapping
+        });
+        mapping.push((tab.session_id.clone(), Tab::new(root, title.map(Cow::into_owned))));
+    }
+    mapping
+}
+
+fn normalized<'a>(tabs: &'a [Tab], mapping: &'a [(String, Tab)]) -> Vec<&'a Tab> {
     let mut mapped = HashMap::with_capacity(mapping.len());
     for (id, tab) in mapping {
         mapped.entry(id.as_str()).or_insert(tab);
     }
     let mut positions = HashMap::with_capacity(tabs.len());
-    let mut next: Vec<Tab> = Vec::with_capacity(tabs.len());
+    let mut next: Vec<&Tab> = Vec::new();
     for tab in tabs {
         let tab = mapped.get(tab.session_id.as_str()).copied().unwrap_or(tab);
         match positions.entry(tab.session_id.as_str()) {
             Entry::Vacant(entry) => {
                 entry.insert(next.len());
-                next.push(tab.clone());
+                next.push(tab);
             }
             Entry::Occupied(entry) => {
                 let current = &mut next[*entry.get()];
-                if updates_title(current, tab) {
-                    current.title.clone_from(&tab.title);
+                if tab.title.as_deref().is_some_and(|title| !title.is_empty()) {
+                    *current = tab;
                 }
             }
         }
@@ -232,16 +261,34 @@ impl History {
     }
 
     pub fn step(&mut self, tabs: &[Tab], active: Option<&str>, forward: bool) -> Option<String> {
-        let open = |session: &str| tabs.iter().any(|tab| tab.session_id == session);
-        let Some(active) = active else { return self.at(self.index).filter(|session| open(session)).cloned() };
-        let candidate = |&index: &usize| self.entries[index] != active && open(&self.entries[index]);
+        let Some(active) = active else {
+            return self.at(self.index).filter(|session| tabs.iter().any(|tab| tab.session_id == **session)).cloned();
+        };
         let target = if forward {
-            ((self.index + 1).max(0) as usize..self.entries.len()).find(candidate)
+            self.step_target(tabs, active, (self.index + 1).max(0) as usize..self.entries.len())
         } else {
-            (0..self.index.max(0) as usize).rev().find(candidate)
+            self.step_target(tabs, active, (0..self.index.max(0) as usize).rev())
         }?;
         self.index = target as isize;
         Some(self.entries[target].clone())
+    }
+
+    fn step_target(&self, tabs: &[Tab], active: &str, indices: impl Iterator<Item = usize>) -> Option<usize> {
+        let mut candidates = indices.filter(|&index| self.entries[index] != active);
+        let first = candidates.next()?;
+        if tabs.iter().any(|tab| tab.session_id == self.entries[first]) {
+            return Some(first);
+        }
+        // A series of closed history entries should not rescan the entire tab strip for each entry.
+        // Index only the bounded history and preserve the earliest candidate for duplicate visits.
+        let mut ranks = HashMap::new();
+        for (rank, index) in candidates.enumerate() {
+            ranks.entry(self.entries[index].as_str()).or_insert((rank, index));
+        }
+        if ranks.is_empty() {
+            return None;
+        }
+        tabs.iter().filter_map(|tab| ranks.get(tab.session_id.as_str())).min().map(|&(_, index)| index)
     }
 }
 
@@ -357,6 +404,23 @@ mod tests {
         assert_eq!(normalize(&tabs, &mapping), [tab("root", Some("new")), tab("external", Some("other window"))]);
     }
 
+
+    #[test]
+    fn normalized_tabs_only_request_a_write_for_a_real_change() {
+        let tabs = [Tab::new("current", Some("saved".into())), Tab::new("remote", None)];
+        fn same(tab: &Tab) -> (&str, Option<Cow<'_, str>>) {
+            (tab.session_id.as_str(), tab.title.as_deref().map(Cow::Borrowed))
+        }
+        assert!(normalization_plan(&tabs, same).is_none());
+        let duplicate = [tabs[0].clone(), Tab::new("current", Some("later".into()))];
+        let mapping = normalization_plan(&duplicate, same).unwrap();
+        assert_eq!(normalize(&duplicate, &mapping), [tabs[0].clone()]);
+        let mapping = normalization_plan(&tabs, |tab| {
+            if tab.session_id == "remote" { ("remote", Some(Cow::Borrowed("new"))) } else { same(tab) }
+        })
+        .unwrap();
+        assert_eq!(normalize(&tabs, &mapping), [tabs[0].clone(), Tab::new("remote", Some("new".into()))]);
+    }
 
     #[test]
     fn rail_and_strip_preview_the_same_live_tabs_without_moving_the_new_tab() {

@@ -153,8 +153,7 @@ impl Pane {
 
     pub fn dispose(&self) {
         self.disposed.set(true);
-        self.socket.borrow_mut().take();
-        self.state.borrow_mut().waiting = None;
+        self.release_io();
         if let Some(tui) = self.tui.upgrade() {
             tui.terminals.detach_writer(&self.pty);
         }
@@ -232,6 +231,9 @@ impl Pane {
     }
 
     fn send_input(&self, data: Vec<u8>) {
+        if self.disposed.get() || self.view.borrow().is_none() {
+            return;
+        }
         let size = {
             let mut state = self.state.borrow_mut();
             if !state.restored {
@@ -429,7 +431,6 @@ impl Pane {
             Message::Attached { input_protocol, size, role } => {
                 if input_protocol != Some(1.0) {
                     self.fail("Persistent terminal server is out of date; restart OpenCode");
-                    self.socket.borrow_mut().take();
                     return false;
                 }
                 self.enqueue(Item::Resize { size, reset_and_checkpoint: None });
@@ -444,18 +445,28 @@ impl Pane {
 
     fn disconnect(&self, failure: Option<&str>) {
         let focused = self.focused().is_some();
-        self.view.borrow_mut().take();
-        self.socket.borrow_mut().take();
         if let Some(failure) = failure {
             self.fail(failure);
+        } else {
+            self.release_io();
         }
         if focused && let Some(tui) = self.tui.upgrade() {
             tui.terminals.disconnected(&tui);
         }
     }
 
-    fn fail(&self, message: &str) {
+    /// This pane can stay mounted with its last screen or error. Its I/O buffers are no longer needed.
+    fn release_io(&self) {
         self.view.borrow_mut().take();
+        self.socket.borrow_mut().take();
+        let mut state = self.state.borrow_mut();
+        state.stream = VecDeque::new();
+        state.pending_input = Vec::new();
+        state.waiting = None;
+    }
+
+    fn fail(&self, message: &str) {
+        self.release_io();
         if let Some(shown) = self.shown.borrow_mut().take() {
             shown.detach();
         }

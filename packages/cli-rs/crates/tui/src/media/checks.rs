@@ -43,12 +43,20 @@ pub fn exists(
     waiter: &Rc<dyn Fn(&Tui)>,
 ) -> bool {
     let mut checks = tui.media.checks.borrow_mut();
-    let check = checks.entry(file.to_owned()).or_default();
+    let check = match checks.get_mut(file) {
+        Some(check) => check,
+        None => checks.entry(file.to_owned()).or_default(),
+    };
     if check.found {
         return true;
     }
-    if !asked.borrow_mut().insert(file.to_owned()) && !(check.stopped && !check.running && !check.retrying) {
-        return false;
+    {
+        let mut asked = asked.borrow_mut();
+        if !asked.contains(file) {
+            asked.insert(file.to_owned());
+        } else if !(check.stopped && !check.running && !check.retrying) {
+            return false;
+        }
     }
     check.waiters.retain(|waiter| waiter.strong_count() > 0);
     if !check.waiters.iter().any(|known| std::ptr::addr_eq(known.as_ptr(), Rc::as_ptr(waiter))) {
@@ -65,7 +73,7 @@ pub fn exists(
 
 /// How many files the checks have found, which only grows.
 pub fn found_count(tui: &Tui) -> usize {
-    tui.media.checks.borrow().values().filter(|check| check.found).count()
+    tui.media.found_files.get()
 }
 
 /// The files the checks have found.
@@ -75,7 +83,18 @@ pub(crate) fn found_files(tui: &Tui) -> std::collections::HashSet<String> {
 
 /// Notes whether `file` exists, as a check elsewhere found.
 pub(crate) fn note(tui: &Tui, file: String, found: bool) {
-    tui.media.checks.borrow_mut().entry(file).or_default().found |= found;
+    let mut checks = tui.media.checks.borrow_mut();
+    let check = checks.entry(file).or_default();
+    if found {
+        mark_found(tui, check);
+    }
+}
+
+fn mark_found(tui: &Tui, check: &mut Check) {
+    if !check.found {
+        check.found = true;
+        tui.media.found_files.set(tui.media.found_files.get() + 1);
+    }
 }
 
 /// Whether a check has answered for `file`: it exists, or the last check found it missing.
@@ -108,8 +127,12 @@ fn finish(tui: &Rc<Tui>, file: String, location: LocationRef, result: Result<boo
     let mut checks = tui.media.checks.borrow_mut();
     let Some(check) = checks.get_mut(&file) else { return };
     check.running = false;
+    if result.is_ok() {
+        // Even a missing-file answer ends a streak of transport failures.
+        check.failures = 0;
+    }
     match result {
-        Ok(true) => check.found = true,
+        Ok(true) => mark_found(tui, check),
         Ok(false) if check.again => {
             drop(checks);
             return start(tui, file, location);

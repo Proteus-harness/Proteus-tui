@@ -243,7 +243,8 @@ impl Marquee {
 }
 
 fn cycle_width(value: &str) -> usize {
-    format!("{value}{GAP}").width()
+    // Keep one Unicode width calculation across the seam without copying the title.
+    unicode_width::char_iter_width(value.chars().chain(GAP.chars()))
 }
 
 pub fn overflows(value: &str, width: usize) -> bool {
@@ -283,6 +284,14 @@ mod tests {
 
     fn text(value: &str, width: usize, offset: usize) -> String {
         text_parts(value, width, offset).into_iter().map(|(character, _)| character).collect()
+    }
+
+    #[test]
+    fn cycle_width_matches_the_joined_title_for_unicode_sequences() {
+        for title in ["", "العربية", "a\u{0301}", "🧑🏾‍💻", "x\r\ny", "🇺🇿", "ⵜ\u{2d7f}ⵜ", "界"]
+        {
+            assert_eq!(cycle_width(title), format!("{title}{GAP}").width(), "{title:?}");
+        }
     }
 
     // The cases of TS's `test/util/marquee.test.ts`.

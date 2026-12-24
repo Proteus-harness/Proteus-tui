@@ -59,6 +59,9 @@ pub struct Startup {
     pub args: Args,
     new_session_id: RefCell<Option<SessionID>>,
     prompt: RefCell<Option<Target>>,
+    // Only delivery owns the text; startup eligibility remembers that it was supplied.
+    prompt_text: RefCell<Option<String>>,
+    had_prompt: bool,
 }
 
 /// Destination for `--prompt`: home or the session selected at startup.
@@ -70,13 +73,24 @@ enum Target {
 }
 
 impl Startup {
-    pub fn new(args: Args) -> Self {
-        Self { new_session_id: RefCell::new(args.new_session_id.clone()), prompt: RefCell::new(None), args }
+    pub fn new(mut args: Args) -> Self {
+        let prompt_text = args.prompt.take();
+        Self {
+            new_session_id: RefCell::new(args.new_session_id.clone()),
+            prompt: RefCell::new(None),
+            had_prompt: prompt_text.is_some(),
+            prompt_text: RefCell::new(prompt_text),
+            args,
+        }
+    }
+
+    pub(super) fn had_prompt(&self) -> bool {
+        self.had_prompt
     }
 
     /// Picks the prompt `--prompt` goes to, before the first route mounts.
     pub fn aim(&self, route: &Route, continue_: bool) {
-        if self.args.prompt.is_none() {
+        if self.prompt_text.borrow().is_none() {
             return;
         }
         let forked = self.args.fork && self.args.session.is_some();
@@ -100,7 +114,7 @@ impl Startup {
             return None;
         }
         *target = None;
-        self.args.prompt.clone()
+        self.prompt_text.take()
     }
 
     /// `--continue` or `--fork` opens `id`, so the pending startup prompt goes there.
@@ -160,11 +174,12 @@ pub fn run(tui: &Tui, continue_: bool) {
         return;
     }
     if let Some(id) = tui.startup.args.session.clone().filter(|_| tui.startup.args.fork) {
-        fork(tui, id);
+        fork(tui, id, tui.route());
     }
 }
 
 fn continue_latest(tui: &Tui, fork_it: bool) {
+    let source = tui.route();
     let client = tui.data.client().clone();
     let input = SessionListInput {
         limit: Some(1),
@@ -177,30 +192,70 @@ fn continue_latest(tui: &Tui, fork_it: bool) {
     tui.request(async move { client.session_list(&input).await }, move |tui, response| {
         let Some(session) = response.data.into_iter().next() else { return };
         if fork_it {
-            return fork(tui, session.id);
+            return fork(tui, session.id, source);
         }
         let id = session.id.clone();
         tui.data.remember(session);
-        tui.startup.arrive(&id);
-        tui.navigate(Route::Session { id });
+        finish(tui, &source, id);
     });
 }
 
-fn fork(tui: &Tui, id: SessionID) {
+fn fork(tui: &Tui, id: SessionID, source: Rc<Route>) {
     let client = tui.data.client().clone();
     tui.request(
         async move { client.session_fork(&SessionForkInput { session_id: id, before: None }).await },
-        |tui, session| {
+        move |tui, session| {
             let id = session.id.clone();
             tui.data.remember(session);
-            tui.startup.arrive(&id);
-            tui.navigate(Route::Session { id });
+            finish(tui, &source, id);
         },
     );
+}
+
+// The startup request may finish after the person already picked a different route.
+fn finish(tui: &Tui, source: &Route, id: SessionID) {
+    if tui.route().as_ref() == source {
+        tui.startup.arrive(&id);
+        tui.navigate(Route::Session { id });
+    }
 }
 
 /// `Model.parse`: the provider before the first `/`, the model after it; both must be present.
 fn parse_model(value: &str) -> Option<(String, String)> {
     let (provider, model) = value.split_once('/')?;
     (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_moves_the_prompt_buffer_once_and_remembers_the_request() {
+        let text = "🧭".repeat(24_576);
+        let address = text.as_ptr();
+        let startup = Startup::new(Args { prompt: Some(text), ..Args::default() });
+        startup.aim(&Route::Home, false);
+        assert!(startup.take_prompt(Some(&SessionID("wrong".into()))).is_none());
+        let text = startup.take_prompt(None).unwrap();
+        assert_eq!(text.as_ptr(), address);
+        assert!(startup.had_prompt());
+        assert!(startup.args.prompt.is_none());
+        startup.aim(&Route::Home, false);
+        assert!(startup.take_prompt(None).is_none());
+    }
+
+    #[test]
+    fn continued_prompt_waits_for_the_final_session_even_if_empty() {
+        let startup = Startup::new(Args { prompt: Some(String::new()), ..Args::default() });
+        startup.aim(&Route::Home, true);
+        let wanted = SessionID("continued".into());
+        assert!(startup.take_prompt(None).is_none());
+        assert!(startup.take_prompt(Some(&wanted)).is_none());
+        startup.arrive(&wanted);
+        assert!(startup.take_prompt(Some(&SessionID("wrong".into()))).is_none());
+        assert_eq!(startup.take_prompt(Some(&wanted)).as_deref(), Some(""));
+        assert!(startup.had_prompt());
+        assert!(startup.take_prompt(Some(&wanted)).is_none());
+    }
 }

@@ -66,6 +66,14 @@ impl<'a> Visible<'a> {
             .collect()
     }
 
+    pub(super) fn matches_owned(&self, owned: &[Diagnostic]) -> bool {
+        let rows = self.0.into_iter().flatten();
+        rows.clone().count() == owned.len()
+            && rows.zip(owned).all(|((line, character, message), diagnostic)| {
+                line == diagnostic.line && character == diagnostic.character && message == diagnostic.message
+            })
+    }
+
     pub(super) fn view(&self, cx: &Context<'_>, paints: &Paints) -> Option<View> {
         self.0[0]?;
         let column = View::new(cx.app).column();

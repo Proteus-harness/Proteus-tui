@@ -180,6 +180,16 @@ impl Transcript {
         self.position(self.key(id)?)
     }
 
+    /// The first row with this ID. Overlapping pages can temporarily leave duplicate IDs;
+    /// in that case the ID index alone cannot determine the first occurrence.
+    pub fn first_id_position(&self, id: &str) -> Option<usize> {
+        if self.index.len() == self.items.len() {
+            self.id_position(id)
+        } else {
+            self.items.iter().position(|item| item.id() == id)
+        }
+    }
+
     /// Where the message of `key` is.
     pub fn position(&self, key: MessageKey) -> Option<usize> {
         self.positions.get(key)
@@ -1256,7 +1266,7 @@ impl State {
         let Some(transcript) = record.transcript.as_mut() else { return };
         // Message IDs do not sort in time order (queued prompts keep their admission ID, automation prompts are
         // `msg_aut_*`), so find the boundary itself.
-        let Some(position) = transcript.items().iter().position(|item| item.id() == to.as_str()) else {
+        let Some(position) = transcript.first_id_position(to.as_str()) else {
             if transcript.items().is_empty() {
                 return;
             }

@@ -3,15 +3,15 @@ use std::borrow::Cow;
 
 use opentui::input::strip_ansi_sequences;
 
-/// `text` with each CRLF and lone CR as LF, in one pass, and moved through untouched when it has neither.
-pub(crate) fn unix_lines(text: String) -> String {
-    if !text.contains('\r') {
-        return text;
-    }
-    let mut pieces = text.split('\r');
+/// Normalize CRLF and lone CR without copying borrowed input before writing the normalized text.
+pub(crate) fn unix_lines<'a>(text: impl Into<Cow<'a, str>>) -> String {
+    let text = text.into();
+    let Some((first, rest)) = text.split_once('\r') else {
+        return text.into_owned();
+    };
     let mut out = String::with_capacity(text.len());
-    out.push_str(pieces.next().unwrap_or_default());
-    for piece in pieces {
+    out.push_str(first);
+    for piece in rest.split('\r') {
         out.push('\n');
         out.push_str(piece.strip_prefix('\n').unwrap_or(piece));
     }
@@ -24,5 +24,22 @@ pub(crate) fn plain<'a>(text: impl Into<Cow<'a, str>>) -> String {
     // Only an escape or a C1 control starts a sequence `strip_ansi_sequences` removes.
     let escaped =
         ['\x1b', '\u{90}', '\u{98}', '\u{9b}', '\u{9d}', '\u{9e}', '\u{9f}'].iter().any(|c| text.contains(*c));
-    unix_lines(if escaped { strip_ansi_sequences(&text) } else { text.into_owned() })
+    if escaped { unix_lines(strip_ansi_sequences(&text)) } else { unix_lines(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_and_owned_lines_preserve_utf8_and_blank_lines() {
+        let input = "α\r\n\r\n🙂\rβ\r";
+        let output = "α\n\n🙂\nβ\n";
+        assert_eq!(unix_lines(input), output);
+        assert_eq!(unix_lines(input.to_owned()), output);
+        assert_eq!(unix_lines(""), "");
+        let plain = String::from("α\n🙂");
+        let pointer = plain.as_ptr();
+        assert_eq!(unix_lines(plain).as_ptr(), pointer);
+    }
 }

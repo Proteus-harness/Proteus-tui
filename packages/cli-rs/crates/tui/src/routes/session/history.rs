@@ -34,7 +34,11 @@ impl<T> Latest<T> {
     ) -> Option<T> {
         for message in messages {
             match &self.boundary {
-                Some(boundary) if message.id() == boundary => self.boundary = None,
+                Some(boundary) if message.id() == boundary => {
+                    self.boundary = None;
+                    // The candidate from the reverted suffix is no longer eligible, even if the search spans more pages.
+                    self.past = None;
+                }
                 Some(_) if self.past.is_none() => self.past = pick(message),
                 Some(_) => {}
                 None => {
@@ -101,7 +105,14 @@ impl<T> Scan<T> {
                 None => Self::Older(Latest::new(boundary), None),
             };
         }
-        Self::new(state.messages(session), boundary, state.older_messages(session), pick)
+        let cursor = state.older_messages(session);
+        if let (Some(boundary), Some(transcript)) = (boundary, state.transcript(session))
+            && let Some(position) = transcript.key(boundary).and_then(|key| transcript.position(key))
+        {
+            // The loaded suffix cannot supply a fallback once its exact revert boundary is known.
+            return Self::new(&transcript.items()[..position], None, cursor, pick);
+        }
+        Self::new(state.messages(session), boundary, cursor, pick)
     }
 
     /// The answer, reading the older messages from `pages` while it needs them. `kind` is the one type `pick`
@@ -117,9 +128,14 @@ impl<T> Scan<T> {
             Self::Found(found) => return Ok(found),
             Self::Older(latest, cursor) => (latest, cursor),
         };
-        let kind = kind.filter(|_| latest.boundary.is_none());
-        let found = older(pages, session, cursor, kind, |page| {
-            latest.feed(&page, pick).map_or(ControlFlow::Continue(()), ControlFlow::Break)
+        let initial_kind = kind.clone().filter(|_| latest.boundary.is_none());
+        let found = older_with_kind(pages, session, cursor, initial_kind, |page, next_kind| {
+            let result = latest.feed(&page, pick).map_or(ControlFlow::Continue(()), ControlFlow::Break);
+            // The boundary's type is unknown, but once consumed, later pages only need the chosen type.
+            if latest.boundary.is_none() && next_kind.is_none() {
+                *next_kind = kind.clone();
+            }
+            result
         });
         Ok(found.await?.or_else(|| latest.end()))
     }
@@ -168,9 +184,19 @@ impl Pages for Client {
 pub async fn older<T>(
     pages: &impl Pages,
     session: &SessionID,
-    mut cursor: Option<(String, bool)>,
+    cursor: Option<(String, bool)>,
     kind: Option<MessageListInputType>,
     mut feed: impl FnMut(Vec<SessionMessageInfo>) -> ControlFlow<T>,
+) -> Result<Option<T>, Error> {
+    older_with_kind(pages, session, cursor, kind, |page, _| feed(page)).await
+}
+
+async fn older_with_kind<T>(
+    pages: &impl Pages,
+    session: &SessionID,
+    mut cursor: Option<(String, bool)>,
+    mut kind: Option<MessageListInputType>,
+    mut feed: impl FnMut(Vec<SessionMessageInfo>, &mut Option<MessageListInputType>) -> ControlFlow<T>,
 ) -> Result<Option<T>, Error> {
     let mut seen = HashSet::new();
     loop {
@@ -180,7 +206,7 @@ pub async fn older<T>(
             return Err(Error::MalformedResponse("history pagination repeated a cursor".into()));
         }
         let (data, next) = page(pages, session, cursor, kind.clone()).await?;
-        if let ControlFlow::Break(found) = feed(data) {
+        if let ControlFlow::Break(found) = feed(data, &mut kind) {
             return Ok(Some(found));
         }
         let Some(next) = next else { return Ok(None) };

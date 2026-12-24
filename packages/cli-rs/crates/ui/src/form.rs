@@ -365,21 +365,26 @@ pub fn visible_fields(fields: &[FormField], answers: &IndexMap<String, FormValue
 
 /// Borrow the visible schema without copying options or previously seen answers.
 pub fn visible_field_refs<'a>(fields: &'a [FormField], answers: &IndexMap<String, FormValue>) -> Vec<&'a FormField> {
+    visible_field_iter(fields, answers).collect()
+}
+
+/// Visit visible form fields lazily; a lookup can stop at the selected position.
+pub fn visible_field_iter<'a, 'b>(
+    fields: &'a [FormField],
+    answers: &'b IndexMap<String, FormValue>,
+) -> impl Iterator<Item = &'a FormField> + use<'a, 'b> {
     let mut seen: HashMap<&str, &FormValue> = HashMap::new();
-    fields
-        .iter()
-        .filter(|&field| {
-            if matches!(field, FormField::Unknown(_)) {
-                return false;
-            }
-            if matches!(field, FormField::External(_)) {
-                return true;
-            }
-            let shows = active_with(field, |key| seen.get(key).copied());
-            if shows && let Some(value) = answers.get(key(field)) {
-                seen.insert(key(field), value);
-            }
-            shows
-        })
-        .collect()
+    fields.iter().filter(move |&field| {
+        if matches!(field, FormField::Unknown(_)) {
+            return false;
+        }
+        if matches!(field, FormField::External(_)) {
+            return true;
+        }
+        let shows = active_with(field, |key| seen.get(key).copied());
+        if shows && let Some(value) = answers.get(key(field)) {
+            seen.insert(key(field), value);
+        }
+        shows
+    })
 }

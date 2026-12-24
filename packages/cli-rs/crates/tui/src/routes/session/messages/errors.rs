@@ -1,6 +1,6 @@
 //! Transcript errors, usage-limit notices, retries, and free-limit prompt recovery.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use opencode_api::generated::{SessionMessageAssistant, SessionMessageAssistantRetry, SessionStructuredError};
 use opencode_util::time::{self, Zone};
@@ -344,14 +344,13 @@ pub fn now() -> f64 {
 /// already present when a message first appears belongs to history.
 #[derive(Default)]
 pub struct LimitWatch {
-    /// Assistant messages seen while they had no error.
-    live: RefCell<HashSet<String>>,
-    handled: RefCell<HashSet<String>>,
+    /// Assistant IDs first seen without an error, with whether their limit stop has already been handled.
+    live: RefCell<HashMap<String, bool>>,
 }
 
 /// A limit stop to act on once the store is unlocked.
 pub struct Stop {
-    recalled: String,
+    recalled: Rc<str>,
 }
 
 impl Stop {
@@ -367,31 +366,42 @@ impl LimitWatch {
     /// The new limit stops among the visible messages, after a store flush.
     pub fn check(&self, messages: &[SessionMessageInfo], pending: &dyn Fn(&str) -> bool) -> Vec<Stop> {
         let mut stops = Vec::new();
+        let mut searched = 0;
+        let mut last_prompt = None;
         for (index, message) in messages.iter().enumerate() {
             let SessionMessageInfo::Assistant(assistant) = message else { continue };
             let Some(error) = &assistant.error else {
-                if !self.live.borrow().contains(assistant.id.as_str()) {
-                    self.live.borrow_mut().insert(assistant.id.0.clone());
+                let mut live = self.live.borrow_mut();
+                if !live.contains_key(assistant.id.as_str()) {
+                    live.insert(assistant.id.0.clone(), false);
                 }
                 continue;
             };
-            if !matches!(error.r#type.as_str(), "provider.free-limit" | "provider.go-limit" | "provider.go-access")
-                || !self.live.borrow().contains(assistant.id.as_str())
-                || !self.handled.borrow_mut().insert(assistant.id.0.clone())
-            {
+            if !matches!(error.r#type.as_str(), "provider.free-limit" | "provider.go-limit" | "provider.go-access") {
                 continue;
             }
+            {
+                let mut live = self.live.borrow_mut();
+                let Some(handled) = live.get_mut(assistant.id.as_str()) else { continue };
+                if std::mem::replace(handled, true) {
+                    continue;
+                }
+            }
             // The prompt that stopped: the last user message of the turn not still waiting in the inbox.
-            let recalled = messages[..index]
+            // Reuse the first lookup for later failures in this same flush. Only search newly covered rows;
+            // Shell and Idle override an earlier prompt even if there is no eligible prompt after them.
+            last_prompt = messages[searched..index]
                 .iter()
                 .rev()
-                .take_while(|item| !matches!(item, SessionMessageInfo::Shell(_) | SessionMessageInfo::Idle(_)))
                 .find_map(|item| match item {
-                    SessionMessageInfo::User(user) if !pending(user.id.as_str()) => Some(user.text.clone()),
+                    SessionMessageInfo::Shell(_) | SessionMessageInfo::Idle(_) => Some(None),
+                    SessionMessageInfo::User(user) if !pending(user.id.as_str()) => Some(Some(Rc::<str>::from(user.text.as_str()))),
                     _ => None,
-                });
-            if let Some(recalled) = recalled {
-                stops.push(Stop { recalled });
+                })
+                .unwrap_or(last_prompt);
+            searched = index;
+            if let Some(recalled) = &last_prompt {
+                stops.push(Stop { recalled: Rc::clone(recalled) });
             }
         }
         stops

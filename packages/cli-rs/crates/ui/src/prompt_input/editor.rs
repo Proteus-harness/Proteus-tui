@@ -1,5 +1,6 @@
 //! Launches the external editor and realigns mentions to the edited text.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -112,12 +113,38 @@ pub struct Mention {
     pub text: String,
 }
 
-/// An occurrence of a mention's text: its byte range in the content and its cursor offset.
+/// An occurrence of a mention's text: its ending byte index and starting cursor offset.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
-    start: usize,
     end: usize,
     offset: u32,
+}
+
+/// The coalesced union of occurrences in prior spelling groups.
+#[derive(Default)]
+struct Protected(BTreeMap<usize, usize>);
+
+impl Protected {
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.0.range(..end).next_back().is_some_and(|(_, &right)| right > start)
+    }
+
+    fn add(&mut self, mut start: usize, mut end: usize) {
+        if let Some((&left, &right)) = self.0.range(..=start).next_back()
+            && right >= start
+        {
+            if right >= end {
+                return;
+            }
+            self.0.remove(&left);
+            start = left;
+        }
+        while let Some((&left, &right)) = self.0.range(start..=end).next() {
+            self.0.remove(&left);
+            end = end.max(right);
+        }
+        self.0.insert(start, end);
+    }
 }
 
 /// `realignPromptMentions`: longer texts claim their occurrences first, so a short mention never takes part of a
@@ -146,20 +173,18 @@ pub fn realign_mentions(
     groups.sort_by(|(left, _), (right, _)| {
         units(right).cmp(&units(left)).then_with(|| opencode_api_types::js::locale_compare(left, right))
     });
-    let mut protected: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut protected = Protected::default();
     let group_count = groups.len();
     for (group, (text, items)) in groups.into_iter().enumerate() {
         // A later (shorter) group must respect every occurrence, even when
         // an older group already blocked it. Peers in this group don't block one another.
-        let older = protected.len();
+        let mut pending = Vec::new();
         let available = content.match_indices(text).filter_map(|(start, matched)| {
-            let candidate = Candidate { start, end: start + matched.len(), offset: offset(start) };
-            let clear =
-                !protected[..older].iter().any(|range| candidate.start < range.end && candidate.end > range.start);
+            let end = start + matched.len();
             if group + 1 < group_count {
-                protected.push(candidate.start..candidate.end);
+                pending.push((start, end));
             }
-            clear.then_some(candidate)
+            (!protected.overlaps(start, end)).then(|| Candidate { end, offset: offset(start) })
         });
         let mut place = |index: usize, candidate: Candidate| {
             aligned[index] =
@@ -174,6 +199,9 @@ pub fn realign_mentions(
             for (index, candidate) in assign(items, &available.collect::<Vec<_>>()) {
                 place(index, candidate);
             }
+        }
+        for (start, end) in pending {
+            protected.add(start, end);
         }
     }
     aligned
@@ -234,6 +262,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_occurrences_still_block_later_mentions_but_need_no_offsets() {
+        use std::cell::Cell;
+
+        // "cd" overlaps "abc" and is rejected; its unclaimed "d" still blocks the third group.
+        let content = "abcd d abcd";
+        let item = |start, text: &str| Some(Mention { start, end: start + text.len() as u32, text: text.into() });
+        let calls = Cell::new(0);
+        let result = realign_mentions(content, &[item(0, "abc"), item(2, "cd"), item(3, "d")], |at| {
+            calls.set(calls.get() + 1);
+            at as u32
+        });
+        assert_eq!(result, [item(0, "abc"), None, item(5, "d")]);
+        assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
     fn normalize_drops_the_break_after_one_line() {
         assert_eq!(normalize("hello\n"), "hello");
         assert_eq!(normalize("hello\r\n"), "hello");
@@ -270,7 +314,8 @@ mod tests {
         // the last group, whose occurrence does not overlap the first.
         let lower = realign_mentions("abcdeFG", &[at(5, 7, "FG"), at(3, 7, "deFG"), at(0, 5, "abcde")], offset);
         assert_eq!(lower, [None, None, at(0, 5, "abcde")]);
-        assert_eq!(calls.take(), [0, 5, 3, 5]);
+        // Blocked occurrences reserve their byte ranges without converting offsets.
+        assert_eq!(calls.take(), [0, 5]);
     }
 
     #[test]

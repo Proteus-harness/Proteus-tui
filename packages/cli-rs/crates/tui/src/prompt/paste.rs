@@ -1,5 +1,6 @@
 //! Clipboard and terminal pastes, including collapsed text and file attachments.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use opencode_local::cli_config::PromptPaste;
@@ -42,11 +43,20 @@ struct Before {
     draft: u64,
     mode: Mode,
     text: String,
+    cursor: u32,
+    selection: Option<(u32, u32)>,
 }
 
 impl Before {
     fn of(prompt: &Inner) -> Self {
-        Self { draft: prompt.draft_revision(), mode: prompt.mode.get(), text: prompt.textarea.text() }
+        let textarea = &prompt.textarea;
+        Self {
+            draft: prompt.draft_revision(),
+            mode: prompt.mode.get(),
+            text: textarea.text(),
+            cursor: textarea.cursor_offset(),
+            selection: textarea.view().selection().ok().flatten(),
+        }
     }
 
     fn draft_changed(&self, prompt: &Inner) -> bool {
@@ -54,7 +64,12 @@ impl Before {
     }
 
     fn input_changed(&self, prompt: &Inner) -> bool {
-        prompt.mode.get() != self.mode || prompt.textarea.text() != self.text
+        let textarea = &prompt.textarea;
+        // Never apply a late paste at a different cursor or replace a newly selected span.
+        prompt.mode.get() != self.mode
+            || textarea.cursor_offset() != self.cursor
+            || textarea.view().selection().ok().flatten() != self.selection
+            || textarea.text() != self.text
     }
 }
 
@@ -73,7 +88,7 @@ pub fn connect(inner: &Rc<Inner>) {
             from_clipboard(&prompt);
             return;
         }
-        enqueue(&prompt, Job::Text(terminal_text::unix_lines(text.to_owned())));
+        enqueue(&prompt, Job::Text(terminal_text::unix_lines(text)));
     }));
     // Losing composer focus ends its plugin mode and any pointer capture started there.
     let (tui, id) = (inner.tui.clone(), inner.textarea.id());
@@ -125,10 +140,10 @@ fn next(prompt: &Rc<Inner>) {
     }
     let Some(job) = prompt.paste.jobs.borrow_mut().pop_front() else { return };
     prompt.paste.busy.set(true);
-    let before = Before::of(prompt);
     match job {
-        Job::Text(text) => paste_input_text(prompt, text, before),
+        Job::Text(text) => paste_input_text(prompt, text, None),
         Job::Clipboard => {
+            let before = Before::of(prompt);
             read_clipboard(
                 &prompt.app,
                 bind!(prompt, |prompt, outcome| {
@@ -149,7 +164,7 @@ fn next(prompt: &Rc<Inner>) {
                             }
                             finish(&prompt);
                         }
-                        Ok(Some(Content::Text(text))) => paste_input_text(&prompt, text, before),
+                        Ok(Some(Content::Text(text))) => paste_input_text(&prompt, text, Some(before)),
                         Ok(None) => finish(&prompt),
                     }
                 }),
@@ -179,7 +194,7 @@ fn read_clipboard(app: &App, done: impl FnOnce(ClipboardOutcome) + 'static) {
     app.read_clipboard_as(&["image/png", "text/plain"], move |_, outcome| done(outcome));
 }
 
-fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Before) {
+fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Option<Before>) {
     let normalized = terminal_text::plain(text);
     let pasted = normalized.trim();
     let windows = cfg!(windows);
@@ -189,6 +204,8 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Before) {
         finish(prompt);
         return;
     }
+    // Plain terminal paste inserts synchronously and never uses a snapshot of the existing draft.
+    let before = before.unwrap_or_else(|| Before::of(prompt));
     let input = pasted.to_owned();
     prompt.app.spawn(
         async move {
@@ -363,46 +380,80 @@ pub(super) fn expand_input(prompt: &Inner, text: String, selection: Option<(u32,
 /// The text a copy of the mouse selection puts on the clipboard: with the prompt focused, its paste labels
 /// become their text (the prompt textarea's `getClipboardText`). A selection inside the prompt expands the pastes
 /// it holds by offset, so a repeated label maps to its own paste.
-pub fn clipboard_text(tui: &crate::app::Tui, text: &str) -> String {
-    let Some(prompt) = tui.prompt.current.borrow().upgrade() else { return text.to_owned() };
+pub fn clipboard_text<'a>(tui: &crate::app::Tui, text: &'a str) -> Cow<'a, str> {
+    let Some(prompt) = tui.prompt.current.borrow().upgrade() else { return Cow::Borrowed(text) };
     if !prompt.focused() {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
+    let info = prompt.prompt.borrow();
+    let Some(pasted) = info["pasted"].as_array().filter(|pasted| !pasted.is_empty()) else {
+        return Cow::Borrowed(text);
+    };
     let textarea = &prompt.textarea;
     let range = textarea.view().selection().ok().flatten();
     if let Some(range) = range.filter(|_| text == textarea.selected_text()) {
-        return expand_input(&prompt, text.to_owned(), Some(range));
+        return Cow::Owned(expand_input(&prompt, text.to_owned(), Some(range)));
     }
-    let info = prompt.prompt.borrow();
-    expand_placeholders(text, info["pasted"].as_array().map(Vec::as_slice).unwrap_or_default())
+    expand_placeholders(text, pasted)
 }
 
 /// `expandPastedTextPlaceholders`: each paste's label, found in order of where the paste sits, becomes its
 /// text.
-fn expand_placeholders(text: &str, pasted: &[Value]) -> String {
+fn expand_placeholders<'a>(text: &'a str, pasted: &[Value]) -> Cow<'a, str> {
     let mut parts: Vec<&Value> = pasted.iter().collect();
     parts.sort_by(|a, b| {
         let start = |part: &Value| part["source"]["start"].as_f64().unwrap_or(0.0);
         start(a).total_cmp(&start(b))
     });
     let mut cursor = 0;
-    let mut result = String::new();
+    let mut result = None;
     for part in parts {
         let (Some(label), Some(content)) = (part["source"]["text"].as_str(), part["text"].as_str()) else { continue };
         let Some(index) = text[cursor..].find(label).map(|index| index + cursor) else { continue };
-        result.push_str(&text[cursor..index]);
-        result.push_str(content);
+        let output = result.get_or_insert_with(String::new);
+        output.push_str(&text[cursor..index]);
+        output.push_str(content);
         cursor = index + label.len();
     }
-    result + &text[cursor..]
+    let Some(mut result) = result else { return Cow::Borrowed(text) };
+    result.push_str(&text[cursor..]);
+    Cow::Owned(result)
+}
+
+type PasteRange<'a> = (u32, u32, &'a str);
+
+/// Index paste ends without changing the edit order. Measure each prefix only as far as mentions need it.
+struct PasteShifts<'a> {
+    by_end: Vec<PasteRange<'a>>,
+    prefix: Vec<i64>,
+}
+
+impl<'a> PasteShifts<'a> {
+    fn new(ranges: &[PasteRange<'a>]) -> Self {
+        let mut by_end = ranges.to_vec();
+        by_end.sort_unstable_by_key(|range| range.1);
+        Self { by_end, prefix: vec![0] }
+    }
+
+    fn before(&mut self, mention: f64, width: impl Fn(&str) -> u32) -> i64 {
+        let count = self.by_end.partition_point(|(_, end, _)| f64::from(*end) <= mention);
+        while self.prefix.len() <= count {
+            let (start, end, text) = self.by_end[self.prefix.len() - 1];
+            let shift = i64::from(width(text)) - i64::from(end - start);
+            self.prefix.push(self.prefix[self.prefix.len() - 1] + shift);
+        }
+        self.prefix[count]
+    }
 }
 
 /// `expandPromptInputPastedText`: the prompt with its pastes' text in place, and the mentions after
 /// each paste moved by the length it gained, for the external editor. `index` gives the byte index of an offset in
 /// the prompt's text, from the buffer that shows it; the pasted text is in no buffer, so [`measure`] counts it.
-pub fn expand_prompt(app: &App, prompt: &Value, index: impl Fn(u32) -> usize) -> Value {
-    let ranges: Vec<(u32, u32, &str)> = prompt["pasted"]
-        .as_array()
+pub fn expand_prompt(app: &App, mut next: Value, index: impl Fn(u32) -> usize) -> Value {
+    // Borrow paste content separately while editing the rest of the owned snapshot in place.
+    let pasted = next.get_mut("pasted").map(Value::take);
+    let ranges: Vec<(u32, u32, &str)> = pasted.as_ref()
+        .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
@@ -411,16 +462,13 @@ pub fn expand_prompt(app: &App, prompt: &Value, index: impl Fn(u32) -> usize) ->
             Some((offset("start")?, offset("end")?, part["text"].as_str()?))
         })
         .collect();
-    let mut next = prompt.clone();
+    let mut shifts = None;
     for key in ["files", "agents", "skills"] {
         let Some(list) = next[key].as_array_mut() else { continue };
         for part in list {
             let Some(start) = part["mention"]["start"].as_f64() else { continue };
-            let shift: i64 = ranges
-                .iter()
-                .filter(|(_, end, _)| f64::from(*end) <= start)
-                .map(|(start, end, text)| i64::from(measure(app, text)) - i64::from(end - start))
-                .sum();
+            let shift =
+                shifts.get_or_insert_with(|| PasteShifts::new(&ranges)).before(start, |text| measure(app, text));
             for edge in ["start", "end"] {
                 if let Some(value) = part["mention"][edge].as_f64() {
                     part["mention"][edge] = json!(value as i64 + shift);
@@ -432,8 +480,11 @@ pub fn expand_prompt(app: &App, prompt: &Value, index: impl Fn(u32) -> usize) ->
         Value::String(text) => text,
         _ => String::new(),
     };
-    let ranges = ranges.into_iter().map(|(start, end, part)| (index(start), index(end), part)).collect();
+    let ranges = ranges.into_iter().map(|(start, end, text)| (index(start), index(end), text)).collect();
     next["text"] = Value::String(expand_tracked(text, ranges));
+    if let Some(pasted) = pasted {
+        next["pasted"] = pasted;
+    }
     next
 }
 
@@ -445,11 +496,15 @@ fn expand_tracked(text: String, mut ranges: Vec<(usize, usize, &str)>) -> String
     ranges.sort_by_key(|range| std::cmp::Reverse(range.0));
     let (mut right, mut size) = (text.len(), text.len());
     for &(start, end, part) in &ranges {
-        if end > right || start > end {
+        if end > right || start > end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
             // Overlapping marks in a restored draft address the result of the preceding edit.
-            return ranges
-                .into_iter()
-                .fold(text, |s, (start, end, part)| format!("{}{part}{}", &s[..start], &s[end..]));
+            return ranges.into_iter().fold(text, |mut draft, (start, end, part)| {
+                // A restored mark may have gone stale after a preceding replacement.
+                if draft.get(start..end).is_some() {
+                    draft.replace_range(start..end, part);
+                }
+                draft
+            });
         }
         size = size - (end - start) + part.len();
         right = start;
@@ -486,7 +541,23 @@ mod tests {
             json!({ "text": "gone", "source": { "start": 40, "text": "[Pasted ~9 lines]" } }),
         ];
         assert_eq!(expand_placeholders("[Pasted ~3 lines] and [Pasted ~3 lines]!", &pasted), "A and B!");
-        assert_eq!(expand_placeholders("plain", &pasted), "plain");
+        assert!(matches!(expand_placeholders("plain", &pasted), Cow::Borrowed("plain")));
+    }
+
+    #[test]
+    fn mention_shifts_measure_only_relevant_pastes_once() {
+        let mut shifts = PasteShifts::new(&[(1, 5, "αβ"), (8, 11, "😊β"), (20, 25, "not needed")]);
+        let calls = Cell::new(0);
+        let measure = |text: &str| {
+            calls.set(calls.get() + 1);
+            text.encode_utf16().count() as u32
+        };
+        assert_eq!(shifts.before(4.0, measure), 0);
+        assert_eq!(shifts.before(5.0, measure), -2);
+        assert_eq!(shifts.before(10.0, measure), -2);
+        assert_eq!(shifts.before(11.0, measure), -2);
+        assert_eq!(shifts.before(15.0, measure), -2);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -497,7 +568,7 @@ mod tests {
             "files": [{ "uri": "file:///a.ts", "mention": { "start": 22, "end": 27, "text": "@a.ts" } }],
             "agents": [],
         });
-        let expanded = expand_prompt(&opentui::testing::TestApp::new(10, 2), &prompt, |offset| offset as usize);
+        let expanded = expand_prompt(&opentui::testing::TestApp::new(10, 2), prompt, |offset| offset as usize);
         assert_eq!(expanded["text"], "x\ny\nz see @a.ts");
         assert_eq!(expanded["files"][0]["mention"]["start"], 10);
         assert_eq!(expanded["files"][0]["mention"]["end"], 15);

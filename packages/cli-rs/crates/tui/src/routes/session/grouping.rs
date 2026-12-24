@@ -3,7 +3,7 @@
 mod branches;
 pub(crate) use branches::parent;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
@@ -297,6 +297,10 @@ pub fn partition_pending(specs: &mut [Spec], pending: &HashSet<&str>, index: Mes
         if !matches!(group.kind, Kind::Exploration | Kind::Activity) {
             continue;
         }
+        if pending.is_empty() {
+            group.pending = Vec::new();
+            continue;
+        }
         if group.kind == Kind::Exploration {
             let waiting: Vec<_> =
                 group.children.extract_if(.., |node| matches!(node, Node::Entry(spec) if blocked(spec))).collect();
@@ -554,7 +558,7 @@ fn busy_label(item: &Activity<'_>) -> String {
 /// The cells before a group header's icon.
 const INDENT: u16 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Mode {
     Normal,
     Thought,
@@ -614,7 +618,7 @@ enum Painted {
     Spinner(Spinner),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ChildKey {
     Entry(Mode, MessageKey, Option<Part>),
     Group(GroupId),
@@ -900,7 +904,7 @@ impl GroupView {
         expanded: bool,
         pending: &[Spec],
     ) -> (Option<Header>, Option<Mode>) {
-        let mut files = Vec::new();
+        let mut files = HashSet::new();
         let items = group.select_entries(|spec| {
             collect_instructions(cx, spec, &mut files);
             if pending.contains(spec) {
@@ -914,7 +918,7 @@ impl GroupView {
                 _ => None,
             }
         });
-        let files = distinct_files(files);
+        let files = files.len();
         if files == 0
             && pending.is_empty()
             && let Some(failed) = finished_tools(&items)
@@ -944,9 +948,9 @@ impl GroupView {
     }
 
     fn instructions(&self, cx: &Context<'_>, group: &Group, expanded: bool) -> (Option<Header>, Option<Mode>) {
-        let mut files = Vec::new();
+        let mut files = HashSet::new();
         group.each_entry(&mut |spec| collect_instructions(cx, spec, &mut files));
-        let files = distinct_files(files);
+        let files = files.len();
         let header = Header {
             icon: "◈",
             label: format!("Instructions: {files} {}", if files == 1 { "file" } else { "files" }),
@@ -983,16 +987,12 @@ fn thought<'a>(
     }
 }
 
-fn collect_instructions<'a>(cx: &'a Context<'_>, spec: &Spec, files: &mut Vec<&'a str>) {
+fn collect_instructions<'a>(cx: &'a Context<'_>, spec: &Spec, files: &mut HashSet<&'a str>) {
     if let Spec::Message(key) = spec {
-        files.extend(instruction_path_refs(cx.message(*key)));
+        for path in instruction_path_refs(cx.message(*key)) {
+            files.insert(path);
+        }
     }
-}
-
-fn distinct_files(mut files: Vec<&str>) -> usize {
-    files.sort();
-    files.dedup();
-    files.len()
 }
 
 impl Inner {
@@ -1027,35 +1027,50 @@ impl Inner {
         target: &View,
         store: &RefCell<Vec<(ChildKey, Child)>>,
         cx: &Context<'_>,
-        mut nodes: impl Iterator<Item = ChildSpec<'a>> + Clone,
+        nodes: impl Iterator<Item = ChildSpec<'a>>,
         mode: Mode,
         completed: bool,
         pending: &[Spec],
     ) {
-        let waiting = |node: ChildSpec<'_>| matches!(node, ChildSpec::Entry(spec) if pending.contains(spec));
+        // Use the same filtered stream for completion lookahead and mounting.
+        let mut nodes = nodes
+            .filter(|node| !matches!(node, ChildSpec::Entry(spec) if pending.contains(spec)))
+            .peekable();
         let mut children = store.borrow_mut();
-        // Usually the same children come back in the same order. Reusing the first one must not shift the rest.
-        let mut old = VecDeque::from(std::mem::take(&mut *children));
+        // Common in-order updates need no index. If the prefix diverges, index the remaining old
+        // children once instead of searching a shrinking suffix for every new key.
+        let mut old = std::mem::take(&mut *children).into_iter().peekable();
+        let mut by_key = HashMap::new();
+        let mut indexed = Vec::new();
         let mut reorder = false;
         let mut append_at = None;
         while let Some(node) = nodes.next() {
-            if waiting(node) {
-                continue;
-            }
             let level = self.level + 1;
             let Some(key) = ChildKey::new(node, mode, level) else { continue };
-            let existing = old.iter().position(|(other, _)| *other == key).and_then(|at| {
-                reorder |= at != 0;
-                old.remove(at)
-            });
+            let existing = if !reorder && old.peek().is_some_and(|(other, _)| *other == key) {
+                old.next()
+            } else if !reorder && old.peek().is_none() {
+                append_at.get_or_insert(children.len());
+                None
+            } else {
+                if !reorder {
+                    reorder = true;
+                    // Link repeated keys in original order and keep the original detach order.
+                    for (at, item) in old.by_ref().rev().enumerate() {
+                        indexed.push((by_key.insert(item.0, at), Some(item)));
+                    }
+                }
+                by_key.remove(&key).and_then(|at| {
+                    let (next, item) = &mut indexed[at];
+                    if let Some(next) = *next {
+                        by_key.insert(key, next);
+                    }
+                    item.take()
+                })
+            };
             let (key, child) = match existing {
                 Some(existing) => existing,
                 None => {
-                    if old.is_empty() {
-                        append_at.get_or_insert(children.len());
-                    } else {
-                        reorder = true;
-                    }
                     let child = match node {
                         ChildSpec::Entry(_) if mode == Mode::Thought => Child::Thought(Thought::new(cx)),
                         ChildSpec::Entry(spec) => {
@@ -1079,7 +1094,7 @@ impl Inner {
                     // A nested group closes when its parent did, when anything but a pending row follows it, or
                     // when every thought in it finished.
                     let completed = completed
-                        || nodes.clone().any(|next| !waiting(next))
+                        || nodes.peek().is_some()
                         || (group.kind == Kind::Reasoning && group.thoughts_done(cx.lookup));
                     view.render(cx, group, completed, pending, false);
                 }
@@ -1087,8 +1102,8 @@ impl Inner {
             }
             children.push((key, child));
         }
-        for (_, child) in &old {
-            child_root(child).detach();
+        for (_, child) in old.chain(indexed.into_iter().rev().filter_map(|(_, item)| item)) {
+            child_root(&child).detach();
         }
         // Content changes and tail edits don't move the surviving prefix. Clearing it would detach every row.
         let start = if reorder {

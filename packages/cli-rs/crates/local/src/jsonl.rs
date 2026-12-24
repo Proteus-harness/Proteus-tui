@@ -153,7 +153,34 @@ fn append_text(file: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(text.as_bytes())
+    let mut file = fs::OpenOptions::new().read(true).create(true).append(true).open(file)?;
+    // Keep each record independent when another writer left the last line
+    // unterminated. Use the same open file for the tail check and append.
+    if !text.is_empty() && !text.starts_with('\n') && file.seek(SeekFrom::End(0))? > 0 {
+        file.seek(SeekFrom::Current(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            return file.write_all(format!("\n{text}").as_bytes());
+        }
+    }
+    file.write_all(text.as_bytes())
+}
+
+/// Appends one complete JSONL record without joining it to an imported or interrupted final line.
+fn append_record(file: &Path, mut record: String) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = fs::OpenOptions::new().create(true).read(true).append(true).open(file)?;
+    if let Some(last) = file.metadata()?.len().checked_sub(1) {
+        file.seek(SeekFrom::Start(last))?;
+        let mut byte = [0];
+        if file.read(&mut byte)? > 0 && byte[0] != b'\n' {
+            record.insert(0, '\n');
+        }
+    }
+    file.write_all(record.as_bytes())
 }
 
 /// `parsePromptHistory`.
@@ -180,6 +207,9 @@ pub fn parse_history(text: &str) -> Vec<Value> {
 #[derive(Debug, Default)]
 pub struct History {
     entries: Vec<Value>,
+    // Keep tickets only for entries with a pending write from this process, in entry order.
+    tickets: Vec<Option<u64>>,
+    next_ticket: u64,
     /// Whether an append already displaced the first entry of this in-memory sequence.
     trimmed: bool,
 }
@@ -190,36 +220,52 @@ impl History {
     pub fn load(state: &Path) -> Self {
         let file = history_file(state);
         let entries = load_healed(state, &file, parse_history);
-        Self {
-            entries: entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default())),
-            trimmed: false,
-        }
+        let entries = entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default()));
+        Self { tickets: vec![None; entries.len()], entries, ..Self::default() }
     }
 
     pub fn entries(&self) -> &[Value] {
         &self.entries
     }
 
-    /// Puts `next` in the place of the last entry equal to `entry`, or drops that entry when `next` repeats the one
-    /// before it, as a recalled prompt sent again does once its files are kept.
-    pub fn replace(&mut self, entry: &Value, next: Value) {
-        let Some(index) = self.entries.iter().rposition(|known| known == entry) else { return };
+    /// Completes the exact entry queued by the writer, not another copy of the same prompt.
+    pub fn replace_tracked(&mut self, ticket: u64, next: Value) {
+        let Some(index) = self.tickets.iter().position(|known| *known == Some(ticket)) else { return };
         if index > 0 && jsonc::same(&self.entries[index - 1], &next) {
             self.entries.remove(index);
+            self.tickets.remove(index);
             return;
         }
         self.entries[index] = next;
+        self.tickets[index] = None;
     }
 
-    /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit. Returns whether the
-    /// entry is new, so the caller saves it. Each prompt keeps its own place in the entries.
+    /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit.
     pub fn append(&mut self, entry: Value) -> bool {
+        self.push(entry, None)
+    }
+
+    /// Appends an entry with a local ticket for its asynchronous write.
+    pub fn append_tracked(&mut self, entry: Value) -> Option<u64> {
+        let ticket = self.next_ticket;
+        if !self.push(entry, Some(ticket)) {
+            return None;
+        }
+        self.next_ticket += 1;
+        Some(ticket)
+    }
+
+    fn push(&mut self, entry: Value, ticket: Option<u64>) -> bool {
         if self.entries.last().is_some_and(|previous| jsonc::same(previous, &entry)) {
             return false;
         }
         self.entries.push(entry);
-        self.trimmed |= self.entries.len() > MAX_HISTORY_ENTRIES;
-        self.entries = last(std::mem::take(&mut self.entries), MAX_HISTORY_ENTRIES);
+        self.tickets.push(ticket);
+        if self.entries.len() > MAX_HISTORY_ENTRIES {
+            self.trimmed = true;
+            self.entries.remove(0);
+            self.tickets.remove(0);
+        }
         true
     }
 
@@ -229,9 +275,16 @@ impl History {
         if self.trimmed {
             return;
         }
-        for entry in std::mem::take(&mut self.entries) {
-            loaded.append(entry);
+        for (entry, ticket) in std::mem::take(&mut self.entries).into_iter().zip(std::mem::take(&mut self.tickets)) {
+            if !loaded.push(entry, ticket)
+                && ticket.is_some()
+                && let Some(slot @ None) = loaded.tickets.last_mut()
+            {
+                // The matching first pending entry merged into the disk tail.
+                *slot = ticket;
+            }
         }
+        loaded.next_ticket = self.next_ticket;
         *self = loaded;
     }
 }
@@ -244,7 +297,7 @@ pub fn save_history(state: &Path, entry: &Value) -> Result<(), lock::Error> {
     with_lock(state, &file, || {
         let previous = last_line(&file, TAIL_CHUNK, parse_prompt).ok().flatten();
         if !previous.is_some_and(|previous| jsonc::same(&previous, entry)) {
-            append_text(&file, &(jsonc::stringify(entry) + "\n"))?;
+            append_record(&file, jsonc::stringify(entry) + "\n")?;
         }
         Ok(())
     })
@@ -420,7 +473,7 @@ pub fn stash_entry(prompt: Value, now: i64) -> Value {
 /// [`Stash::load`] and the next delete keep the newest 50.
 pub fn save_stash(state: &Path, entry: &Value) -> Result<(), lock::Error> {
     let file = stash_file(state);
-    with_lock(state, &file, || append_text(&file, &(jsonc::stringify(entry) + "\n")))
+    with_lock(state, &file, || append_record(&file, jsonc::stringify(entry) + "\n"))
 }
 
 /// `pop` and `remove`'s write, under the lock: rereads the file and drops the newest line equal to
@@ -545,7 +598,7 @@ pub fn save_frecency(state: &Path, cwd: &Path, path: &str, now: i64) -> Result<(
         .and_then(|entry| visit(&entry))
         .map_or(0.0, |visit| visit.frequency);
         let visit = Visit { frequency: frequency + 1.0, last_open: now as f64 };
-        append_text(&file, &(line(&path, &visit) + "\n"))?;
+        append_record(&file, line(&path, &visit) + "\n")?;
         Ok(visit)
     })?;
     Ok((path, visit))
@@ -597,6 +650,62 @@ mod tests {
         assert_eq!(history.entries().len(), MAX_HISTORY_ENTRIES);
     }
 
+    fn schedule(history: &mut History, entry: Value) -> u64 {
+        history.append_tracked(entry).unwrap()
+    }
+
+    fn complete(history: &mut History, ticket: u64, next: Value) {
+        history.replace_tracked(ticket, next);
+    }
+
+    #[test]
+    fn history_replaces_the_scheduled_copy_of_a_repeated_prompt() {
+        let mut history = History::default();
+        let earlier = schedule(&mut history, prompt("a"));
+        assert!(history.append(prompt("b")));
+        let later = schedule(&mut history, prompt("a"));
+        complete(&mut history, earlier, prompt("first kept file"));
+        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("a")]);
+        complete(&mut history, later, prompt("second kept file"));
+        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("second kept file")]);
+    }
+
+    #[test]
+    fn history_does_not_apply_an_evicted_completion_to_a_new_copy() {
+        let mut history = History::default();
+        let evicted = schedule(&mut history, prompt("a"));
+        for i in 0..MAX_HISTORY_ENTRIES {
+            assert!(history.append(prompt(&format!("other {i}"))));
+        }
+        let latest = schedule(&mut history, prompt("a"));
+        complete(&mut history, evicted, prompt("evicted"));
+        assert_eq!(history.entries().last(), Some(&prompt("a")));
+        complete(&mut history, latest, prompt("latest"));
+        assert_eq!(history.entries().last(), Some(&prompt("latest")));
+    }
+
+    #[test]
+    fn history_preserves_completion_ticket_through_early_load() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        save_history(state.path(), &prompt("disk")).unwrap();
+        let mut history = History::default();
+        let scheduled = schedule(&mut history, prompt("pending"));
+        history.finish_load(History::load(state.path()));
+        complete(&mut history, scheduled, prompt("kept"));
+        assert_eq!(history.entries(), [prompt("disk"), prompt("kept")]);
+    }
+
+    #[test]
+    fn history_keeps_ticket_when_pending_entry_matches_disk_tail() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        save_history(state.path(), &prompt("same")).unwrap();
+        let mut history = History::default();
+        let scheduled = schedule(&mut history, prompt("same"));
+        history.finish_load(History::load(state.path()));
+        complete(&mut history, scheduled, prompt("kept"));
+        assert_eq!(history.entries(), [prompt("kept")]);
+    }
+
     #[test]
     fn last_line_reads_backwards_like_lines() {
         let state = opencode_util::temp::tempdir().unwrap();
@@ -619,6 +728,61 @@ mod tests {
             }
         }
         assert_eq!(last_line(&state.path().join("missing"), 4, Some).unwrap(), None);
+    }
+
+    #[test]
+    fn save_preserves_a_valid_unterminated_history_entry() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let path = history_file(state.path());
+        let old = prompt("old");
+        let new = prompt("new");
+        fs::write(&path, jsonc::stringify(&old)).unwrap();
+        save_history(state.path(), &new).unwrap();
+        assert_eq!(parse_history(&fs::read_to_string(path).unwrap()), [old, new]);
+    }
+
+    #[test]
+    fn history_keeps_both_records_after_unterminated_tail() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let state = state.path();
+        let history = history_file(state);
+        fs::write(&history, jsonc::stringify(&prompt("a"))).unwrap();
+        save_history(state, &prompt("b")).unwrap();
+        assert_eq!(parse_history(&fs::read_to_string(history).unwrap()), [prompt("a"), prompt("b")]);
+    }
+
+    #[test]
+    fn stash_keeps_both_records_after_unterminated_tail() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let state = state.path();
+        let stash = stash_file(state);
+        let (a, b) = (stash_entry(prompt("a"), 1), stash_entry(prompt("b"), 2));
+        fs::write(&stash, jsonc::stringify(&a)).unwrap();
+        save_stash(state, &b).unwrap();
+        assert_eq!(parse_stash(&fs::read_to_string(stash).unwrap()), [a, b]);
+    }
+
+    #[test]
+    fn frecency_reloads_increment_after_unterminated_tail() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let state = state.path();
+        let frecency = frecency_file(state);
+        let cwd = std::env::current_dir().unwrap();
+        let key = resolve(Flavor::NATIVE, &cwd, "example");
+        fs::write(&frecency, line(&key, &Visit { frequency: 3.0, last_open: 1.0 })).unwrap();
+        let (_, saved) = save_frecency(state, &cwd, "example", 2).unwrap();
+        assert_eq!(saved.frequency, 4.0);
+        assert_eq!(Frecency::load(state, &cwd).data()[&key].frequency, 4.0);
+    }
+
+    #[test]
+    fn history_append_does_not_join_a_torn_tail_to_the_new_prompt() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let file = history_file(state.path());
+        let a = jsonc::stringify(&prompt("a"));
+        fs::write(&file, format!("{a}\n{{\"text\":")).unwrap();
+        save_history(state.path(), &prompt("b")).unwrap();
+        assert_eq!(parse_history(&fs::read_to_string(file).unwrap()), [prompt("a"), prompt("b")]);
     }
 
     #[test]

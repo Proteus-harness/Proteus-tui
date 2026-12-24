@@ -1,6 +1,6 @@
 //! Navigate between transcript messages, loading earlier history as needed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use opencode_api::generated::SessionMessageAssistantContentItem;
 use opencode_store::LoadMore;
@@ -19,60 +19,37 @@ pub struct Boundary {
 /// `findMessageBoundary`: the next or previous user message with text, or assistant message with
 /// text unless `user_only`, from the one navigation aligned last or from the view's top.
 /// `anchors` are the mounted rows' messages and content y, top to bottom.
-pub fn find_boundary(
+fn find_boundary<'a>(
     next: bool,
     anchors: &[(String, f64)],
-    messages: &[SessionMessageInfo],
+    mut message: impl FnMut(&str) -> Option<&'a SessionMessageInfo>,
     scroll_top: f64,
     current: Option<&str>,
     user_only: bool,
 ) -> Option<Boundary> {
     let mut seen = HashSet::new();
-    // Point lookup stays cheaper when the first few anchors settle navigation.
-    // Otherwise share one history scan, retaining only mounted anchor IDs.
-    let mut lookups = 0;
-    let mut indexed = None;
-    let mut visible = anchors
+    // A fresh backwards jump cannot use any row at or below the viewport top.
+    // With a current anchor, keep looking for it even when it is off-screen.
+    let candidates = anchors
         .iter()
-        .filter(|(id, _)| seen.insert(id.as_str()))
-        .filter_map(|(id, y)| {
-            lookups += 1;
-            if lookups == 9 {
-                let mut rows: HashMap<&str, Option<&SessionMessageInfo>> =
-                    anchors.iter().map(|(id, _)| (id.as_str(), None)).collect();
-                let mut missing = rows.len();
-                for message in messages {
-                    if let Some(slot) = rows.get_mut(message.id())
-                        && slot.is_none()
-                    {
-                        *slot = Some(message);
-                        missing -= 1;
-                        if missing == 0 {
-                            break;
-                        }
-                    }
+        .take_while(|(_, y)| next || current.is_some() || y.partial_cmp(&scroll_top).is_none_or(|order| order.is_lt()));
+    let mut visible = candidates.filter(|(id, _)| seen.insert(id.as_str())).filter_map(|(id, y)| {
+        let message = message(id)?;
+        let top = match message {
+            SessionMessageInfo::User(user) if !user.text.trim().is_empty() => *y,
+            SessionMessageInfo::Assistant(assistant) if !user_only => {
+                let text = assistant.content.iter().any(|item| {
+                    matches!(item, SessionMessageAssistantContentItem::Text(text) if !text.text.trim().is_empty())
+                });
+                if !text {
+                    return None;
                 }
-                indexed = Some(rows);
+                (y - 1.0).max(0.0)
             }
-            let message = match &indexed {
-                Some(rows) => rows.get(id.as_str()).copied().flatten(),
-                None => messages.iter().find(|message| message.id() == id),
-            }?;
-            let top = match message {
-                SessionMessageInfo::User(user) if !user.text.trim().is_empty() => *y,
-                SessionMessageInfo::Assistant(assistant) if !user_only => {
-                    let text = assistant.content.iter().any(|item| {
-                        matches!(item, SessionMessageAssistantContentItem::Text(text) if !text.text.trim().is_empty())
-                    });
-                    if !text {
-                        return None;
-                    }
-                    (y - 1.0).max(0.0)
-                }
-                _ => return None,
-            };
-            Some((id, *y, top))
-        });
+            _ => return None,
+        };
+        Some((id, *y, top))
+    });
     let owned = |(id, y, top): (&String, f64, f64)| Boundary { id: id.clone(), y, top };
     let mut previous = None;
     let mut fallback = None;
@@ -109,16 +86,24 @@ impl Inner {
     /// that way (dropping rows far on the other side) or loads an older page, and looks again once they are laid out
     /// (`ensureAllRows` mounted every row first).
     pub(super) fn to_message(&self, tui: &Tui, next: bool, user_only: bool) {
-        let Some(session) = self.transcript.session() else { return };
         if self.first_jump.get() {
             self.clear_navigation();
         }
+        let attempt = self.retire_step_navigation();
+        self.continue_message(tui, next, user_only, attempt);
+    }
+
+    fn continue_message(&self, tui: &Tui, next: bool, user_only: bool, attempt: u64) {
+        if self.step_navigation.get() != attempt {
+            return;
+        }
+        let Some(session) = self.transcript.session() else { return };
         let (_, top) = self.transcript.scroll().scroll_position();
         let anchors = self.transcript.anchors(tui);
         let current = self.navigation.borrow().clone();
-        let target = tui
-            .data
-            .read(|state| find_boundary(next, &anchors, state.messages(&session), top, current.as_deref(), user_only));
+        let target = tui.data.read(|state| {
+            find_boundary(next, &anchors, |id| state.message(&session, id), top, current.as_deref(), user_only)
+        });
         if let Some(target) = target {
             self.align(tui, target.id, target.top);
             return;
@@ -128,7 +113,7 @@ impl Inner {
                 &tui.app,
                 bind!(self.this, |inner| {
                     if let Some(tui) = inner.tui.upgrade() {
-                        inner.to_message(&tui, next, user_only);
+                        inner.continue_message(&tui, next, user_only, attempt);
                     }
                 }),
             );
@@ -148,7 +133,7 @@ impl Inner {
                 tui,
                 bind!(self.this, |inner, _, published| if published {
                     let Some(tui) = inner.tui.upgrade() else { return };
-                    after_layout(&tui.app.clone(), move || inner.to_message(&tui, next, user_only));
+                    after_layout(&tui.app.clone(), move || inner.continue_message(&tui, next, user_only, attempt));
                 }),
             );
             return;
@@ -157,9 +142,14 @@ impl Inner {
         tui.app.spawn(
             tui.data.message_load_more(&session, LoadMore { keep, ..LoadMore::default() }),
             bind!(self.this, |inner, _, result| {
+                if inner.step_navigation.get() != attempt {
+                    return;
+                }
                 let Some(tui) = inner.tui.upgrade() else { return };
                 match result {
-                    Ok(()) => after_layout(&tui.app.clone(), move || inner.to_message(&tui, next, user_only)),
+                    Ok(()) => {
+                        after_layout(&tui.app.clone(), move || inner.continue_message(&tui, next, user_only, attempt))
+                    }
                     Err(error) => tui.toasts.error(error.tui_message()),
                 }
             }),
@@ -170,15 +160,9 @@ impl Inner {
     pub(super) fn last_user(&self, tui: &Tui) {
         let Some(session) = self.transcript.session() else { return };
         if tui.data.read(|state| state.has_newer_messages(&session)) {
-            self.to_bottom(tui);
-            tui.app.spawn(
-                tui.data.message_latest(&session),
-                bind!(self.this, |inner, _, result: Result<(), opencode_store::Error>| {
-                    if let (Ok(()), Some(tui)) = (result, inner.tui.upgrade()) {
-                        after_layout(&tui.app.clone(), move || inner.last_user(&tui));
-                    }
-                }),
-            );
+            self.to_bottom_then(tui, |inner, tui| {
+                after_layout(&tui.app.clone(), move || inner.last_user(&tui));
+            });
             return;
         }
         let id = tui.data.read(|state| {
@@ -195,6 +179,7 @@ impl Inner {
     /// `jumpToMessage`: aligns the message's first row with the top, one row higher for an
     /// assistant message. The rows around the message mount first, unless they are mounted.
     pub fn jump(&self, tui: &Tui, id: String) {
+        self.retire_step_navigation();
         if !self.transcript.mount_message(tui, &id) {
             return;
         }
@@ -204,12 +189,9 @@ impl Inner {
                 let Some(tui) = inner.tui.upgrade() else { return };
                 let Some(session) = inner.transcript.session() else { return };
                 let Some(y) = inner.transcript.message_y(&tui, &id) else { return };
-                let assistant = tui.data.read(|state| {
-                    state
-                        .messages(&session)
-                        .iter()
-                        .any(|message| message.id() == id && matches!(message, SessionMessageInfo::Assistant(_)))
-                });
+                let assistant = tui
+                    .data
+                    .read(|state| matches!(state.message(&session, &id), Some(SessionMessageInfo::Assistant(_))));
                 let top = (y - if assistant { 1.0 } else { 0.0 }).max(0.0);
                 inner.align(&tui, id, top);
             }),
@@ -219,14 +201,19 @@ impl Inner {
     /// `centerFind`: scrolls the transcript so screen row `screen_y` sits at the middle of the
     /// viewport, mounting newer rows first if the bounded window stops short of the target.
     pub(super) fn center_find(&self, tui: &Tui, id: String, screen_y: f64) {
+        let ticket = self.retire_step_navigation();
         let scroll = self.transcript.scroll();
         let (_, scroll_top) = scroll.scroll_position();
         let viewport = scroll.rect();
         let top = scroll_top + screen_y - viewport.screen_y - (f64::from(viewport.height) / 2.0).floor();
-        self.center_find_top(tui, id, top);
+        self.center_find_top(tui, id, top, ticket);
     }
 
-    fn center_find_top(&self, tui: &Tui, id: String, top: f64) {
+    fn center_find_top(&self, tui: &Tui, id: String, top: f64, ticket: u64) {
+        // A newer result or a reader scroll owns the viewport now.
+        if self.step_navigation.get() != ticket {
+            return;
+        }
         let viewport = self.height();
         let max_top = (self.rows_height() - viewport).max(0.0);
         if top > max_top && self.transcript.mount_newer(tui) {
@@ -234,7 +221,7 @@ impl Inner {
                 &tui.app,
                 bind!(self.this, |inner| {
                     if let Some(tui) = inner.tui.upgrade() {
-                        inner.center_find_top(&tui, id, top);
+                        inner.center_find_top(&tui, id, top, ticket);
                     }
                 }),
             );
@@ -288,5 +275,41 @@ impl Inner {
                 inner.update_away();
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opencode_api::generated::SessionMessageUser;
+
+    use super::*;
+
+    #[test]
+    fn fresh_backwards_jump_skips_rows_at_and_below_the_viewport() {
+        let anchors: Vec<_> = (0..8192).map(|row| (row.to_string(), row as f64)).collect();
+        let user = SessionMessageInfo::User(SessionMessageUser { text: "prompt".into(), ..Default::default() });
+        let mut lookups = 0;
+        let boundary = find_boundary(
+            false,
+            &anchors,
+            |_| {
+                lookups += 1;
+                Some(&user)
+            },
+            4.0,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(boundary, Boundary { id: "3".into(), y: 3.0, top: 3.0 });
+        assert_eq!(lookups, 4);
+    }
+
+    #[test]
+    fn anchored_backwards_jump_still_uses_its_neighbor_below_the_viewport() {
+        let anchors = [("prior".into(), 5.0), ("current".into(), 8.0)];
+        let user = SessionMessageInfo::User(SessionMessageUser { text: "prompt".into(), ..Default::default() });
+        let boundary = find_boundary(false, &anchors, |_| Some(&user), 4.0, Some("current"), false).unwrap();
+        assert_eq!(boundary.id, "prior");
     }
 }

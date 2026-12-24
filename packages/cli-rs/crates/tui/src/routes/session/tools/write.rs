@@ -39,6 +39,10 @@ impl Write {
         self.inline.root().visible(!completed);
         self.block.root().visible(completed);
         if !completed {
+            if self.shown.take().is_some() {
+                self.block.children().clear();
+                self.paints.clear();
+            }
             self.inline.set(Inline {
                 text: format!("Write {}", format_path(cx, path)),
                 ..Inline::new(props, "←", "Preparing write…", path.is_some_and(|path| !path.is_empty()))

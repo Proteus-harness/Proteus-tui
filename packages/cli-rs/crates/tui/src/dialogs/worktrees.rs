@@ -282,19 +282,18 @@ impl Workspaces {
         if roots.is_empty() {
             return Vec::new();
         }
+        // Equal lengths previously chose the last matching root. Keep that tie-break and stop at the first match.
+        let mut deepest_first: Vec<_> = (0..roots.len()).collect();
+        deepest_first.sort_unstable_by_key(|&index| std::cmp::Reverse((roots[index].directory.0.len(), index)));
         let deepest = |location: &str| {
-            roots
-                .iter()
-                .enumerate()
-                .filter(|(_, root)| contains(&root.directory.0, location))
-                .max_by_key(|(_, root)| root.directory.0.len())
-                .map(|(index, _)| index)
+            deepest_first.iter().copied().find(|&index| contains(&roots[index].directory.0, location))
         };
         let project = &self.props.project_id;
         let mut list: Vec<_> = roots.iter().enumerate().map(|(index, root)| (root.directory.0.clone(), index)).collect();
         tui.data.read(|store| {
-            let mut seen = HashSet::new();
-            for session in store.sessions() {
+            let mut seen: HashSet<&str> = roots.iter().map(|root| root.directory.0.as_str()).collect();
+            // Only the directory matters, and the final list has its own order.
+            for session in store.loaded_sessions() {
                 let sub = session.subpath.as_ref().map(|sub| sub.0.as_str());
                 if session.project_id != *project || matches!(sub, None | Some("" | "." | "/")) {
                     continue;
@@ -303,7 +302,7 @@ impl Workspaces {
                 if current_root.is_none() && Some(location) == current_directory.as_deref() {
                     continue;
                 }
-                if roots.iter().any(|root| root.directory.0 == location) || !seen.insert(location) {
+                if !seen.insert(location) {
                     continue;
                 }
                 if let Some(root) = deepest(location) {

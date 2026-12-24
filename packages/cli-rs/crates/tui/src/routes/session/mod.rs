@@ -320,24 +320,44 @@ fn load(tui: &Tui, task: Task<()>) {
     );
 }
 
-/// Once the page lands, compiles the grammars its code fences name on workers before the transcript builds its rows,
-/// so the first frame waits for less of each compile. It reads the newest [`TAIL_ROWS`] messages, about what the first
-/// rows show, however many more the store holds.
+/// Compiles likely grammars before the first frame, without making it scan an unbounded reply.
+/// Highlighting still loads any grammar the preview does not reach.
 fn prewarm(tui: &Tui, id: &SessionID) {
     let state = tui.data.state();
-    let texts = state.messages(id).iter().rev().take(TAIL_ROWS).flat_map(|message| match message {
+    opencode_ui::grammars::prewarm(prewarm_languages(state.messages(id)));
+}
+
+const PREWARM_BYTES: usize = 256 * 1024;
+const PREWARM_PARTS: usize = 512;
+
+fn prewarm_languages(messages: &[SessionMessageInfo]) -> BTreeSet<&str> {
+    let parts = messages.iter().rev().take(TAIL_ROWS).flat_map(|message| match message {
         SessionMessageInfo::Assistant(assistant) => assistant.content.as_slice(),
         _ => &[],
     });
-    let languages: BTreeSet<&str> = texts
-        .filter_map(|content| match content {
-            SessionMessageAssistantContentItem::Text(text) => Some(text.text.as_str()),
-            SessionMessageAssistantContentItem::Reasoning(reasoning) => Some(reasoning.text.as_str()),
-            _ => None,
-        })
-        .flat_map(opencode_ui::grammars::fence_languages)
-        .collect();
-    opencode_ui::grammars::prewarm(languages);
+    let mut remaining = PREWARM_BYTES;
+    let mut languages = BTreeSet::new();
+    for content in parts.take(PREWARM_PARTS) {
+        let text = match content {
+            SessionMessageAssistantContentItem::Text(text) => text.text.as_str(),
+            SessionMessageAssistantContentItem::Reasoning(reasoning) => reasoning.text.as_str(),
+            _ => continue,
+        };
+        if text.len() > remaining {
+            // Never interpret a truncated fence header as the name of a different grammar.
+            let prefix = &text[..text.floor_char_boundary(remaining)];
+            if let Some(end) = prefix.rfind('\n') {
+                languages.extend(opencode_ui::grammars::fence_languages(&prefix[..=end]));
+            }
+            break;
+        }
+        languages.extend(opencode_ui::grammars::fence_languages(text));
+        remaining -= text.len();
+        if remaining == 0 {
+            break;
+        }
+    }
+    languages
 }
 
 /// Load the session. A missing session closes its tab, or returns home when tabs are off.
@@ -349,13 +369,8 @@ fn missing(tui: &Tui, id: &SessionID, task: Task<()>) {
             let message = match result {
                 Err(error) => {
                     tui.toasts.error(error.tui_message());
-                    // The managed bridge reports resume/config/initial-history failures as
-                    // HTTP 400 ProteusError, not the 404 it returns for an absent chat.
-                    if matches!(*error, opencode_api::error::Error::Transport(_))
-                        || error.declared().is_some_and(|error| {
-                            error.status == 400 && error.tag.as_deref() == Some("ProteusError")
-                        })
-                    {
+                    // Failure to load a tab is not evidence the session was deleted.
+                    if !missing_session_error(&error, &id) {
                         return;
                     }
                     None
@@ -378,4 +393,35 @@ fn missing(tui: &Tui, id: &SessionID, task: Task<()>) {
             }
         }),
     );
+}
+
+fn missing_session_error(error: &opencode_api::error::Error, id: &SessionID) -> bool {
+    error.declared().is_some_and(|error| {
+        error.status == 404
+            && error.tag.as_deref() == Some("SessionNotFoundError")
+            && error.body.get("sessionID").is_none_or(|session| session.as_str() == Some(id.0.as_str()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use opencode_api::error::{DeclaredError, Error};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_declared_absence_of_this_session_closes_its_tab() {
+        let id = SessionID("open".into());
+        let declared = |status, body| Error::Declared(Box::new(DeclaredError::new(status, body)));
+        assert!(
+            missing_session_error(&declared(404, json!({"_tag":"SessionNotFoundError", "sessionID":"open"})), &id,)
+        );
+        assert!(!missing_session_error(
+            &declared(404, json!({"_tag":"SessionNotFoundError", "sessionID":"another"})),
+            &id,
+        ));
+        assert!(!missing_session_error(&Error::UnexpectedStatus { status: 503 }, &id));
+        assert!(!missing_session_error(&Error::UnexpectedStatus { status: 404 }, &id));
+    }
 }

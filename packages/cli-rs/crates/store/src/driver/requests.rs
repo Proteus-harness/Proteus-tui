@@ -1,6 +1,6 @@
 //! The store's requests: how each is fetched, what each effect starts, and the public methods that begin them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -385,6 +385,7 @@ impl Data {
             if let Window::Around(id) = &window {
                 // The server lists no page around a message: read pages newest first, keeping only the one with it.
                 input = MessageListInput { limit: Some(200), order: None, ..input };
+                let mut seen = HashSet::new();
                 loop {
                     let (session, token) = (read.session.clone(), read.token);
                     if !remote.call(move |data| data.read(|state| state.window_current(&session, token))).await? {
@@ -397,6 +398,12 @@ impl Data {
                     let Some(next) = page.cursor.next.flatten().filter(|_| !page.data.is_empty()) else {
                         return Ok(false);
                     };
+                    // An opaque cursor that points to an already fetched page cannot advance the search.
+                    if !seen.insert(next.clone()) {
+                        return Err(Error::new(opencode_api::error::Error::MalformedResponse(
+                            "message window pagination repeated a cursor".into(),
+                        )));
+                    }
                     input.cursor = Some(next);
                 }
             }

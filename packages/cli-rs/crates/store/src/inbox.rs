@@ -88,15 +88,18 @@ impl State {
         }
         // Short of the tail, the loaded messages say nothing of the current execution.
         let messages = if self.has_newer_messages(session) { &[] } else { self.messages(session) };
-        let boundary = messages.iter().rposition(|item| matches!(item, SessionMessageInfo::Idle(_)));
         if self.status(session) == SessionStatus::Idle {
-            let stranded = boundary.is_some_and(|at| item.created() <= messages[at].created());
+            let stranded = messages
+                .iter()
+                .rfind(|message| matches!(message, SessionMessageInfo::Idle(_)))
+                .is_some_and(|boundary| item.created() <= boundary.created());
             return Some(if stranded { PendingStatus::Stranded } else { PendingStatus::Starting });
         }
-        let after = boundary.map_or(0, |at| at + 1);
-        let delivered = messages[after..].iter().any(|entry| {
-            matches!(entry, SessionMessageInfo::User(_)) && !pending.iter().any(|other| other.id() == entry.id())
-        });
+        // For a running session, a delivered input settles the answer before an older idle marker matters.
+        let delivered =
+            messages.iter().rev().take_while(|message| !matches!(message, SessionMessageInfo::Idle(_))).any(|entry| {
+                matches!(entry, SessionMessageInfo::User(_)) && !pending.iter().any(|other| other.id() == entry.id())
+            });
         Some(if delivered { PendingStatus::Steering } else { PendingStatus::Starting })
     }
 

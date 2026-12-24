@@ -51,6 +51,7 @@ pub struct Last {
     models: Option<std::sync::Arc<[ModelInfo]>>,
     usage: Option<Usage>,
     from: usize,
+    /// Marks in ID order; the first transcript occurrence wins if an ID is repeated.
     after: Vec<(String, u64)>,
     cost: f64,
     /// The IDs of the session's family at the last cost read.
@@ -123,7 +124,8 @@ impl Last {
             if *session != self.session {
                 continue;
             }
-            let Some((_, was)) = self.after.iter().find(|(after, _)| after == id) else { continue };
+            let index = self.after.partition_point(|(after, _)| after < id);
+            let Some((_, was)) = self.after.get(index).filter(|(after, _)| after == id) else { continue };
             read.message(&self.session, id, &mut |message| stale = message.map(mark) != Some(*was));
         }
         // Away from the tail, the loaded messages are older history: the usage read at the tail stands.
@@ -135,6 +137,7 @@ impl Last {
                         found = usage(messages, self.models.as_deref(), self.boundary.as_deref());
                         let after = messages.get(found.1..).unwrap_or_default();
                         self.after = after.iter().map(|message| (message.id().to_owned(), mark(message))).collect();
+                        self.after.sort_by(|(a, _), (b, _)| a.cmp(b));
                     });
                     found
                 }

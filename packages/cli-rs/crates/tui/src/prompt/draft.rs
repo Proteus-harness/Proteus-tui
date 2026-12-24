@@ -97,12 +97,20 @@ impl Restored {
         let measure_cells = || (measure(app, prefix), measure(app, &text[..end]));
         let suffix_at = next.len() - suffix.len();
         let boundaries = std::cell::OnceCell::new();
-        let shift = |offset| {
+        // The binary searches for every endpoint revisit many of the same long prefixes.
+        let mut widths = HashMap::<usize, (u32, Option<u32>)>::new();
+        let mut shift = |offset| {
             let boundaries = boundaries
                 .get_or_init(|| text.grapheme_indices(true).map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>());
-            let count = boundaries.partition_point(|&i| measure(app, &text[..i]) <= offset);
+            let count = boundaries.partition_point(|&i| {
+                widths.entry(i).or_insert_with(|| (measure(app, &text[..i]), None)).0 <= offset
+            });
             let index = boundaries[count - 1];
-            measure(app, &next[..suffix_at + index.saturating_sub(end)])
+            *widths
+                .entry(index)
+                .or_insert_with(|| (measure(app, &text[..index]), None))
+                .1
+                .get_or_insert_with(|| measure(app, &next[..suffix_at + index.saturating_sub(end)]))
         };
         for (key, range) in [("files", "mention"), ("agents", "mention"), ("skills", "mention"), ("pasted", "source")] {
             if let Some(parts) = prompt.get_mut(key).and_then(Value::as_array_mut) {

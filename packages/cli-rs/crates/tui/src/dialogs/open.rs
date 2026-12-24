@@ -120,6 +120,8 @@ pub fn show(tui: &Tui) {
             back: None,
         }),
         select: RefCell::new(None),
+        exact_read: Cell::new(0),
+        view_generation: Cell::new(0),
         prompt: RefCell::new(None),
         footer: View::new(&tui.app),
     });
@@ -133,6 +135,10 @@ struct Open {
     tui: Weak<Tui>,
     state: RefCell<State>,
     select: RefCell<Option<Select<Target>>>,
+    /// Distinguishes successive lookups even after the user returns to the same ID.
+    exact_read: Cell<u64>,
+    /// An intentional view switch retires deferred selections; a theme build does not.
+    view_generation: Cell<u64>,
     prompt: RefCell<Option<Prompt>>,
     footer: View,
 }
@@ -175,6 +181,7 @@ impl Open {
     /// Builds the select for `selection.view` and restores the filter and the selection.
     fn build(self: &Rc<Self>, selection: Selection) {
         let Some(tui) = self.tui() else { return };
+        self.view_generation.set(self.view_generation.get().wrapping_add(1));
         {
             let mut state = self.state.borrow_mut();
             state.enter_view(selection.view.clone());
@@ -383,6 +390,8 @@ impl Open {
 
     fn find_exact(self: &Rc<Self>, value: &str) {
         let Some(tui) = self.tui() else { return };
+        let request = self.exact_read.get().wrapping_add(1);
+        self.exact_read.set(request);
         let Some(id) = crate::features::session_links::parse_id(value) else {
             self.state.borrow_mut().matched = None;
             return;
@@ -399,7 +408,9 @@ impl Open {
                     .filter(|session| session.id == query)
             },
             bind!(self, |open, _, session| {
-                if crate::features::session_links::parse_id(&open.state.borrow().filter) != Some(id.as_str()) {
+                if open.exact_read.get() != request
+                    || crate::features::session_links::parse_id(&open.state.borrow().filter) != Some(id.as_str())
+                {
                     return;
                 }
                 open.state.borrow_mut().matched = session;
@@ -429,12 +440,8 @@ impl Open {
             async move { client.worktree_list(&input).await },
             bind!(self, |open, _, result| {
                 let Some(tui) = open.tui() else { return };
-                let owned = open
-                    .state
-                    .borrow_mut()
-                    .worktree_read
-                    .take_if(|active| Rc::ptr_eq(active, &ticket))
-                    .is_some();
+                let owned =
+                    open.state.borrow_mut().worktree_read.take_if(|active| Rc::ptr_eq(active, &ticket)).is_some();
                 if !owned || open.select.borrow().is_none() {
                     return;
                 }
@@ -804,7 +811,12 @@ impl Open {
 
     fn choose(self: &Rc<Self>, target: Target) {
         let Some(tui) = self.tui() else { return };
-        tui.app.defer(bind!(tui, |tui, _| {
+        let generation = self.view_generation.get();
+        tui.app.defer(bind!(self, |open, _| {
+            if open.view_generation.get() != generation || open.select.borrow().is_none() {
+                return;
+            }
+            let Some(tui) = open.tui() else { return };
             tui.dialogs.clear();
             match target {
                 Target::Session(id) => tui.show_session(id),
@@ -886,12 +898,12 @@ pub(crate) fn truncate_file_path(value: &str, max: i64) -> String {
         _ => (String::new(), value),
     };
     let root = root.as_str();
-    let segments: Vec<&str> = source
-        .split(|c: char| if windows { is_sep(c) } else { c == separator })
+    let mut segments = source
+        .rsplit(|c: char| if windows { is_sep(c) } else { c == separator })
         .filter(|segment| !segment.is_empty())
-        .collect();
-    let base = segments.last().copied().unwrap_or(value);
-    if segments.len() < 2 {
+        .peekable();
+    let base = segments.next().unwrap_or(value);
+    if segments.peek().is_none() {
         if root.width() >= max {
             return take_start(root, max);
         }
@@ -905,21 +917,35 @@ pub(crate) fn truncate_file_path(value: &str, max: i64) -> String {
     if compact != base {
         return prefix + &compact;
     }
-    let mut selected = vec![base.to_owned()];
+    // Walk only the parents that might fit, from the basename outwards.
+    // Keep slices in that order rather than copying and shifting at the front.
+    let mut selected = Vec::new();
+    let mut partial = None;
     let mut width = prefix.width() + base.width();
-    for segment in segments[..segments.len() - 1].iter().rev() {
+    for segment in segments {
         let next = segment.width() + 1;
         if width + next > max {
             let available = max as i64 - width as i64 - 1;
             if available > 1 {
-                selected.insert(0, take_start(segment, available as usize - 1) + "…");
+                partial = Some(take_start(segment, available as usize - 1));
             }
             break;
         }
-        selected.insert(0, (*segment).to_owned());
+        selected.push(segment);
         width += next;
     }
-    prefix + &selected.join(&separator.to_string())
+    let mut result = prefix;
+    if let Some(partial) = partial {
+        result.push_str(&partial);
+        result.push('…');
+        result.push(separator);
+    }
+    for segment in selected.into_iter().rev() {
+        result.push_str(segment);
+        result.push(separator);
+    }
+    result.push_str(base);
+    result
 }
 
 fn unc_root(value: &str) -> Option<(&str, &str, &str, usize)> {
@@ -963,14 +989,28 @@ fn take_start(value: &str, max: usize) -> String {
         .collect()
 }
 
-fn take_end(value: &str, max: usize) -> String {
-    let reversed: String = value.chars().rev().collect();
-    take_start(&reversed, max).chars().rev().collect()
+fn take_end(value: &str, max: usize) -> &str {
+    let mut start = value.len();
+    let mut budget = max;
+    for (index, ch) in value.char_indices().rev() {
+        let Some(remaining) = budget.checked_sub(unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)) else {
+            break;
+        };
+        budget = remaining;
+        start = index;
+    }
+    &value[start..]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_path_keeps_nearest_parents_and_ignores_empty_segments() {
+        let path = format!("/{}src//file.rs", "deep/".repeat(128));
+        assert_eq!(truncate_file_path(&path, 16), "/…/src/file.rs");
+    }
 
     // Windows paths, which no test on another system draws: `\` and drive and UNC roots.
     #[test]

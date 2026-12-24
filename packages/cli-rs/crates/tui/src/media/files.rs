@@ -46,10 +46,16 @@ pub const LIMITS: Limits = Limits { unused: Duration::from_secs(7 * 24 * 60 * 60
 /// on a worker thread, and a write waits for that.
 #[derive(Clone)]
 pub struct MediaFiles {
+    disk: MediaDisk,
+    /// The reads of whole messages in flight or just done, keyed by session and message.
+    messages: Arc<Mutex<Vec<(String, String, MessageRead)>>>,
+}
+
+// Separate disk work from the read registry so a cached future cannot own itself.
+#[derive(Clone)]
+struct MediaDisk {
     directory: PathBuf,
     pruned: Arc<(Mutex<bool>, Condvar)>,
-    /// The reads of whole messages in flight or just done, by message, so the files of one message read it once.
-    messages: Arc<Mutex<Vec<(String, MessageRead)>>>,
 }
 
 /// A read of a message's inline files into the media files, which every file of the message waits for.
@@ -67,9 +73,26 @@ impl MediaFiles {
         if spawned.is_err() {
             *pruned.0.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
         }
-        Self { directory, pruned, messages: Arc::default() }
+        Self { disk: MediaDisk { directory, pruned }, messages: Arc::default() }
     }
 
+    /// The file for `hash`, touched as a use, when it exists. Blocks.
+    pub fn existing(&self, hash: &str, extension: &str) -> Option<PathBuf> {
+        self.disk.existing(hash, extension)
+    }
+
+    /// Writes `bytes` as the file for `hash` unless it exists. Blocks.
+    pub fn ensure(&self, hash: &str, extension: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.disk.ensure(hash, extension, bytes)
+    }
+
+    /// Writes `bytes` under their own hash. Blocks.
+    pub fn write(&self, bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+        self.disk.write(bytes, extension)
+    }
+}
+
+impl MediaDisk {
     fn wait_pruned(&self) {
         let (done, wake) = &*self.pruned;
         let mut done = done.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -273,10 +296,10 @@ async fn resolve(item: MediaItem, sources: &Sources) -> Result<MediaItem, String
 async fn read_message(sources: &Sources, session: &str, message: &str) -> Result<(), String> {
     let read = {
         let mut reads = sources.files.messages.lock().unwrap_or_else(|poison| poison.into_inner());
-        match reads.iter().find(|(id, _)| id == message) {
-            Some((_, read)) => read.clone(),
+        match reads.iter().find(|(owner, id, _)| owner == session && id == message) {
+            Some((_, _, read)) => read.clone(),
             None => {
-                let (client, files) = (sources.client.clone(), sources.files.clone());
+                let (client, files) = (sources.client.clone(), sources.files.disk.clone());
                 let input = SessionMessageGetInput {
                     session_id: SessionID(session.to_owned()),
                     message_id: SessionMessageID(message.to_owned()),
@@ -297,14 +320,20 @@ async fn read_message(sources: &Sources, session: &str, message: &str) -> Result
                     drop(reads.remove(0));
                 }
                 let read = read.boxed().shared();
-                reads.push((message.to_owned(), read.clone()));
+                reads.push((session.to_owned(), message.to_owned(), read.clone()));
                 read
             }
         }
     };
-    let result = read.await;
+    // Await a clone so the original handle still identifies this shared read on failure.
+    let result = read.clone().await;
     if result.is_err() {
-        sources.files.messages.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|(id, _)| id != message);
+        sources
+            .files
+            .messages
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|(_, _, cached)| !cached.ptr_eq(&read));
     }
     result
 }
@@ -349,8 +378,8 @@ async fn download(
     if let Some(path) = existing(name.clone()).await? {
         return Ok(Some(Origin { path, version: tag }));
     }
-    let (path, temporary) = sources.files.paths(&name, extension);
-    tokio::fs::create_dir_all(&sources.files.directory).await?;
+    let (path, temporary) = sources.files.disk.paths(&name, extension);
+    tokio::fs::create_dir_all(&sources.files.disk.directory).await?;
     let written = async {
         let mut file = tokio::fs::File::create(&temporary).await?;
         let mut bytes = 0;

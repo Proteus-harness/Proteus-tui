@@ -233,8 +233,9 @@ pub fn fix_prompt(automation: &AutomationInfo) -> String {
     let head = format!("Fix the failing automation “{}” ({}).", automation.name, automation.id.as_str());
     match automation.last_output.as_deref().map(str::trim).filter(|output| !output.is_empty()) {
         Some(output) => {
-            let skip = output.chars().count().saturating_sub(2000);
-            format!("{head}\n\nError:\n{}", output.chars().skip(skip).collect::<String>())
+            // Only the recent diagnostic is needed (including when the detail view builds its key bindings).
+            let start = output.char_indices().nth_back(1_999).map_or(0, |(at, _)| at);
+            format!("{head}\n\nError:\n{}", &output[start..])
         }
         None => head,
     }
@@ -247,7 +248,7 @@ pub fn expires(automation: &AutomationInfo, zone: Zone) -> Option<String> {
 
 /// The last output without the server's line naming the session a prompt went to, which the open view's key opens; none
 /// when nothing else is left.
-pub fn output(automation: &AutomationInfo) -> Option<String> {
+pub fn output(automation: &AutomationInfo) -> Option<&str> {
     let output = automation.last_output.as_deref()?.trim_end();
     let first = output.lines().next().unwrap_or_default();
     let delivered = first.strip_prefix("Prompted ses_").or_else(|| first.strip_prefix("Started subagent ses_"));
@@ -255,7 +256,7 @@ pub fn output(automation: &AutomationInfo) -> Option<String> {
         Some(id) if !id.contains(char::is_whitespace) => output.split_once('\n').map_or("", |(_, rest)| rest),
         _ => output,
     };
-    (!rest.trim().is_empty()).then(|| rest.to_owned())
+    (!rest.trim().is_empty()).then_some(rest)
 }
 /// "Dec 2, 10:00 AM".
 fn date_time(when: &DateTime) -> String {
@@ -312,18 +313,24 @@ fn cron_words(cron: &str) -> Option<Vec<String>> {
     let clock = |hour: u32, minute: u32| time(hour, minute).replace(":00", "");
     if let ([minute], [hour]) = (&minutes[..], &hours[..]) {
         let (at, short) = (time(*hour, *minute), clock(*hour, *minute));
-        return match (day, days) {
-            (Some(_), Some(_)) => None,
-            (Some(day), None) => Some(match months {
-                Some(every) => vec![
-                    format!("Every {every} months on day {day} at {at}"),
-                    format!("Every {every} months, {} at {short}", ordinal(day)),
-                    format!("Every {every} months"),
-                ],
-                None => vec![format!("Monthly on day {day} at {at}"), format!("Monthly, {} at {short}", ordinal(day))],
-            }),
-            (None, Some(days)) => Some(vec![format!("{days} at {at}"), format!("{days} at {short}")]),
-            (None, None) => Some(vec![format!("Every day at {at}")]),
+        return match (day, days, months) {
+            (Some(_), Some(_), _) => None,
+            (Some(day), None, Some(every)) => Some(vec![
+                format!("Every {every} months on day {day} at {at}"),
+                format!("Every {every} months, {} at {short}", ordinal(day)),
+                format!("Every {every} months"),
+            ]),
+            (Some(day), None, None) => {
+                Some(vec![format!("Monthly on day {day} at {at}"), format!("Monthly, {} at {short}", ordinal(day))])
+            }
+            (None, days, Some(every)) => {
+                // The month step still applies when there's no day-of-month.
+                let months = time::MONTHS.into_iter().step_by(every as usize).collect::<Vec<_>>().join(", ");
+                let days = days.as_deref().unwrap_or("Every day");
+                Some(vec![format!("{days} at {at} in {months}"), format!("{days} at {short} in {months}")])
+            }
+            (None, Some(days), None) => Some(vec![format!("{days} at {at}"), format!("{days} at {short}")]),
+            (None, None, None) => Some(vec![format!("Every day at {at}")]),
         };
     }
     if day.is_some() || months.is_some() {
@@ -631,6 +638,46 @@ pub(super) mod tests {
                 assert_eq!(named(words.strip_suffix(" at 9:00 AM").unwrap()), fired, "{field} -> {words}");
             }
         }
+    }
+
+    #[test]
+    fn month_steps_stay_visible_with_wildcard_day_of_month() {
+        let mut row = automation(&mut SplitMix64(17), 1);
+        for (cron, full, short) in [
+            (
+                "0 9 * */3 *",
+                "Every day at 9:00 AM in Jan, Apr, Jul, Oct",
+                "Every day at 9 AM in Jan, Apr, Jul, Oct",
+            ),
+            ("30 9 * */4 MON-FRI", "Weekdays at 9:30 AM in Jan, May, Sep", "Weekdays at 9:30 AM in Jan, May, Sep"),
+            ("0 9 * * *", "Every day at 9:00 AM", "Every day at 9:00 AM"),
+            ("*/5 9 * */3 *", "Cron */5 9 * */3 *", "Cron */5 9 * */3 *"),
+        ] {
+            row.trigger = AutomationTrigger::Cron(AutomationTriggerCron { cron: cron.into(), ..Default::default() });
+            assert_eq!(schedule(&row, Zone::Fixed(0)), full);
+            assert_eq!(schedule_in(&row, Zone::Fixed(0), 16), short);
+        }
+    }
+
+    #[test]
+    fn fix_prompt_keeps_the_exact_unicode_tail_of_the_trimmed_error() {
+        let mut rng = SplitMix64(13);
+        let mut row = automation(&mut rng, 7);
+        let head = format!("Fix the failing automation “{}” (aut_7).", row.name);
+        let tail = "я🦀\n中".repeat(500);
+        row.last_output = Some(format!("  {}old\n{tail}  \n", "ignored\n".repeat(100_000)));
+        assert_eq!(fix_prompt(&row), format!("{head}\n\nError:\n{tail}"));
+        for output in ["", "   \t", "  🦀 short\n"] {
+            row.last_output = Some(output.to_owned());
+            let expected = if output.trim().is_empty() {
+                head.clone()
+            } else {
+                format!("{head}\n\nError:\n{}", output.trim())
+            };
+            assert_eq!(fix_prompt(&row), expected);
+        }
+        row.last_output = None;
+        assert_eq!(fix_prompt(&row), head);
     }
 
     #[test]

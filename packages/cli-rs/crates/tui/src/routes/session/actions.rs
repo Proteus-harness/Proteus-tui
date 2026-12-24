@@ -1,6 +1,8 @@
 //! Session commands are global for palette and slash completion; their keyboard bindings are base-mode only.
 
-use std::io::Write;
+use std::{borrow::Cow, collections::HashMap, future::Future, io::Write};
+
+use futures_util::{StreamExt, stream};
 
 use opencode_api::client::Client;
 use opencode_api::generated::{
@@ -496,18 +498,48 @@ fn has_refs(prompt: &Value) -> bool {
         .is_some_and(|files| files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| media_hash(uri).is_some())))
 }
 
+fn media_read_plan<'a>(hashes: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<usize>) {
+    let mut slots = HashMap::new();
+    let mut unique = Vec::new();
+    let occurrences = hashes
+        .map(|hash| {
+            *slots.entry(hash).or_insert_with(|| {
+                let index = unique.len();
+                unique.push(hash.to_owned());
+                index
+            })
+        })
+        .collect();
+    (unique, occurrences)
+}
+
+/// Drop each encoded payload as soon as its last attachment has built a data URI.
+fn take_media<'a, E>(read: &'a mut [Result<String, E>], remaining: &mut [usize], slot: usize) -> Option<Cow<'a, str>> {
+    let data = read.get_mut(slot)?.as_mut().ok()?;
+    remaining[slot] -= 1;
+    if remaining[slot] == 0 {
+        Some(Cow::Owned(std::mem::take(data)))
+    } else {
+        Some(Cow::Borrowed(data.as_str()))
+    }
+}
+
+// An old message can point to many attachments. Keep only a few response bodies in flight,
+// and preserve request order because the attachment occurrences index this result.
+async fn collect_media_reads<T>(reads: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    const IN_FLIGHT: usize = 4;
+    stream::iter(reads).buffered(IN_FLIGHT).collect().await
+}
+
 /// Calls `then` with `prompt` once each of its `media:` files is read back into a `data:` URI (`restoredPromptInput`):
 /// a draft then keeps its bytes after the server releases the blob (an inbox cancel, or a committed revert), and the
 /// composer previews and resends it like a pasted image. A file the server no longer has (`FileNotFoundError`) is left
 /// out with a warning. Any other failed read may leave a file that still exists: a `strict` caller, which has changed
 /// nothing yet, stops instead, to retry (`usePromptRestore`); the others leave the file out too.
 pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl FnOnce(&Tui, Value) + 'static) {
-    let refs: Vec<String> = prompt["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|file| media_hash(file["uri"].as_str()?).map(str::to_owned))
-        .collect();
+    let (refs, occurrences) = media_read_plan(
+        prompt["files"].as_array().into_iter().flatten().filter_map(|file| media_hash(file["uri"].as_str()?)),
+    );
     if refs.is_empty() {
         return then(tui, prompt);
     }
@@ -521,7 +553,7 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
         }
     });
     tui.app.spawn(
-        futures_util::future::join_all(reads),
+        collect_media_reads(reads),
         bind!(tui, |tui, _, mut read: Vec<Result<String, opencode_api::error::Error>>| {
             let missing = |error: &opencode_api::error::Error| {
                 error.declared().is_some_and(|declared| declared.is::<FileNotFoundError>())
@@ -531,7 +563,7 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
                 tui.toasts.error(error.tui_message());
                 return;
             }
-            let message = match read.iter().filter(|read| read.is_err()).count() {
+            let message = match occurrences.iter().filter(|&&slot| read[slot].is_err()).count() {
                 0 => None,
                 1 => Some("An image in this message is no longer stored, so it can't be restored".to_owned()),
                 lost => Some(format!("{lost} images in this message are no longer stored, so they can't be restored")),
@@ -539,13 +571,19 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
             if let Some(message) = message {
                 tui.toasts.show(ToastOptions::new(Variant::Warning, message));
             }
-            read.reverse();
+            let mut remaining = vec![0; read.len()];
+            for &slot in &occurrences {
+                remaining[slot] += 1;
+            }
+            let mut occurrences = occurrences.into_iter();
             if let Some(files) = prompt["files"].as_array_mut() {
                 files.retain_mut(|file| {
                     if file["uri"].as_str().and_then(media_hash).is_none() {
                         return true;
                     }
-                    let Some(Ok(data)) = read.pop() else { return false };
+                    let Some(data) = occurrences.next().and_then(|slot| take_media(&mut read, &mut remaining, slot)) else {
+                        return false;
+                    };
                     let mime = file.as_object_mut().and_then(|file| file.remove("mime"));
                     let mime = mime.as_ref().and_then(Value::as_str).unwrap_or("application/octet-stream");
                     file["uri"] = Value::String(format!("data:{mime};base64,{data}"));
@@ -560,10 +598,24 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
 /// Join prompts with a blank line and shift mention ranges by the preceding cursor offset. The result opens in normal
 /// mode.
 fn append(mut prompt: Value, mut following: Value, end: u32) -> Value {
-    let text =
-        prompt["text"].as_str().filter(|text| !text.is_empty()).map_or_else(String::new, |text| format!("{text}\n\n"));
-    let offset = if text.is_empty() { 0 } else { end + 2 };
-    let mut merged = serde_json::json!({ "text": format!("{text}{}", following["text"].as_str().unwrap_or_default()) });
+    let take_text = |value: &mut Value| match value.get_mut("text") {
+        Some(Value::String(text)) => std::mem::take(text),
+        _ => String::new(),
+    };
+    let mut text = take_text(&mut prompt);
+    let following_text = take_text(&mut following);
+    let offset = if text.is_empty() {
+        text = following_text;
+        0
+    } else {
+        text.reserve_exact(2 + following_text.len());
+        text.push_str("\n\n");
+        text.push_str(&following_text);
+        drop(following_text);
+        end + 2
+    };
+    let mut merged = Value::Object(serde_json::Map::new());
+    merged["text"] = Value::String(text);
     for (key, range) in [("files", "mention"), ("agents", "mention"), ("skills", "mention"), ("pasted", "source")] {
         let before = prompt.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
         let after = following
@@ -615,13 +667,17 @@ pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
             if end > units.len() || units[start..end] != needle[..] {
                 continue;
             }
-            let found = (0..=units.len() - needle.len())
-                .any(|at| units[at..].starts_with(&needle) && cells(at) as usize == start);
-            if found {
+            // The supplied position already matches the needle in UTF-16. If that same occurrence
+            // also starts at the supplied cell, avoid remeasuring every earlier identical mention.
+            let start_cell = cells(start);
+            if start_cell as usize == start
+                || (0..=units.len() - needle.len())
+                    .any(|at| at != start && units[at..].starts_with(&needle) && cells(at) as usize == start)
+            {
                 continue;
             }
-            let (start, end) = (cells(start), cells(end));
-            part["mention"]["start"] = start.into();
+            let end = cells(end);
+            part["mention"]["start"] = start_cell.into();
             part["mention"]["end"] = end.into();
         }
     }
@@ -696,7 +752,15 @@ fn transcript(
     async move {
         let input = ExperimentalSessionExportInput { session_id: session, sanitize };
         let mut body: Value = client.json(Client::experimental_session_export_call(&input)?).await?;
-        Ok(body["data"].take())
+        // Keep the transfer payload as sent, but don't report success for a missing or malformed envelope.
+        let Some(data) = body.get_mut("data").filter(|data| {
+            data.get("info").is_some_and(Value::is_object) && data.get("messages").is_some_and(Value::is_array)
+        }) else {
+            return Err(opencode_api::error::Error::MalformedResponse(
+                "session export did not contain session info and messages".into(),
+            ));
+        };
+        Ok(data.take())
     }
 }
 
@@ -869,4 +933,49 @@ fn toast(tui: &Tui, message: Result<&str, &str>) {
         Err(message) => (Variant::Error, message),
     };
     tui.toasts.show(ToastOptions::new(variant, message));
+}
+
+#[cfg(test)]
+mod media_read_tests {
+    use std::cell::{Cell, RefCell};
+    use std::future::{Future, poll_fn};
+    use std::task::{Context, Poll, Waker};
+
+    use super::collect_media_reads;
+
+    #[test]
+    fn read_back_bounds_in_flight_media_and_preserves_order() {
+        let started = RefCell::new(Vec::new());
+        let released = Cell::new(false);
+        let reads = (0..12).map(|index| {
+            let mut first = true;
+            let (started, released) = (&started, &released);
+            poll_fn(move |cx| {
+                if first {
+                    started.borrow_mut().push(index);
+                    first = false;
+                }
+                if released.get() {
+                    Poll::Ready(index)
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+        });
+        let mut all = std::pin::pin!(collect_media_reads(reads));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..12 {
+            assert!(all.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(*started.borrow(), [0, 1, 2, 3]);
+        released.set(true);
+        for _ in 0..12 {
+            if let Poll::Ready(result) = all.as_mut().poll(&mut cx) {
+                assert_eq!(result, (0..12).collect::<Vec<_>>());
+                return;
+            }
+        }
+        panic!("the released reads did not complete");
+    }
 }

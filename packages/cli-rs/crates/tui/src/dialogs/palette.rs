@@ -166,25 +166,26 @@ impl Lookup for Palette {
 }
 
 impl Palette {
-    fn matched_session(&self, tui: &Tui, filter: &str) -> Option<SessionInfo> {
-        let id = session_id(tui, filter)?;
-        if let Some(local) = tui.data.read(|store| store.session(&id).cloned()) {
-            return Some(local);
-        }
-        self.state.borrow().matched.as_ref().filter(|session| session.id == id).cloned()
-    }
-
     fn session_option(&self, filter: &str) -> Option<SelectOption<String>> {
         let tui = self.tui.upgrade()?;
-        let session = self.matched_session(&tui, filter)?;
-        let label = tui.data.read(|store| session_label(&session, store.project(&session.project_id)));
-        let kind = if session.time.archived.is_some() { "Archived session" } else { "Session" };
+        let id = session_id(&tui, filter)?;
+        let (title, label, kind, location) = tui.data.read(|store| {
+            let cached;
+            let session = if let Some(session) = store.session(&id) {
+                session
+            } else {
+                cached = self.state.borrow();
+                cached.matched.as_ref().filter(|session| session.id == id)?
+            };
+            let label = session_label(session, store.project(&session.project_id));
+            let kind = if session.time.archived.is_some() { "Archived session" } else { "Session" };
+            Some((title(session), label, kind, Location::from(&session.location)))
+        })?;
         let search_footer =
             if label.is_empty() { kind.to_owned() } else { format!("{kind} · {}", select::truncate(&label, 30)) };
-        let id = session.id.clone();
-        let location = Location::from(&session.location);
+        let value = format!("session:{}", id.0);
         let weak = tui.weak();
-        let mut option = SelectOption::new(title(&session), format!("session:{}", session.id.0))
+        let mut option = SelectOption::new(title, value)
             .category("Session")
             .search_text(filter.trim())
             .on_select(move |_: &Dialogs| {

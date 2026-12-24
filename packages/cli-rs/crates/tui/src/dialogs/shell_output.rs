@@ -21,9 +21,10 @@ const END: i64 = 9_007_199_254_740_991;
 pub fn show(tui: &Tui, shell: ShellInfo, location: Location) {
     let weak = tui.weak();
     let phase = ShellPhase::from_info(&shell);
+    let finalized = shell.time.completed.is_some();
     let ShellInfo { id, command, .. } = shell;
     tui.dialogs.replace(
-        move |cx| build(&weak, cx, &id, &command, phase, location.clone()),
+        move |cx| build(&weak, cx, &id, &command, (phase, finalized), location.clone()),
         None,
         DialogOptions::new(DialogSize::XLarge).key("shell-output"),
     );
@@ -37,6 +38,7 @@ struct Poll {
     command: String,
     location: Location,
     phase: Cell<ShellPhase>,
+    finalized: Cell<bool>,
     output: RefCell<Option<String>>,
     omitted: Cell<bool>,
     error: RefCell<String>,
@@ -48,6 +50,7 @@ struct Poll {
     note: Text,
     text: Text,
     failure: Text,
+    painted: RefCell<Option<(ShellPhase, bool, String)>>,
     scroll: ScrollBox,
     foot: View,
 }
@@ -76,6 +79,14 @@ impl ShellPhase {
         }
     }
 
+    fn same_caption(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Running, Self::Running) | (Self::Timeout, Self::Timeout) | (Self::Killed, Self::Killed) => true,
+            (Self::Exited(a), Self::Exited(b)) => a.map(f64::to_bits) == b.map(f64::to_bits),
+            _ => false,
+        }
+    }
+
     fn caption(self) -> String {
         match self {
             Self::Running => "Running".to_owned(),
@@ -99,7 +110,7 @@ fn build(
     cx: &Rc<DialogCx>,
     id: &ShellID,
     command: &str,
-    phase: ShellPhase,
+    (phase, finalized): (ShellPhase, bool),
     location: Location,
 ) -> View {
     let app = &cx.app;
@@ -141,6 +152,7 @@ fn build(
         command: command.to_owned(),
         location,
         phase: Cell::new(phase),
+        finalized: Cell::new(finalized),
         output: RefCell::new(None),
         omitted: Cell::new(false),
         error: RefCell::new(String::new()),
@@ -152,6 +164,7 @@ fn build(
         note,
         text,
         failure,
+        painted: RefCell::default(),
         scroll: scroll.clone(),
         foot: View::new(app),
     });
@@ -216,21 +229,25 @@ fn build(
 
 impl Poll {
     /// Reads once, then schedules the next read: at once while pages remain, after a second once caught up, and never
-    /// after the shell is gone.
+    /// after the shell is gone or its final output has been displayed.
     fn poll(self: &Rc<Self>) {
         let Some(tui) = self.tui.upgrade() else { return };
         let client = tui.data.client().clone();
         let running = matches!(self.phase.get(), ShellPhase::Running);
         let future = load(client, self.id.clone(), self.location.directory.clone(), running, self.cursor.get());
-        let poll = self.clone();
+        // The close disposer owns the mounted dialog. Pending I/O must not retain its widgets or output.
+        let poll = Rc::downgrade(self);
         tui.app.spawn(future, move |cx, result| {
+            let Some(poll) = poll.upgrade() else { return };
             if poll.disposed.get() {
                 return;
             }
-            let (more, missing, output_changed) = match result {
+            let (more, done, output_changed) = match result {
                 Ok(loaded) => {
+                    let caught_up = loaded.page.cursor >= loaded.page.size;
                     let (more, output_changed) = poll.apply(loaded);
-                    (more, false, output_changed)
+                    let done = caught_up && poll.finalized.get() && !matches!(poll.phase.get(), ShellPhase::Running);
+                    (more, done, output_changed)
                 }
                 Err(error) => {
                     let missing = error.reason() == "ShellNotFoundError";
@@ -243,18 +260,23 @@ impl Poll {
                 }
             };
             poll.render(output_changed);
-            if missing {
+            if done {
                 return;
             }
-            let next = poll.clone();
+            let next = Rc::downgrade(&poll);
             let delay = if more { Duration::ZERO } else { Duration::from_secs(1) };
-            poll.timer.set(Some(cx.set_timeout(delay, move |_| next.poll())));
+            poll.timer.set(Some(cx.set_timeout(delay, move |_| {
+                if let Some(next) = next.upgrade().filter(|next| !next.disposed.get()) {
+                    next.poll();
+                }
+            })));
         });
     }
 
     /// Takes a load in; reports whether more output is waiting and whether the text needs rebuilding.
     fn apply(&self, loaded: Loaded) -> (bool, bool) {
         if let Some(info) = loaded.info {
+            self.finalized.set(info.time.completed.is_some());
             self.phase.set(ShellPhase::from_info(&info));
         }
         if let Some(start) = loaded.start {
@@ -267,12 +289,8 @@ impl Poll {
         let changed = output.is_none() || !loaded.page.output.is_empty();
         if changed {
             let next = output.get_or_insert_with(String::new);
-            next.push_str(&loaded.page.output);
-            // The tail limit counts UTF-16 units but must not split a character.
-            let tail = text_boundary::tail(next, PAGE_BYTES as usize);
-            if tail.len() < next.len() {
+            if append_tail(next, &loaded.page.output, PAGE_BYTES as usize) {
                 self.omitted.set(true);
-                *next = tail.to_owned();
             }
         }
         self.error.borrow_mut().clear();
@@ -280,8 +298,26 @@ impl Poll {
     }
 
     fn render(&self, output_changed: bool) {
-        self.status.set_text(self.phase.get().caption());
-        self.note.visible(self.omitted.get());
+        let (phase, omitted) = (self.phase.get(), self.omitted.get());
+        let error = self.error.borrow();
+        let metadata_changed = {
+            let mut painted = self.painted.borrow_mut();
+            if painted.as_ref().is_some_and(|(shown_phase, shown_omitted, shown_error)| {
+                shown_phase.same_caption(phase) && *shown_omitted == omitted && shown_error == error.as_str()
+            }) {
+                false
+            } else {
+                self.status.set_text(phase.caption());
+                self.note.visible(omitted);
+                self.failure.set_text(error.as_str());
+                self.failure.visible(!error.is_empty());
+                *painted = Some((phase, omitted, error.clone()));
+                true
+            }
+        };
+        if !output_changed && !metadata_changed {
+            return;
+        }
         if output_changed {
             let text = self.shown();
             self.text.set_text(if !text.is_empty() {
@@ -292,9 +328,6 @@ impl Poll {
                 "No captured output. Output redirected to files is not shown here.".to_owned()
             });
         }
-        let error = self.error.borrow();
-        self.failure.set_text(error.as_str());
-        self.failure.visible(!error.is_empty());
         if let Some(tui) = self.tui.upgrade() {
             tui.app.request_redraw();
         }
@@ -351,6 +384,32 @@ impl Poll {
             FooterProps { primary: [vec![follow], copies.to_vec()].concat(), ..FooterProps::default() },
         ));
     }
+}
+
+/// Keep only the bounded tail, without ever growing the buffer to hold both full pages.
+fn append_tail(buffer: &mut String, page: &str, limit: usize) -> bool {
+    if buffer.len().saturating_add(page.len()) <= limit {
+        buffer.push_str(page);
+        return false;
+    }
+    if buffer.is_empty() {
+        let tail = text_boundary::tail(page, limit);
+        buffer.push_str(tail);
+        return tail.len() != page.len();
+    }
+    let page_units = if page.is_ascii() { page.len() } else { page.encode_utf16().count() };
+    let Some(left) = limit.checked_sub(page_units) else {
+        buffer.clear();
+        buffer.push_str(text_boundary::tail(page, limit));
+        return true;
+    };
+    let old = text_boundary::tail(buffer, left);
+    let drop = buffer.len() - old.len();
+    if drop != 0 {
+        buffer.drain(..drop);
+    }
+    buffer.push_str(page);
+    drop != 0
 }
 
 async fn load(

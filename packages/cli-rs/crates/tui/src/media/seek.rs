@@ -126,7 +126,7 @@ pub struct TransportInner {
     tier: Cell<u32>,
     scrub: Cell<Option<f64>>,
     seeker: Rc<Throttle>,
-    changed: RefCell<Vec<Rc<dyn Fn()>>>,
+    changed: RefCell<Rc<Vec<Rc<dyn Fn()>>>>,
 }
 
 impl Transport {
@@ -157,7 +157,7 @@ impl Transport {
 
     /// Calls `changed` after each change of the state.
     pub fn on_change(&self, changed: impl Fn() + 'static) {
-        self.0.changed.borrow_mut().push(Rc::new(changed));
+        Rc::make_mut(&mut self.0.changed.borrow_mut()).push(Rc::new(changed));
     }
 
     /// Follows `video`, which opened `path` with `info`, and applies `start`: its time, and paused unless it plays.
@@ -273,8 +273,9 @@ impl Transport {
 
 impl TransportInner {
     fn notify(&self) {
-        let changed: Vec<_> = self.changed.borrow().clone();
-        for changed in changed {
+        // Keep a stable snapshot for callbacks that register another listener.
+        let changed = self.changed.borrow().clone();
+        for changed in changed.iter() {
             changed();
         }
     }
@@ -443,7 +444,16 @@ pub struct SeekBar {
     hover: Cell<Option<u16>>,
     resume: Cell<bool>,
     theme: RefCell<Theme>,
-    painted: RefCell<Vec<(String, Color)>>,
+    painted: Cell<Option<BarPaint>>,
+}
+
+/// Cell-level inputs; the theme invalidates the key separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BarPaint {
+    width: u16,
+    head: u16,
+    marker: Option<u16>,
+    scrubbing: bool,
 }
 
 impl SeekBar {
@@ -458,7 +468,7 @@ impl SeekBar {
             hover: Cell::new(None),
             resume: Cell::new(false),
             theme: RefCell::new(tui.page()),
-            painted: RefCell::default(),
+            painted: Cell::new(None),
         });
         let weak = Rc::downgrade(&bar);
         bar.root.on_resize(move |_, rect| {
@@ -484,7 +494,7 @@ impl SeekBar {
 
     fn restyle(&self, theme: &Theme) {
         *self.theme.borrow_mut() = theme.clone();
-        self.painted.borrow_mut().clear();
+        self.painted.set(None);
     }
 
     fn column(&self, x: u16) -> u16 {
@@ -550,37 +560,40 @@ impl SeekBar {
         let transport = &self.transport;
         let duration = transport.duration();
         let head = head(transport.position(), width, duration);
+        let scrubbing = transport.scrubbing().is_some();
+        let marker = self.hover.get().filter(|&cell| !scrubbing && cell < width && cell != head);
+        let paint = BarPaint { width, head, marker, scrubbing: width > 0 && scrubbing };
+        if self.painted.get() == Some(paint) {
+            return;
+        }
+        self.painted.set(Some(paint));
         let theme = self.theme.borrow();
         let formfield = theme.text.formfield;
-        let scrubbing = transport.scrubbing().is_some();
-        let marker = if scrubbing { None } else { self.hover.get() };
         let segments = [
             ("━", formfield.selected, 0, head),
             ("●", if scrubbing { formfield.pressed } else { formfield.focused }, head, head + 1),
             ("─", theme.text.muted, head + 1, width),
         ];
-        let mut runs: Vec<(String, Color)> = Vec::new();
+        let mut spans: Vec<Span<'static>> = Vec::new();
         if width > 0 {
             for (cell, fg, from, to) in segments {
                 let (from, to) = (from.min(width), to.min(width));
-                let run = |from: u16, to: u16| (cell.repeat(usize::from(to.saturating_sub(from))), fg);
-                match marker.filter(|marker| *marker != head && *marker >= from && *marker < to) {
-                    Some(marker) => {
-                        runs.push(run(from, marker));
-                        runs.push(("│".into(), formfield.hovered));
-                        runs.push(run(marker + 1, to));
+                let mut run = |from: u16, to: u16, glyph: &str, color: Color| {
+                    if from < to {
+                        spans.push(Span::styled(glyph.repeat(usize::from(to - from)), Style::new().fg(color)));
                     }
-                    None => runs.push(run(from, to)),
+                };
+                match marker.filter(|&marker| marker >= from && marker < to) {
+                    Some(marker) => {
+                        run(from, marker, cell, fg);
+                        run(marker, marker + 1, "│", formfield.hovered);
+                        run(marker + 1, to, cell, fg);
+                    }
+                    None => run(from, to, cell, fg),
                 }
             }
         }
-        runs.retain(|run| !run.0.is_empty());
-        if *self.painted.borrow() != runs {
-            let spans: Vec<Span<'static>> =
-                runs.iter().map(|(text, fg)| Span::styled(text.clone(), Style::new().fg(*fg))).collect();
-            self.text.set_text(spans);
-            *self.painted.borrow_mut() = runs;
-        }
+        self.text.set_text(spans);
     }
 }
 

@@ -39,6 +39,23 @@ impl FindPartKey {
     }
 }
 
+/// Borrowed transcript key used during a store scan, promoted only when retained.
+pub(super) struct FindPartRef<'a> {
+    message_id: &'a str,
+    part: FindPartId,
+}
+
+impl FindPartRef<'_> {
+    pub(super) fn into_key(self) -> FindPartKey {
+        FindPartKey { message_id: self.message_id.to_owned(), part: self.part }
+    }
+
+    pub(super) fn copy_into(self, key: &mut FindPartKey) {
+        self.message_id.clone_into(&mut key.message_id);
+        key.part = self.part;
+    }
+}
+
 /// A user prompt, assistant text part, or compaction summary in transcript order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindPart {
@@ -166,12 +183,12 @@ pub fn find_ranges(text: &str, pattern: Option<&FindPattern>) -> Vec<FindRange> 
 /// reasoning or tool output.
 pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
     let mut parts = Vec::new();
-    visit_parts(specs, lookup, |key, text, markdown| parts.push(FindPart { key, text: text.to_owned(), markdown }));
+    visit_parts(specs, lookup, |key, text, markdown| parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown }));
     parts
 }
 
 /// Visit the source in place. Only a caller that needs to keep a part past the store read must copy it.
-pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl FnMut(FindPartKey, &str, bool)) {
+pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl FnMut(FindPartRef<'_>, &str, bool)) {
     // Text ordinals usually increase within one assistant message. Resume at the
     // previous part instead of scanning from the first item for every ordinal.
     let mut current = None;
@@ -183,7 +200,7 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                 let Some(message) = lookup.get(*key) else { continue };
                 match message {
                     SessionMessageInfo::User(user) if !user.text.is_empty() => {
-                        visit(FindPartKey::message(&user.id.0), &user.text, false);
+                        visit(FindPartRef { message_id: &user.id.0, part: FindPartId::Message }, &user.text, false);
                     }
                     SessionMessageInfo::Compaction(compaction) => {
                         let text = match compaction {
@@ -194,7 +211,7 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                             _ => "",
                         };
                         if !text.is_empty() {
-                            visit(FindPartKey::message(message.id()), text, true);
+                            visit(FindPartRef { message_id: message.id(), part: FindPartId::Message }, text, true);
                         }
                     }
                     _ => {}
@@ -218,7 +235,7 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                 next = *ordinal + 1;
                 let trimmed = text.text.trim();
                 if !trimmed.is_empty() {
-                    visit(FindPartKey::text(&assistant.id.0, *ordinal), trimmed, true);
+                    visit(FindPartRef { message_id: &assistant.id.0, part: FindPartId::Text(*ordinal) }, trimmed, true);
                 }
             }
             _ => {}
@@ -279,6 +296,15 @@ fn paint_ranges<T: Clone>(
     let ordered = ranges.is_sorted_by_key(|range| range.start);
     let mut remaining = ranges.iter().enumerate().peekable();
     let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
+    let paint = |piece: &mut T, index| {
+        let style = &mut text(piece).style;
+        if current == Some(first_occurrence + index) {
+            style.fg = Some(theme.find.text.current);
+            style.bg = Some(theme.find.background.current);
+        } else {
+            style.bg = Some(theme.find.background.r#match);
+        }
+    };
     let mut offset = 0usize;
     for mut span in spans {
         let start = offset;
@@ -289,7 +315,12 @@ fn paint_ranges<T: Clone>(
             .take_while(|(_, range)| !ordered || range.start < offset)
             .filter(|(_, range)| range.start < offset && range.end > start)
             .peekable();
-        if covering.peek().is_none() {
+        let Some(&(index, range)) = covering.peek() else {
+            out.push(span);
+            continue;
+        };
+        if start < offset && range.start <= start && range.end >= offset && covering.clone().nth(1).is_none() {
+            paint(&mut span, index);
             out.push(span);
             continue;
         }
@@ -309,13 +340,7 @@ fn paint_ranges<T: Clone>(
             }
             if cut_end > cut_start {
                 let mut piece = slice(cut_start, cut_end);
-                let style = &mut text(&mut piece).style;
-                if current == Some(first_occurrence + index) {
-                    style.fg = Some(theme.find.text.current);
-                    style.bg = Some(theme.find.background.current);
-                } else {
-                    style.bg = Some(theme.find.background.r#match);
-                }
+                paint(&mut piece, index);
                 out.push(piece);
             }
             pos = cut_end;
@@ -369,13 +394,12 @@ fn wrapped_line_row(line: &str, target: usize, max_width: usize) -> u32 {
             }
         } else {
             while index < line.len() && bytes[index] != b' ' && bytes[index] != b'\t' {
-                let ch = line[index..].chars().next().expect("non-empty slice");
-                index += ch.len_utf8();
+                // ASCII delimiters cannot occur inside a UTF-8 code point.
+                index += 1;
             }
         }
         let token = &line[token_start..index];
-        let token_width: usize = token.chars().map(char_width).sum();
-        if !is_space && col > 0 && col + token_width > max_width {
+        if !is_space && col > 0 && !token_fits(token, col, max_width) {
             row += 1;
             col = 0;
         }
@@ -396,6 +420,18 @@ fn wrapped_line_row(line: &str, target: usize, max_width: usize) -> u32 {
         }
     }
     row
+}
+
+// Once a token exceeds the remaining width, its total width cannot affect this break.
+fn token_fits(token: &str, col: usize, max_width: usize) -> bool {
+    let Some(mut remaining) = max_width.checked_sub(col) else { return false };
+    for ch in token.chars() {
+        let Some(next) = remaining.checked_sub(char_width(ch)) else {
+            return false;
+        };
+        remaining = next;
+    }
+    true
 }
 
 fn char_width(ch: char) -> usize {

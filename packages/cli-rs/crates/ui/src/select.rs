@@ -353,6 +353,7 @@ struct State<T> {
 struct Inner<T> {
     cx: Rc<DialogCx>,
     props: SelectProps<T>,
+    closed: Cell<bool>,
     state: RefCell<State<T>>,
     input: Option<Input>,
     body: View,
@@ -410,7 +411,9 @@ type Look<'a, T> = (&'a SelectOption<T>, Option<&'a str>, Option<&'a str>);
 impl<T: PartialEq> Row<T> {
     // Whether this row's outer view (its details and mouse handler) can be kept for `option`.
     fn same_shell(&self, option: &SelectOption<T>) -> bool {
-        self.option.value == option.value && self.option.details == option.details
+        self.option.value == option.value
+            && self.option.category == option.category
+            && self.option.details == option.details
     }
 
     // Whether this row draws `look` as a new row would. Gutters are compared by identity.
@@ -477,6 +480,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
     let inner = Rc::new(Inner {
         cx: cx.clone(),
         props,
+        closed: Cell::new(false),
         state: RefCell::new(State {
             filter: String::new(),
             selected: 0,
@@ -511,7 +515,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
     });
     // The dialog owns the select; handlers hold weak references.
     let owner = inner.clone();
-    cx.on_close(opentui::keymap::Disposer::new(move || drop(owner)));
+    cx.on_close(opentui::keymap::Disposer::new(move || owner.closed.set(true)));
     let handle = Select(inner);
     handle.recompute((handle.0.props.options)(""));
     handle.focus_initial();
@@ -764,19 +768,24 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     /// [`Self::index_of`] for a list that shows a value in several categories, such as a model under Recent and
     /// under its provider: the copy in `category` where there is one.
     fn index_in(&self, value: &T, category: Option<&str>) -> Option<usize> {
+        self.lookup_row(value, category, true)
+    }
+
+    fn lookup_row(&self, value: &T, category: Option<&str>, fallback: bool) -> Option<usize> {
         let state = self.0.state.borrow();
         let mut first = None;
-        let mut preferred = None;
         for (at, &index) in state.flat.iter().enumerate() {
             let option = &state.filtered[index];
             if option.value == *value {
-                first.get_or_insert(at);
-                if preferred.is_none() && option.category.as_deref() == category {
-                    preferred = Some(at);
+                if option.category.as_deref() == category {
+                    return Some(at);
+                }
+                if fallback {
+                    first.get_or_insert(at);
                 }
             }
         }
-        preferred.or(first)
+        first
     }
 
     fn count(&self) -> usize {
@@ -832,18 +841,10 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             }
         };
         let flatten = props.search.is_some() || (props.flat && !filter.is_empty());
-        let grouped: Vec<(String, Vec<usize>)> = if flatten {
-            if filtered.is_empty() { Vec::new() } else { vec![(String::new(), (0..filtered.len()).collect())] }
+        let grouped = if flatten {
+            if filtered.is_empty() { Vec::new() } else { vec![("", (0..filtered.len()).collect())] }
         } else {
-            let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-            for (index, option) in filtered.iter().enumerate() {
-                let category = option.category.as_deref().unwrap_or_default();
-                match groups.iter_mut().find(|(name, _)| *name == category) {
-                    Some((_, members)) => members.push(index),
-                    None => groups.push((category.to_owned(), vec![index])),
-                }
-            }
-            groups
+            grouped_indices(filtered.iter().map(|option| option.category.as_deref().unwrap_or_default()))
         };
         let mut flat = Vec::with_capacity(filtered.len());
         let (mut starts, mut tops) = (Vec::with_capacity(filtered.len() + 1), Vec::with_capacity(filtered.len()));
@@ -863,7 +864,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 rows += 1 + filtered[index].details.len() as u32;
                 flat.push(index);
             }
-            sections.push((category, first));
+            sections.push((category.to_owned(), first));
         }
         starts.push(y);
         state.rows = rows;
@@ -1357,7 +1358,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     // Matches the rows to the options near the view: a row whose option draws the same stays untouched; one whose outer
-    // view matches (same value and details, as when a filter flips a list between grouped and flat) stays mounted and
+    // view matches (same value, category and details) stays mounted and
     // only rebuilds its line. The list's children are put in order again only when the rows or categories changed.
     fn sync_rows(&self, state: &State<T>) {
         let cx = &self.0.cx;
@@ -1499,42 +1500,42 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     fn row_mouse(&self, row: &View, value: T, category: Option<String>) {
         row.mouse_pointer(MousePointer::POINTER).on_mouse(bind!(self.0, |inner, _cx, event| {
             let select = Select(inner);
-            if select.props().locked {
+            if select.0.closed.get() || select.props().locked {
                 return;
             }
-            let index = select.index_in(&value, category.as_deref());
-            match event.kind {
-                // TS also selects the row on press. Here the press leaves the rows alone: rebuilding them would
-                // detach the widget the release goes to, and the release selects the row anyway.
-                MouseEventKind::Moved => {
-                    let Some(index) = index else { return };
-                    if index == select.0.state.borrow().selected {
-                        return;
-                    }
-                    let app = select.0.cx.app.clone();
-                    app.defer(move |_cx| select.move_index(index, false, true));
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    let Some(index) = index else { return };
-                    let option = {
-                        let state = select.0.state.borrow();
-                        state.filtered[state.flat[index]].clone()
-                    };
-                    let app = select.0.cx.app.clone();
-                    app.defer(move |_cx| {
-                        select.move_index(index, false, true);
-                        select.0.by_input.set(true);
-                        if let Some(run) = &option.on_select {
-                            run(&select.0.cx.dialogs);
-                        }
-                        if let Some(on_select) = &select.props().on_select {
-                            on_select(&option);
-                        }
-                    });
-                }
-                _ => {}
+            // Keep the row mounted from press to release. A later refresh may reorder or remove it.
+            let submit = match event.kind {
+                MouseEventKind::Moved => false,
+                MouseEventKind::Up(MouseButton::Left) => true,
+                _ => return,
+            };
+            if !submit
+                && select.lookup_row(&value, category.as_deref(), false) == Some(select.0.state.borrow().selected)
+            {
+                return;
             }
+            let (value, category) = (value.clone(), category.clone());
+            select.0.cx.app.defer(bind!(select.0, |inner, _cx| {
+                Select(inner).activate_row(&value, category.as_deref(), submit)
+            }));
         }));
+    }
+
+    fn activate_row(&self, value: &T, category: Option<&str>, submit: bool) {
+        if self.0.closed.get() || self.props().locked {
+            return;
+        }
+        // Unlike keyboard selection, a pointer event must not fall back to another copy.
+        let Some(index) = self.lookup_row(value, category, false) else { return };
+        if !submit && index == self.0.state.borrow().selected {
+            return;
+        }
+        self.move_index(index, false, true);
+        if submit && !self.0.closed.get() && self.selected().is_some_and(|option| {
+            &option.value == value && option.category.as_deref() == category
+        }) {
+            self.submit(true);
+        }
     }
 
     fn render_footer(&self) {
@@ -1637,6 +1638,67 @@ fn look<T>(option: &SelectOption<T>, flattened: bool) -> Look<'_, T> {
     (option, description, footer)
 }
 
+/// Groups nonflat result rows in first-category order and preserves each group's row order.
+fn grouped_indices<'a>(categories: impl Iterator<Item = &'a str>) -> Vec<(&'a str, Vec<usize>)> {
+    const SCAN_GROUPS: usize = 32;
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut categories = categories.enumerate();
+    // Keep the common few-category dialog free of hash allocation and lookup.
+    for (index, category) in categories.by_ref() {
+        if let Some((_, members)) = groups.iter_mut().find(|(name, _)| *name == category) {
+            members.push(index);
+        } else {
+            groups.push((category, vec![index]));
+            if groups.len() == SCAN_GROUPS {
+                break;
+            }
+        }
+    }
+    let Some(first) = categories.next() else { return groups };
+    let mut positions: HashMap<_, _> = groups.iter().enumerate().map(|(i, (name, _))| (*name, i)).collect();
+    for (index, category) in std::iter::once(first).chain(categories) {
+        let group = *positions.entry(category).or_insert_with(|| {
+            groups.push((category, Vec::new()));
+            groups.len() - 1
+        });
+        groups[group].1.push(index);
+    }
+    groups
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::grouped_indices;
+
+    #[test]
+    fn groups_keep_first_category_position_and_original_row_order() {
+        let categories = ["B", "A", "", "A", "C", "D", "E", "F", "G", "H", "B", "", "I", "H"];
+        assert_eq!(
+            grouped_indices(categories.into_iter()),
+            [
+                ("B", vec![0, 10]),
+                ("A", vec![1, 3]),
+                ("", vec![2, 11]),
+                ("C", vec![4]),
+                ("D", vec![5]),
+                ("E", vec![6]),
+                ("F", vec![7]),
+                ("G", vec![8]),
+                ("H", vec![9, 13]),
+                ("I", vec![12]),
+            ]
+        );
+        assert_eq!(grouped_indices(["A", "A", ""].into_iter()), [("A", vec![0, 1]), ("", vec![2])]);
+        assert!(grouped_indices(std::iter::empty()).is_empty());
+        let labels: Vec<_> = (0..64).map(|n| n.to_string()).collect();
+        let categories = labels.iter().chain(labels.iter().rev()).map(String::as_str);
+        assert_eq!(
+            grouped_indices(categories),
+            labels.iter().enumerate().map(|(i, label)| (label.as_str(), vec![i, 127 - i])).collect::<Vec<_>>()
+        );
+    }
+}
+
 fn breaks(text: &str) -> u32 {
     text.matches('\n').count() as u32
 }
@@ -1646,18 +1708,14 @@ fn breaks(text: &str) -> u32 {
 fn option_rows<T>((option, description, footer): Look<'_, T>) -> u32 {
     let title = match &option.title_spans {
         Some(spans) => spans.iter().map(|(part, _)| breaks(part)).sum(),
-        // The title as `shown_title` cuts it, counted in place.
         None => {
-            let (count, width) = (option.title.chars().count(), option.title_width.unwrap_or(61));
-            let kept = width.saturating_sub(1);
-            let chars = option.title.chars();
-            let is_break = |c: &char| *c == '\n';
-            (match option.truncate {
-                _ if count <= width => chars.filter(is_break).count(),
-                Truncate::None => chars.filter(is_break).count(),
-                Truncate::Left => chars.skip(count - kept).filter(is_break).count(),
-                Truncate::Right => chars.take(kept).filter(is_break).count(),
-            }) as u32
+            let width = option.title_width.unwrap_or(61);
+            let title = match option.truncate {
+                Truncate::None => option.title.as_str(),
+                Truncate::Left => title_edge(&option.title, width, true).unwrap_or(&option.title),
+                Truncate::Right => title_edge(&option.title, width, false).unwrap_or(&option.title),
+            };
+            breaks(title)
         }
     };
     let description = match &option.description_spans {
@@ -1779,23 +1837,71 @@ pub fn move_wrap(selected: usize, count: usize, delta: i64) -> usize {
     next as usize
 }
 
+/// The visible text before adding an ellipsis, or `None` if the text fits.
+fn title_edge(text: &str, len: usize, keep_end: bool) -> Option<&str> {
+    if text.len() <= len {
+        return None;
+    }
+    if len == 0 {
+        return Some("");
+    }
+    let mut chars = text.char_indices();
+    if keep_end {
+        let (at, ch) = chars.nth_back(len - 1)?;
+        chars.next_back()?;
+        Some(&text[at + ch.len_utf8()..])
+    } else {
+        let (at, _) = chars.nth(len - 1)?;
+        chars.next()?;
+        Some(&text[..at])
+    }
+}
+
 /// `Locale.truncate`, counting characters.
 pub fn truncate(text: &str, len: usize) -> String {
-    if text.chars().count() <= len {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(len.saturating_sub(1)).collect();
-    kept + "…"
+    let Some(kept) = title_edge(text, len, false) else { return text.to_owned() };
+    let mut shown = String::with_capacity(kept.len() + '…'.len_utf8());
+    shown.push_str(kept);
+    shown.push('…');
+    shown
 }
 
 /// `Locale.truncateLeft`, counting characters.
 pub fn truncate_left(text: &str, len: usize) -> String {
-    let count = text.chars().count();
-    if count <= len {
-        return text.to_owned();
+    let Some(kept) = title_edge(text, len, true) else { return text.to_owned() };
+    let mut shown = String::with_capacity(kept.len() + '…'.len_utf8());
+    shown.push('…');
+    shown.push_str(kept);
+    shown
+}
+
+#[cfg(test)]
+mod title_edge_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_titles_keep_utf8_edges_and_exact_visible_breaks() {
+        let options = ["", "a\n", "行📎\nè\u{301}", "\n\n\n📎\n\n", "short", "данные\n日本語"];
+        for text in options {
+            for width in 0..9 {
+                let fits = text.chars().count() <= width;
+                let expected_left = if fits {
+                    text.to_owned()
+                } else {
+                    format!("…{}", text.chars().skip(text.chars().count() - width.saturating_sub(1)).collect::<String>())
+                };
+                let expected_right = if fits {
+                    text.to_owned()
+                } else {
+                    format!("{}…", text.chars().take(width.saturating_sub(1)).collect::<String>())
+                };
+                assert_eq!(truncate(text, width), expected_right);
+                assert_eq!(truncate_left(text, width), expected_left);
+                assert_eq!(breaks(title_edge(text, width, false).unwrap_or(text)), breaks(&expected_right));
+                assert_eq!(breaks(title_edge(text, width, true).unwrap_or(text)), breaks(&expected_left));
+            }
+        }
     }
-    let kept: String = text.chars().skip(count - len.saturating_sub(1)).collect();
-    format!("…{kept}")
 }
 
 /// `Locale.truncateMiddle`, counting characters.

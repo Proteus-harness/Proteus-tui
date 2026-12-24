@@ -606,12 +606,12 @@ impl Transcript {
     /// Searchable transcript parts across all loaded rows (mounted and unmounted) in transcript order.
     pub fn find_parts(&self, tui: &Tui) -> Vec<FindPart> {
         let mut parts = Vec::new();
-        self.visit_find_parts(tui, |key, text, markdown| parts.push(FindPart { key, text: text.to_owned(), markdown }));
+        self.visit_find_parts(tui, |key, text, markdown| parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown }));
         parts
     }
 
     /// The callback runs inside the store read. No parser, plugin or mounting calls here.
-    pub(in crate::routes::session) fn visit_find_parts(&self, tui: &Tui, visit: impl FnMut(FindPartKey, &str, bool)) {
+    pub(in crate::routes::session) fn visit_find_parts(&self, tui: &Tui, visit: impl FnMut(find::FindPartRef<'_>, &str, bool)) {
         let Some(session) = self.session() else { return };
         let specs = self.0.model.borrow().specs.clone();
         tui.data.read(|state| find::visit_parts(&specs, Visible::of(state, &session).lookup, visit))
@@ -690,16 +690,13 @@ impl Transcript {
 
     /// Drops all off-window rows pinned by Find.
     pub fn clear_find_pinned(&self, tui: &Tui) {
-        if self.0.find_pinned_keys.borrow().is_empty() && self.0.find_pinned.borrow().is_empty() {
-            return;
-        }
-        self.0.find_pinned_keys.borrow_mut().clear();
-        let count = {
-            let mut pinned = self.0.find_pinned.borrow_mut();
-            let count = pinned.len();
-            pinned.clear();
-            count
-        };
+        // A search can mount many off-window rows. Give back their tables even if a later query
+        // already removed the last entries.
+        let keys = std::mem::take(&mut *self.0.find_pinned_keys.borrow_mut());
+        let pinned = std::mem::take(&mut *self.0.find_pinned.borrow_mut());
+        let count = pinned.len();
+        drop(keys);
+        drop(pinned);
         if count > 0 {
             crate::features::release::dropped(&tui.app, count);
         }
@@ -824,6 +821,8 @@ impl Transcript {
 
     pub fn to_tail(&self, tui: &Tui) {
         self.clear_resize_pin();
+        // The store has already retired the old window read when starting message_latest.
+        self.cancel_newer();
         self.0.model.borrow_mut().moves += 1;
         self.0.hint.visible(false);
         self.0.show(tui, Start::Tail, None);
@@ -876,17 +875,28 @@ impl Transcript {
         self.0.model.borrow_mut().loading_newer = None;
     }
 
-    /// Mounted rows with their message and content y, top to bottom (`anchors.messagePositions`
-    /// before the per-message dedupe). Footers and token usage do not anchor.
+    /// First mounted anchor for each message key, in screen order.
+    /// Footers and token usage do not anchor.
     pub fn anchors(&self, tui: &Tui) -> Vec<(String, f64)> {
-        let mut out = Vec::new();
-        self.each_anchor(|key, y| out.push((key, y)));
-        let origin = self.0.scroll.content_view().rect().screen_y;
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
         let Some(session) = self.session() else { return Vec::new() };
+        let mut first = HashMap::new();
+        let mut sequence = 0;
+        self.each_anchor(|key, y| {
+            let previous = first.entry(key).or_insert((y, sequence));
+            if y.total_cmp(&previous.0).is_lt() {
+                *previous = (y, sequence);
+            }
+            sequence += 1;
+        });
+        let origin = self.0.scroll.content_view().rect().screen_y;
+        let mut out: Vec<_> = first.into_iter().collect();
+        // Match the stable sort of all anchors, even when two messages occupy the same screen row.
+        out.sort_unstable_by(|(_, (a, order_a)), (_, (b, order_b))| a.total_cmp(b).then(order_a.cmp(order_b)));
         tui.data.read(|state| {
-            let transcript = state.transcript(&session);
-            out.iter().filter_map(|(key, y)| Some((transcript?.by_key(*key)?.id().to_owned(), y - origin))).collect()
+            let Some(transcript) = state.transcript(&session) else { return Vec::new() };
+            out.into_iter()
+                .filter_map(|(key, (y, _))| Some((transcript.by_key(key)?.id().to_owned(), y - origin)))
+                .collect()
         })
     }
 
@@ -897,10 +907,15 @@ impl Transcript {
         tui.data.read(|state| {
             let transcript = state.transcript(&session)?;
             let mut first = None;
+            // Expanded assistant rows often share a key, one anchor per part.
+            let mut previous = None;
             self.each_anchor(|key, y| {
-                if transcript.by_key(key).is_some_and(|message| message.id() == id)
-                    && first.is_none_or(|top| y.total_cmp(&top).is_lt())
-                {
+                let matches = match previous {
+                    Some((last, matches)) if last == key => matches,
+                    _ => transcript.by_key(key).is_some_and(|message| message.id() == id),
+                };
+                previous = Some((key, matches));
+                if matches && first.is_none_or(|top| y.total_cmp(&top).is_lt()) {
                     first = Some(y);
                 }
             });
@@ -1082,7 +1097,7 @@ impl Model {
         let queued: HashSet<MessageKey> =
             crate::routes::session::queued::ids(state, visible.session).filter_map(|id| lookup.key(id)).collect();
         let complete_tail = !self.detached && state.status(visible.session) == SessionStatus::Idle;
-        let mut rows = reduce_window(lookup, self.settings.turn_tokens.is_some(), complete_tail, &queued);
+        let (mut rows, legacy) = project_window(lookup, self.settings.turn_tokens.is_some(), complete_tail, &queued);
         let blocked: HashSet<&str> = state
             .permissions(visible.session)
             .into_iter()
@@ -1099,7 +1114,7 @@ impl Model {
         }));
         let weights: Vec<usize> =
             specs.iter().map(|spec| groups.weight(spec, self.settings.hide_thinking, &lookup)).collect();
-        self.window(Rows::New { specs, weights, revision }, legacy(lookup.visible), layout)
+        self.window(Rows::New { specs, weights, revision }, legacy, layout)
     }
 
     fn window(&self, rows: Rows, legacy: bool, layout: (f32, u64)) -> Plan {
@@ -1139,14 +1154,31 @@ impl Model {
         let refs = &mut self.refs;
         refs.values_mut().for_each(Vec::clear);
         for index in plan.window.clone() {
+            let mut previous = None;
             self.specs[index].messages(&mut |message| {
+                // Groups can emit many adjacent parts of the same message for a single row.
+                if previous.replace(message) == Some(message) {
+                    return;
+                }
                 let indices = refs.entry(message).or_default();
                 if indices.last() != Some(&index) {
                     indices.push(index);
                 }
             });
         }
-        refs.retain(|_, indices| !indices.is_empty());
+        // Reuse buffers for ordinary window changes, but give back outlier capacity after a large group closes.
+        refs.retain(|_, indices| {
+            if indices.is_empty() {
+                return false;
+            }
+            if indices.capacity() > indices.len().saturating_mul(4).max(64) {
+                indices.shrink_to_fit();
+            }
+            true
+        });
+        if refs.capacity() > refs.len().saturating_mul(4).max(256) {
+            refs.shrink_to_fit();
+        }
         if plan.pin.is_some() {
             self.pin = plan.pin;
         }
@@ -1603,36 +1635,38 @@ impl Inner {
             };
             Some((message.id().to_owned(), tool))
         };
-        let names: Vec<(String, Option<String>)> = match self.tui.upgrade() {
-            Some(tui) => {
-                tui.data.read(|state| model.mounted.iter().map(|key| name(state, key).unwrap_or_default()).collect())
-            }
+        let published: Vec<opencode_plugin::abi::v2::TranscriptRow> = match self.tui.upgrade() {
+            Some(tui) => tui.data.read(|state| {
+                model
+                    .mounted
+                    .iter()
+                    .filter_map(|key| {
+                        let row = rows.get(key)?;
+                        let rect = row.wrapper.rect();
+                        if !(rect.height > 0.0) {
+                            return None;
+                        }
+                        let (message, part) = name(state, key).unwrap_or_default();
+                        let kind = match &row.body {
+                            Body::User(_) => "user",
+                            Body::Text(_) => "text",
+                            Body::Reasoning(_) => "reasoning",
+                            Body::Tool(_) | Body::Shell(_) => "tool",
+                            Body::Group(_) => "group",
+                            _ => "other",
+                        };
+                        Some(opencode_plugin::abi::v2::TranscriptRow {
+                            kind: kind.to_owned(),
+                            message,
+                            part,
+                            row: (rect.screen_y - origin).round() as i32,
+                            height: rect.height.round() as i32,
+                        })
+                    })
+                    .collect()
+            }),
             None => Vec::new(),
         };
-        let published: Vec<opencode_plugin::abi::v2::TranscriptRow> = model
-            .mounted
-            .iter()
-            .zip(names)
-            .filter_map(|(key, (message, part))| {
-                let row = rows.get(key)?;
-                let rect = row.wrapper.rect();
-                let kind = match &row.body {
-                    Body::User(_) => "user",
-                    Body::Text(_) => "text",
-                    Body::Reasoning(_) => "reasoning",
-                    Body::Tool(_) | Body::Shell(_) => "tool",
-                    Body::Group(_) => "group",
-                    _ => "other",
-                };
-                (rect.height > 0.0).then(|| opencode_plugin::abi::v2::TranscriptRow {
-                    kind: kind.to_owned(),
-                    message,
-                    part,
-                    row: (rect.screen_y - origin).round() as i32,
-                    height: rect.height.round() as i32,
-                })
-            })
-            .collect();
         let mut revision = DefaultHasher::new();
         published.hash(&mut revision);
         opencode_plugin::abi::v2::TranscriptView {
@@ -1727,10 +1761,10 @@ impl Inner {
         let window = &specs[plan.window.clone()];
         for spec in window {
             let key = spec.key();
-            let mut touched = false;
-            spec.messages(&mut |message| touched = touched || changed(message));
             let fresh = !rows.contains_key(&key);
             let adopted = fresh && pinned.contains_key(&key);
+            // A newly built row gets a full update regardless of change tracking.
+            let touched = (!fresh || adopted) && spec.any_message(&mut |message| changed(message));
             let row = rows.entry(key).or_insert_with(|| {
                 if let Some(row) = pinned.remove(&key) {
                     return row;
@@ -1752,20 +1786,26 @@ impl Inner {
         // Window-only moves reuse the same specs. Every pinned row already belongs to them,
         // and their contents did not change.
         if !pinned.is_empty() && matches!(&plan.rows, Rows::New { .. }) {
-            let valid: HashSet<RowKey> = specs.iter().map(Spec::key).collect();
+            // Only pinned keys can survive this reconciliation. Do not index the entire transcript to keep them.
+            let mut valid = HashSet::with_capacity(pinned.len());
+            let mut updates = Vec::new();
+            for spec in specs {
+                let key = spec.key();
+                if !pinned.contains_key(&key) {
+                    continue;
+                }
+                valid.insert(key);
+                if spec.any_message(&mut |message| changed(message)) {
+                    updates.push((key, spec));
+                }
+            }
             let before = pinned.len();
             pinned.retain(|key, _| valid.contains(key));
             if before > pinned.len() {
                 crate::features::release::dropped(cx.app, before - pinned.len());
             }
-            for spec in specs {
-                if let Some(row) = pinned.get(&spec.key()) {
-                    let mut touched = false;
-                    spec.messages(&mut |message| touched = touched || changed(message));
-                    if touched {
-                        row.update(cx, spec);
-                    }
-                }
+            for (key, spec) in updates {
+                pinned[&key].update(cx, spec);
             }
         }
         for (index, key) in window.iter().map(Spec::key).enumerate() {
@@ -1788,9 +1828,7 @@ impl Inner {
         if !self.find_pinned.borrow().is_empty()
             && tui.data.read(|state| {
                 let pinned = self.find_pinned.borrow();
-                changes
-                    .message_keys(state, session)
-                    .any(|msg| pinned.keys().any(|row_key| row_key.message() == Some(msg)))
+                pinned_messages_changed(changes.message_keys(state, session), pinned.keys().copied().filter_map(RowKey::message))
             })
         {
             return false;
@@ -2255,7 +2293,8 @@ impl Inner {
         let mut model = self.model.borrow_mut();
         model.newer_reads += 1;
         let read = model.newer_reads;
-        model.loading_newer = Some((read, Vec::new()));
+        let waiters = done.into_iter().map(|done| Box::new(done) as Waiter).collect();
+        model.loading_newer = Some((read, waiters));
         // The page mounts as the reader moves on, not all at once; rows that drop above the window move the index of
         // its end, so the end holds by its row.
         let end = model.window_end();
@@ -2272,9 +2311,6 @@ impl Inner {
                     tui.toasts.error(error.tui_message());
                 }
                 let published = result.is_ok_and(|published| published);
-                if let Some(done) = done {
-                    done(&tui, published);
-                }
                 waiters.into_iter().for_each(|waiter| waiter(&tui, published));
             }),
         );
@@ -2300,6 +2336,17 @@ impl Inner {
             Some(Keep { oldest: id(first), newest: id(last) })
         })
     }
+}
+
+/// A single streaming update avoids an index, but a batch must not rescan every pinned row per message.
+fn pinned_messages_changed(
+    mut changed: impl Iterator<Item = MessageKey>,
+    mut pinned: impl Iterator<Item = MessageKey>,
+) -> bool {
+    let Some(first) = changed.next() else { return false };
+    let Some(second) = changed.next() else { return pinned.any(|key| key == first) };
+    let changed: HashSet<_> = [first, second].into_iter().chain(changed).collect();
+    pinned.any(|key| changed.contains(&key))
 }
 
 /// The first mounted row: the tail, or earlier while the reader is away from the bottom.
@@ -2346,21 +2393,22 @@ struct Visible<'a> {
 
 impl<'a> Visible<'a> {
     fn of(state: &'a State, session: &'a SessionID) -> Self {
-        let all = state.messages(session);
+        let transcript = state.transcript(session);
+        let all = transcript.map(opencode_store::Transcript::items).unwrap_or_default();
         let info = state.session(session);
         let messages = match info.and_then(|info| info.revert.as_ref()) {
             Some(revert) => {
                 let boundary = revert.message_id.as_str();
                 // IDs don't follow the transcript (queued prompts keep their admission ID, automation prompts are
                 // `msg_aut_*`), so hide from the boundary's place. Only a boundary that isn't loaded falls back to IDs.
-                let position = all.iter().position(|message| message.id() == boundary);
+                let position = transcript.and_then(|transcript| transcript.first_id_position(boundary));
                 &all[..position
                     .or_else(|| all.iter().position(|message| message.id() >= boundary))
                     .unwrap_or(all.len())]
             }
             None => all,
         };
-        let lookup = Messages { transcript: state.transcript(session), visible: messages };
+        let lookup = Messages { transcript, visible: messages };
         Self { session, info, all, lookup }
     }
 }
@@ -2425,6 +2473,9 @@ fn shape(message: &SessionMessageInfo) -> u64 {
     }
     match message {
         SessionMessageInfo::Assistant(assistant) => {
+            let terminal = terminal(assistant);
+            let check_tools = terminal && assistant.retry.is_none() && assistant.error.is_none();
+            let mut unfinished = false;
             let (mut texts, mut reasonings) = (0usize, 0usize);
             for item in &assistant.content {
                 match item {
@@ -2442,12 +2493,18 @@ fn shape(message: &SessionMessageInfo) -> u64 {
                         }
                     }
                     SessionMessageAssistantContentItem::Tool(tool) => {
-                        (2u8, &tool.id, &tool.name, grouping::parent(tool)).hash(&mut hasher)
+                        (2u8, &tool.id, &tool.name, grouping::parent(tool)).hash(&mut hasher);
+                        unfinished = unfinished || (check_tools && unfinished_tool(&tool.state));
                     }
                     SessionMessageAssistantContentItem::Unknown(_) => {}
                 }
             }
-            (terminal(assistant), settled(assistant), assistant.retry.is_some(), assistant.error.as_ref().map(error))
+            (
+                terminal,
+                settled_with(assistant, terminal, || unfinished),
+                assistant.retry.is_some(),
+                assistant.error.as_ref().map(error),
+            )
                 .hash(&mut hasher);
         }
         SessionMessageInfo::Idle(idle) => {
@@ -2482,19 +2539,20 @@ fn terminal(assistant: &SessionMessageAssistant) -> bool {
 /// A saved fragment can already say `stop` while a tool is awaiting approval
 /// and the session's running status has not arrived yet.
 pub(super) fn settled(assistant: &SessionMessageAssistant) -> bool {
-    if assistant.retry.is_some() || !terminal(assistant) {
-        return false;
-    }
-    if assistant.error.is_some() {
-        return true;
-    }
-    !assistant.content.iter().any(|part| {
-        let SessionMessageAssistantContentItem::Tool(tool) = part else { return false };
-        matches!(
-            tool.state,
-            SessionMessageAssistantToolState::Streaming(_) | SessionMessageAssistantToolState::Running(_)
-        )
+    settled_with(assistant, terminal(assistant), || {
+        assistant.content.iter().any(|part| {
+            let SessionMessageAssistantContentItem::Tool(tool) = part else { return false };
+            unfinished_tool(&tool.state)
+        })
     })
+}
+
+fn unfinished_tool(state: &SessionMessageAssistantToolState) -> bool {
+    matches!(state, SessionMessageAssistantToolState::Streaming(_) | SessionMessageAssistantToolState::Running(_))
+}
+
+fn settled_with(assistant: &SessionMessageAssistant, terminal: bool, unfinished: impl FnOnce() -> bool) -> bool {
+    terminal && assistant.retry.is_none() && (assistant.error.is_some() || !unfinished())
 }
 
 /// What rows read while they render.
@@ -2704,12 +2762,26 @@ impl Spec {
     /// The messages whose change re-renders the row: a turn's usage follows its last step, and a
     /// group every row in it.
     fn messages(&self, each: &mut dyn FnMut(MessageKey)) {
+        self.any_message(&mut |key| {
+            each(key);
+            false
+        });
+    }
+
+    /// Tests a row’s messages in order, stopping at the first match.
+    fn any_message(&self, matches: &mut dyn FnMut(MessageKey) -> bool) -> bool {
+        fn visit_group(group: &grouping::Group, matches: &mut dyn FnMut(MessageKey) -> bool) -> bool {
+            group.children.iter().any(|node| match node {
+                grouping::Node::Entry(spec) => spec.any_message(matches),
+                grouping::Node::Group(group) => visit_group(group, matches),
+            })
+        }
         match self {
-            Self::Message(key) | Self::Footer(key) | Self::Part { message: key, .. } => each(*key),
-            Self::TurnUsage { messages, .. } => messages.last().copied().into_iter().for_each(each),
-            Self::Group(group) => group.each_entry(&mut |spec| spec.messages(each)),
+            Self::Message(key) | Self::Footer(key) | Self::Part { message: key, .. } => matches(*key),
+            Self::TurnUsage { messages, .. } => messages.last().is_some_and(|key| matches(*key)),
+            Self::Group(group) => visit_group(group, matches),
             // No message: it changes with every row.
-            Self::CompactionQueued(_) => each(NO_MESSAGE),
+            Self::CompactionQueued(_) => matches(NO_MESSAGE),
         }
     }
 }
@@ -2761,6 +2833,16 @@ fn reduce_window(
     complete_tail: bool,
     queued: &HashSet<MessageKey>,
 ) -> Vec<Spec> {
+    project_window(messages, turn_tokens, complete_tail, queued).0
+}
+
+fn project_window(
+    messages: Messages<'_>,
+    turn_tokens: bool,
+    complete_tail: bool,
+    queued: &HashSet<MessageKey>,
+) -> (Vec<Spec>, bool) {
+    let mut legacy = true;
     let mut rows = Vec::new();
     let mut running = Vec::new();
     let mut turn = TurnRows::default();
@@ -2768,6 +2850,7 @@ fn reduce_window(
     // already on screen.
     let mut shown_error: Option<(&str, &str)> = None;
     for (position, message) in messages.visible.iter().enumerate() {
+        legacy = legacy && !matches!(message, SessionMessageInfo::Idle(_));
         let key = messages.key_at(position);
         if queued.contains(&key) {
             continue;
@@ -2862,11 +2945,7 @@ fn reduce_window(
     if complete_tail && turn.finished() {
         turn.flush(&mut rows);
     }
-    rows
-}
-
-pub fn legacy(messages: &[SessionMessageInfo]) -> bool {
-    !messages.iter().any(|message| matches!(message, SessionMessageInfo::Idle(_)))
+    (rows, legacy)
 }
 
 /// A row's wrapper (`SessionRowView`: one blank line above) and its content. Groups mount their

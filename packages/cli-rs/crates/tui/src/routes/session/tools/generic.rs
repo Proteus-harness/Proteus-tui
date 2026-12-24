@@ -20,9 +20,15 @@ fn compact(value: &Value) -> String {
 
 /// Session IDs come first so the user can tell otherwise identical polls
 /// apart even in a narrow pane. Keep 0, false and non-empty control input.
-pub(super) fn summary<'a>(name: &str, input: impl Iterator<Item = (&'a String, &'a Value)>) -> String {
+fn summary(name: &str, input: ToolInput<'_>, hide_code: bool) -> String {
+    // Look up the ID separately: it may be after the last field that fits.
+    let session = input.get("session_id").value().map(|value| ("session_id", value));
+    let fields = input
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .filter(|(key, _)| *key != "session_id" && (!hide_code || *key != "code"));
     let mut args = Vec::new();
-    for (key, value) in input {
+    for (key, value) in session.into_iter().chain(fields) {
         if value.is_null() || value.as_str() == Some("") {
             continue;
         }
@@ -34,12 +40,7 @@ pub(super) fn summary<'a>(name: &str, input: impl Iterator<Item = (&'a String, &
             Value::String(text) if !text.chars().take(192).any(char::is_control) => one_line(text, 180),
             _ => compact(value),
         };
-        let field = format!("{}={}", one_line(key, 80), value);
-        if key == "session_id" {
-            args.insert(0, field);
-        } else {
-            args.push(field);
-        }
+        args.push(format!("{}={}", one_line(key, 80), value));
     }
     if args.is_empty() { name.into() } else { format!("{name} [{}]", args.join(", ")) }
 }
@@ -52,11 +53,8 @@ fn fallback(props: &Props<'_>) -> Inline {
         Status::Unknown => "·",
         _ => "✓",
     };
-    let text = if tool == "code_mode" {
-        summary("Code Mode", props.input.iter().filter(|(key, _)| key.as_str() != "code"))
-    } else {
-        summary(tool, props.input.iter())
-    };
+    let hide_code = tool == "code_mode";
+    let text = summary(if hide_code { "Code Mode" } else { tool }, props.input, hide_code);
     Inline {
         spinner: matches!(status, Status::Streaming | Status::Running),
         text,
@@ -149,5 +147,36 @@ impl Generic {
         } else {
             self.panel.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexmap::IndexMap;
+    use serde_json::json;
+
+    #[test]
+    fn session_id_survives_the_field_budget_at_the_end_of_input() {
+        let mut input = IndexMap::new();
+        for i in 0..20 {
+            input.insert(format!("field_{i:02}"), json!(i));
+        }
+        input.insert("session_id".into(), json!("sess_α"));
+        let shown = summary("poll", ToolInput::map(&input), false);
+        assert!(shown.starts_with("poll [session_id=sess_α, field_00=0, "));
+        assert!(shown.ends_with("field_14=14, …]"));
+        assert!(!shown.contains("field_15"));
+    }
+
+    #[test]
+    fn code_filter_and_empty_fields_do_not_hide_control_values() {
+        let input = json!({"code":"large script", "session_id":"", "flag": false, "count":0, "empty":null});
+        let input = ToolInput::json(&input);
+        let code = summary("Code Mode", input, true);
+        assert!(code == "Code Mode [count=0, flag=false]" || code == "Code Mode [flag=false, count=0]");
+        let shown = summary("tool", input, false);
+        assert!(shown.contains("code=large script"));
+        assert!(!shown.contains("session_id"));
     }
 }

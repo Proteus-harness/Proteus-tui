@@ -719,8 +719,12 @@ impl Viewer {
             .width(Length::percent(100.0))
             .height(Length::percent(100.0));
         let weak = self.this.clone();
+        let generation = self.load_gen.get();
         video.on_event(move |_, event| {
-            if let (VideoEvent::Error(cause), Some(viewer)) = (event, weak.upgrade()) {
+            // Loading another item retires this decoder, even if its error already reached the UI queue.
+            if let VideoEvent::Error(cause) = event
+                && let Some(viewer) = weak.upgrade().filter(|viewer| viewer.load_gen.get() == generation)
+            {
                 viewer.fail(vec!["Can't play this video".into(), cause.clone(), PLAYABLE_HINT.into()]);
             }
         });
@@ -1008,9 +1012,12 @@ impl Viewer {
         let count = items.len();
         let shown = count > 1 && height >= 24;
         self.filmstrip.visible(shown);
-        self.filmstrip.clear();
-        let mut kept = std::mem::take(&mut *self.cards.borrow_mut());
+        let mut cards = self.cards.borrow_mut();
         if !shown {
+            if !cards.is_empty() {
+                self.filmstrip.clear();
+                cards.clear();
+            }
             return;
         }
         let room = (i32::from(width) - 4 + i32::from(CARD_GAP)).max(0) as usize;
@@ -1018,6 +1025,23 @@ impl Viewer {
         let fit = (room / (card + usize::from(CARD_GAP))).clamp(1, count);
         let first = self.index.get().saturating_sub(fit / 2).min(count - fit);
         let width = card as u16;
+        let shown = &items[first..first + fit];
+        // Older pages can move gallery indices without changing a visible card.
+        // Update the click indices and colors without detaching those widgets.
+        if cards.len() == shown.len()
+            && cards.iter().zip(shown).all(|(card, item)| {
+                card.width == width && card.duration == tui.media.duration(item) && card.source == media_source(item)
+            })
+        {
+            for (offset, card) in cards.iter().enumerate() {
+                let index = first + offset;
+                card.index.set(index);
+                card.paint(tui, index == self.index.get());
+            }
+            return;
+        }
+        self.filmstrip.clear();
+        let mut kept = std::mem::take(&mut *cards);
         for (index, item) in items.iter().enumerate().skip(first).take(fit) {
             let (duration, source) = (tui.media.duration(item), media_source(item));
             let reused =
@@ -1029,7 +1053,7 @@ impl Viewer {
             card.index.set(index);
             card.paint(tui, index == self.index.get());
             self.filmstrip.add(&card.root);
-            self.cards.borrow_mut().push(card);
+            cards.push(card);
         }
     }
 

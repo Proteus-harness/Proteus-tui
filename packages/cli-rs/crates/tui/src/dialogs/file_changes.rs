@@ -1,7 +1,7 @@
 //! Worktree changes and the actions available for them.
 
 use opencode_api::generated::{FileDiffInfoStatus, VcsFileStatus};
-use opencode_ui::dialog::{DIALOG_INSET, FooterAction, FooterProps, layout};
+use opencode_ui::dialog::{DIALOG_INSET, Dialogs, FooterAction, FooterProps, layout};
 
 use crate::prelude::*;
 
@@ -24,8 +24,13 @@ pub fn show(tui: &Tui, files: Vec<VcsFileStatus>, texts: Texts, on_choice: Rc<dy
     let done = Rc::new(Cell::new(false));
     let resolve = {
         let done = done.clone();
-        Rc::new(move |choice: Option<Choice>| {
+        Rc::new(move |choice: Option<Choice>, dialogs: Option<&Dialogs>| {
             if !done.replace(true) {
+                // Claim the choice before closing: clear synchronously calls the dismiss handler.
+                // Notify the caller after closing so it can open a replacement dialog.
+                if let Some(dialogs) = dialogs {
+                    dialogs.clear();
+                }
                 on_choice(choice);
             }
         })
@@ -39,10 +44,7 @@ pub fn show(tui: &Tui, files: Vec<VcsFileStatus>, texts: Texts, on_choice: Rc<dy
             let (title, key) = texts.confirm.clone().unwrap_or_else(|| ("confirm".into(), "enter".into()));
             let choose = |choice: Choice| {
                 let (pick, dialogs) = (pick.clone(), cx.dialogs.clone());
-                move || {
-                    pick(Some(choice));
-                    dialogs.clear();
-                }
+                move || pick(Some(choice), Some(&dialogs))
             };
             let yes = choose(Choice::Yes);
             cx.layer(KeymapLayer::new(vec![
@@ -98,7 +100,7 @@ pub fn show(tui: &Tui, files: Vec<VcsFileStatus>, texts: Texts, on_choice: Rc<dy
                 }),
             )
         },
-        Some(Box::new(move || resolve(None))),
+        Some(Box::new(move || resolve(None, None))),
         DialogOptions::default(),
     );
 }

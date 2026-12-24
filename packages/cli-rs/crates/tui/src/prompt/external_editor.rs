@@ -15,7 +15,7 @@ pub fn open(tui: &Tui, prompt: &Rc<Inner>) {
         failed(tui, "Set $VISUAL or $EDITOR to open an external editor");
         return;
     };
-    let snapshot = super::paste::expand_prompt(&tui.app, &prompt.snapshot(), |offset| {
+    let snapshot = super::paste::expand_prompt(&tui.app, prompt.snapshot(), |offset| {
         prompt_input::index_at(&prompt.textarea, offset)
     });
     let cwd = working_directory(tui, prompt);

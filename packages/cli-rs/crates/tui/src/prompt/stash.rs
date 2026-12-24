@@ -31,9 +31,20 @@ struct Stored {
     saved: bool,
 }
 
+// The picker identifies rows by the original entry, even if indexes shift or persistence updates the payload.
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other)
+    }
+}
+
 impl Entry {
     fn new(value: Value, saved: bool) -> Self {
         Self(Arc::new(Mutex::new(Stored { value: Arc::new(value), saved })))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub(crate) fn value(&self) -> Arc<Value> {
@@ -122,6 +133,12 @@ impl Stash {
             entries.remove(index)
         };
         Some(self.consume(entry))
+    }
+
+    /// A deferred restore removes the selected entry, not whatever later occupies its index.
+    pub(crate) fn take_entry(&self, selected: &Entry) -> Option<Arc<Value>> {
+        let index = self.entries.borrow().iter().position(|entry| entry.same(selected))?;
+        self.take(index)
     }
 
     fn consume(&self, entry: Entry) -> Arc<Value> {

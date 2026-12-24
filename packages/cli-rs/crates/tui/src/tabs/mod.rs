@@ -8,6 +8,7 @@ pub mod pulse;
 pub mod rail;
 pub mod strip;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -177,10 +178,14 @@ impl Tabs {
     }
 
     pub fn status(&self, tui: &Tui, session: &str) -> Status {
+        self.status_with(session, || tui.data.read(|state| status(state, session, 0)))
+    }
+
+    fn status_with(&self, session: &str, read: impl FnOnce() -> Status) -> Status {
         let pulse = self.pulses.borrow().get(session).copied().unwrap_or(0);
         let cached = self.statuses.borrow().get(session).map(|entry| entry.value);
         let status = cached.unwrap_or_else(|| {
-            let status = tui.data.read(|state| status(state, session, 0));
+            let status = read();
             self.statuses.borrow_mut().insert(session.to_owned(), CachedStatus { value: status, seen: false });
             status
         });
@@ -419,15 +424,13 @@ pub fn sync(tui: &Tui, changes: &Changes, statuses: bool) {
     if Tabs::enabled(tui) && changes.sessions() {
         let open = tui.tabs.tabs(tui);
         // `normalize`: each tab under its root session, once, with the store's title.
-        let mapping: Vec<(String, Tab)> = open
-            .iter()
-            .map(|tab| {
-                let root = tui.data.read(|state| state.root(&tab.session_id).to_owned());
-                let title = title_of(tui, &root, tab.title.clone(), None);
-                (tab.session_id.clone(), Tab::new(root, title))
+        let mapping = tui.data.read(|state| {
+            model::normalization_plan(&open, |tab| {
+                let root = state.root(&tab.session_id);
+                (root, title_of(state, root, tab.title.as_deref()))
             })
-            .collect();
-        if model::normalize(&open, &mapping)[..] != open[..] {
+        });
+        if let Some(mapping) = mapping {
             // Applied again to the file, which may hold another client's tabs.
             update(tui, move |scope| scope.tabs = model::normalize(&scope.tabs, &mapping));
         }
@@ -483,9 +486,17 @@ fn prefetch(tui: &Tui, changes: &Changes) {
     }
     let mut ids: Vec<String> = open.iter().map(|tab| tab.session_id.clone()).collect();
     *tui.tabs.fetched_tabs.borrow_mut() = Some(open);
+    if ids.is_empty() {
+        // Reopening the last tab must schedule a fresh read even if its ID is unchanged.
+        tui.tabs.fetched.borrow_mut().clear();
+        if let Some(timer) = tui.tabs.prefetch.take() {
+            tui.app.cancel_timer(timer);
+        }
+        return;
+    }
     ids.sort();
     let signature = ids.join("\n");
-    if signature.is_empty() || (*tui.tabs.fetched.borrow() == signature && !changes.all()) {
+    if *tui.tabs.fetched.borrow() == signature && !changes.all() {
         return;
     }
     *tui.tabs.fetched.borrow_mut() = signature;
@@ -548,14 +559,13 @@ fn retain(tui: &Tui) {
     crate::features::release::freed(&tui.app);
 }
 
-/// `title`: the store's title, else the persisted one, else the fallback, else the timestamped default.
-fn title_of(tui: &Tui, session: &str, persisted: Option<String>, fallback: Option<String>) -> Option<String> {
-    let info = tui.data.read(|state| state.session(session).cloned());
-    info.as_ref()
-        .and_then(|info| info.title.clone())
+/// Borrow the chosen title while reading the store; only a synthesized fallback needs ownership.
+fn title_of<'a>(state: &'a State, session: &str, persisted: Option<&'a str>) -> Option<Cow<'a, str>> {
+    let info = state.session(session);
+    info.and_then(|info| info.title.as_deref())
         .or(persisted)
-        .or(fallback)
-        .or_else(|| info.as_ref().map(crate::dialogs::session_list::title))
+        .map(Cow::Borrowed)
+        .or_else(|| info.map(|info| Cow::Owned(crate::dialogs::session_list::title(info))))
 }
 
 pub(crate) fn event(tui: &Tui, event: &Handled) -> bool {
@@ -648,7 +658,7 @@ pub fn open(tui: &Tui, session: &str) {
     if tui.tabs.tabs(tui).iter().any(|tab| tab.session_id == root) {
         return;
     }
-    let title = title_of(tui, &root, None, None);
+    let title = tui.data.read(|state| title_of(state, &root, None).map(Cow::into_owned));
     update(tui, move |scope| {
         if let Some(tabs) = model::open(&scope.tabs, Tab::new(root.clone(), title.clone())) {
             scope.tabs = tabs;

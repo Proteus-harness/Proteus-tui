@@ -72,7 +72,7 @@ struct Viewer {
     index: Cell<usize>,
     root: View,
     cx: RefCell<Weak<DialogCx>>,
-    /// In-flight reads and their results are local to this viewer.
+    /// In-flight reads and nearby results are local to this viewer.
     media: RefCell<HashMap<String, Load>>,
 }
 
@@ -84,6 +84,13 @@ impl Viewer {
         }
         let next = (self.index.get() as isize + direction).rem_euclid(count as isize);
         self.index.set(next as usize);
+        let selected = self.images[self.index.get()].0.as_str();
+        // Re-entering an image is a new attempt; a transient error must not poison the viewer.
+        self.media.borrow_mut().retain(|uri, load| match load {
+            Load::Pending => true,
+            Load::Ready(_) => self.nearby(uri),
+            Load::Failed => uri != selected && self.nearby(uri),
+        });
         // A footer action runs inside the footer this replaces, so the redraw waits.
         if let Some(tui) = self.tui.upgrade() {
             tui.app.defer(bind!(self, |viewer, _| viewer.draw()));
@@ -142,7 +149,15 @@ impl Viewer {
         app.request_redraw();
     }
 
-    /// The image's bytes: a `data:` URI decodes in place, a `media:` ref is read once per viewer.
+    /// Keep the selected image and its two navigation neighbors, including wraparound.
+    fn nearby(&self, uri: &str) -> bool {
+        let index = self.index.get();
+        let count = self.images.len();
+        let before = if index == 0 { count - 1 } else { index - 1 };
+        [before, index, (index + 1) % count].into_iter().any(|at| self.images[at].0 == uri)
+    }
+
+    /// The image's bytes: a `data:` URI decodes in place, a `media:` ref shares pending and nearby results, and reloads after eviction.
     fn bytes(self: &Rc<Self>, tui: &Tui, uri: &str) -> Load {
         let Some(hash) = media_hash(uri) else {
             return data_uri(uri).map(Bytes::from).map_or(Load::Failed, Load::Ready);
@@ -158,7 +173,12 @@ impl Viewer {
             async move { client.experimental_media_get(&input).await },
             bind!(weak, |viewer, _, result| {
                 let selected = viewer.images[viewer.index.get()].0 == uri;
-                viewer.media.borrow_mut().insert(uri, result.map_or(Load::Failed, Load::Ready));
+                let load = result.map_or(Load::Failed, Load::Ready);
+                if !matches!(load, Load::Ready(_)) || viewer.nearby(&uri) {
+                    viewer.media.borrow_mut().insert(uri, load);
+                } else {
+                    viewer.media.borrow_mut().remove(&uri);
+                }
                 if selected {
                     viewer.draw();
                 }

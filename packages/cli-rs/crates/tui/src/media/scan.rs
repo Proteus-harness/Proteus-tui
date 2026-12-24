@@ -67,11 +67,12 @@ struct Revert {
 }
 
 impl Revert {
-    fn feed(&mut self, group: Group, kept: &mut Vec<Group>) {
-        if self.boundary.as_ref() == Some(&group.0) {
+    fn feed(&mut self, id: &str, items: Option<Vec<MediaItem>>, kept: &mut Vec<Group>) {
+        if self.boundary.as_deref() == Some(id) {
             self.boundary = None;
-            self.held.clear();
-        } else if group.1.as_ref().is_none_or(|items| !items.is_empty()) {
+            self.held = Vec::new();
+        } else if items.as_ref().is_none_or(|items| !items.is_empty()) {
+            let group = (id.to_owned(), items);
             if self.boundary.is_some() { self.held.push(group) } else { kept.push(group) }
         }
     }
@@ -82,7 +83,7 @@ impl Revert {
         if self.boundary.is_some() {
             self.held.extend(page.held);
         } else {
-            self.held.clear();
+            self.held = Vec::new();
         }
     }
 
@@ -119,7 +120,7 @@ impl Scan {
         let pending: HashSet<&str> = state.pending(session).iter().map(|item| item.id()).collect();
         for id in state.messages(session).iter().map(SessionMessageInfo::id).filter(|id| !pending.contains(id)).rev() {
             scan.head.get_or_insert_with(|| id.to_owned());
-            scan.revert.feed((id.to_owned(), None), &mut scan.groups);
+            scan.revert.feed(id, None, &mut scan.groups);
         }
         scan.next = state.older_messages(session).map(|(cursor, asc)| Some((cursor.to_owned(), asc)));
         if scan.next.is_none() {
@@ -140,8 +141,8 @@ impl Scan {
         if self.boundary.as_deref() != boundary || self.incarnation != state.incarnation(&self.session) {
             return false;
         }
-        let loaded: HashSet<&str> = state.messages(&self.session).iter().map(SessionMessageInfo::id).collect();
-        let kept = |id: &String| loaded.contains(id.as_str());
+        let transcript = state.transcript(&self.session);
+        let kept = |id: &String| transcript.is_some_and(|transcript| transcript.contains(id));
         let shown = |id: &String| {
             kept(id) && !hidden_ids(state.pending(&self.session), boundary.is_some()).any(|hidden| hidden == id)
         };
@@ -155,16 +156,28 @@ impl Scan {
         let live: Vec<_> = loaded(tui, state, &self.session, &hidden).collect();
         let loaded = live.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
         let location = location(state, &self.session);
-        let unseen = |id: &str| {
-            !hidden.contains(id)
-                && !loaded.contains(id)
-                && !self.groups.iter().any(|(met, _)| met == id)
-        };
-        let pending = state
-            .pending(&self.session)
-            .iter()
-            .rev()
-            .filter(|item| self.boundary.is_none() && unseen(item.id()))
+        let candidates = state.pending(&self.session).iter().rev().filter(|item| {
+            self.boundary.is_none() && !hidden.contains(item.id()) && !loaded.contains(item.id())
+        });
+        // Many queued prompts must not each scan the whole stored gallery. Index only their
+        // candidate IDs, and skip the allocation in the common zero/one prompt case.
+        let unlisted = (candidates.clone().nth(1).is_some()).then(|| {
+            let mut ids: HashSet<_> = candidates.clone().map(|item| item.id()).collect();
+            for (met, _) in &self.groups {
+                ids.remove(met.as_str());
+                if ids.is_empty() {
+                    break;
+                }
+            }
+            ids
+        });
+        let pending = candidates
+            .filter(|item| {
+                unlisted.as_ref().map_or_else(
+                    || !self.groups.iter().any(|(met, _)| met == item.id()),
+                    |ids| ids.contains(item.id()),
+                )
+            })
             .filter_map(|item| model::pending_media(item, location.as_ref(), tui.startup.args.local))
             .collect();
         arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), pending, live, &loaded)
@@ -356,7 +369,7 @@ struct Page {
     head: Option<String>,
     revert: Revert,
     next: Option<(String, bool)>,
-    found: Vec<String>,
+    found: HashSet<String>,
 }
 
 /// Reads the page at `cursor` into groups that keep no inline bytes.
@@ -371,7 +384,7 @@ async fn read(
     let (messages, next) = history::page(&client, &session, cursor, None).await?;
     let (location, home) = (place.location.as_ref(), place.home.as_deref());
     // The videos replies name are checked first, so that a group holds those that exist.
-    let found = match location {
+    let found: HashSet<_> = match location {
         Some(location) => {
             let named = std::sync::Mutex::new(HashSet::new());
             let ask = |file: &str, _: &LocationRef| {
@@ -390,9 +403,9 @@ async fn read(
             let answers = check(&client, named, location, place.local).await;
             answers.into_iter().filter_map(|(file, found)| found.then_some(file)).collect()
         }
-        None => Vec::new(),
+        None => HashSet::new(),
     };
-    let exists = |file: &str, _: &LocationRef| place.known.contains(file) || found.iter().any(|known| known == file);
+    let exists = |file: &str, _: &LocationRef| place.known.contains(file) || found.contains(file);
     let mentioned = model::Mentioned { home, exists: &exists };
     let mut groups = Vec::new();
     for message in &messages {
@@ -401,7 +414,7 @@ async fn read(
         if let (SessionMessageInfo::Assistant(reply), Some(location)) = (message, location) {
             items.extend(model::reply_media(reply, location, &mentioned));
         }
-        revert.feed((message.id().to_owned(), Some(items)), &mut groups);
+        revert.feed(message.id(), Some(items), &mut groups);
     }
     let head = messages.first().map(|message| message.id().to_owned());
     Ok(Page { groups, head, revert, next, found })
@@ -604,7 +617,7 @@ fn window(tui: &Tui, state: &State, session: &SessionID, limit: usize) -> Vec<Me
     let mut revert = Revert { boundary: boundary.map(str::to_owned), held: Vec::new() };
     let mut kept = Vec::new();
     for (id, items) in loaded(tui, state, session, &hidden) {
-        revert.feed((id.to_owned(), Some(items)), &mut kept);
+        revert.feed(id, Some(items), &mut kept);
         if kept.len() == limit {
             break;
         }
@@ -820,7 +833,7 @@ mod tests {
         {
             let (mut revert, mut kept) =
                 (super::Revert { boundary: Some(boundary.into()), held: Vec::new() }, Vec::new());
-            ["msg_9", "msg_1", "msg_5"].iter().for_each(|id| revert.feed(((*id).into(), None), &mut kept));
+            ["msg_9", "msg_1", "msg_5"].iter().for_each(|id| revert.feed(id, None, &mut kept));
             if end {
                 revert.end(&mut kept);
             }

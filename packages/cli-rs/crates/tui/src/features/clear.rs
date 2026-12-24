@@ -19,7 +19,8 @@ pub fn clear(tui: &Tui, close_tab: bool) {
     let model = tui.local.current();
     let agent = tui.local.agent();
     let location = new_location(tui);
-    if close_tab {
+    // On Home, closing with no tab selected means “go back to the last tab”, not a close.
+    if close_tab && matches!(&*tui.route(), Route::Session { .. }) {
         crate::tabs::close(tui, None);
     }
     crate::features::location::navigate_home(tui, Some(location));

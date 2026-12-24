@@ -1,5 +1,7 @@
 //! Model picker for users without a connected provider.
 
+use std::collections::{HashMap, HashSet};
+
 use opencode_api::generated::{ModelInfo, ModelInfoStatus};
 use opencode_local::model_pref::Model;
 use opencode_ui::fuzzy;
@@ -14,11 +16,10 @@ pub fn show(local: &Rc<Local>) {
     local.dialogs.replace(
         bind!(weak, |local, cx| {
             // Favoriting does not reorder the list until the dialog is reopened.
-            let favorites: Vec<String> = local.favorite().iter().map(Model::key).collect();
-            let recent: Vec<String> = local.recent().iter().map(Model::key).collect();
+            let order = PreferenceOrder::new(&local.favorite(), &local.recent());
             let marker = cx.theme.text.formfield.selected;
             let options: select::Options<Model> =
-                Rc::new(bind!(local, |local, query: &str| options(&local, query, &favorites, &recent, marker)));
+                Rc::new(bind!(local, |local, query: &str| options(&local, query, &order, marker)));
             let mut props = SelectProps::dynamic("Free models", options.clone());
             props.description = Some("Connect a provider for access to more models".to_owned());
             props.flat = true;
@@ -28,7 +29,7 @@ pub fn show(local: &Rc<Local>) {
                 Some(Rc::new(bind!(local, |local, option: &SelectOption<Model>| model::choose(&local, &option.value))));
             let connect = Rc::new(bind!(local, |local| model::connect(&local)));
             let favorite_title = bind!(local, |local, option: Option<&SelectOption<Model>>| {
-                let favorite = option.is_some_and(|option| local.favorite().contains(&option.value));
+                let favorite = option.is_some_and(|option| local.is_favorite(&option.value));
                 String::from(if favorite { "unfavorite" } else { "favorite" })
             }, else String::from("favorite"));
             props.actions = vec![
@@ -52,15 +53,9 @@ pub fn show(local: &Rc<Local>) {
     );
 }
 
-fn options(
-    local: &Local,
-    query: &str,
-    favorites: &[String],
-    recent: &[String],
-    marker: Color,
-) -> Vec<SelectOption<Model>> {
-    let favorite_now = local.favorite();
+fn options(local: &Local, query: &str, order: &PreferenceOrder, marker: Color) -> Vec<SelectOption<Model>> {
     let Some(models) = local.model_snapshot() else { return Vec::new() };
+    let favorite_now: HashSet<_> = local.favorite().into_iter().collect();
     // Score the accepted model list before building expensive view details.
     let mut all: Vec<_> =
         models.iter().filter(|model| !matches!(model.status, ModelInfoStatus::Deprecated) && is_free(model)).collect();
@@ -75,7 +70,7 @@ fn options(
         option.detail = Some(model::detail(model, false));
         option
     };
-    let key = |model: &ModelInfo| Model::new(&model.provider_id.0, &model.id).key();
+    let mut key = String::new();
     let needle = query.trim();
     if !needle.is_empty() {
         let scores = vec![std::cell::Cell::new(0.0); all.len()];
@@ -86,13 +81,62 @@ fn options(
         let mut matches = fuzzy::go_scored(needle, &all, |model| [Some(model.name.as_str())], record, 0.0, usize::MAX);
         // fuzzysort returns equal scores in heap order; keep the server's order, which is newest first.
         matches.sort_by(|&a, &b| scores[b].get().total_cmp(&scores[a].get()).then(a.cmp(&b)));
-        matches.sort_by_cached_key(|&index| !favorites.contains(&key(all[index])));
+        matches.sort_by_cached_key(|&index| {
+            let model = all[index];
+            !order.favorites.contains(model_key(&mut key, &model.provider_id.0, &model.id))
+        });
         return matches.into_iter().map(|index| option(all[index])).collect();
     }
     // Favorites first, then most recently used, then the server's order.
     all.sort_by_cached_key(|model| {
-        let key = key(model);
-        (!favorites.contains(&key), recent.iter().position(|item| *item == key).unwrap_or(usize::MAX))
+        let key = model_key(&mut key, &model.provider_id.0, &model.id);
+        (!order.favorites.contains(key), order.recent.get(key).copied().unwrap_or(usize::MAX))
     });
     all.into_iter().map(option).collect()
+}
+
+/// The preference snapshot controls order until the picker closes; stars still use live preferences.
+struct PreferenceOrder {
+    favorites: HashSet<String>,
+    recent: HashMap<String, usize>,
+}
+
+impl PreferenceOrder {
+    fn new(favorites: &[Model], recent: &[Model]) -> Self {
+        let favorites = favorites.iter().map(Model::key).collect();
+        let mut ranks = HashMap::with_capacity(recent.len());
+        for (index, model) in recent.iter().enumerate() {
+            ranks.entry(model.key()).or_insert(index);
+        }
+        Self { favorites, recent: ranks }
+    }
+}
+
+/// Match `Model::key` without allocating an owned key for every catalog row.
+fn model_key<'a>(scratch: &'a mut String, provider: &str, id: &str) -> &'a str {
+    scratch.clear();
+    scratch.push_str(provider);
+    scratch.push('/');
+    scratch.push_str(id);
+    scratch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preference_order_uses_first_recent_occurrence_and_full_model_key() {
+        let first = Model::new("provider", "group/модель");
+        let second = Model::new("provider", "other");
+        let order = PreferenceOrder::new(&[first.clone()], &[first.clone(), second.clone(), first.clone()]);
+        let mut scratch = String::new();
+        let key = model_key(&mut scratch, &first.provider_id, &first.model_id);
+        assert_eq!(key, first.key());
+        assert!(order.favorites.contains(key));
+        assert_eq!(order.recent.get(key), Some(&0));
+        let key = model_key(&mut scratch, &second.provider_id, &second.model_id);
+        assert!(!order.favorites.contains(key));
+        assert_eq!(order.recent.get(key), Some(&1));
+    }
 }

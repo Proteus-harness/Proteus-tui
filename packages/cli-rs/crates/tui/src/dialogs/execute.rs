@@ -47,12 +47,13 @@ impl Live {
         self.redraw();
     }
 
-    fn shown(&self) -> Shown {
-        match (&self.given, self.part.borrow().as_ref()) {
-            (Some(given), _) => given.clone(),
-            (None, Some(part)) => Shown::new(part),
-            (None, None) => unreachable!("a dialog holds a tool call or a given body"),
+    fn shown(&self) -> Cow<'_, Shown> {
+        if let Some(given) = &self.given {
+            return Cow::Borrowed(given);
         }
+        let part = self.part.borrow();
+        let part = part.as_ref().expect("a dialog holds a tool call or a given body");
+        Cow::Owned(Shown::new(part))
     }
 
     fn redraw(&self) {
@@ -140,12 +141,12 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
             let (Some(tui), Some(live)) = (tui.upgrade(), live.upgrade()) else { return };
             let shown = live.shown();
             let Some(text) = (match kind {
-                Copied::Code => shown.code,
-                Copied::Output => shown.text,
+                Copied::Code => shown.code.as_deref(),
+                Copied::Output => shown.text.as_deref(),
             }) else {
                 return;
             };
-            if !crate::features::selection::put(&tui.app, &text) {
+            if !crate::features::selection::put(&tui.app, text) {
                 tui.toasts.error("Failed to copy to clipboard");
                 return;
             }
@@ -158,7 +159,7 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
 
     let (label, title) = {
         let shown = live.shown();
-        (shown.label, shown.title)
+        (shown.label, shown.title.clone())
     };
     let title =
         Text::new(app, title).fg(cx.theme.text.base).bold().grow(1.0).min_width(0).wrap(WrapMode::None).truncate(true);
@@ -388,15 +389,7 @@ pub(crate) fn guttered(
     digits: usize,
     width: usize,
 ) -> View {
-    let gutter = content
-        .split('\n')
-        .enumerate()
-        .flat_map(|(index, line)| {
-            let rows = line.chars().count().div_ceil(width).max(1);
-            std::iter::once(format!("{:<digits$}", index + 1)).chain(std::iter::repeat_n(" ".repeat(digits), rows - 1))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let gutter = gutter_text(content, digits, width);
     let code = opencode_ui::code::view(app, theme, syntax, Some(filetype), content)
         .wrap(WrapMode::Char)
         .grow(1.0)
@@ -408,6 +401,25 @@ pub(crate) fn guttered(
         .width(Length::Percent(100.0))
         .child(&Text::new(app, gutter).fg(theme.text.muted).shrink(0.0).width(digits as u32))
         .child(&code)
+}
+
+fn gutter_text(content: &str, digits: usize, width: usize) -> String {
+    use std::fmt::Write as _;
+
+    let blank = " ".repeat(digits);
+    let mut gutter = String::new();
+    for (index, line) in content.split('\n').enumerate() {
+        if index != 0 {
+            gutter.push('\n');
+        }
+        let _ = write!(gutter, "{:<digits$}", index + 1);
+        let continuation = line.chars().count().div_ceil(width).max(1) - 1;
+        for _ in 0..continuation {
+            gutter.push('\n');
+            gutter.push_str(&blank);
+        }
+    }
+    gutter
 }
 
 /// `highlightedOutput` (`formatExecuteOutput`): a JSON result, indented because code mode returns it compact,

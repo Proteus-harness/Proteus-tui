@@ -88,6 +88,12 @@ impl Stills {
                 still.used = now;
             }
         }
+        // With no eviction needed, do not clone filenames or sort the cache on every scroll.
+        if cache.values().filter(|still| still.used != now).try_fold(CACHE_BYTES, |left, still| {
+            left.checked_sub(still.bytes)
+        }).is_some() {
+            return;
+        }
         let mut others: Vec<(u64, usize, String)> = cache
             .iter()
             .filter(|(_, still)| still.used != now)
@@ -120,14 +126,13 @@ pub(super) fn next(tui: &Tui, near: &[(Rc<TileInner>, Instant)]) {
     for (tile, since) in near {
         let target = tile.pixels(tui);
         let file = tile.file_key();
-        let version = stills.get(file, |still| still.fits(target).then(|| still.version.clone())).flatten();
+        let fitting = stills.get(file, |still| still.fits(target));
         // A still already checked, or refused, is read again only for another size.
-        let have = stills.get(file, |_| ()).is_some();
-        if target.0 == 0 || target.1 == 0 || (tile.checked.get() && (version.is_some() || !have)) {
+        if target.0 == 0 || target.1 == 0 || (tile.checked.get() && fitting != Some(false)) {
             continue;
         }
         // The same URI always has the same bytes unless it names a file.
-        if version.is_some() && !files::names_file(&tile.item) {
+        if fitting == Some(true) && !files::names_file(&tile.item) {
             tile.checked.set(true);
             continue;
         }
@@ -136,6 +141,7 @@ pub(super) fn next(tui: &Tui, near: &[(Rc<TileInner>, Instant)]) {
             waiting = Some(waiting.map_or(due, |at| at.min(due)));
             continue;
         }
+        let version = if fitting == Some(true) { stills.get(file, |still| still.version.clone()) } else { None };
         return start(tui, tile, target, version);
     }
     if let Some(due) = waiting {

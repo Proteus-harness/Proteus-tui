@@ -113,8 +113,9 @@ impl Viewer {
     pub fn preview_shown(&mut self, host: &dyn Host, diffs: &Diffs) {
         let shown = diffs.shown.borrow().clone();
         for file in shown {
-            let known = self.files().iter().any(|entry| entry.file == file && self.previewed(entry));
-            if !known || self.previews.contains_key(&file) {
+            if self.previews.contains_key(&file)
+                || !self.file_indices_at_path(&file).any(|index| self.previewed(&self.files()[index]))
+            {
                 continue;
             }
             self.previews.insert(file.clone(), Preview::Loading);

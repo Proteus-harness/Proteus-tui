@@ -17,10 +17,18 @@ const MIGRATION_RETRIES: u32 = 30;
 pub struct Overlays {
     reconnecting: RefCell<Option<View>>,
     timer: Cell<Option<(TimerId, Instant)>>,
-    migration: RefCell<Option<View>>,
+    migration: RefCell<Option<Migration>>,
     migration_failures: Cell<u32>,
     connected: Cell<bool>,
     polling: Cell<bool>,
+}
+
+struct Migration {
+    view: View,
+    spinner: Spinner,
+    progress: String,
+    foreground: Color,
+    background: Color,
 }
 
 pub fn connected(tui: &Tui) -> bool {
@@ -200,30 +208,56 @@ fn progress(value: &serde_json::Value) -> String {
 }
 
 fn set_migration(tui: &Tui, progress: Option<String>) {
-    if let Some(view) = tui.overlays.migration.take() {
-        view.detach();
-    }
     let Some(progress) = progress else {
-        tui.app.request_redraw();
+        if let Some(migration) = tui.overlays.migration.take() {
+            migration.view.detach();
+            tui.app.request_redraw();
+        }
         return;
     };
     let app = &tui.app;
     let theme = tui.page();
-    let spinner = Spinner::new(app).color(theme.text.feedback.info.base).label(progress);
+    let foreground = theme.text.feedback.info.base;
+    let background = theme.background.raised.high;
+    // Reuse the spinner across polls so progress updates do not restart its animation.
+    if let Some(migration) = tui.overlays.migration.borrow_mut().as_mut() {
+        let mut changed = false;
+        if migration.progress != progress {
+            migration.spinner.set_label(Some(progress.clone()));
+            migration.progress = progress;
+            changed = true;
+        }
+        if migration.foreground != foreground {
+            migration.spinner.set_color(foreground);
+            migration.view.border_color(foreground);
+            migration.foreground = foreground;
+            changed = true;
+        }
+        if migration.background != background {
+            migration.view.bg(background);
+            migration.background = background;
+            changed = true;
+        }
+        if changed {
+            app.request_redraw();
+        }
+        return;
+    }
+    let spinner = Spinner::new(app).color(foreground).label(progress.clone());
     let view = View::new(app)
         .absolute()
         .z_index(10_000)
         .position(Edge::Top, 1)
         .position(Edge::Right, 2)
         .row()
-        .bg(theme.background.raised.high)
+        .bg(background)
         .border(BorderStyle::Heavy)
         .border_sides(Sides::LEFT)
-        .border_color(theme.text.feedback.info.base)
+        .border_color(foreground)
         .padding_x(2)
         .padding_y(1)
         .child(&spinner);
     opencode_ui::root::add(&tui.app, &view);
-    *tui.overlays.migration.borrow_mut() = Some(view);
-    tui.app.request_redraw();
+    *tui.overlays.migration.borrow_mut() = Some(Migration { view, spinner, progress, foreground, background });
+    app.request_redraw();
 }

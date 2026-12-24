@@ -123,17 +123,10 @@ impl Execute {
             )
         });
 
-        let calls: Vec<_> = execute_call_refs(props.metadata.get("toolCalls")).collect();
+        let calls = execute_call_refs(props.metadata.get("toolCalls"));
         let mut rows = inner.rows.borrow_mut();
-        // `Index` drops rows from the end; the column is rebuilt when it shrinks.
-        if calls.len() < rows.len() {
-            rows.truncate(calls.len());
-            inner.calls.clear();
-            for row in rows.iter() {
-                inner.calls.add(row.root());
-            }
-        }
-        for (index, call) in calls.into_iter().enumerate() {
+        let mut shown = 0;
+        for (index, call) in calls.enumerate() {
             match rows.get(index) {
                 Some(row) => row.set(call),
                 None => {
@@ -144,6 +137,11 @@ impl Execute {
                     rows.push(row);
                 }
             }
+            shown = index + 1;
+        }
+        // Rows are retained by position; a shorter list only removes its obsolete suffix.
+        for row in rows.drain(shown..) {
+            row.root().detach();
         }
         drop(rows);
 

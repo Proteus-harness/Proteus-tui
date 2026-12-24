@@ -1,6 +1,6 @@
 //! Display and navigate the diff viewer's file tree.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use opencode_plugin::abi::interact::Interact;
 use opencode_plugin::abi::v2;
@@ -43,14 +43,23 @@ pub type Expanded = BTreeSet<usize>;
 /// `buildFileTree`: directories before files, then by name, then by insertion.
 pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
     let mut tree = Tree::default();
+    // Intern directory segments while building. A sorted insertion still shifts a whole sibling suffix
+    // when a wide tree's directories arrive in reverse order.
+    let mut directories = HashMap::new();
     for (file, path) in files.into_iter().enumerate() {
         let mut parts = path.split('/').filter(|segment| !segment.is_empty()).enumerate().peekable();
         let mut parent = None;
         while let Some((depth, name)) = parts.next() {
             let leaf = parts.peek().is_none().then_some(file);
-            parent = Some(add(&mut tree, name, parent, depth, leaf));
+            let id = if leaf.is_some() {
+                add(&mut tree, name, parent, depth, leaf)
+            } else {
+                *directories.entry((parent, name)).or_insert_with(|| add(&mut tree, name, parent, depth, None))
+            };
+            parent = Some(id);
         }
     }
+    drop(directories);
     let order = |tree: &Tree, ids: &mut Vec<usize>| ids.sort_by(|left, right| compare(tree, *left, *right));
     let mut roots = std::mem::take(&mut tree.roots);
     order(&tree, &mut roots);
@@ -64,27 +73,14 @@ pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
 }
 
 fn add(tree: &mut Tree, name: &str, parent: Option<usize>, depth: usize, file: Option<usize>) -> usize {
-    // While building, each sibling list starts with directory IDs sorted by segment. Files always append,
-    // including duplicate paths. Final display order is still UTF-16 with insertion-order ties.
-    let siblings = parent.map_or(&tree.roots, |id| &tree.nodes[id].children);
-    let (kind, at) = if file.is_some() {
-        (Kind::File, siblings.len())
-    } else {
-        match siblings.binary_search_by(|&id| {
-            let node = &tree.nodes[id];
-            if node.kind == Kind::File { std::cmp::Ordering::Greater } else { node.name.as_str().cmp(name) }
-        }) {
-            Ok(at) => return siblings[at],
-            Err(at) => (Kind::Directory, at),
-        }
-    };
+    let kind = if file.is_some() { Kind::File } else { Kind::Directory };
     let id = tree.nodes.len();
     tree.nodes.push(Node { id, name: name.to_owned(), parent, children: Vec::new(), depth, kind, file });
     let siblings = match parent {
         Some(parent) => &mut tree.nodes[parent].children,
         None => &mut tree.roots,
     };
-    siblings.insert(at, id);
+    siblings.push(id);
     id
 }
 

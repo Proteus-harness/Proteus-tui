@@ -162,14 +162,17 @@ fn link_spans(
     if cx.table_cell {
         return spans;
     }
-    let url = cx.syntax.merge(["markup.link.url"]);
-    let mut out = Vec::with_capacity(spans.len());
-    for mut span in spans {
+    let may_link = |span: &InlineSpan| {
         let text = span.span.content.as_ref();
         // Like the web app, a code span links only when it is exactly a session ID, so a command such as
         // `opencode --session ses_…` stays copyable.
-        let plain = span.span.link.is_some() || (span.code && parse(strip_ticks(text)).is_none());
-        if plain || !text.contains("ses_") {
+        span.span.link.is_none() && text.contains("ses_") && (!span.code || parse(strip_ticks(text)).is_some())
+    };
+    let Some(first) = spans.iter().position(&may_link) else { return spans };
+    let url = cx.syntax.merge(["markup.link.url"]);
+    let mut out = Vec::with_capacity(spans.len());
+    for (index, mut span) in spans.into_iter().enumerate() {
+        if index < first || (index > first && !may_link(&span)) {
             out.push(span);
             continue;
         }

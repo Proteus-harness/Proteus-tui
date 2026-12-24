@@ -205,7 +205,7 @@ fn terminal_for(tui: &Tui, called_by: Option<String>, done: impl FnOnce(&Tui, Re
                 let selected = tui.terminals.selected_id(&session.0);
                 let existing = selected
                     .clone()
-                    .or_else(|| tui.terminals.list(&session.0).last().map(|terminal| terminal.id.0.clone()));
+                    .or_else(|| tui.terminals.list_snapshot(&session.0).last().map(|terminal| terminal.id.0.clone()));
                 match existing {
                     Some(id) => {
                         if selected.as_ref() != Some(&id) {

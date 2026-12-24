@@ -1,6 +1,8 @@
 //! Selection and clipboard handling. The focused editor keeps its own selection; Ctrl+C copies or clears a selection
 //! before the exit binding runs.
 
+use std::borrow::Cow;
+
 use opencode_local::cli_config::TerminalCopy;
 
 use crate::prelude::*;
@@ -32,9 +34,11 @@ pub fn install(tui: &Rc<Tui>) {
 
 /// Whether releasing a selection copies it: `terminal.copy`, else `"select"` outside Windows.
 pub fn copy_on_select(tui: &Tui) -> bool {
-    let configured = tui.settings.info().terminal.and_then(|terminal| terminal.copy);
+    // Mouse and keyboard dispatch only need this setting, not a clone of the full config.
+    let config = tui.settings.config();
+    let configured = config.info.terminal.as_ref().and_then(|terminal| terminal.copy.as_ref());
     match configured {
-        Some(mode) => mode == TerminalCopy::Select,
+        Some(mode) => mode == &TerminalCopy::Select,
         None => !cfg!(windows),
     }
 }
@@ -65,10 +69,10 @@ pub fn write(tui: &Tui, text: &str) -> bool {
 
 pub fn put(app: &App, text: &str) -> bool {
     // OpenTUI rejects NUL before any destination; host clipboard text cannot hold it.
-    let text = text.replace('\0', "");
+    let text = if text.as_bytes().contains(&0) { Cow::Owned(text.replace('\0', "")) } else { Cow::Borrowed(text) };
     match crate::features::links::testing::sink() {
         Some(sink) => {
-            sink.copied.borrow_mut().push(text);
+            sink.copied.borrow_mut().push(text.into_owned());
             true
         }
         None => app.copy_to_clipboard(&text),
@@ -77,28 +81,34 @@ pub fn put(app: &App, text: &str) -> bool {
 
 fn handle_key(tui: &Tui, cx: &mut Cx<'_>, key: &KeyEvent) {
     let Some(text) = tui.app.selected_text() else { return };
-    // A keyboard selection in the prompt takes precedence over the mouse selection.
-    let editing = tui.textarea.borrow().as_ref().is_some_and(|textarea| {
-        tui.app.focused().is_some_and(|widget| widget.id() == textarea.id()) && !textarea.selected_text().is_empty()
-    });
-    // Shortcuts match Kitty's base-layout key, so a non-Latin layout's C counts too.
-    if key.matches("ctrl+c") {
-        if copy_on_select(tui) && !editing {
-            tui.app.clear_selection();
-            return;
-        }
-        copy(tui, &crate::prompt::paste::clipboard_text(tui, &text), "Copied to clipboard");
-        cx.prevent_default();
-        cx.stop_propagation();
-        return;
-    }
     if key.matches("escape") {
         tui.app.clear_selection();
         cx.prevent_default();
         cx.stop_propagation();
         return;
     }
-    if !editing {
+    // A keyboard selection in the focused prompt takes precedence over the mouse selection.
+    let editor = {
+        let textarea = tui.textarea.borrow();
+        textarea
+            .as_ref()
+            .filter(|textarea| tui.app.focused().is_some_and(|widget| widget.id() == textarea.id()))
+            .map(|textarea| textarea.selected_text())
+            .filter(|text| !text.is_empty())
+    };
+    // Shortcuts match Kitty's base-layout key, so a non-Latin layout's C counts too.
+    if key.matches("ctrl+c") {
+        if copy_on_select(tui) && editor.is_none() {
+            tui.app.clear_selection();
+            return;
+        }
+        let text = editor.as_deref().unwrap_or(&text);
+        copy(tui, &crate::prompt::paste::clipboard_text(tui, text), "Copied to clipboard");
+        cx.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
+    if editor.is_none() {
         tui.app.clear_selection();
     }
 }

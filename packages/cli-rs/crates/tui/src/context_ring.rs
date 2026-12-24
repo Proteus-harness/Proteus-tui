@@ -23,11 +23,23 @@ pub(crate) fn raster(width: u16, height: u16, color: Rgba, page: Option<Rgba>, p
     // Every sample lives inside its pixel. Pixels beyond the outer ring's bounds have zero coverage.
     let bounds = |center: f64| (center - outer).floor() as u16..(center + outer).ceil() as u16;
     let (cols, rows) = (bounds(cx), bounds(cy));
+    // The coordinate rectangle contains all 25 samples. Its nearest and
+    // farthest points bound their distances, so an empty pixel needs no sample loop.
+    let extent = |pixel: u16, center: f64| {
+        let first = f64::from(pixel) + 0.5 / f64::from(SAMPLES) - center;
+        let last = f64::from(pixel) + (f64::from(SAMPLES - 1) + 0.5) / f64::from(SAMPLES) - center;
+        let near = if first <= 0.0 && last >= 0.0 { 0.0 } else { first.abs().min(last.abs()) };
+        (near, first.abs().max(last.abs()))
+    };
     let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
     for y in 0..height {
+        let (near_y, far_y) = extent(y, cy);
         for x in 0..width {
             let mut cover = 0.0;
-            if rows.contains(&y) && cols.contains(&x) {
+            if rows.contains(&y) && cols.contains(&x) && {
+                let (near_x, far_x) = extent(x, cx);
+                near_x.hypot(near_y) <= outer && far_x.hypot(far_y) > inner
+            } {
                 for sy in 0..SAMPLES {
                     for sx in 0..SAMPLES {
                         let dx = f64::from(x) + (f64::from(sx) + 0.5) / f64::from(SAMPLES) - cx;

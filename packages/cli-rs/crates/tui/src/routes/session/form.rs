@@ -20,12 +20,30 @@ thread_local! {
 
 pub use opencode_ui::form::*;
 
-fn truncate(label: &str, max: usize) -> String {
-    if label.chars().count() <= max {
-        return label.to_owned();
+fn label_prefix(label: &str, max: usize) -> (&str, bool) {
+    let mut chars = label.char_indices();
+    match chars.nth(max - 1) {
+        Some((at, _)) if chars.next().is_some() => (label[..at].trim_end(), true),
+        _ => (label, false),
     }
-    let head: String = label.chars().take(max - 1).collect();
-    format!("{}…", head.trim_end())
+}
+
+fn truncate(label: &str, max: usize) -> String {
+    let (prefix, clipped) = label_prefix(label, max);
+    if clipped { format!("{prefix}…") } else { prefix.to_owned() }
+}
+
+fn tabs_fit(fields: &[&FormField], width: u16) -> bool {
+    let budget = usize::from(width).saturating_sub(8);
+    let Some(mut remaining) = budget.checked_sub("Submit".len() + 3) else { return false };
+    for field in fields {
+        let full = label(field);
+        let (prefix, clipped) = label_prefix(&full, 24);
+        let width = prefix.chars().count() + usize::from(clipped) + 3;
+        let Some(next) = remaining.checked_sub(width) else { return false };
+        remaining = next;
+    }
+    true
 }
 
 pub struct Host {
@@ -254,12 +272,15 @@ impl Drop for FormPrompt {
         if !pending {
             return;
         }
-        let mut draft = inner.draft.borrow().clone();
-        // Typed answers live in the editor until committed.
-        if let Some((_, textarea)) = inner.editor.borrow().as_ref()
-            && let Some(field) = inner.answer_field()
-        {
-            draft.custom.insert(key(field).to_owned(), textarea.text());
+        // Resolve the active field before moving the draft: its cursor and answers control visibility.
+        let typed = inner.editor.borrow().as_ref().and_then(|(_, textarea)| {
+            inner.answer_field().map(|field| (key(field).to_owned(), textarea.text()))
+        });
+        // The last owner can hand the draft directly to the stash. Leave it intact if an
+        // already-running callback still holds the old prompt.
+        let mut draft = if Rc::strong_count(inner) == 1 { inner.draft.take() } else { inner.draft.borrow().clone() };
+        if let Some((key, text)) = typed {
+            draft.custom.insert(key, text);
         }
         DRAFTS.with(|drafts| drafts.borrow_mut().insert(info.id.clone(), draft));
     }
@@ -290,7 +311,11 @@ impl Inner {
     }
 
     fn display_field(&self) -> Option<&FormField> {
-        self.display_fields().into_iter().nth(self.draft.borrow().tab)
+        self.display_field_at(self.draft.borrow().tab)
+    }
+
+    fn display_field_at(&self, index: usize) -> Option<&FormField> {
+        opencode_ui::form::visible_field_iter(&self.form.info.fields, &self.draft.borrow().answers).nth(index)
     }
 
     // The form owns its schema for the lifetime of the prompt. Only the
@@ -529,7 +554,7 @@ impl Inner {
     }
 
     fn select_tab(&self, index: usize) {
-        let next = self.display_fields().into_iter().nth(index).filter(|field| is_answer(field));
+        let next = self.display_field_at(index).filter(|field| is_answer(field));
         let mut draft = self.draft.borrow_mut();
         let selected = next.map_or(0, |field| selected_row(Some(field), draft.answers.get(key(field))));
         draft.tab = index;
@@ -716,11 +741,13 @@ impl Inner {
 
     fn submit(self: &Rc<Self>) {
         let fields = self.display_fields();
-        let draft = self.draft.borrow().clone();
+        let draft = self.draft.borrow();
         if let Some(field) = fields.iter().find(|field| {
             matches!(field, FormField::External(_)) && draft.answers.get(key(field)) != Some(&FormValue::Bool(true))
         }) {
-            self.set_error(format!("External action must be acknowledged: {}", label(field)));
+            let error = format!("External action must be acknowledged: {}", label(field));
+            drop(draft);
+            self.set_error(error);
             return;
         }
         if let Some(invalid) = fields
@@ -728,15 +755,16 @@ impl Inner {
             .filter(|field| is_answer(field))
             .find_map(|field| validate(field, draft.answers.get(key(field))))
         {
+            drop(draft);
             self.set_error(invalid);
             return;
         }
-        self.reply(
-            fields
-                .iter()
-                .filter_map(|field| Some((key(field).to_owned(), draft.answers.get(key(field))?.clone())))
-                .collect(),
-        );
+        let answer = fields
+            .iter()
+            .filter_map(|field| Some((key(field).to_owned(), draft.answers.get(key(field))?.clone())))
+            .collect();
+        drop(draft);
+        self.reply(answer);
     }
 
     fn paste_clipboard(self: &Rc<Self>) {
@@ -1110,10 +1138,7 @@ impl Inner {
         if let Some(message) = message.and_then(serde_json::Value::as_str) {
             body.add(&pad(app, 1).child(&Text::new(app, message.to_owned()).fg(theme.text.base)));
         }
-        let tabbed = fields.iter().map(|field| truncate(&label(field), 24).chars().count() + 3).sum::<usize>()
-            + "Submit".len()
-            + 3
-            <= usize::from(width).saturating_sub(8);
+        let tabbed = !single && tabs_fit(&fields, width);
         if !single && !tabbed {
             let progress = View::new(app).row().gap(3).padding_edge(Edge::Left, 1);
             let position = if confirm {

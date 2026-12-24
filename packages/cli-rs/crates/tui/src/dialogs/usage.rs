@@ -8,6 +8,7 @@ use opencode_api::js::locale_compare;
 use opencode_ui::dialog::{DIALOG_LIST_INSET, DialogCx, layout};
 use opencode_ui::select::Select;
 use opencode_util::time::{self, Zone};
+use std::collections::HashSet;
 
 use crate::local::Local;
 use crate::prelude::*;
@@ -66,34 +67,83 @@ fn matching_limits<'a>(
         if matches!(budget.coverage, UsageLimitsBudgetCoverage::All) {
             return served_by_console(provider).then(|| limit(budget, budget.spent));
         }
-        let entry = budget
-            .models
-            .iter()
-            .find(|item| item.provider_id.0 == model.provider_id.0 && item.model_id == model.id)?;
-        let spent = if matches!(budget.per, UsageLimitsBudgetPer::Model) {
-            entry.spent.unwrap_or(0.0)
-        } else {
-            budget.spent
-        };
+        let entry =
+            budget.models.iter().find(|item| item.provider_id.0 == model.provider_id.0 && item.model_id == model.id)?;
+        let spent =
+            if matches!(budget.per, UsageLimitsBudgetPer::Model) { entry.spent.unwrap_or(0.0) } else { budget.spent };
         Some(limit(budget, spent))
     })
 }
 
+#[derive(Clone, Copy)]
 struct Summary {
     left: f64,
     reached: bool,
     resets_at: f64,
 }
 
-fn model_summary(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<Summary> {
-    let mut limits: Vec<_> = matching_limits(info, model, provider).collect();
-    limits.sort_by(|a, b| a.left.total_cmp(&b.left));
-    let binding = limits.first()?;
-    Some(Summary {
-        left: binding.left,
-        reached: limits.iter().any(|item| item.spent >= item.budget.limit),
-        resets_at: limits.iter().map(|item| item.budget.resets_at).fold(f64::INFINITY, f64::min),
-    })
+impl Summary {
+    fn of(budget: &UsageLimitsBudget, spent: f64) -> Self {
+        Self {
+            left: (budget.limit - spent).max(0.0),
+            reached: spent >= budget.limit,
+            resets_at: f64::INFINITY.min(budget.resets_at),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            left: if other.left.total_cmp(&self.left).is_lt() { other.left } else { self.left },
+            reached: self.reached || other.reached,
+            resets_at: self.resets_at.min(other.resets_at),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CatalogUsage<'a> {
+    all: Option<Summary>,
+    by_model: HashMap<(&'a str, &'a str), Summary>,
+}
+
+impl<'a> CatalogUsage<'a> {
+    fn new(info: &'a UsageLimitsInfo) -> Self {
+        let mut catalog = Self::default();
+        let mut seen = HashSet::new();
+        for budget in &info.budgets {
+            if matches!(budget.coverage, UsageLimitsBudgetCoverage::All) {
+                let summary = Summary::of(budget, budget.spent);
+                catalog.all = Some(catalog.all.map_or(summary, |previous| previous.merge(summary)));
+                continue;
+            }
+            // The detailed matcher uses only the first entry for a model in each budget.
+            seen.clear();
+            for item in &budget.models {
+                let key = (item.provider_id.0.as_str(), item.model_id.as_str());
+                if seen.insert(key) {
+                    let spent = if matches!(budget.per, UsageLimitsBudgetPer::Model) {
+                        item.spent.unwrap_or(0.0)
+                    } else {
+                        budget.spent
+                    };
+                    let summary = Summary::of(budget, spent);
+                    catalog.by_model.entry(key).and_modify(|old| *old = old.merge(summary)).or_insert(summary);
+                }
+            }
+        }
+        catalog
+    }
+
+    fn get(&self, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<Summary> {
+        if crate::dialogs::model::is_free(model) {
+            return None;
+        }
+        let own = self.by_model.get(&(model.provider_id.0.as_str(), model.id.as_str())).copied();
+        match (own, if served_by_console(provider) { self.all } else { None }) {
+            (Some(own), Some(all)) => Some(own.merge(all)),
+            (own, all) => own.or(all),
+        }
+    }
 }
 
 pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<ModelUsage> {
@@ -243,13 +293,18 @@ fn key(model: &ModelInfo) -> String {
 fn rows(local: &Local) -> Vec<Row> {
     // The limits and providers are read once for the catalog, not copied for each model.
     let Some(Some(info)) = local.usage() else { return Vec::new() };
+    let catalog = CatalogUsage::new(&info);
     let mut rows: Vec<Row> = local.providers(|providers| {
+        let mut by_id = HashMap::with_capacity(providers.len());
+        for provider in providers {
+            by_id.entry(provider.id.0.as_str()).or_insert(provider);
+        }
         local.models(|models| {
             models
                 .iter()
                 .filter_map(|model| {
-                    let provider = providers.iter().find(|provider| provider.id.0 == model.provider_id.0);
-                    let usage = model_summary(&info, model, provider)?;
+                    let provider = by_id.get(model.provider_id.0.as_str()).copied();
+                    let usage = catalog.get(model, provider)?;
                     let level = usage_level(usage.left, usage.reached, model);
                     Some(Row { model: model.clone(), usage, level })
                 })
@@ -338,22 +393,32 @@ fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
         }
     })));
     let weak = Rc::downgrade(local);
-    let refresh = handle.clone();
+    let refresh = Rc::downgrade(&handle);
+    let refresh_pending = Rc::new(Cell::new(false));
     props.on_move = Some(Rc::new(move |option: &SelectOption<String>| {
         if active.borrow().as_ref() == Some(&option.value) {
             return;
         }
         *active.borrow_mut() = Some(option.value.clone());
-        let (Some(local), Some(handle)) = (weak.upgrade(), refresh.borrow().clone()) else { return };
-        let active = active.clone();
-        let app = local.app.clone();
-        // The footer follows the selection; set the rows after the move finishes.
-        let listed = listed.clone();
-        app.defer(move |_| handle.set_options(options(&local, &listed.borrow(), &active.borrow(), error)));
+        let Some(local) = weak.upgrade() else { return };
+        if refresh_pending.replace(true) {
+            return;
+        }
+        let (weak, refresh, refresh_pending) = (weak.clone(), refresh.clone(), refresh_pending.clone());
+        let (active, listed) = (active.clone(), listed.clone());
+        // A burst of navigation needs only its latest footer. Do not refresh a retired select.
+        local.app.defer(move |_| {
+            refresh_pending.set(false);
+            let (Some(local), Some(slot)) = (weak.upgrade(), refresh.upgrade()) else { return };
+            let select = slot.borrow().clone();
+            if let Some(select) = select {
+                select.set_options(options(&local, &listed.borrow(), &active.borrow(), error));
+            }
+        });
     }));
     let (view, select) = select::select(cx, props);
     *handle.borrow_mut() = Some(select);
-    // `on_move` holds `handle`; closing takes the select out, which ends the cycle.
+    // Closing (including a theme rebuild) retires the select for deferred refreshes.
     cx.on_close(opentui::keymap::Disposer::new(move || drop(handle.take())));
     view
 }

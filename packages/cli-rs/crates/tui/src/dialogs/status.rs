@@ -21,14 +21,14 @@ pub fn show(tui: &Tui) {
     tui.dialogs.replace(
         bind!(tui, |tui, cx| {
             let body = View::new(&cx.app);
-            draw(&body, cx, &servers(&tui));
+            draw(&body, cx, servers(&tui).as_deref());
             load(&tui);
             // A flush after the draw above reaches `Tui::sync`, which redraws.
             let drawn = body.clone();
             cx.on_close(tui.follow(cx, move |cx, tui, changes| {
                 let location = tui.data.read(|state| state.default_location().clone());
                 if changes.location(&location) {
-                    draw(&drawn, cx, &servers(tui));
+                    draw(&drawn, cx, servers(tui).as_deref());
                 }
             }));
             layout(cx, &header(cx, HeaderProps::new("Status")), &body, None)
@@ -50,18 +50,22 @@ fn load(tui: &Tui) {
     }
 }
 
-/// `data.location.mcp.server.list() ?? []` for the default location, in the server's order.
-fn servers(tui: &Tui) -> std::sync::Arc<[McpServer]> {
+/// Loaded MCP servers at the default location, in server order. None means the inventory is not known.
+fn servers(tui: &Tui) -> Option<std::sync::Arc<[McpServer]>> {
     tui.data.read(|state| {
         let location = state.default_location().clone();
-        state.location(Some(&location)).and_then(|data| data.mcp_server.clone()).unwrap_or_default()
+        state.location(Some(&location)).and_then(|data| data.mcp_server.clone())
     })
 }
 
-fn draw(body: &View, cx: &DialogCx, servers: &[McpServer]) {
+fn draw(body: &View, cx: &DialogCx, servers: Option<&[McpServer]>) {
     let app = &cx.app;
     let theme = &cx.theme;
     body.clear();
+    let Some(servers) = servers else {
+        body.add(&Text::new(app, "MCP server status unavailable").fg(theme.text.muted));
+        return;
+    };
     if servers.is_empty() {
         body.add(&Text::new(app, "No MCP servers").fg(theme.text.base));
         return;

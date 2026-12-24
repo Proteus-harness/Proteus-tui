@@ -672,6 +672,7 @@ pub(super) struct ResultList<T> {
     inline: InlineTool,
     block: BlockTool,
     shown: RefCell<Option<Vec<T>>>,
+    appearance_dirty: Cell<bool>,
 }
 
 impl<T: PartialEq> ResultList<T> {
@@ -679,18 +680,22 @@ impl<T: PartialEq> ResultList<T> {
         let inline = InlineTool::new(cx);
         let block = BlockTool::new(cx);
         let root = View::new(cx.app).column().shrink(0.0).child(inline.root()).child(block.root());
-        Self { root, inline, block, shown: RefCell::default() }
+        Self { root, inline, block, shown: RefCell::default(), appearance_dirty: Cell::new(false) }
     }
 
     pub(super) fn restyle(&self) {
         self.inline.restyle();
         self.block.restyle();
-        self.shown.take();
+        self.appearance_dirty.set(true);
     }
 
     pub(super) fn summary(&self, summary: Inline) {
         self.inline.root().visible(true);
         self.block.root().visible(false);
+        if self.shown.take().is_some() {
+            self.block.children().clear();
+            self.block.show_children(false);
+        }
         self.inline.set(summary);
     }
 
@@ -700,6 +705,18 @@ impl<T: PartialEq> ResultList<T> {
         props: &Props<'_>,
         title: &str,
         rows: Vec<T>,
+        render: impl FnOnce(&[T]) -> View,
+    ) {
+        self.show_with(cx, props, title, |shown| (shown != Some(rows.as_slice())).then_some(rows), render);
+    }
+
+    /// Refresh the header even when the caller can reuse the existing child rows.
+    pub(super) fn show_with(
+        &self,
+        cx: &Context<'_>,
+        props: &Props<'_>,
+        title: &str,
+        rows: impl FnOnce(Option<&[T]>) -> Option<Vec<T>>,
         render: impl FnOnce(&[T]) -> View,
     ) {
         self.inline.root().visible(false);
@@ -713,9 +730,12 @@ impl<T: PartialEq> ResultList<T> {
             clickable: false,
             width: content_width(cx),
         });
-        if self.shown.borrow().as_ref() == Some(&rows) {
-            return;
-        }
+        let dirty = self.appearance_dirty.replace(false);
+        let rows = {
+            let shown = self.shown.borrow();
+            rows(if dirty { None } else { shown.as_deref() })
+        };
+        let Some(rows) = rows else { return };
         let children = self.block.children();
         children.clear();
         children.add(&render(&rows));

@@ -50,9 +50,7 @@ impl History {
             memory.append(entry);
             return;
         };
-        if !memory.append(entry.clone()) {
-            return;
-        }
+        let Some(ticket) = memory.append_tracked(entry.clone()) else { return };
         drop(memory);
         let state = state.clone();
         let memory = self.memory.clone();
@@ -61,7 +59,7 @@ impl History {
             if persisted != entry
                 && let Ok(mut memory) = memory.lock()
             {
-                memory.replace(&entry, persisted.clone());
+                memory.replace_tracked(ticket, persisted.clone());
             }
             if let Err(error) = jsonl::save_history(&state, &persisted) {
                 log::warn!("prompt-history.jsonl: {error}");

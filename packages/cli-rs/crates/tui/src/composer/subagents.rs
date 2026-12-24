@@ -272,23 +272,33 @@ fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)
         }
         root = parent;
     }
+    family_rows(&root.id, store.loaded_sessions())
+}
+
+fn family_rows<'a>(
+    root: &SessionID,
+    sessions: impl Iterator<Item = &'a SessionInfo>,
+) -> Vec<(&'a SessionInfo, String)> {
     let mut children: HashMap<&SessionID, Vec<&'a SessionInfo>> = HashMap::new();
-    for session in store.loaded_sessions() {
+    for session in sessions {
         if let Some(parent) = &session.parent_id {
             children.entry(parent).or_default().push(session);
         }
     }
-    // Only siblings are compared. Stable ties keep their original store order.
-    for group in children.values_mut() {
+    // Take groups on first descent, so families elsewhere in the store are
+    // not sorted and a repeated parent can never expand its children twice.
+    // Stable ties keep their original store order.
+    let mut take = |id: &SessionID| {
+        let mut group = children.remove(id)?;
         group.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
-    }
-    let Some(first) = children.get(&root.id) else { return Vec::new() };
+        Some(group.into_iter())
+    };
+    let Some(first) = take(root) else { return Vec::new() };
     let mut out = Vec::new();
-    seen.clear();
     let mut ancestors = Vec::new();
-    let mut stack = vec![first.iter()];
+    let mut stack = vec![first];
     while let Some(siblings) = stack.last_mut() {
-        let Some(session) = siblings.next().copied() else {
+        let Some(session) = siblings.next() else {
             stack.pop();
             ancestors.pop();
             continue;
@@ -302,13 +312,51 @@ fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)
             prefix.push_str(if last { "└─ " } else { "├─ " });
         }
         out.push((session, prefix));
-        // Keep a repeated ID's row, but never revisit its descendants.
-        if seen.insert(&session.id)
-            && let Some(next) = children.get(&session.id)
-        {
+        if let Some(next) = take(&session.id) {
             ancestors.push(last);
-            stack.push(next.iter());
+            stack.push(next);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, parent: Option<&str>, updated: f64) -> SessionInfo {
+        let mut session = SessionInfo {
+            id: SessionID(id.into()),
+            parent_id: parent.map(|parent| SessionID(parent.into())),
+            ..SessionInfo::default()
+        };
+        session.time.updated = updated;
+        session
+    }
+
+    #[test]
+    fn family_rows_keep_sibling_order_and_tree_guides() {
+        let sessions = [
+            session("a", Some("root"), 1.0),
+            session("other", Some("other-root"), 99.0),
+            session("b", Some("root"), 2.0),
+            session("tie", Some("root"), 2.0),
+            session("leaf", Some("b"), 1.0),
+        ];
+        let rows = family_rows(&SessionID("root".into()), sessions.iter());
+        assert_eq!(
+            rows.iter().map(|(row, guide)| (row.id.as_str(), guide.as_str())).collect::<Vec<_>>(),
+            [("b", ""), ("leaf", "└─ "), ("tie", ""), ("a", "")],
+        );
+    }
+
+    #[test]
+    fn a_cycle_cannot_expand_the_root_group_twice() {
+        let sessions = [
+            session("root", Some("child"), 1.0),
+            session("child", Some("root"), 1.0),
+        ];
+        let rows = family_rows(&SessionID("root".into()), sessions.iter());
+        assert_eq!(rows.iter().map(|(row, _)| row.id.as_str()).collect::<Vec<_>>(), ["child", "root"]);
+    }
 }

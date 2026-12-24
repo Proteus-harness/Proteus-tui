@@ -45,7 +45,7 @@ pub(crate) struct Pages {
 pub(crate) struct Finished {
     /// Continue draining after a concurrent request or an exhausted batch budget.
     pub(crate) again: bool,
-    /// The text changed: the read found output, or skipped some.
+    /// Visible text changed, or the clipped-output notice became visible.
     pub(crate) changed: bool,
 }
 
@@ -99,11 +99,12 @@ impl Output {
                     return Pages { chunks, cursor, skipped, more: false };
                 };
                 let data = response.data;
-                if !data.output.is_empty() {
-                    chunks.push(data.output);
-                }
+                // A page that makes no progress cannot extend the displayed tail.
                 if data.cursor <= cursor {
                     return Pages { chunks, cursor, skipped, more: false };
+                }
+                if !data.output.is_empty() {
+                    chunks.push(data.output);
                 }
                 cursor = data.cursor;
                 if !drain || cursor >= data.size {
@@ -111,6 +112,8 @@ impl Output {
                 }
                 let tail = cursor.max(data.size - LIMIT as i64);
                 if tail > cursor {
+                    // Only pages after the last jump belong to the contiguous retained tail.
+                    chunks.clear();
                     cursor = tail;
                     skipped = true;
                 }
@@ -121,10 +124,18 @@ impl Output {
 
     /// Appends the finished read.
     pub(crate) fn finish(&mut self, Pages { chunks, cursor, skipped, more }: Pages) -> Finished {
-        let changed = !chunks.is_empty() || skipped && !self.truncated;
+        let mut changed = skipped && (!self.truncated || !self.text.is_empty());
+        if skipped {
+            self.text.clear();
+            self.units = 0;
+        }
         for chunk in chunks {
             // The retained tail has already been stripped: a new page cannot continue an escape from it.
             let chunk = strip_ansi_sequences(&chunk);
+            if chunk.is_empty() {
+                continue;
+            }
+            changed = true;
             let units = chunk.encode_utf16().take(LIMIT + 1).count();
             if units == LIMIT {
                 // The page fits exactly. Only discarding earlier text counts as clipping.
@@ -179,12 +190,8 @@ pub struct Collapsed {
 
 pub fn collapse_shell_output(input: &str, output: &str, max_lines: usize, max_chars: usize) -> Collapsed {
     if input.is_empty() {
-        let overflow = overflows(output, max_lines, max_chars);
-        return Collapsed {
-            input: String::new(),
-            output: if overflow { collapse_tail(output, max_lines, max_chars) } else { output.to_owned() },
-            overflow,
-        };
+        let (output, overflow) = tail_preview(output, max_lines, max_chars);
+        return Collapsed { input: String::new(), output, overflow };
     }
     let line_chars = (max_chars / max_lines.max(1)).max(1);
     let (command, command_overflow, command_lines) = collapse_command(input, max_lines.min(2), line_chars);
@@ -193,18 +200,8 @@ pub fn collapse_shell_output(input: &str, output: &str, max_lines: usize, max_ch
     }
     let lines = max_lines.saturating_sub(command_lines + 1).max(1);
     let chars = max_chars.saturating_sub(command.chars().count() + 2).max(1);
-    let overflow = overflows(output, lines, chars);
-    Collapsed {
-        input: command,
-        output: if overflow { collapse_tail(output, lines, chars) } else { output.to_owned() },
-        overflow: command_overflow || overflow,
-    }
-}
-
-/// Whether `output` has more than `max_lines` lines or `max_chars` characters. It reads no further than that, as the
-/// collapsed previews do: a row shows ten lines of an output of any size.
-fn overflows(output: &str, max_lines: usize, max_chars: usize) -> bool {
-    max_lines == 0 || newlines(output).nth(max_lines - 1).is_some() || output.chars().nth(max_chars).is_some()
+    let (output, overflow) = tail_preview(output, lines, chars);
+    Collapsed { input: command, output, overflow: command_overflow || overflow }
 }
 
 fn newlines(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
@@ -213,25 +210,69 @@ fn newlines(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
 
 /// `collapseToolOutput`: the first `max_lines` lines and `max_chars` characters, and whether it cut.
 pub(crate) fn collapse_tool_output(output: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
-    if !overflows(output, max_lines, max_chars) {
-        return (output.to_owned(), false);
+    if max_lines == 0 {
+        return (String::new(), true);
     }
-    let end = if max_lines == 0 { Some(0) } else { newlines(output).nth(max_lines - 1) };
-    let head = &output[..end.unwrap_or(output.len())];
-    let ellipsis = end.is_some() && max_lines > 0;
-    if head.chars().take(max_chars + 1).count() + usize::from(ellipsis) > max_chars {
-        let cut = head.char_indices().nth(max_chars.saturating_sub(1)).map_or(head.len(), |(at, _)| at);
-        return (format!("{}…", &head[..cut]), true);
+    let mut lines = 0;
+    let mut previous = 0;
+    for (chars, (at, ch)) in output.char_indices().enumerate() {
+        if chars == max_chars {
+            return (format!("{}…", &output[..previous]), true);
+        }
+        if ch == '\n' {
+            lines += 1;
+            if lines == max_lines {
+                return (format!("{}…", &output[..at]), true);
+            }
+        }
+        previous = at;
     }
-    (format!("{head}{}", if ellipsis { "…" } else { "" }), true)
+    (output.to_owned(), false)
 }
 
 pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize) -> (String, bool, usize) {
+    let (cut, lines) = command_fit(input.char_indices(), max_lines, line_width);
+    let Some(cut) = cut else { return (input.to_owned(), false, lines) };
+    let mut text = String::with_capacity(cut + '…'.len_utf8());
+    text.push_str(&input[..cut]);
+    text.push('…');
+    (text, true, lines)
+}
+
+/// Preview only the visible nonblank prompt paragraphs, without joining the whole source first.
+pub(crate) fn collapse_dense_command(input: &str, max_lines: usize, line_width: usize) -> (String, bool) {
+    let mut preview = String::new();
+    let chars = input
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+        .flat_map(|(index, line)| (index != 0).then_some('\n').into_iter().chain(line.chars()));
+    let (cut, _) = command_fit(
+        chars.map(|ch| {
+            let at = preview.len();
+            preview.push(ch);
+            (at, ch)
+        }),
+        max_lines,
+        line_width,
+    );
+    if let Some(cut) = cut {
+        preview.truncate(cut);
+        preview.push('…');
+    }
+    (preview, cut.is_some())
+}
+
+fn command_fit(
+    input: impl Iterator<Item = (usize, char)>,
+    max_lines: usize,
+    line_width: usize,
+) -> (Option<usize>, usize) {
     let mut last = 0;
     let mut lines = 1;
     let mut width = 0;
     let mut overflow = None;
-    for (at, character) in input.char_indices() {
+    for (at, character) in input {
         if character == '\n' {
             if lines >= max_lines {
                 overflow = Some(at);
@@ -254,34 +295,53 @@ pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize)
         last = at;
         width += next;
     }
-    let Some(end) = overflow else {
-        return (input.to_owned(), false, lines);
-    };
-    let cut = if width >= line_width { last } else { end };
-    let mut text = String::with_capacity(cut + '…'.len_utf8());
-    text.push_str(&input[..cut]);
-    text.push('…');
-    (text, true, lines)
+    (overflow.map(|end| if width >= line_width { last } else { end }), lines)
 }
 
 /// `collapseTail`: `(N earlier lines)` and the last lines that fit.
 pub(crate) fn collapse_tail(output: &str, max_lines: usize, max_chars: usize) -> String {
-    if !overflows(output, max_lines, max_chars) {
-        return output.to_owned();
+    tail_preview(output, max_lines, max_chars).0
+}
+
+fn tail_preview(output: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
+    // The label needs the exact newline count; find the tail's start on that same pass.
+    let mut start = 0;
+    let mut lines = 1;
+    for (i, at) in newlines(output).rev().enumerate() {
+        lines += 1;
+        if max_lines >= 2 && i == max_lines - 2 {
+            start = at + 1;
+        }
     }
-    let count = (newlines(output).count() + 1).saturating_sub(max_lines.saturating_sub(1)).max(1);
-    let label = format!("({count} earlier {})", if count == 1 { "line" } else { "lines" });
-    if max_lines <= 1 {
-        return label;
-    }
-    let start = newlines(output).nth_back(max_lines - 2).map_or(0, |at| at + 1);
-    let available = max_chars as isize - label.chars().count() as isize - 1;
-    if available <= 0 {
-        return label;
+    if lines <= max_lines && output.chars().nth(max_chars).is_none() {
+        return (output.to_owned(), false);
     }
     let preview = &output[start..];
-    let cut = preview.char_indices().nth_back(available as usize - 1).map_or(0, |(at, _)| at);
-    format!("{label}\n{}", &preview[cut..])
+    let omitted = lines.saturating_sub(max_lines.saturating_sub(1));
+    const EARLIER_OUTPUT: &str = "(earlier output)";
+    let mut label = if omitted == 0 {
+        EARLIER_OUTPUT.to_owned()
+    } else {
+        format!("({omitted} earlier {})", if omitted == 1 { "line" } else { "lines" })
+    };
+    if max_lines <= 1 {
+        return (label, true);
+    }
+    let fits = |label: &str| {
+        max_chars.checked_sub(label.chars().count() + 1)
+            .is_some_and(|remaining| preview.chars().nth(remaining).is_none())
+    };
+    // The character budget can remove additional lines or part of a line.
+    // Use a non-numeric label when the line count is no longer exact.
+    if !fits(&label) {
+        label = EARLIER_OUTPUT.to_owned();
+    }
+    let available = max_chars.saturating_sub(label.chars().count() + 1);
+    if available == 0 {
+        return (label, true);
+    }
+    let cut = preview.char_indices().nth_back(available - 1).map_or(0, |(at, _)| at);
+    (format!("{label}\n{}", &preview[cut..]), true)
 }
 
 #[cfg(test)]
@@ -353,6 +413,24 @@ mod tests {
         assert!(!output.truncated);
     }
 
+    #[test]
+    fn cursor_jump_replaces_the_previous_tail_even_without_a_new_page() {
+        let mut out = Output::default();
+        out.finish(Pages { chunks: vec!["before🌊".into()], cursor: 8, skipped: false, more: false });
+        out.finish(Pages { chunks: vec!["after".into()], cursor: 50, skipped: true, more: false });
+        assert_eq!(out.display(None, true, || true), "[Начало вывода пропущено]\nafter");
+        assert_eq!(out.units, 5);
+
+        let change = out.finish(Pages { chunks: vec![], cursor: 100, skipped: true, more: true });
+        assert!(change.changed && change.again);
+        assert!(out.text.is_empty());
+        assert_eq!(out.units, 0);
+        assert_eq!(out.cursor, 100);
+        out.finish(Pages { chunks: vec!["next🌊".into()], cursor: 106, skipped: false, more: false });
+        assert_eq!(out.text, "next🌊");
+        assert_eq!(out.units, 6);
+    }
+
     // `tput sgr0` resets the character set before the SGR reset; neither sequence produces text.
     #[test]
     fn the_output_drops_a_charset_reset() {
@@ -414,7 +492,10 @@ mod tests {
         ];
         for (i, chunks) in pages.into_iter().enumerate() {
             let skipped = i == 3;
-            let changed = !chunks.is_empty() || skipped && !clipped;
+            let changed = !chunks.is_empty() || skipped && (!clipped || !text.is_empty());
+            if skipped {
+                text.clear();
+            }
             for chunk in &chunks {
                 let next = strip_ansi_sequences(&format!("{text}{chunk}"));
                 let retained = text_boundary::tail(&next, LIMIT);

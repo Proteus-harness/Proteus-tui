@@ -43,15 +43,11 @@ pub fn install_with(tui: &Rc<Tui>, release: Release, continue_: bool) {
 
 /// The auto-open, once the TUI is connected: only into an idle home screen with nothing asked for at startup.
 pub fn startup(tui: &Tui, release: &Release, continue_: bool) {
-    if !tui.settings.info().highlights.unwrap_or(true) {
-        return;
-    }
-    let typed = tui.textarea.borrow().as_ref().is_some_and(|textarea| !textarea.text().is_empty());
-    if *tui.route() != Route::Home || tui.dialogs.is_open() || typed {
+    if !idle_home(tui) {
         return;
     }
     let args = &tui.startup.args;
-    if args.prompt.is_some() || continue_ || args.session.is_some() || args.new_session_id.is_some() {
+    if tui.startup.had_prompt() || continue_ || args.session.is_some() || args.new_session_id.is_some() {
         return;
     }
     if ["OPENCODE_DRIVE", "OPENCODE_STORY", "OPENCODE_ROUTE"].iter().any(|name| std::env::var_os(name).is_some()) {
@@ -72,11 +68,19 @@ pub fn startup(tui: &Tui, release: &Release, continue_: bool) {
                 .and_then(|result| result)
         },
         move |tui, claimed| {
-            if claimed && !tui.dialogs.is_open() {
+            if claimed && idle_home(tui) {
                 highlights::show(tui, &release.version, &release.items);
             }
         },
     );
+}
+
+// Claiming the version uses a background worker. Only an idle home can show it when that worker returns.
+fn idle_home(tui: &Tui) -> bool {
+    tui.settings.info().highlights.unwrap_or(true)
+        && *tui.route() == Route::Home
+        && !tui.dialogs.is_open()
+        && tui.textarea.borrow().as_ref().is_none_or(|textarea| textarea.text().is_empty())
 }
 
 #[derive(Clone, Debug)]

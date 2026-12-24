@@ -121,16 +121,18 @@ impl Shared {
 
     /// The recent directories of a project, newest first (`useDirectoryRecents().list`).
     pub fn recents(&self, project: &str) -> Vec<String> {
-        let recents = self.recents.lock().ok().and_then(|slot| slot.clone());
-        let mut items: Vec<(String, f64)> = recents
-            .as_ref()
-            .and_then(|recents| recents["projects"][project].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|item| {
-                Some((item["directory"].as_str()?.to_owned(), item["usedAt"].as_f64().unwrap_or_default()))
-            })
-            .collect();
+        // Only copy the selected project's paths, then sort without holding the worker's lock.
+        let mut items: Vec<(String, f64)> = {
+            let Ok(recents) = self.recents.lock() else { return Vec::new() };
+            let Some(rows) = recents.as_ref().and_then(|recents| recents["projects"][project].as_array()) else {
+                return Vec::new();
+            };
+            rows.iter()
+                .filter_map(|item| {
+                    Some((item["directory"].as_str()?.to_owned(), item["usedAt"].as_f64().unwrap_or_default()))
+                })
+                .collect()
+        };
         items.sort_by(|a, b| b.1.total_cmp(&a.1));
         items.into_iter().map(|(directory, _)| directory).collect()
     }
@@ -706,28 +708,29 @@ impl State {
     }
 
     fn compute(&self, tui: &Tui, prompt: &Inner, location: &Location, mode: Mode, search: &str) -> Vec<Item> {
-        let results = {
-            let results = self.results.borrow();
-            if results.mode == Some(mode) { results.clone() } else { Results::default() }
-        };
-        let width = self.content_width(tui);
         if mode == Mode::Directory {
-            let supplemental: Vec<Item> = if results.resolved && results.query.is_empty() {
-                recent_items(tui, prompt, width)
+            let results = self.results.borrow();
+            let matching = results.mode == Some(mode);
+            let supplemental: Vec<Item> = if matching && results.resolved && results.query.is_empty() {
+                recent_items(tui, prompt, self.content_width(tui))
             } else {
                 Vec::new()
             };
             let seen: Vec<Option<String>> = supplemental.iter().map(|item| item.absolute.clone()).collect();
+            let files = if matching { results.items.as_slice() } else { &[] };
             return supplemental
                 .into_iter()
-                .chain(results.items.into_iter().filter(|item| !seen.contains(&item.absolute)))
+                .chain(files.iter().filter(|item| !seen.contains(&item.absolute)).cloned())
                 .collect();
         }
         let references = reference_items(tui, location);
         if let Some(name) = self.reference_match(tui, location, mode) {
-            return references.into_iter().filter(|item| item.display == format!("@{name}")).collect();
+            let display = format!("@{name}");
+            return references.into_iter().filter(|item| item.display == display).collect();
         }
-        let files = if mode == Mode::Reference { results.items } else { Vec::new() };
+        // Search results remain borrowed until the output actually needs a row (after filtering and the row cap).
+        let results = self.results.borrow();
+        let files = if mode == Mode::Reference && results.mode == Some(mode) { results.items.as_slice() } else { &[] };
         let others: Vec<Item> = match mode {
             Mode::Reference => {
                 skill_items(tui, location).into_iter().chain(references).chain(agent_items(tui, location)).collect()
@@ -736,7 +739,7 @@ impl State {
             _ => Vec::new(),
         };
         if search.is_empty() {
-            return others.into_iter().chain(files).collect();
+            return others.into_iter().chain(files.iter().cloned()).collect();
         }
         let complete = &tui.prompt.complete;
         let targets: Vec<Target> = others
@@ -761,7 +764,7 @@ impl State {
                 }
                 item
             })
-            .chain(files)
+            .chain(files.iter().cloned())
             .take(ROWS)
             .collect()
     }
@@ -1387,6 +1390,25 @@ fn home() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recents_only_return_the_requested_project_in_stable_time_order() {
+        let shared = Shared::default();
+        *shared.recents.lock().unwrap() = Some(json!({
+            "projects": {
+                "other": [{ "directory": "/other", "usedAt": 900 }],
+                "active": [
+                    { "directory": "/first", "usedAt": 4 },
+                    { "directory": "/newest", "usedAt": 9 },
+                    { "directory": "/tie", "usedAt": 4 },
+                    { "directory": "/unknown" },
+                    { "usedAt": 30 }
+                ]
+            }
+        }));
+        assert_eq!(shared.recents("active"), ["/newest", "/first", "/tie", "/unknown"]);
+        assert!(shared.recents("missing").is_empty());
+    }
 
     #[test]
     fn exact_command_and_alias_precede_fuzzy_prefixes_without_reordering_the_rest() {

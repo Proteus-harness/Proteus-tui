@@ -253,13 +253,13 @@ impl Rail {
 
     fn items<'a>(&self, tui: &Tui, tabs: &'a [Tab]) -> Vec<Item<'a>> {
         let active = if tui.tabs.new_tab() { None } else { tui.tabs.current(tui) };
-        let statuses: Vec<Status> = tabs.iter().map(|tab| tui.tabs.status(tui, &tab.session_id)).collect();
         tui.data.read(|state| {
             tabs.iter()
-                .zip(statuses)
-                .map(|(tab, status)| {
+                .map(|tab| {
+                    let id = tab.session_id.as_str();
+                    let status = tui.tabs.status_with(id, || super::status(state, id, 0));
                     let (title, detail) = session_text(state, tab);
-                    let selected = active.as_deref() == Some(tab.session_id.as_str());
+                    let selected = active.as_deref() == Some(id);
                     let glows = status.attention.is_some() || (!selected && !status.busy && status.unread.is_some());
                     Item { tab, status, title, detail, selected, glows }
                 })
@@ -855,6 +855,10 @@ impl Component for Rail {
                 defer(
                     cx,
                     Box::new(move |tui| {
+                        // A close or session-removal event may have retired the pressed tab.
+                        if !tui.tabs.is_open(tui, &source) {
+                            return;
+                        }
                         if closing {
                             super::close(tui, Some(&source));
                             return;
