@@ -45,12 +45,8 @@ impl Footer {
         let index = cx.lookup.key(message.id.as_str()).and_then(|key| cx.lookup.position(key));
         let interrupted = message.error.as_ref().is_some_and(|error| error.message == "Step interrupted")
             || index.is_some_and(|at| interrupted_after(&cx.lookup.visible[at + 1..]));
-        let metrics = TurnMetrics {
-            messages: cx.lookup.visible,
-            index,
-            legacy: cx.legacy,
-            input: std::cell::OnceCell::new(),
-        };
+        let metrics =
+            TurnMetrics { messages: cx.lookup.visible, index, legacy: cx.legacy, input: std::cell::OnceCell::new() };
         let duration = metrics.duration(message);
         let width = cx.width;
         let agent = if message.error.is_some() { theme.text.muted } else { cx.agent_color(message.agent.as_str()) };
@@ -387,7 +383,9 @@ fn summarize<'a>(
     let render = |out: &mut dyn Write| -> fmt::Result {
         let mut started = false;
         let parts = primary.into_iter().map(|(_, value)| (None, value)).chain(
-            input.clone().filter(|(name, _)| Some(*name) != primary.map(|(name, _)| name))
+            input
+                .clone()
+                .filter(|(name, _)| Some(*name) != primary.map(|(name, _)| name))
                 .map(|(name, value)| (Some(name), value)),
         );
         for (name, value) in parts {
@@ -440,9 +438,7 @@ struct TurnMetrics<'a> {
 
 impl TurnMetrics<'_> {
     fn input(&self) -> Option<usize> {
-        *self.input.get_or_init(|| input_index(
-            self.messages, self.index.unwrap_or(self.messages.len()), self.legacy,
-        ))
+        *self.input.get_or_init(|| input_index(self.messages, self.index.unwrap_or(self.messages.len()), self.legacy))
     }
 
     fn duration(&self, message: &SessionMessageAssistant) -> f64 {
@@ -454,22 +450,23 @@ impl TurnMetrics<'_> {
     fn tokens_per_second(&self) -> Option<f64> {
         let messages = self.messages;
         let index = self.index;
-        // Proteus history attaches the whole turn's output and provider time to
-        // the last fragment. Intermediate fragments have no independent timings.
-        if let Some(SessionMessageInfo::Assistant(step)) = index.and_then(|at| messages.get(at)).or_else(|| messages.last())
+        // Core closes a response block at steering or settlement, sometimes on a tool.
+        // A measured zero is valid. Never substitute fragment timings for an incomplete aggregate.
+        if let Some(SessionMessageInfo::Assistant(step)) =
+            index.and_then(|at| messages.get(at)).or_else(|| messages.last())
             && let Some(metadata) = &step.metadata
-            && let Some(elapsed) =
-                metadata.get("proteus").and_then(|data| data.get("modelElapsedMs")).and_then(|ms| ms.as_f64())
-            && elapsed > 0.0
-            && let Some(tokens) = &step.tokens
-            && tokens.output > 0.0
+            && let Some(ms) = metadata.get("proteus").and_then(|data| data.get("modelElapsedMs"))
         {
-            return Some(tokens.output * 1000.0 / elapsed);
+            let elapsed = ms.as_f64().filter(|ms| *ms > 0.0)?;
+            let output = step.tokens.as_ref()?.output;
+            return (output >= 0.0).then(|| output * 1000.0 / elapsed);
         }
         let end = index.map_or(messages.len(), |index| index + 1);
         // Including the current assistant cannot change the search: a settled
         // assistant only stops it after a prompt has already been encountered.
-        let input = if index.is_none() || matches!(index.and_then(|i| messages.get(i)), Some(SessionMessageInfo::Assistant(_))) {
+        let input = if index.is_none()
+            || matches!(index.and_then(|i| messages.get(i)), Some(SessionMessageInfo::Assistant(_)))
+        {
             self.input()
         } else {
             input_index(messages, end, self.legacy)

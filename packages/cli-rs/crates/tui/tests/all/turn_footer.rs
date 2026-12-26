@@ -77,6 +77,43 @@ fn a_single_footer_follows_the_answer_and_precedes_the_next_prompt() {
 }
 
 #[test]
+fn steering_keeps_zero_output_on_the_tool_and_unknown_output_off_the_answer() {
+    let mut before = tool("msg_02", 2_000);
+    before["metadata"] = json!({ "proteus": { "modelElapsedMs": 500 } });
+    before["tokens"] = json!({
+        "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 },
+    });
+    let mut after = fragment("msg_05", 6_000, json!({ "type": "text", "text": "Final answer" }));
+    after["metadata"] = json!({ "proteus": { "modelElapsedMs": 750 } });
+    let h = open(vec![
+        user("msg_01", 1_000, "First prompt"),
+        before,
+        idle("msg_03", 2_000, "succeeded"),
+        user("msg_04", 3_000, "Change direction"),
+        after,
+        idle("msg_06", 6_000, "succeeded"),
+    ]);
+    let screen =
+        h.wait_for_all(&["First prompt", "Change direction", "Final answer", "Proteus · provider/model · 3.0s"]);
+    let (first, second) = screen.split_once("Change direction").unwrap();
+    assert!(first.contains("Proteus · provider/model · 1.0s · 0.0 tok/s"), "{screen}");
+    assert!(!second.contains("tok/s"), "{screen}");
+}
+
+#[test]
+fn zero_provider_duration_never_falls_back_to_the_last_fragment() {
+    let mut answer = fragment("msg_02", 3_000, json!({ "type": "text", "text": "Final answer" }));
+    answer["time"] = json!({ "created": 1_500, "streamed": 2_500, "completed": 3_000 });
+    answer["metadata"] = json!({ "proteus": { "modelElapsedMs": 0 } });
+    answer["tokens"] = json!({
+        "input": 0, "output": 10, "reasoning": 0, "cache": { "read": 0, "write": 0 },
+    });
+    let h = open(vec![user("msg_01", 1_000, "Prompt"), answer, idle("msg_03", 3_000, "succeeded")]);
+    let screen = h.wait_for_all(&["Final answer", "Proteus · provider/model · 2.0s"]);
+    assert!(!screen.contains("tok/s"), "{screen}");
+}
+
+#[test]
 fn code_mode_preserves_the_chain_across_history_fragments_and_does_not_add_footers() {
     let mut root = tool("msg_02", 2_000);
     root["content"][0]["name"] = json!("code_mode");
