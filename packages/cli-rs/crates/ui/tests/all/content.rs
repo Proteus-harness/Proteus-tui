@@ -7,6 +7,7 @@ use opentui::prelude::*;
 use opentui::style::Attributes;
 use opentui::testing::TestApp;
 use opentui::widget::DiffView;
+use std::rc::Rc;
 
 const CORPUS: &str = include_str!("../../../../parity/fixtures/U.4a/corpus.json");
 const SYNTAX: &str = include_str!("../../../../parity/fixtures/U.4a/syntax.json");
@@ -314,14 +315,14 @@ fn a_large_added_file_mounts_only_the_chunks_in_view() {
     let app = TestApp::new(80, 24);
     let theme = theme("opencode", ThemeMode::Dark);
     let syntax = code::syntax_theme(&theme);
-    let patch = large_added_patch();
+    let patch = Rc::<str>::from(large_added_patch());
     assert!(diff::split_added("@@ -1 +1 @@\n-a\n+b", 128).is_none());
     let chunks = diff::split_added(&patch, 128).unwrap();
     assert_eq!((chunks.len(), chunks.iter().map(|chunk| chunk.rows).sum::<usize>()), (59, 7502));
     assert!(
         chunks[1].patch.ends_with("\"value\",") && chunks[1].patch.contains("@@ -0,0 +129,128 @@\n+  \"row-0127\"")
     );
-    let chunked = diff::Chunked::new(app.app(), &theme, &syntax, &patch, Some("json"), 0).unwrap();
+    let chunked = diff::Chunked::new_from_rc(app.app(), &theme, &syntax, &patch, Some("json"), 0).unwrap();
     let scroll = ScrollBox::new(app.app()).scrollbars(false).width(80).height(24);
     scroll.add(chunked.root());
     app.root().add(&scroll);
@@ -332,5 +333,24 @@ fn a_large_added_file_mounts_only_the_chunks_in_view() {
     let screen = app.render().text();
     assert!(screen.contains("row-7499") && screen.contains('}'), "{screen}");
     assert!(chunked.mounted_lines() < 2000, "{}", chunked.mounted_lines());
+    // An off-screen or replaced patch must not carry the previous range into the next frame.
+    assert!(!chunked.show(7502 - 24, 24));
+    assert!(chunked.show(15_000, 24));
+    assert_eq!(chunked.mounted_lines(), 0);
+    assert!(!chunked.show(16_000, 24));
+    assert!(chunked.show(7502 - 24, 24));
+    assert!(!chunked.set_patch_from_rc(&Rc::from("@@ -1 +1 @@\n-a\n+b")));
+    assert!(!chunked.show(7502 - 24, 24));
+    assert!(
+        chunked.set_patch_from_rc(&Rc::from(
+            patch.replace("row-0000", "new-first-row").replace("row-7499", "new-last-row")
+        ))
+    );
+    scroll.scroll_to(0.0, 0.0);
+    assert!(!chunked.show(0, 24));
+    assert!(app.render().text().contains("new-first-row"));
+    scroll.scroll_to(0.0, 7502.0 - 24.0);
+    assert!(chunked.show(7502 - 24, 24));
+    assert!(app.render().text().contains("new-last-row"));
     assert!(diff::Chunked::new(app.app(), &theme, &syntax, &corpus("diff"), None, 0).is_none());
 }

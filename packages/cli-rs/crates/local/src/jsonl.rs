@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use opencode_util::path::Flavor;
@@ -206,7 +207,8 @@ pub fn parse_history(text: &str) -> Vec<Value> {
 /// entry to the file.
 #[derive(Debug, Default)]
 pub struct History {
-    entries: Vec<Value>,
+    // A queued writer reads the same immutable prompt; a finished write replaces the slot by ticket.
+    entries: Vec<Arc<Value>>,
     // Keep tickets only for entries with a pending write from this process, in entry order.
     tickets: Vec<Option<u64>>,
     next_ticket: u64,
@@ -221,15 +223,19 @@ impl History {
         let file = history_file(state);
         let entries = load_healed(state, &file, parse_history);
         let entries = entries.unwrap_or_else(|| parse_history(&crate::read_lossy(&file).unwrap_or_default()));
-        Self { tickets: vec![None; entries.len()], entries, ..Self::default() }
+        Self {
+            tickets: vec![None; entries.len()],
+            entries: entries.into_iter().map(Arc::new).collect(),
+            ..Self::default()
+        }
     }
 
-    pub fn entries(&self) -> &[Value] {
+    pub fn entries(&self) -> &[Arc<Value>] {
         &self.entries
     }
 
     /// Completes the exact entry queued by the writer, not another copy of the same prompt.
-    pub fn replace_tracked(&mut self, ticket: u64, next: Value) {
+    pub fn replace_tracked(&mut self, ticket: u64, next: Arc<Value>) {
         let Some(index) = self.tickets.iter().position(|known| *known == Some(ticket)) else { return };
         if index > 0 && jsonc::same(&self.entries[index - 1], &next) {
             self.entries.remove(index);
@@ -242,11 +248,16 @@ impl History {
 
     /// `append(item)` in memory: skips a repeat of the last entry and trims to the limit.
     pub fn append(&mut self, entry: Value) -> bool {
+        self.append_shared(Arc::new(entry))
+    }
+
+    /// Adds the already-shared snapshot without reserving a write ticket.
+    pub fn append_shared(&mut self, entry: Arc<Value>) -> bool {
         self.push(entry, None)
     }
 
     /// Appends an entry with a local ticket for its asynchronous write.
-    pub fn append_tracked(&mut self, entry: Value) -> Option<u64> {
+    pub fn append_tracked(&mut self, entry: Arc<Value>) -> Option<u64> {
         let ticket = self.next_ticket;
         if !self.push(entry, Some(ticket)) {
             return None;
@@ -255,7 +266,7 @@ impl History {
         Some(ticket)
     }
 
-    fn push(&mut self, entry: Value, ticket: Option<u64>) -> bool {
+    fn push(&mut self, entry: Arc<Value>, ticket: Option<u64>) -> bool {
         if self.entries.last().is_some_and(|previous| jsonc::same(previous, &entry)) {
             return false;
         }
@@ -643,7 +654,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "{\"text\":\"a\",\"pasted\":[]}\n");
         assert!(history.append(prompt("b")));
         assert!(!history.append(prompt("b")));
-        assert_eq!(history.entries(), [json!({"text": "a", "pasted": []}), prompt("b")]);
+        assert!(history.entries().iter().map(Arc::as_ref).eq(&[json!({"text": "a", "pasted": []}), prompt("b")]));
         for index in 0..60 {
             history.append(prompt(&index.to_string()));
         }
@@ -651,11 +662,35 @@ mod tests {
     }
 
     fn schedule(history: &mut History, entry: Value) -> u64 {
-        history.append_tracked(entry).unwrap()
+        history.append_tracked(Arc::new(entry)).unwrap()
     }
 
     fn complete(history: &mut History, ticket: u64, next: Value) {
-        history.replace_tracked(ticket, next);
+        history.replace_tracked(ticket, Arc::new(next));
+    }
+
+    #[test]
+    fn shared_memory_entries_do_not_consume_write_tickets() {
+        let mut history = History::default();
+        let entry = Arc::new(prompt("no writer"));
+        assert!(history.append_shared(entry.clone()));
+        assert!(Arc::ptr_eq(&history.entries()[0], &entry));
+        assert!(!history.append_shared(Arc::new(prompt("no writer"))));
+        assert_eq!(history.append_tracked(Arc::new(prompt("scheduled"))), Some(0));
+        assert_eq!(history.entries().len(), 2);
+    }
+
+    #[test]
+    fn pending_history_and_writer_share_entry_identity() {
+        let mut history = History::default();
+        let queued = Arc::new(prompt("inline"));
+        let ticket = history.append_tracked(queued.clone()).unwrap();
+        assert!(Arc::ptr_eq(&history.entries()[0], &queued));
+
+        let persisted = Arc::new(prompt("stored"));
+        history.replace_tracked(ticket, persisted.clone());
+        assert!(Arc::ptr_eq(&history.entries()[0], &persisted));
+        assert_eq!(*queued, prompt("inline"));
     }
 
     #[test]
@@ -665,9 +700,13 @@ mod tests {
         assert!(history.append(prompt("b")));
         let later = schedule(&mut history, prompt("a"));
         complete(&mut history, earlier, prompt("first kept file"));
-        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("a")]);
+        assert!(history.entries().iter().map(Arc::as_ref).eq(&[prompt("first kept file"), prompt("b"), prompt("a")]));
         complete(&mut history, later, prompt("second kept file"));
-        assert_eq!(history.entries(), [prompt("first kept file"), prompt("b"), prompt("second kept file")]);
+        assert!(history.entries().iter().map(Arc::as_ref).eq(&[
+            prompt("first kept file"),
+            prompt("b"),
+            prompt("second kept file")
+        ]));
     }
 
     #[test]
@@ -679,9 +718,9 @@ mod tests {
         }
         let latest = schedule(&mut history, prompt("a"));
         complete(&mut history, evicted, prompt("evicted"));
-        assert_eq!(history.entries().last(), Some(&prompt("a")));
+        assert_eq!(history.entries().last().map(Arc::as_ref), Some(&prompt("a")));
         complete(&mut history, latest, prompt("latest"));
-        assert_eq!(history.entries().last(), Some(&prompt("latest")));
+        assert_eq!(history.entries().last().map(Arc::as_ref), Some(&prompt("latest")));
     }
 
     #[test]
@@ -692,7 +731,7 @@ mod tests {
         let scheduled = schedule(&mut history, prompt("pending"));
         history.finish_load(History::load(state.path()));
         complete(&mut history, scheduled, prompt("kept"));
-        assert_eq!(history.entries(), [prompt("disk"), prompt("kept")]);
+        assert!(history.entries().iter().map(Arc::as_ref).eq(&[prompt("disk"), prompt("kept")]));
     }
 
     #[test]
@@ -703,7 +742,7 @@ mod tests {
         let scheduled = schedule(&mut history, prompt("same"));
         history.finish_load(History::load(state.path()));
         complete(&mut history, scheduled, prompt("kept"));
-        assert_eq!(history.entries(), [prompt("kept")]);
+        assert!(history.entries().iter().map(Arc::as_ref).eq(&[prompt("kept")]));
     }
 
     #[test]
@@ -806,7 +845,8 @@ mod tests {
         }
         // No final newline; invalid rows do not consume a retained slot.
         file.push_str(&jsonc::stringify(&stash_entry(prompt("last"), 60)));
-        let expected = (11..60).map(|i| stash_entry(prompt(&i.to_string()), i)).chain([stash_entry(prompt("last"), 60)]);
+        let expected =
+            (11..60).map(|i| stash_entry(prompt(&i.to_string()), i)).chain([stash_entry(prompt("last"), 60)]);
         assert_eq!(parse_stash(&file), expected.collect::<Vec<_>>());
     }
 

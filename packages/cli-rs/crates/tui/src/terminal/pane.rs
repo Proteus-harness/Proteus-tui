@@ -14,10 +14,47 @@ use crate::prelude::*;
 /// The socket reader can keep refilling its queue. Return to the UI between bounded batches.
 const RECEIVE_FRAME_BUDGET: usize = 64;
 
+/// Don't copy an entire resize backlog into one temporary terminal write.
+const WRITE_BATCH_BYTES: usize = 64 * 1024;
+
 enum Item {
     Output(Vec<u8>),
     Resize { size: Size, reset_and_checkpoint: Option<Vec<u8>> },
     Ready,
+}
+
+/// Keep one large incoming frame intact. Only merge adjacent outputs if the
+/// resulting write stays bounded, without crossing resize or replay markers.
+fn coalesce_output(mut output: Vec<u8>, pending: &mut VecDeque<Item>) -> Vec<u8> {
+    if !matches!(pending.front(), Some(Item::Output(_))) {
+        return output;
+    }
+    let remaining = WRITE_BATCH_BYTES.saturating_sub(output.len());
+    let mut bytes = 0;
+    let count = pending
+        .iter()
+        .take_while(|item| {
+            let Item::Output(next) = item else { return false };
+            if next.len() > remaining - bytes {
+                return false;
+            }
+            bytes += next.len();
+            true
+        })
+        .count();
+    if count == 0 {
+        return output;
+    }
+    // Small writes can cheaply grow as they consume frames. Presizing a
+    // larger write avoids overshooting the cap or reallocating repeatedly.
+    if output.len().saturating_add(bytes) > WRITE_BATCH_BYTES / 4 {
+        output.reserve_exact(bytes);
+    }
+    for item in pending.drain(..count) {
+        let Item::Output(next) = item else { unreachable!("counted output frames") };
+        output.extend_from_slice(&next);
+    }
+    output
 }
 
 fn resize_checkpoint(encoded: &str) -> Vec<u8> {
@@ -266,13 +303,7 @@ impl Pane {
                 }
                 let Some(item) = state.stream.pop_front() else { return };
                 if let Item::Output(first) = item {
-                    let mut output = first;
-                    while let Some(Item::Output(_)) = state.stream.front() {
-                        if let Some(Item::Output(next)) = state.stream.pop_front() {
-                            output.extend(next);
-                        }
-                    }
-                    Item::Output(output)
+                    Item::Output(coalesce_output(first, &mut state.stream))
                 } else {
                     item
                 }
@@ -412,10 +443,9 @@ impl Pane {
         let Some(message) = pty::decode(&text) else { return true };
         match message {
             Message::Exited { .. } => self.state.borrow_mut().exited = true,
-            Message::Resized { size, checkpoint } => self.enqueue(Item::Resize {
-                size,
-                reset_and_checkpoint: Some(resize_checkpoint(&checkpoint)),
-            }),
+            Message::Resized { size, checkpoint } => {
+                self.enqueue(Item::Resize { size, reset_and_checkpoint: Some(resize_checkpoint(&checkpoint)) })
+            }
             Message::ReplayComplete => self.enqueue(Item::Ready),
             Message::ControllerChanged { attachment_id } => {
                 let claim = {

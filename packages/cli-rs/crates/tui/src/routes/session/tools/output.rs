@@ -1,11 +1,11 @@
 //! Text results use the same two limits as the Desktop transcript. Only the
 //! footer changes the visible prefix. The header belongs to the tool itself.
 
-use super::dispatch::{ICON_WIDTH, Inline, InlineTool};
+use super::dispatch::{ICON_WIDTH, Inline, InlineTool, Props};
+use crate::features::terminal_text::strip_ansi;
 use crate::prelude::*;
 use crate::routes::session::messages::list::{Context, Events, Switch, Toggles};
 use opencode_ui::theme::tint;
-use opentui::input::strip_ansi_sequences;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthChar;
 
@@ -13,14 +13,6 @@ const PEEK_LINES: usize = 12;
 const PEEK_BYTES: usize = 2_000;
 const FULL_LINES: usize = 400;
 const FULL_BYTES: usize = 40_000;
-
-pub(crate) fn clean(text: &str) -> Cow<'_, str> {
-    if text.contains(['\x1b', '\u{9b}', '\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u{9f}']) {
-        strip_ansi_sequences(text).into()
-    } else {
-        text.into()
-    }
-}
 
 pub(crate) fn one_line(text: &str, width: usize) -> String {
     let (line, _, _) = super::super::shell_output::collapse_command(text, 1, width.max(1));
@@ -135,23 +127,48 @@ impl Panel {
         }
     }
 
-    pub(crate) fn show(&self, key: &str, width: usize, result: &str, error: Option<&str>, failed: bool) {
-        self.show_code(key, width, result, error, failed, None);
+    pub(crate) fn show<'a>(
+        &self,
+        key: &str,
+        width: usize,
+        result: impl Into<Cow<'a, str>>,
+        error: Option<&str>,
+        failed: bool,
+    ) {
+        self.show_code(key, width, result.into(), error, failed, None);
+    }
+
+    pub(super) fn show_tool(&self, width: usize, props: &Props<'_>, failed: bool, code: Option<&str>) {
+        let key = &props.part.id;
+        let reused = self
+            .blocks
+            .borrow()
+            .first()
+            .filter(|block| {
+                block.key == *key && matches!(block.part, "result" | "Вывод") && props.joined_output_is(&block.text)
+            })
+            .cloned();
+        // If the exact raw bytes already match the block, they can go through the same cleaning and section
+        // checks borrowed. Otherwise join the original parts first, including any ANSI sequence spanning them.
+        let raw = reused
+            .as_ref()
+            .map_or_else(|| props.output().unwrap_or_default(), |block| Cow::Borrowed(block.text.as_str()));
+        self.show_code(key, width, raw, props.error(), failed, code);
     }
 
     pub(super) fn show_code(
         &self,
         key: &str,
         width: usize,
-        result: &str,
+        result: Cow<'_, str>,
         error: Option<&str>,
         failed: bool,
         code: Option<&str>,
     ) {
         let Some(tui) = self.tui.upgrade() else { return };
-        let result = clean(result);
-        let error = clean(error.unwrap_or_default());
-        let code = clean(code.unwrap_or_default());
+        let result = strip_ansi(result);
+        let error = strip_ansi(error.unwrap_or_default());
+        let code = strip_ansi(code.unwrap_or_default());
         let sections = code_sections(result, error, code, failed);
         let width = width.saturating_sub(8).max(1);
         let matches = {
@@ -198,7 +215,7 @@ impl Panel {
 }
 
 // Visibility and equivalence are unchanged; keep an owned cleaned string
-// from clean() intact until the mounted block takes it.
+// from strip_ansi() intact until the mounted block takes it.
 type CodeSection<'a> = (&'static str, Cow<'a, str>, bool);
 
 fn code_sections<'a>(
@@ -366,7 +383,8 @@ pub(crate) struct Command<'a> {
     pub background: bool,
     pub permission: bool,
     pub has_pages: bool,
-    pub output: &'a str,
+    // Clipped pages already own the note and text; transfer that buffer to the panel.
+    pub output: Cow<'a, str>,
     pub error: Option<&'a str>,
 }
 
@@ -399,8 +417,17 @@ impl CommandRow {
         Some(open)
     }
 
+    /// The complete result kept for Copy, not just the visible (possibly clipped) preview.
+    pub(crate) fn shows_result(&self, key: &str, text: &str) -> bool {
+        self.panel
+            .blocks
+            .borrow()
+            .first()
+            .is_some_and(|block| block.key == key && block.part == "result" && block.text == text)
+    }
+
     pub(crate) fn paint(&self, cmd: Command<'_>) {
-        let clean = clean(cmd.text);
+        let clean = strip_ansi(cmd.text);
         let width = cmd.width.saturating_sub(8 + if cmd.background { 7 } else { 0 });
         let short = one_line(&clean, width);
         let long = short.as_str() != clean.as_ref();

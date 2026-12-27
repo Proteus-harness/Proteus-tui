@@ -1,6 +1,6 @@
 //! Session commands are global for palette and slash completion; their keyboard bindings are base-mode only.
 
-use std::{borrow::Cow, collections::HashMap, future::Future, io::Write};
+use std::{collections::HashMap, future::Future, io::Write};
 
 use futures_util::{StreamExt, stream};
 
@@ -386,6 +386,7 @@ fn take_back_resolved(tui: &Tui, session: SessionID, id: SessionMessageID, promp
     });
     let client = tui.data.client().clone();
     let target = session.clone();
+    // The completion runs once: hand off the payload already read back, including inline media.
     if pending {
         tui.app.spawn(
             async move {
@@ -394,7 +395,7 @@ fn take_back_resolved(tui: &Tui, session: SessionID, id: SessionMessageID, promp
             },
             bind!(tui, |tui, _, result| {
                 match result {
-                    Ok(()) => append_prompt(&tui, &target, prompt.clone(), false),
+                    Ok(()) => append_prompt(&tui, &target, prompt, false),
                     Err(error) => tui.toasts.show(
                         ToastOptions::new(Variant::Error, error.to_string()).title("Failed to delete pending prompt"),
                     ),
@@ -413,7 +414,7 @@ fn take_back_resolved(tui: &Tui, session: SessionID, id: SessionMessageID, promp
         },
         bind!(tui, |tui, _, result| {
             match result {
-                Ok(_) => append_prompt(&tui, &target, prompt.clone(), true),
+                Ok(_) => append_prompt(&tui, &target, prompt, true),
                 Err(error) => tui
                     .toasts
                     .show(ToastOptions::new(Variant::Error, error.tui_message()).duration(Duration::from_millis(5000))),
@@ -425,12 +426,12 @@ fn take_back_resolved(tui: &Tui, session: SessionID, id: SessionMessageID, promp
 /// The text `messages.copy` copies from `message`: a reply's text, maybe empty, or a completed compaction's summary.
 pub(super) fn reply(message: &SessionMessageInfo) -> Option<String> {
     match message {
-        SessionMessageInfo::Assistant(assistant) => Some(join_reply(
-            assistant.content.iter().filter_map(|item| match item {
+        SessionMessageInfo::Assistant(assistant) => {
+            Some(join_reply(assistant.content.iter().filter_map(|item| match item {
                 SessionMessageAssistantContentItem::Text(text) => Some(text.text.as_str()),
                 _ => None,
-            }),
-        )),
+            })))
+        }
         SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(compaction))
             if !compaction.summary.trim().is_empty() =>
         {
@@ -498,30 +499,83 @@ fn has_refs(prompt: &Value) -> bool {
         .is_some_and(|files| files.iter().any(|file| file["uri"].as_str().is_some_and(|uri| media_hash(uri).is_some())))
 }
 
-fn media_read_plan<'a>(hashes: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<usize>) {
-    let mut slots = HashMap::new();
-    let mut unique = Vec::new();
-    let occurrences = hashes
-        .map(|hash| {
-            *slots.entry(hash).or_insert_with(|| {
-                let index = unique.len();
-                unique.push(hash.to_owned());
-                index
-            })
-        })
-        .collect();
-    (unique, occurrences)
+const DEFAULT_MEDIA_MIME: &str = "application/octet-stream";
+// The fast path carries one MIME string across the worker boundary. Leave
+// unusual large legacy metadata on the existing path rather than copying it.
+const MAX_DIRECT_MIME_BYTES: usize = 256;
+
+struct MediaRead {
+    hash: String,
+    // A shared blob may have been recorded with different MIME types. Only
+    // such a read needs a bare Base64 string instead of the final URI.
+    mime: Option<String>,
 }
 
-/// Drop each encoded payload as soon as its last attachment has built a data URI.
-fn take_media<'a, E>(read: &'a mut [Result<String, E>], remaining: &mut [usize], slot: usize) -> Option<Cow<'a, str>> {
-    let data = read.get_mut(slot)?.as_mut().ok()?;
-    remaining[slot] -= 1;
-    if remaining[slot] == 0 {
-        Some(Cow::Owned(std::mem::take(data)))
-    } else {
-        Some(Cow::Borrowed(data.as_str()))
+fn media_read_plan(files: &[Value]) -> (Vec<MediaRead>, Vec<usize>) {
+    let mut slots: HashMap<&str, usize> = HashMap::new();
+    let mut reads: Vec<MediaRead> = Vec::new();
+    let mut occurrences = Vec::new();
+    for file in files {
+        let Some(hash) = file["uri"].as_str().and_then(media_hash) else { continue };
+        let mime = file["mime"].as_str().unwrap_or(DEFAULT_MEDIA_MIME);
+        let next = reads.len();
+        let slot = *slots.entry(hash).or_insert(next);
+        if slot == next {
+            reads.push(MediaRead {
+                hash: hash.to_owned(),
+                mime: (mime.len() <= MAX_DIRECT_MIME_BYTES).then(|| mime.to_owned()),
+            });
+        } else if reads[slot].mime.as_deref() != Some(mime) {
+            reads[slot].mime = None;
+        }
+        occurrences.push(slot);
     }
+    (reads, occurrences)
+}
+
+enum EncodedMedia {
+    Uri(String),
+    Base64(String),
+}
+
+fn encode_media(mime: Option<&str>, bytes: &[u8]) -> EncodedMedia {
+    use base64::Engine;
+    match mime {
+        Some(mime) => EncodedMedia::Uri(opencode_ui::prompt_input::attach::inline_data_uri(mime, bytes)),
+        None => EncodedMedia::Base64(base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }
+}
+
+fn apply_media_files<E>(files: &mut Vec<Value>, mut read: Vec<Result<EncodedMedia, E>>, occurrences: Vec<usize>) {
+    let mut remaining = vec![0; read.len()];
+    for &slot in &occurrences {
+        remaining[slot] += 1;
+    }
+    let mut occurrences = occurrences.into_iter();
+    files.retain_mut(|file| {
+        if file["uri"].as_str().and_then(media_hash).is_none() {
+            return true;
+        }
+        let Some(slot) = occurrences.next() else { return false };
+        let Some(media) = read.get_mut(slot).and_then(|entry| entry.as_mut().ok()) else { return false };
+        remaining[slot] -= 1;
+        let last = remaining[slot] == 0;
+        let mime = file.as_object_mut().and_then(|file| file.remove("mime"));
+        let mime = mime.as_ref().and_then(Value::as_str).unwrap_or(DEFAULT_MEDIA_MIME);
+        let uri = match media {
+            EncodedMedia::Uri(uri) if last => std::mem::take(uri),
+            EncodedMedia::Uri(uri) => uri.clone(),
+            EncodedMedia::Base64(data) => {
+                let uri = format!("data:{mime};base64,{data}");
+                if last {
+                    *data = String::new();
+                }
+                uri
+            }
+        };
+        file["uri"] = Value::String(uri);
+        true
+    });
 }
 
 // An old message can point to many attachments. Keep only a few response bodies in flight,
@@ -537,24 +591,21 @@ async fn collect_media_reads<T>(reads: impl Iterator<Item = impl Future<Output =
 /// out with a warning. Any other failed read may leave a file that still exists: a `strict` caller, which has changed
 /// nothing yet, stops instead, to retry (`usePromptRestore`); the others leave the file out too.
 pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl FnOnce(&Tui, Value) + 'static) {
-    let (refs, occurrences) = media_read_plan(
-        prompt["files"].as_array().into_iter().flatten().filter_map(|file| media_hash(file["uri"].as_str()?)),
-    );
+    let (refs, occurrences) = media_read_plan(prompt["files"].as_array().map(Vec::as_slice).unwrap_or_default());
     if refs.is_empty() {
         return then(tui, prompt);
     }
     let client = tui.data.client().clone();
-    let reads = refs.into_iter().map(move |hash| {
+    let reads = refs.into_iter().map(move |MediaRead { hash, mime }| {
         let client = client.clone();
         async move {
-            use base64::Engine;
             let bytes = client.experimental_media_get(&ExperimentalMediaGetInput { hash: MediaHash(hash) }).await;
-            bytes.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+            bytes.map(|bytes| encode_media(mime.as_deref(), &bytes))
         }
     });
     tui.app.spawn(
         collect_media_reads(reads),
-        bind!(tui, |tui, _, mut read: Vec<Result<String, opencode_api::error::Error>>| {
+        bind!(tui, |tui, _, read: Vec<Result<EncodedMedia, opencode_api::error::Error>>| {
             let missing = |error: &opencode_api::error::Error| {
                 error.declared().is_some_and(|declared| declared.is::<FileNotFoundError>())
             };
@@ -571,24 +622,8 @@ pub(crate) fn read_back(tui: &Tui, mut prompt: Value, strict: bool, then: impl F
             if let Some(message) = message {
                 tui.toasts.show(ToastOptions::new(Variant::Warning, message));
             }
-            let mut remaining = vec![0; read.len()];
-            for &slot in &occurrences {
-                remaining[slot] += 1;
-            }
-            let mut occurrences = occurrences.into_iter();
             if let Some(files) = prompt["files"].as_array_mut() {
-                files.retain_mut(|file| {
-                    if file["uri"].as_str().and_then(media_hash).is_none() {
-                        return true;
-                    }
-                    let Some(data) = occurrences.next().and_then(|slot| take_media(&mut read, &mut remaining, slot)) else {
-                        return false;
-                    };
-                    let mime = file.as_object_mut().and_then(|file| file.remove("mime"));
-                    let mime = mime.as_ref().and_then(Value::as_str).unwrap_or("application/octet-stream");
-                    file["uri"] = Value::String(format!("data:{mime};base64,{data}"));
-                    true
-                });
+                apply_media_files(files, read, occurrences);
             }
             then(&tui, prompt)
         }),
@@ -646,37 +681,36 @@ pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
         Some(Value::String(text)) => Some(std::mem::take(text)),
         _ => None,
     };
-    let mut units = None;
-    for key in ["files", "agents", "skills"] {
+    let text_source = source.as_deref().unwrap_or_default();
+    const KINDS: [&str; 3] = ["files", "agents", "skills"];
+    let unicode_offsets = {
+        let mut targets = KINDS
+            .iter()
+            .filter_map(|&key| prompt.get(key).and_then(Value::as_array))
+            .flatten()
+            .filter_map(|entry| recorded_mention(entry).map(|(start, _)| start))
+            .peekable();
+        (targets.peek().is_some() && !text_source.is_ascii()).then(|| utf8_offsets(text_source, targets))
+    };
+    let cells = |byte: usize| opencode_ui::prompt_input::parse::measure(app, &text_source[..byte]);
+    for key in KINDS {
         let Some(list) = prompt.get_mut(key).and_then(Value::as_array_mut) else { continue };
         for part in list {
-            let mention = &part["mention"];
-            let (Some(start), Some(end), Some(text)) =
-                (mention["start"].as_u64(), mention["end"].as_u64(), mention["text"].as_str())
-            else {
-                continue;
+            let Some((start, text)) = recorded_mention(part) else { continue };
+            let byte = match &unicode_offsets {
+                Some(offsets) => {
+                    offsets.binary_search_by_key(&start, |&(units, _)| units).ok().and_then(|i| offsets[i].1)
+                }
+                None => (start <= text_source.len()).then_some(start),
             };
-            let (start, end) = (start as usize, end as usize);
-            if text.is_empty() || start > end {
+            let Some(byte) = byte.filter(|&byte| text_source[byte..].starts_with(text)) else { continue };
+            // A recorded cell range can also match the same label at a different occurrence when
+            // interpreted as UTF-16. Do not convert that already-correct cell range.
+            let start_cell = cells(byte);
+            if start_cell as usize == start || matching_cell(text_source, text, byte, start, cells) {
                 continue;
             }
-            let units: &Vec<u16> = units.get_or_insert_with(|| source.as_deref().unwrap_or_default().encode_utf16().collect());
-            let cells =
-                |index: usize| opencode_ui::prompt_input::parse::measure(app, &String::from_utf16_lossy(&units[..index]));
-            let needle: Vec<u16> = text.encode_utf16().collect();
-            if end > units.len() || units[start..end] != needle[..] {
-                continue;
-            }
-            // The supplied position already matches the needle in UTF-16. If that same occurrence
-            // also starts at the supplied cell, avoid remeasuring every earlier identical mention.
-            let start_cell = cells(start);
-            if start_cell as usize == start
-                || (0..=units.len() - needle.len())
-                    .any(|at| at != start && units[at..].starts_with(&needle) && cells(at) as usize == start)
-            {
-                continue;
-            }
-            let end = cells(end);
+            let end = cells(byte + text.len());
             part["mention"]["start"] = start_cell.into();
             part["mention"]["end"] = end.into();
         }
@@ -685,6 +719,69 @@ pub(crate) fn restored(app: &App, mut prompt: Value) -> Value {
         prompt["text"] = Value::String(source);
     }
     prompt
+}
+
+fn recorded_mention(part: &Value) -> Option<(usize, &str)> {
+    let mention = &part["mention"];
+    let start = mention["start"].as_u64()? as usize;
+    let end = mention["end"].as_u64()? as usize;
+    let text = mention["text"].as_str()?;
+    (!text.is_empty() && start <= end && end - start == text.encode_utf16().count()).then_some((start, text))
+}
+
+/// Map only requested UTF-16 offsets in one pass, even when the metadata is out of order.
+/// A valid needle cannot start or end in the middle of a surrogate pair.
+fn utf8_offsets(text: &str, targets: impl Iterator<Item = usize>) -> Vec<(usize, Option<usize>)> {
+    let mut offsets: Vec<_> = targets.map(|target| (target, None)).collect();
+    offsets.sort_unstable_by_key(|&(target, _)| target);
+    offsets.dedup_by_key(|(target, _)| *target);
+    let mut chars = text.chars();
+    let (mut units, mut bytes) = (0, 0);
+    'targets: for (target, byte) in &mut offsets {
+        while units < *target {
+            let Some(ch) = chars.next() else { break 'targets };
+            units += ch.len_utf16();
+            bytes += ch.len_utf8();
+        }
+        if units == *target {
+            *byte = Some(bytes);
+        }
+    }
+    offsets
+}
+
+fn matching_cell(source: &str, text: &str, current: usize, cell: usize, cells: impl Fn(usize) -> u32) -> bool {
+    let finder = memchr::memmem::Finder::new(text.as_bytes());
+    let mut start = 0;
+    while let Some(next) = finder.find(&source.as_bytes()[start..]) {
+        let byte = start + next;
+        if byte != current && cells(byte) as usize == cell {
+            return true;
+        }
+        // The UTF-8 match always starts at a character boundary. Advance one byte, not by the
+        // whole label, so a later overlapping occurrence is considered too.
+        start = byte + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod restore_offset_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_offsets_reject_partial_surrogates_and_accept_unsorted_duplicates() {
+        let targets = [6, 2, 3, 1, 3, 7, 0];
+        assert_eq!(
+            utf8_offsets("a🧪e\u{301}界", targets.into_iter()),
+            [(0, Some(0)), (1, Some(1)), (2, None), (3, Some(5)), (6, Some(11)), (7, None)],
+        );
+    }
+
+    #[test]
+    fn another_cell_match_may_overlap_the_current_label() {
+        assert!(matching_cell("界aaaa", "aa", 5, 3, |byte| (byte - 1) as u32));
+    }
 }
 
 /// Reconstruct the sent prompt with its files and mentions; the message already holds the file bytes.
@@ -852,12 +949,7 @@ fn write_message_markdown(
         }
         Some("shell") => {
             message_heading(out, has_message, "Shell")?;
-            write!(
-                out,
-                "```\n$ {}\n{}\n```",
-                text_value(&message["command"]),
-                text_value(&message["output"]["output"]),
-            )
+            write!(out, "```\n$ {}\n{}\n```", text_value(&message["command"]), text_value(&message["output"]["output"]),)
         }
         Some("assistant") => {
             let mut visible = message["content"]
@@ -941,7 +1033,49 @@ mod media_read_tests {
     use std::future::{Future, poll_fn};
     use std::task::{Context, Poll, Waker};
 
-    use super::collect_media_reads;
+    use super::{EncodedMedia, apply_media_files, collect_media_reads, encode_media, media_read_plan};
+    use serde_json::json;
+
+    #[test]
+    fn ordered_media_moves_the_last_compatible_uri_and_keeps_mixed_types() {
+        let first = format!("media:{}", "1".repeat(64));
+        let shared = format!("media:{}", "2".repeat(64));
+        let lost = format!("media:{}", "3".repeat(64));
+        let mut files = vec![
+            json!({"uri": first, "mime": "image/png", "name": "first"}),
+            json!({"uri": shared, "mime": "image/jpeg"}),
+            json!({"uri": "file:///fixture/plain.txt", "mime": "text/plain"}),
+            json!({"uri": shared, "mime": null}),
+            json!({"uri": first, "mime": "image/png", "name": "last"}),
+            json!({"uri": lost, "mime": "image/png"}),
+        ];
+        let (plan, order) = media_read_plan(&files);
+        assert_eq!(order, [0, 1, 1, 0, 2]);
+        assert_eq!(plan[0].mime.as_deref(), Some("image/png"));
+        assert!(plan[1].mime.is_none());
+        let encoded = encode_media(plan[0].mime.as_deref(), b"png attachment");
+        let EncodedMedia::Uri(uri) = &encoded else { panic!("compatible types should have a URI") };
+        let address = uri.as_ptr();
+        let expected = uri.clone();
+        apply_media_files(&mut files, vec![Ok(encoded), Ok(encode_media(None, b"shared")), Err(())], order);
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[0], json!({"uri": expected, "name": "first"}));
+        assert_eq!(files[1], json!({"uri": "data:image/jpeg;base64,c2hhcmVk"}));
+        assert_eq!(files[2]["mime"], "text/plain");
+        assert_eq!(files[3], json!({"uri": "data:application/octet-stream;base64,c2hhcmVk"}));
+        assert_eq!(files[4], json!({"uri": expected, "name": "last"}));
+        assert_eq!(files[4]["uri"].as_str().unwrap().as_ptr(), address);
+    }
+
+    #[test]
+    fn long_legacy_mime_is_applied_without_staging_its_metadata() {
+        let mime = format!("image/png;legacy={}", "u".repeat(1024));
+        let mut files = vec![json!({"uri": format!("media:{}", "1".repeat(64)), "mime": mime})];
+        let (plan, order) = media_read_plan(&files);
+        assert!(plan[0].mime.is_none());
+        apply_media_files(&mut files, vec![Ok::<_, ()>(encode_media(None, b"abc"))], order);
+        assert_eq!(files, [json!({"uri": format!("data:{mime};base64,YWJj")})]);
+    }
 
     #[test]
     fn read_back_bounds_in_flight_media_and_preserves_order() {

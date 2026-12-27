@@ -21,7 +21,7 @@ pub struct Boundary {
 /// `anchors` are the mounted rows' messages and content y, top to bottom.
 fn find_boundary<'a>(
     next: bool,
-    anchors: &[(String, f64)],
+    anchors: impl Iterator<Item = (&'a str, f64)>,
     mut message: impl FnMut(&str) -> Option<&'a SessionMessageInfo>,
     scroll_top: f64,
     current: Option<&str>,
@@ -31,12 +31,11 @@ fn find_boundary<'a>(
     // A fresh backwards jump cannot use any row at or below the viewport top.
     // With a current anchor, keep looking for it even when it is off-screen.
     let candidates = anchors
-        .iter()
         .take_while(|(_, y)| next || current.is_some() || y.partial_cmp(&scroll_top).is_none_or(|order| order.is_lt()));
-    let mut visible = candidates.filter(|(id, _)| seen.insert(id.as_str())).filter_map(|(id, y)| {
+    let mut visible = candidates.filter(|(id, _)| seen.insert(*id)).filter_map(|(id, y)| {
         let message = message(id)?;
         let top = match message {
-            SessionMessageInfo::User(user) if !user.text.trim().is_empty() => *y,
+            SessionMessageInfo::User(user) if !user.text.trim().is_empty() => y,
             SessionMessageInfo::Assistant(assistant) if !user_only => {
                 let text = assistant.content.iter().any(|item| {
                     matches!(item, SessionMessageAssistantContentItem::Text(text) if !text.text.trim().is_empty())
@@ -48,13 +47,13 @@ fn find_boundary<'a>(
             }
             _ => return None,
         };
-        Some((id, *y, top))
+        Some((id, y, top))
     });
-    let owned = |(id, y, top): (&String, f64, f64)| Boundary { id: id.clone(), y, top };
+    let owned = |(id, y, top): (&str, f64, f64)| Boundary { id: id.to_owned(), y, top };
     let mut previous = None;
     let mut fallback = None;
     while let Some(row) = visible.next() {
-        if current == Some(row.0.as_str()) {
+        if current == Some(row.0) {
             return (if next { visible.next() } else { previous }).map(owned);
         }
         previous = Some(row);
@@ -99,11 +98,16 @@ impl Inner {
         }
         let Some(session) = self.transcript.session() else { return };
         let (_, top) = self.transcript.scroll().scroll_position();
-        let anchors = self.transcript.anchors(tui);
-        let current = self.navigation.borrow().clone();
-        let target = tui.data.read(|state| {
-            find_boundary(next, &anchors, |id| state.message(&session, id), top, current.as_deref(), user_only)
-        });
+        let anchors = self.transcript.anchors();
+        let target = {
+            let current = self.navigation.borrow();
+            tui.data.read(|state| {
+                let transcript = state.transcript(&session)?;
+                let anchors = anchors.filter_map(|(key, y)| Some((transcript.by_key(key)?.id(), y)));
+                // Duplicate raw IDs retain the store's indexed message for eligibility, not whichever row anchors first.
+                find_boundary(next, anchors, |id| transcript.get(id), top, current.as_deref(), user_only)
+            })
+        };
         if let Some(target) = target {
             self.align(tui, target.id, target.top);
             return;
@@ -289,9 +293,10 @@ mod tests {
         let anchors: Vec<_> = (0..8192).map(|row| (row.to_string(), row as f64)).collect();
         let user = SessionMessageInfo::User(SessionMessageUser { text: "prompt".into(), ..Default::default() });
         let mut lookups = 0;
+        let mut read = 0;
         let boundary = find_boundary(
             false,
-            &anchors,
+            anchors.iter().map(|(name, y)| (name.as_str(), *y)).inspect(|_| read += 1),
             |_| {
                 lookups += 1;
                 Some(&user)
@@ -303,13 +308,37 @@ mod tests {
         .unwrap();
         assert_eq!(boundary, Boundary { id: "3".into(), y: 3.0, top: 3.0 });
         assert_eq!(lookups, 4);
+        assert_eq!(read, 5);
     }
 
     #[test]
     fn anchored_backwards_jump_still_uses_its_neighbor_below_the_viewport() {
-        let anchors = [("prior".into(), 5.0), ("current".into(), 8.0)];
+        let anchors = [("prior", 5.0), ("current", 8.0)];
         let user = SessionMessageInfo::User(SessionMessageUser { text: "prompt".into(), ..Default::default() });
-        let boundary = find_boundary(false, &anchors, |_| Some(&user), 4.0, Some("current"), false).unwrap();
+        let boundary = find_boundary(false, anchors.into_iter(), |_| Some(&user), 4.0, Some("current"), false).unwrap();
         assert_eq!(boundary.id, "prior");
+    }
+
+    #[test]
+    fn navigation_uses_the_first_geometry_and_the_indexed_message_for_duplicate_ids() {
+        let anchors = [("duplicate", 2.0), ("duplicate", 4.0), ("visible", 7.0)];
+        let empty = SessionMessageInfo::User(SessionMessageUser::default());
+        let user = SessionMessageInfo::User(SessionMessageUser { text: "prompt".into(), ..Default::default() });
+        let mut looked = Vec::new();
+        let boundary = find_boundary(
+            true,
+            anchors.into_iter(),
+            |id| {
+                looked.push(id.to_owned());
+                Some(if id == "duplicate" { &empty } else { &user })
+            },
+            0.0,
+            None,
+            false,
+        );
+        assert_eq!(looked, ["duplicate", "visible"]);
+        assert_eq!(boundary.unwrap().y, 7.0);
+        let boundary = find_boundary(true, anchors.into_iter(), |_| Some(&user), 0.0, None, false);
+        assert_eq!(boundary.unwrap().y, 2.0);
     }
 }

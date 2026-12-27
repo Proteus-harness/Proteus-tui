@@ -272,7 +272,7 @@ impl Inner {
             background: call.background,
             permission: call.permission,
             has_pages: call.shell.is_some(),
-            output: &output,
+            output,
             error: call.error.as_deref(),
         });
     }

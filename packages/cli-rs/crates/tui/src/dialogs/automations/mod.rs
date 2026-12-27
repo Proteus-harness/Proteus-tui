@@ -6,9 +6,10 @@ pub mod format;
 use std::collections::{HashMap, HashSet};
 
 use opencode_api::generated::{
-    AutomationAction, AutomationID, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget, CommandListInput,
-    ExperimentalAutomationDeleteInput, ExperimentalAutomationListInput, ExperimentalAutomationPauseInput,
-    ExperimentalAutomationResumeInput, ExperimentalAutomationRunInput, LocationQueryInput,
+    AutomationAction, AutomationID, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget,
+    CommandListInput, ExperimentalAutomationDeleteInput, ExperimentalAutomationListInput,
+    ExperimentalAutomationPauseInput, ExperimentalAutomationResumeInput, ExperimentalAutomationRunInput,
+    LocationQueryInput,
 };
 use opencode_ui::dialog::{DIALOG_INSET, DIALOG_LIST_INSET, DialogCx, FooterAction, FooterProps, footer, layout_view};
 use opencode_ui::motion::Spinner;
@@ -18,7 +19,9 @@ use opencode_util::time::{self, Zone};
 use crate::dialogs::execute::{self, guttered};
 use crate::dialogs::session_list::{basename, dialog_theme};
 use crate::prelude::*;
-use crate::routes::session::shell_output::{collapse_command, collapse_dense_command, collapse_tail, collapse_tool_output};
+use crate::routes::session::shell_output::{
+    PreviewLines, collapse_command, collapse_dense_command, collapse_tool_output,
+};
 use format::{Offered, Tone};
 
 /// The dialog's key, for the list and the open automation alike.
@@ -76,7 +79,10 @@ enum Listing {
     Loading,
     Ready(Vec<RowSlot>),
     // An unsuccessful read hides the rows but remembers their places for the next successful read.
-    Error { message: String, order: Vec<AutomationID> },
+    Error {
+        message: String,
+        order: Vec<AutomationID>,
+    },
 }
 
 enum RowSlot {
@@ -158,7 +164,13 @@ impl Listing {
                 added.sort_by(|a, b| format::order(a, b));
                 indices.extend(added.into_iter().filter_map(|row| first.remove(row.id.as_str())));
                 let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
-                Self::Ready(indices.into_iter().filter_map(|index| rows[index].take()).map(|row| RowSlot::Visible(Rc::new(row))).collect())
+                Self::Ready(
+                    indices
+                        .into_iter()
+                        .filter_map(|index| rows[index].take())
+                        .map(|row| RowSlot::Visible(Rc::new(row)))
+                        .collect(),
+                )
             }
         };
     }
@@ -514,7 +526,9 @@ impl Automations {
                 ("No automation matches".to_owned(), false)
             }
             Listing::Ready(_) => ("No automations in this project yet".to_owned(), false),
-            Listing::Error { message, .. } if disabled(message) => ("Automations are turned off on the server".to_owned(), false),
+            Listing::Error { message, .. } if disabled(message) => {
+                ("Automations are turned off on the server".to_owned(), false)
+            }
             Listing::Error { message, .. } => (format!("Could not load automations: {}", first_line(message)), true),
         }
     }
@@ -656,89 +670,92 @@ impl Automations {
         };
         let mut cut = false;
         let tui = self.tui.upgrade();
-        let (label, filetype) =
-            match &row.action {
-                AutomationAction::Prompt(prompt) => {
-                    let to = match &prompt.to {
-                        AutomationTarget::Object(target) => {
-                            let title = tui.as_ref().and_then(|tui| {
-                                tui.data.read(|store| {
-                                    store.session(&target.session).map(crate::dialogs::session_list::title)
-                                })
-                            });
-                            title.map_or_else(
-                                || "Prompt to its session".to_owned(),
-                                |title| format!("Prompt to “{title}”"),
-                            )
-                        }
-                        AutomationTarget::Object2(target) => {
-                            format!("Prompt to a new {} subagent each run", target.subagent.as_str())
-                        }
-                        AutomationTarget::Unknown(_) => "Prompt".to_owned(),
-                    };
-                    // Its paragraphs without the blank lines between them, so the lines shown are words.
-                    let (preview, over) = collapse_dense_command(&prompt.prompt, lines, width);
-                    cut |= over;
-                    let total = prompt.prompt.lines().count();
-                    content.add(&View::new(app).child(&heading(to, total, if over { 0 } else { total })).child(
+        let (label, filetype) = match &row.action {
+            AutomationAction::Prompt(prompt) => {
+                let to = match &prompt.to {
+                    AutomationTarget::Object(target) => {
+                        let title = tui.as_ref().and_then(|tui| {
+                            tui.data
+                                .read(|store| store.session(&target.session).map(crate::dialogs::session_list::title))
+                        });
+                        title.map_or_else(|| "Prompt to its session".to_owned(), |title| format!("Prompt to “{title}”"))
+                    }
+                    AutomationTarget::Object2(target) => {
+                        format!("Prompt to a new {} subagent each run", target.subagent.as_str())
+                    }
+                    AutomationTarget::Unknown(_) => "Prompt".to_owned(),
+                };
+                // Its paragraphs without the blank lines between them, so the lines shown are words.
+                let (preview, over) = collapse_dense_command(&prompt.prompt, lines, width);
+                cut |= over;
+                let total = prompt.prompt.lines().count();
+                content.add(
+                    &View::new(app).child(&heading(to, total, if over { 0 } else { total })).child(
                         &Text::new(app, preview).fg(theme.text.base).wrap(WrapMode::Word).max_height(lines as u32),
-                    ));
-                    ("Prompt", None)
+                    ),
+                );
+                ("Prompt", None)
+            }
+            AutomationAction::Code(code) => {
+                let total = code.code.lines().count();
+                // The arguments take a line of their own only where the code shows more than one.
+                let args = code
+                    .args
+                    .as_ref()
+                    .filter(|_| lines > 1)
+                    .map(|args| serde_json::to_string(args).unwrap_or_default());
+                let shown = if args.is_some() { lines.saturating_sub(1).max(1) } else { lines }.min(total);
+                let digits = shown.max(1).to_string().len();
+                let room = width.saturating_sub(digits + 1).max(1);
+                let mut preview = Vec::with_capacity(shown);
+                preview.extend(code.code.lines().take(shown).map(|line| select::truncate(line, room)));
+                if total > shown
+                    && let Some(last) = preview.last_mut()
+                {
+                    *last = format!("{}…", select::truncate(last, room.saturating_sub(1)).trim_end_matches('…'));
                 }
-                AutomationAction::Code(code) => {
-                    let total = code.code.lines().count();
-                    // The arguments take a line of their own only where the code shows more than one.
-                    let args = code
-                        .args
-                        .as_ref()
-                        .filter(|_| lines > 1)
-                        .map(|args| serde_json::to_string(args).unwrap_or_default());
-                    let shown = if args.is_some() { lines.saturating_sub(1).max(1) } else { lines }.min(total);
-                    let digits = shown.max(1).to_string().len();
-                    let room = width.saturating_sub(digits + 1).max(1);
-                    let mut preview = Vec::with_capacity(shown);
-                    preview.extend(code.code.lines().take(shown).map(|line| select::truncate(line, room)));
-                    if total > shown
-                        && let Some(last) = preview.last_mut()
-                    {
-                        *last = format!("{}…", select::truncate(last, room.saturating_sub(1)).trim_end_matches('…'));
-                    }
-                    cut |= total > shown;
-                    let syntax = opencode_ui::code::syntax_theme(theme);
-                    let block = View::new(app)
-                        .child(&heading("Code".to_owned(), total, shown))
-                        .child(&guttered(app, theme, &syntax, &preview.join("\n"), "typescript", digits, room));
-                    if let Some(args) = &args {
-                        let line = format!("args {args}");
-                        cut |= line.chars().count() > width;
-                        block.add(
-                            &Text::new(app, select::truncate(&line, width)).fg(theme.text.muted).wrap(WrapMode::None),
-                        );
-                    }
-                    content.add(&block);
-                    ("Code", Some("typescript"))
+                cut |= total > shown;
+                let syntax = opencode_ui::code::syntax_theme(theme);
+                let block = View::new(app).child(&heading("Code".to_owned(), total, shown)).child(&guttered(
+                    app,
+                    theme,
+                    &syntax,
+                    &preview.join("\n"),
+                    "typescript",
+                    digits,
+                    room,
+                ));
+                if let Some(args) = &args {
+                    let line = format!("args {args}");
+                    cut |= line.chars().count() > width;
+                    block
+                        .add(&Text::new(app, select::truncate(&line, width)).fg(theme.text.muted).wrap(WrapMode::None));
                 }
-                AutomationAction::Shell(shell) => {
-                    let (preview, over, _) = collapse_command(&format!("$ {}", shell.command), 2, width);
-                    cut |= over;
-                    content.add(
-                        &View::new(app)
-                            .child(&Text::new(app, "Shell").fg(theme.text.muted))
-                            .child(&Text::new(app, preview).fg(theme.text.base).wrap(WrapMode::Char)),
-                    );
-                    ("Command", Some("bash"))
-                }
-                AutomationAction::Unknown(_) => {
-                    content.add(&Text::new(app, format!("A {} action", row.action.tag())).fg(theme.text.muted));
-                    ("Action", None)
-                }
-            };
+                content.add(&block);
+                ("Code", Some("typescript"))
+            }
+            AutomationAction::Shell(shell) => {
+                let (preview, over, _) = collapse_command(&format!("$ {}", shell.command), 2, width);
+                cut |= over;
+                content.add(
+                    &View::new(app)
+                        .child(&Text::new(app, "Shell").fg(theme.text.muted))
+                        .child(&Text::new(app, preview).fg(theme.text.base).wrap(WrapMode::Char)),
+                );
+                ("Command", Some("bash"))
+            }
+            AutomationAction::Unknown(_) => {
+                content.add(&Text::new(app, format!("A {} action", row.action.tag())).fg(theme.text.muted));
+                ("Action", None)
+            }
+        };
         let failed = row.last_outcome == Some(AutomationOutcome::Failed);
         if let Some(output) = output {
             // A shell's log ends with what matters, as the transcript shows it; a script's result or error comes first.
             let shell = matches!(row.action, AutomationAction::Shell(_));
-            let total = output.lines().count();
-            let preview = output_preview(output, shell, lines, width);
+            let output = PreviewLines::new(output);
+            let total = output.count();
+            let preview = output_preview(&output, shell, lines, width);
             let over = total > lines;
             cut |= over;
             let color = if failed { theme.text.feedback.error.base } else { theme.text.base };
@@ -893,16 +910,16 @@ struct Cells {
     right: Option<(String, Tone)>,
 }
 
-fn output_preview(output: &str, shell: bool, lines: usize, width: usize) -> String {
+fn output_preview(output: &PreviewLines<'_>, shell: bool, lines: usize, width: usize) -> String {
     if shell && lines == 1 {
         // The selected line can be large; copy only its displayed prefix.
-        let line = output.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        let line = output.as_str().lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
         return select::truncate(line, width);
     }
     let preview = if shell {
-        collapse_tail(output, lines, lines * width)
+        output.tail(lines, lines * width).0
     } else {
-        collapse_tool_output(output, lines, lines * width).0
+        collapse_tool_output(output.as_str(), lines, lines * width).0
     };
     preview.lines().map(|line| select::truncate(line, width)).collect::<Vec<_>>().join("\n")
 }
@@ -912,11 +929,9 @@ fn detail_body(action: &AutomationAction) -> String {
     match action {
         AutomationAction::Prompt(prompt) => prompt.prompt.clone(),
         AutomationAction::Code(code) => match &code.args {
-            Some(args) => format!(
-                "{}\n\n// args: {}",
-                code.code.trim_end(),
-                serde_json::to_string(args).unwrap_or_default()
-            ),
+            Some(args) => {
+                format!("{}\n\n// args: {}", code.code.trim_end(), serde_json::to_string(args).unwrap_or_default())
+            }
             None => code.code.clone(),
         },
         AutomationAction::Shell(shell) => shell.command.clone(),

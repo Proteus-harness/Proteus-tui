@@ -29,6 +29,28 @@ pub fn abbreviate_home(input: &str, home: &str) -> String {
     out
 }
 
+/// Common transcript/tool paths need no resolution when they are already relative to an absolute
+/// POSIX directory, or are spelled as a child of it. Leave normalization and other path flavors
+/// to the regular formatter.
+fn posix_child<'a>(input: &'a str, base: &str) -> Option<&'a str> {
+    fn clean(path: &str) -> bool {
+        path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    }
+
+    let segments = base.strip_prefix('/')?.trim_end_matches('/');
+    let child = if input.starts_with('/') {
+        let suffix = input.strip_prefix(base.trim_end_matches('/'))?;
+        if suffix.is_empty() { suffix } else { suffix.strip_prefix('/')? }
+    } else {
+        input
+    };
+    if !segments.is_empty() && !clean(segments) {
+        return None;
+    }
+    let child = child.trim_end_matches('/');
+    if child.is_empty() { Some(".") } else { clean(child).then_some(child) }
+}
+
 /// `formatPath`: `input` relative to `base` when inside it (`.` for `base` itself), else abbreviated with `home`
 /// when given, else absolute.
 pub fn format_path(input: &str, base: &str, home: Option<&str>, forward_slashes: bool) -> String {
@@ -39,8 +61,13 @@ pub fn format_path(input: &str, base: &str, home: Option<&str>, forward_slashes:
     let slashes = |text: String| {
         if forward_slashes && text.contains('\\') { text.replace('\\', "/") } else { text }
     };
-    if flavor == Flavor::Posix && Flavor::of(input) == Flavor::Windows {
-        return slashes(input.to_owned());
+    if flavor == Flavor::Posix {
+        if Flavor::of(input) == Flavor::Windows {
+            return slashes(input.to_owned());
+        }
+        if let Some(child) = posix_child(input, base) {
+            return if forward_slashes { child.replace('\\', "/") } else { child.to_owned() };
+        }
     }
     let absolute =
         if flavor.is_absolute(input) { Cow::Borrowed(input) } else { Cow::Owned(flavor.resolve(&[base, input])) };
@@ -70,4 +97,31 @@ pub fn format(input: &str, directory: Option<&str>, cwd: &Path, home: Option<&Pa
 /// `path.relative(from, to)`, by the rules `from` looks like.
 pub fn relative(from: &str, to: &str) -> String {
     Flavor::of(from).relative(from, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_posix_children_are_returned_without_lexical_resolution() {
+        for (input, base, expected) in [
+            ("src/я.rs", "/work", Some("src/я.rs")),
+            ("/work/src/я.rs", "/work/", Some("src/я.rs")),
+            ("/work/src/", "/work/", Some("src")),
+            ("/work", "/work", Some(".")),
+            ("/work/", "/work", Some(".")),
+            ("/", "/", Some(".")),
+            ("/usr/local", "/", Some("usr/local")),
+            ("/worker/file", "/work", None),
+            ("../out", "/work", None),
+            ("dir//out", "/work", None),
+            ("a/./out", "/work", None),
+            ("a/../out", "/work", None),
+            ("out", "/work/../work", None),
+            ("out", "relative/base", None),
+        ] {
+            assert_eq!(posix_child(input, base), expected, "{input:?} from {base:?}");
+        }
+    }
 }

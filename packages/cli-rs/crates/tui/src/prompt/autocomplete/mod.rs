@@ -17,7 +17,7 @@ use opencode_ui::fuzzy;
 use opencode_ui::path::Flavor;
 use opencode_ui::prompt_input;
 use opencode_ui::select::{move_wrap, truncate, truncate_middle};
-use opentui::app::{AppProxy, ProxyError};
+use opentui::app::{AppProxy, ProxyError, TaskHandle};
 use opentui::input::{MouseButton, MouseEventKind};
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
@@ -318,8 +318,8 @@ struct State {
     results: RefCell<Results>,
     /// Last search requested for this open popup.
     requested: RefCell<Requested>,
-    loading: Cell<bool>,
-    generation: Cell<u64>,
+    /// Only this popup's file or directory read, not its shared catalog refreshes.
+    search_task: RefCell<Option<TaskHandle>>,
     /// Set while a pick edits the prompt; its input is handled once the pick is done.
     editing: Cell<bool>,
     options: RefCell<Vec<Item>>,
@@ -338,6 +338,7 @@ struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.cancel_search();
         self.popup.detach();
         let mode = self.mode.take();
         let layer = self.layer.take();
@@ -374,8 +375,7 @@ pub fn mount(tui: &Tui, prompt: &Rc<Inner>, anchor: &View) -> Autocomplete {
         confirming: RefCell::default(),
         results: RefCell::default(),
         requested: RefCell::default(),
-        loading: Cell::new(false),
-        generation: Cell::new(0),
+        search_task: RefCell::default(),
         editing: Cell::new(false),
         options: RefCell::default(),
         anchor: anchor.clone(),
@@ -428,7 +428,7 @@ impl Autocomplete {
         let mode = state.visible.get()?;
         let (index, selected, offset) = (state.index.get(), state.selected.get(), state.offset.get());
         let results =
-            (!state.loading.get()).then(|| (state.results.borrow().clone(), state.requested.borrow().clone()));
+            (!state.cancel_search()).then(|| (state.results.borrow().clone(), state.requested.borrow().clone()));
         let (placed, entry) = (state.anchor_row(), state.mode.take());
         Some(Open { mode, index, selected, offset, placed, entry, results })
     }
@@ -544,6 +544,7 @@ impl State {
             parts::replace(&prompt.textarea, self.index.get(), cursor, "");
         }
         self.confirming.replace(None);
+        self.cancel_search();
         self.requested.replace(None);
         self.visible.set(None);
         self.mode.take();
@@ -608,6 +609,8 @@ impl State {
         let location = prompt.location(&tui);
         if mode != Mode::Command && self.reference_match(&tui, &location, mode).is_none() {
             self.fetch(&tui, mode, &search, &location);
+        } else {
+            self.cancel_search();
         }
         let options = self.compute(&tui, &prompt, &location, mode, &search);
         self.selected.set(self.selected.get().min(options.len().saturating_sub(1)));
@@ -633,16 +636,22 @@ impl State {
         })
     }
 
+    fn cancel_search(&self) -> bool {
+        let Some(task) = self.search_task.take() else { return false };
+        self.requested.take();
+        // This also unregisters a completion that is already queued on the UI thread.
+        task.abort();
+        true
+    }
+
     /// Start a search unless this popup already requested the same input.
     fn fetch(&self, tui: &Tui, mode: Mode, search: &str, location: &Location) {
         let key = (mode, search.to_owned(), location.directory.clone());
         if self.requested.borrow().as_ref() == Some(&key) {
             return;
         }
+        self.cancel_search();
         self.requested.replace(Some(key));
-        self.loading.set(true);
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
         let client = tui.data.client().clone();
         let base = parse::file_line_range(search).0.to_owned();
         let range = parse::file_line_range(search).1;
@@ -650,13 +659,8 @@ impl State {
         let directory = location.directory.clone();
         let home = home();
         let width = self.content_width(tui);
-        let finish = bind!(self.prompt, |prompt, results: Option<Results>| {
-            let Some(complete) = prompt.autocomplete.get() else { return };
-            let state = &complete.0;
-            if state.generation.get() != generation {
-                return;
-            }
-            state.loading.set(false);
+        let finish = bind!(self.this, |state, results: Option<Results>| {
+            state.search_task.take();
             let next = match results {
                 Some(results) => results,
                 None => {
@@ -673,7 +677,7 @@ impl State {
         });
         let request_location = Some(LocationQueryInput { directory: Some(directory.clone()) });
         let query_for_results = search.to_owned();
-        if mode == Mode::Directory {
+        let task = if mode == Mode::Directory {
             let search = parse::directory_search(Flavor::NATIVE, &base, &directory, &home);
             let input = FileListInput { location: request_location, path: Some(search.directory.clone()) };
             tui.app.spawn(async move { client.file_list(&input).await }, move |_, result| {
@@ -684,27 +688,28 @@ impl State {
                     query: query_for_results,
                     resolved: true,
                 }))
-            });
-            return;
-        }
-        let input =
-            FileFindInput { location: request_location, query: base, limit: Some(20), ..FileFindInput::default() };
-        tui.app.spawn(async move { client.file_find(&input).await }, move |_, result| {
-            finish(result.ok().map(|output| {
-                let root = output.location.directory.0.clone();
-                Results {
-                    items: output
-                        .data
-                        .iter()
-                        .map(|entry| file_item(&root, &entry.path.0, &entry.r#type, range, width))
-                        .collect(),
-                    failed: false,
-                    mode: Some(Mode::Reference),
-                    query: query_for_results,
-                    resolved: true,
-                }
-            }))
-        });
+            })
+        } else {
+            let input =
+                FileFindInput { location: request_location, query: base, limit: Some(20), ..FileFindInput::default() };
+            tui.app.spawn(async move { client.file_find(&input).await }, move |_, result| {
+                finish(result.ok().map(|output| {
+                    let root = output.location.directory.0.clone();
+                    Results {
+                        items: output
+                            .data
+                            .iter()
+                            .map(|entry| file_item(&root, &entry.path.0, &entry.r#type, range, width))
+                            .collect(),
+                        failed: false,
+                        mode: Some(Mode::Reference),
+                        query: query_for_results,
+                        resolved: true,
+                    }
+                }))
+            })
+        };
+        self.search_task.replace(Some(task));
     }
 
     fn compute(&self, tui: &Tui, prompt: &Inner, location: &Location, mode: Mode, search: &str) -> Vec<Item> {
@@ -953,7 +958,7 @@ impl State {
         if options.is_empty() {
             let results = self.results.borrow();
             let failed = results.mode == Some(mode) && results.failed;
-            let loading = self.loading.get();
+            let loading = self.search_task.borrow().is_some();
             let message = match mode {
                 Mode::Command => "Команда не найдена. Для обычного текста начните с //",
                 Mode::Directory if loading => "Searching…",

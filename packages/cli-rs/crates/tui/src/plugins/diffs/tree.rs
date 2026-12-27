@@ -150,7 +150,9 @@ pub(super) fn project<T>(
 
 /// Find the first selected row and count the visible nodes in one traversal.
 pub(super) fn follow_mark(
-    tree: &Tree, expanded: &Expanded, selected: Option<usize>,
+    tree: &Tree,
+    expanded: &Expanded,
+    selected: Option<usize>,
 ) -> (Option<(usize, usize)>, usize) {
     let mut hit = None;
     let mut count = 0;
@@ -177,6 +179,29 @@ pub fn flatten(tree: &Tree, expanded: Option<&Expanded>) -> Vec<Row> {
     project(tree, expanded, |id, depth, node, names| {
         Some(Row { id, depth, kind: node.kind, name: names.join("/"), file: node.file })
     })
+}
+
+/// Resolve a pointer's row without building the visible list or its labels.
+/// Directories compacted into a parent's row have no row ID of their own.
+pub(super) fn shown_node<'a>(tree: &'a Tree, expanded: &Expanded, id: usize) -> Option<&'a Node> {
+    let compacted = |node: &Node| {
+        node.kind == Kind::Directory
+            && node.parent.is_some_and(|parent| tree.nodes[parent].children.as_slice() == [node.id])
+    };
+    let node = tree.nodes.get(id)?;
+    if compacted(node) {
+        return None;
+    }
+    let mut parent = node.parent;
+    while let Some(id) = parent {
+        let directory = &tree.nodes[id];
+        // Only the visible head of a compact directory chain owns its toggle.
+        if !compacted(directory) && !expanded.contains(&id) {
+            return None;
+        }
+        parent = directory.parent;
+    }
+    Some(node)
 }
 
 /// The directories to expand so `file` shows (`fileTreeFileSelection`).

@@ -330,6 +330,48 @@ pub fn content_width(dialog_width: u32) -> u32 {
     dialog_width.saturating_sub(DIALOG_LIST_INSET * 2 + 4)
 }
 
+enum Offered<T> {
+    Owned(Vec<SelectOption<T>>),
+    Shared(Rc<Vec<SelectOption<T>>>),
+}
+
+enum Filtered<T> {
+    Owned(Vec<SelectOption<T>>),
+    Shared { options: Rc<Vec<SelectOption<T>>>, order: Vec<usize> },
+}
+
+impl<T> Filtered<T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(options) => options.len(),
+            Self::Shared { order, .. } => order.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn first(&self) -> Option<&SelectOption<T>> {
+        (!self.is_empty()).then(|| &self[0])
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &SelectOption<T>> {
+        (0..self.len()).map(|index| &self[index])
+    }
+}
+
+impl<T> std::ops::Index<usize> for Filtered<T> {
+    type Output = SelectOption<T>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Owned(options) => &options[index],
+            Self::Shared { options, order } => &options[order[index]],
+        }
+    }
+}
+
 struct State<T> {
     filter: String,
     selected: usize,
@@ -338,7 +380,7 @@ struct State<T> {
     /// Each nonempty group's name and first position in flat, in first-seen order.
     sections: Vec<(String, usize)>,
     flat: Vec<usize>,
-    filtered: Vec<SelectOption<T>>,
+    filtered: Filtered<T>,
     /// Where each position's entry starts, its category header included, and last the list's height.
     starts: Vec<u32>,
     /// Where each position's row starts, below its header.
@@ -350,9 +392,16 @@ struct State<T> {
     rows: u32,
 }
 
+impl<T> State<T> {
+    fn selected_option(&self) -> Option<&SelectOption<T>> {
+        self.flat.get(self.selected).map(|&index| &self.filtered[index])
+    }
+}
+
 struct Inner<T> {
     cx: Rc<DialogCx>,
     props: SelectProps<T>,
+    shared_options: Option<Rc<Vec<SelectOption<T>>>>,
     closed: Cell<bool>,
     state: RefCell<State<T>>,
     input: Option<Input>,
@@ -452,6 +501,24 @@ impl<T> Clone for Select<T> {
 
 /// Builds `DialogSelect` in `cx` and returns the dialog content and the handle.
 pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectProps<T>) -> (View, Select<T>) {
+    build(cx, props, None)
+}
+
+/// Builds a static select over the same options a dialog retains for theme rebuilds.
+/// The list and its titles stay shared; each filter records only its result positions.
+pub fn select_shared<T: Clone + PartialEq + 'static>(
+    cx: &Rc<DialogCx>,
+    props: SelectProps<T>,
+    options: Rc<Vec<SelectOption<T>>>,
+) -> (View, Select<T>) {
+    build(cx, props, Some(options))
+}
+
+fn build<T: Clone + PartialEq + 'static>(
+    cx: &Rc<DialogCx>,
+    props: SelectProps<T>,
+    shared_options: Option<Rc<Vec<SelectOption<T>>>>,
+) -> (View, Select<T>) {
     let app = &cx.app;
     let theme = &cx.theme;
     let search_in_title = props.search_in_title && props.render_filter;
@@ -480,6 +547,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
     let inner = Rc::new(Inner {
         cx: cx.clone(),
         props,
+        shared_options,
         closed: Cell::new(false),
         state: RefCell::new(State {
             filter: String::new(),
@@ -488,7 +556,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
             reset_selection: false,
             sections: Vec::new(),
             flat: Vec::new(),
-            filtered: Vec::new(),
+            filtered: Filtered::Owned(Vec::new()),
             starts: vec![0],
             tops: Vec::new(),
             detailed: false,
@@ -517,7 +585,7 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
     let owner = inner.clone();
     cx.on_close(opentui::keymap::Disposer::new(move || owner.closed.set(true)));
     let handle = Select(inner);
-    handle.recompute((handle.0.props.options)(""));
+    handle.recompute(handle.read_options(""));
     handle.focus_initial();
     handle.register_layer();
     let weak = Rc::downgrade(&handle.0);
@@ -648,7 +716,7 @@ impl<T: Clone + PartialEq + 'static> Kept<T> {
         Self {
             filter: select.filter(),
             cursor: select.0.input.as_ref().map_or(0, |input| input.cursor_offset()),
-            selected: select.selected().map(|option| option.value),
+            selected: select.0.state.borrow().selected_option().map(|option| option.value.clone()),
             top: select.scroll_top(),
         }
     }
@@ -661,7 +729,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     /// The options after filtering, in list order.
     pub fn filtered(&self) -> Vec<SelectOption<T>> {
-        self.0.state.borrow().filtered.clone()
+        self.0.state.borrow().filtered.iter().cloned().collect()
     }
 
     /// The value of the first filtered option, independent of the selected row.
@@ -670,8 +738,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     pub fn selected(&self) -> Option<SelectOption<T>> {
-        let state = self.0.state.borrow();
-        state.flat.get(state.selected).map(|&index| state.filtered[index].clone())
+        self.0.state.borrow().selected_option().cloned()
     }
 
     /// Sets the filter, through the input when there is one.
@@ -732,7 +799,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 input.set_value(&kept.filter);
                 input.set_cursor_offset(kept.cursor);
             }
-            let options = (self.props().options)(&kept.filter);
+            let options = self.read_options(&kept.filter);
             self.0.state.borrow_mut().filter = kept.filter;
             self.recompute(options);
         }
@@ -746,6 +813,10 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     /// Replaces the options, keeping the selection on the same value where it can (the TS options effect).
     pub fn set_options(&self, options: Vec<SelectOption<T>>) {
+        self.apply_options(Offered::Owned(options));
+    }
+
+    fn apply_options(&self, options: Offered<T>) {
         self.recompute(options);
         self.options_changed();
         self.render();
@@ -753,7 +824,14 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     /// Asks `options` again for the current filter.
     pub fn reload(&self) {
-        self.set_options((self.props().options)(&self.filter()));
+        self.apply_options(self.read_options(&self.filter()));
+    }
+
+    fn read_options(&self, filter: &str) -> Offered<T> {
+        self.0
+            .shared_options
+            .as_ref()
+            .map_or_else(|| Offered::Owned((self.props().options)(filter)), |options| Offered::Shared(options.clone()))
     }
 
     fn props(&self) -> &SelectProps<T> {
@@ -793,41 +871,56 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     // `filtered`, `sections`, and `flat` from the options for the current filter.
-    fn recompute(&self, options: Vec<SelectOption<T>>) {
+    fn recompute(&self, options: Offered<T>) {
         let props = self.props();
         // Keep the unselected options until the state borrow ends, like other source rows.
         let _unranked;
         let mut state = self.0.state.borrow_mut();
         let filter = state.filter.clone();
-        let filtered: Vec<SelectOption<T>> = match &props.search {
-            Some(search) => {
-                let mut found = search(&filter);
-                found.retain(|x| !x.disabled);
-                found
-            }
-            None => {
-                let needle = filter.to_lowercase();
-                if props.skip_filter || !props.render_filter || needle.is_empty() {
-                    let mut kept = options;
-                    kept.retain(|x| !x.disabled);
-                    kept
-                } else {
-                    let ranked = fuzzy::go_cached(
-                        &mut self.0.prepared.borrow_mut(),
-                        &needle,
-                        &options,
-                        |option| {
-                            if option.disabled {
-                                return [None; 3];
-                            }
-                            [Some(option.title.as_str()), option.category.as_deref(), option.search_text.as_deref()]
-                        },
-                        // Title matches weigh twice as much as category and search text.
-                        |scores| scores[0] * 2.0 + scores[1] + scores[2],
-                        props.filter_threshold,
-                    );
+        let filtered = if let Some(search) = &props.search {
+            let mut found = search(&filter);
+            found.retain(|x| !x.disabled);
+            Filtered::Owned(found)
+        } else {
+            let needle = filter.to_lowercase();
+            let direct = props.skip_filter || !props.render_filter || needle.is_empty();
+            let rank = |options: &[SelectOption<T>]| {
+                fuzzy::go_cached(
+                    &mut self.0.prepared.borrow_mut(),
+                    &needle,
+                    options,
+                    |option| {
+                        if option.disabled {
+                            return [None; 3];
+                        }
+                        [Some(option.title.as_str()), option.category.as_deref(), option.search_text.as_deref()]
+                    },
+                    // Title matches weigh twice as much as category and search text.
+                    |scores| scores[0] * 2.0 + scores[1] + scores[2],
+                    props.filter_threshold,
+                )
+            };
+            match options {
+                Offered::Shared(options) => {
+                    let order = if direct {
+                        options
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, option)| (!option.disabled).then_some(index))
+                            .collect()
+                    } else {
+                        rank(&options)
+                    };
+                    Filtered::Shared { options, order }
+                }
+                Offered::Owned(mut options) if direct => {
+                    options.retain(|x| !x.disabled);
+                    Filtered::Owned(options)
+                }
+                Offered::Owned(options) => {
+                    let ranked = rank(&options);
                     if ranked.is_empty() {
-                        Vec::new()
+                        Filtered::Owned(Vec::new())
                     } else {
                         let mut source: Vec<_> = options.into_iter().map(Some).collect();
                         let found = ranked
@@ -835,7 +928,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                             .map(|index| source[index].take().expect("one result per option"))
                             .collect();
                         _unranked = source;
-                        found
+                        Filtered::Owned(found)
                     }
                 }
             }
@@ -903,12 +996,12 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     fn remember_selection(&self) {
-        let option = self.selected();
-        self.0.state.borrow_mut().selection = option.map(|option| (option.value, option.category));
+        let mut state = self.0.state.borrow_mut();
+        state.selection = state.selected_option().map(|option| (option.value.clone(), option.category.clone()));
     }
 
     fn filter_changed(&self, value: String) {
-        let options = (self.props().options)(&value);
+        let options = self.read_options(&value);
         self.0.state.borrow_mut().filter = value.clone();
         if let Some(on_filter) = &self.props().on_filter {
             on_filter(&value);
@@ -1053,15 +1146,23 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     // `moveTo`.
     fn move_index(&self, next: usize, center: bool, preserve: bool) {
-        self.0.state.borrow_mut().selected = next;
-        let option = self.selected();
-        if let Some(option) = &option {
+        let on_move = self.props().on_move.as_ref();
+        let notify = {
             let mut state = self.0.state.borrow_mut();
-            state.selection = Some((option.value.clone(), option.category.clone()));
-            state.reset_selection = !preserve;
-        }
-        if let (Some(option), Some(on_move)) = (&option, &self.props().on_move) {
-            on_move(option);
+            state.selected = next;
+            if let Some(option) = state.selected_option() {
+                // Only a callback can need the whole row (and may re-enter this select). Internal navigation
+                // keeps just the identity, even when the title is a whole message.
+                let notify = on_move.map(|_| option.clone());
+                state.selection = Some((option.value.clone(), option.category.clone()));
+                state.reset_selection = !preserve;
+                notify
+            } else {
+                None
+            }
+        };
+        if let (Some(option), Some(on_move)) = (notify, on_move) {
+            on_move(&option);
         }
         self.scroll_to_selection(center);
         self.render();
@@ -1100,11 +1201,15 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     fn action_disabled(&self, action: &SelectAction<T>) -> bool {
+        let requiring_selection = matches!(action.run, ActionRun::Selected(_));
+        let Some(disabled) = &action.disabled else {
+            return requiring_selection && self.0.state.borrow().selected_option().is_none();
+        };
         let option = self.selected();
-        if matches!(action.run, ActionRun::Selected(_)) && option.is_none() {
+        if requiring_selection && option.is_none() {
             return true;
         }
-        action.disabled.as_ref().is_some_and(|disabled| disabled(option.as_ref()))
+        disabled(option.as_ref())
     }
 
     fn register_layer(&self) {
@@ -1531,9 +1636,15 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             return;
         }
         self.move_index(index, false, true);
-        if submit && !self.0.closed.get() && self.selected().is_some_and(|option| {
-            &option.value == value && option.category.as_deref() == category
-        }) {
+        if submit
+            && !self.0.closed.get()
+            && self
+                .0
+                .state
+                .borrow()
+                .selected_option()
+                .is_some_and(|option| &option.value == value && option.category.as_deref() == category)
+        {
             self.submit(true);
         }
     }
@@ -1542,7 +1653,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let cx = &self.0.cx;
         let slot = &self.0.footer_slot;
         let props = self.props();
-        let selected = self.selected();
+        let selected = (!props.actions.is_empty()).then(|| self.selected()).flatten();
         let mut items: Vec<(Group, FooterAction)> = Vec::new();
         for action in props.actions.iter().filter(|action| !action.hidden && !self.action_hidden(action)) {
             let Some(label) = cx.keymap.shortcut_all(&action.command).filter(|label| !label.is_empty()) else {
@@ -1888,7 +1999,10 @@ mod title_edge_tests {
                 let expected_left = if fits {
                     text.to_owned()
                 } else {
-                    format!("…{}", text.chars().skip(text.chars().count() - width.saturating_sub(1)).collect::<String>())
+                    format!(
+                        "…{}",
+                        text.chars().skip(text.chars().count() - width.saturating_sub(1)).collect::<String>()
+                    )
                 };
                 let expected_right = if fits {
                     text.to_owned()

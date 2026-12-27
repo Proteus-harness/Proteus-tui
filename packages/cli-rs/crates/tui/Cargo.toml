@@ -20,6 +20,7 @@ opencode-drive.workspace = true
 opencode-util = { workspace = true, features = ["ring"] }
 base64.workspace = true
 bytes.workspace = true
+memchr.workspace = true
 miniz_oxide.workspace = true
 freetype-rs.workspace = true
 zeno.workspace = true

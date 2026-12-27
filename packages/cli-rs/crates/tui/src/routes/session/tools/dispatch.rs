@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{edit, execute, generic, patch, question, read, shell, subagent, todo, write};
 use crate::dialogs::open::truncate_file_path;
 use crate::prelude::*;
-use crate::routes::session::messages::images::{Images, tool_images};
+use crate::routes::session::messages::images::Images;
 use crate::routes::session::messages::list::{Context, RowEvent, Switch};
 use crate::routes::session::permission;
 use opentui::input::strip_ansi_sequences;
@@ -152,11 +152,7 @@ impl Tool {
 
     /// `ToolImages`: the call's images, or with rich media its images and videos as tiles.
     fn update_images(&self, cx: &Context<'_>, message: &SessionMessageAssistant, part: &SessionMessageAssistantTool) {
-        if cx.rich_media {
-            self.images.update_media(cx, crate::media::model::tool_media(&message.id.0, part));
-        } else {
-            self.images.update(cx, tool_images(part));
-        }
+        self.images.update_tool(cx, &message.id.0, part);
     }
 
     /// Shows the call with the plugin that claims its tool, while the claim accepts it; false when the view must.
@@ -182,13 +178,13 @@ impl Tool {
             SessionMessageAssistantToolState::Unknown(_) => None,
         };
         let shows = state.is_some_and(|state| {
-            mount.show(claim::Part::Tool(Box::new(claim::ToolPart {
-                session: cx.session.0.clone(),
-                message: message.id.0.clone(),
+            mount.show_tool(
+                cx.session.as_str(),
+                message.id.as_str(),
                 state,
-                permission: permission::tool_pending(cx.tui, cx.state, cx.session, &part.id),
-                tool: part.clone(),
-            })))
+                permission::tool_pending(cx.tui, cx.state, cx.session, &part.id),
+                part,
+            )
         });
         if shows != *shown {
             self.body.clear();
@@ -237,13 +233,27 @@ impl<'a> Props<'a> {
 
     /// Whether [`Self::output`] is `shown`, compared item by item without joining them.
     pub fn output_is(&self, shown: Option<&str>) -> bool {
-        let (Some(content), Some(mut rest)) = (self.content.as_deref(), shown) else {
+        let (Some(content), Some(shown)) = (self.content.as_deref(), shown) else {
             return self.content.is_none() && shown.is_none();
         };
-        super::text::parts(content, super::text::Files::Label).enumerate().all(|(index, text)| {
-            let next = if index == 0 { Some(rest) } else { rest.strip_prefix('\n') };
-            next.and_then(|next| next.strip_prefix(text)).inspect(|next| rest = next).is_some()
-        }) && rest.is_empty()
+        super::text::joined_is(super::text::parts(content, super::text::Files::Label), shown)
+    }
+
+    /// Reusing a shown string saves a join only when there are multiple displayed parts. Check the tail first,
+    /// so a changed suffix does not also compare the entire unchanged prefix before joining it.
+    pub(super) fn joined_output_is(&self, shown: &str) -> bool {
+        let Some(content) = self.content.as_deref() else { return false };
+        let mut parts = super::text::parts(content, super::text::Files::Label);
+        let Some(last) = parts.next_back() else { return false };
+        let Some(lead_bytes) = shown.len().checked_sub(last.len()) else { return false };
+        let mut prefix = parts.peekable();
+        // A cleaned ANSI result is usually shorter than the raw join. Reject it without comparing any payload.
+        prefix.peek().is_some()
+            && prefix.clone().try_fold(lead_bytes, |left, part| left.checked_sub(part.len() + 1)) == Some(0)
+            && shown
+                .strip_suffix(last)
+                .and_then(|text| text.strip_suffix('\n'))
+                .is_some_and(|text| super::text::joined_is(prefix, text))
     }
 
     pub fn status(&self) -> Status {
@@ -280,7 +290,8 @@ pub fn format_path(cx: &Context<'_>, input: Option<&str>) -> String {
 }
 
 pub(super) fn path_formatter(directory: Option<&str>) -> impl Fn(&str) -> String + '_ {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd =
+        directory.is_none_or(str::is_empty).then(|| std::env::current_dir().unwrap_or_default()).unwrap_or_default();
     let home = std::env::home_dir();
     move |path| opencode_ui::path::format(path, directory, &cwd, home.as_deref())
 }

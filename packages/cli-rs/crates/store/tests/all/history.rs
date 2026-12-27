@@ -2,6 +2,7 @@
 
 use crate::common;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use common::*;
@@ -44,6 +45,7 @@ struct Server {
     messages: Vec<Value>,
     requests: Vec<String>,
     hold: Option<(String, Slot<()>)>,
+    hold_details: HashMap<String, Slot<()>>,
 }
 
 struct Setup {
@@ -53,7 +55,8 @@ struct Setup {
 
 impl Setup {
     fn new(messages: Vec<Value>) -> Self {
-        let server = Arc::new(Mutex::new(Server { messages, requests: Vec::new(), hold: None }));
+        let server =
+            Arc::new(Mutex::new(Server { messages, requests: Vec::new(), hold: None, hold_details: HashMap::new() }));
         let shared = server.clone();
         let data = data(
             handler(move |req: Req| {
@@ -76,11 +79,13 @@ impl Setup {
                     let gate = {
                         let mut server = shared.lock().unwrap();
                         server.requests.push(request.clone());
-                        server
-                            .hold
-                            .as_ref()
-                            .filter(|(needle, _)| request.ends_with(needle))
-                            .map(|(_, gate)| gate.clone())
+                        server.hold_details.get(path).cloned().or_else(|| {
+                            server
+                                .hold
+                                .as_ref()
+                                .filter(|(needle, _)| request.ends_with(needle))
+                                .map(|(_, gate)| gate.clone())
+                        })
                     };
                     if let Some(gate) = gate {
                         gate.wait().await;
@@ -244,6 +249,64 @@ async fn a_kept_message_that_was_still_running_is_read_again() {
     let refreshed = setup.message("msg_005");
     assert_eq!(refreshed["content"][0]["state"]["status"], "completed");
     assert_eq!(setup.requests(), ["message?limit=20&order=desc", "message/msg_005"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_head_refresh_limits_parked_detail_reads_without_waiting_for_the_first() {
+    const ROWS: usize = 24;
+    let assistant = |n: usize, completed: bool| {
+        let time = if completed { json!({ "created": n, "completed": n }) } else { json!({ "created": n }) };
+        json!({
+            "id": format!("msg_{n:03}"),
+            "type": "assistant",
+            "agent": "build",
+            "model": { "providerID": "provider", "id": "model" },
+            "time": time,
+            "content": [],
+        })
+    };
+    let initial = (1..=ROWS).map(|n| assistant(n, false)).chain(notes(ROWS + 1, ROWS + 20)).collect();
+    let setup = Setup::new(initial);
+    let session = session_id();
+    setup.data.message_sync(&session).await.unwrap();
+    setup.data.message_load_more(&session, LoadMore { all: true, ..Default::default() }).await.unwrap();
+    let gates: Vec<Slot<()>> = (0..ROWS).map(|_| Slot::default()).collect();
+    {
+        let mut server = setup.server.lock().unwrap();
+        // The second saved row returns the declared "message not found" response.
+        server.messages =
+            (1..=ROWS).filter(|&n| n != 2).map(|n| assistant(n, true)).chain(notes(ROWS + 1, ROWS + 20)).collect();
+        server.requests.clear();
+        server
+            .hold_details
+            .extend(gates.iter().enumerate().map(|(at, gate)| (format!("message/msg_{:03}", at + 1), gate.clone())));
+    }
+    setup.data.message_invalidate(&session);
+    let refresh = tokio::spawn(setup.data.message_sync(&session));
+    let started = || setup.requests().into_iter().filter(|req| req.starts_with("message/msg_")).count();
+    wait(|| started() >= 8).await;
+    settle().await;
+    println!("parked per-message transport reads: {}", started());
+    assert_eq!(started(), 8, "parked per-message transport reads");
+    // Let the missing second response finish while the first is still parked: a later read can start.
+    gates[1].resolve(());
+    wait(|| started() == 9).await;
+    assert!(setup.message("msg_001")["time"]["completed"].is_null(), "no partial publication");
+    assert!(setup.message("msg_003")["time"]["completed"].is_null(), "no partial publication");
+    for gate in gates.iter().skip(1) {
+        gate.resolve(());
+    }
+    wait(|| started() == ROWS).await;
+    assert!(!refresh.is_finished());
+    assert!(setup.message("msg_003")["time"]["completed"].is_null(), "no partial publication");
+    gates[0].resolve(());
+    refresh.await.unwrap().unwrap();
+    assert_eq!(started(), ROWS);
+    assert_eq!(setup.ids(), note_ids(&notes(1, ROWS + 20)));
+    assert!(setup.message("msg_002")["time"]["completed"].is_null(), "missing detail does not erase a kept row");
+    for n in (1..=ROWS).filter(|&n| n != 2) {
+        assert_eq!(setup.message(&format!("msg_{n:03}"))["time"]["completed"], n);
+    }
 }
 
 #[tokio::test(flavor = "local")]

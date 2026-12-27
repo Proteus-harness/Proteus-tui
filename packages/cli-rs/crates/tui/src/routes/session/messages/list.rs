@@ -166,9 +166,14 @@ struct Model {
     legacy: bool,
     /// The keys of the scroll box's children, in order.
     mounted: Vec<RowKey>,
+    /// Their range in the committed specs, independent of a requested window not yet rendered.
+    mounted_window: Range<usize>,
     /// The rows of each message, by index in the specs.
     refs: HashMap<MessageKey, Vec<usize>>,
     start: Start,
+    /// Resolved starts and named ends of the current projection. A scroll step often reads both several times.
+    start_index: Cell<Option<(Start, usize)>>,
+    end_index: Cell<Option<(End, usize)>>,
     /// Where the mounted window ends when it stops before the newest row (`visibleRowsEnd`): `session.first` mounts
     /// the head only, and a move up drops the rows far below the view.
     end: Option<End>,
@@ -606,12 +611,18 @@ impl Transcript {
     /// Searchable transcript parts across all loaded rows (mounted and unmounted) in transcript order.
     pub fn find_parts(&self, tui: &Tui) -> Vec<FindPart> {
         let mut parts = Vec::new();
-        self.visit_find_parts(tui, |key, text, markdown| parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown }));
+        self.visit_find_parts(tui, |key, text, markdown| {
+            parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown })
+        });
         parts
     }
 
     /// The callback runs inside the store read. No parser, plugin or mounting calls here.
-    pub(in crate::routes::session) fn visit_find_parts(&self, tui: &Tui, visit: impl FnMut(find::FindPartRef<'_>, &str, bool)) {
+    pub(in crate::routes::session) fn visit_find_parts(
+        &self,
+        tui: &Tui,
+        visit: impl FnMut(find::FindPartRef<'_>, &str, bool),
+    ) {
         let Some(session) = self.session() else { return };
         let specs = self.0.model.borrow().specs.clone();
         tui.data.read(|state| find::visit_parts(&specs, Visible::of(state, &session).lookup, visit))
@@ -875,10 +886,9 @@ impl Transcript {
         self.0.model.borrow_mut().loading_newer = None;
     }
 
-    /// First mounted anchor for each message key, in screen order.
+    /// First mounted anchor for each message key, in screen order. The caller resolves only the keys it reads.
     /// Footers and token usage do not anchor.
-    pub fn anchors(&self, tui: &Tui) -> Vec<(String, f64)> {
-        let Some(session) = self.session() else { return Vec::new() };
+    pub(in crate::routes::session) fn anchors(&self) -> impl Iterator<Item = (MessageKey, f64)> + use<> {
         let mut first = HashMap::new();
         let mut sequence = 0;
         self.each_anchor(|key, y| {
@@ -892,12 +902,7 @@ impl Transcript {
         let mut out: Vec<_> = first.into_iter().collect();
         // Match the stable sort of all anchors, even when two messages occupy the same screen row.
         out.sort_unstable_by(|(_, (a, order_a)), (_, (b, order_b))| a.total_cmp(b).then(order_a.cmp(order_b)));
-        tui.data.read(|state| {
-            let Some(transcript) = state.transcript(&session) else { return Vec::new() };
-            out.into_iter()
-                .filter_map(|(key, (y, _))| Some((transcript.by_key(key)?.id().to_owned(), y - origin)))
-                .collect()
-        })
+        out.into_iter().map(move |(key, (y, _))| (key, y - origin))
     }
 
     /// The first mounted row for this ID in the same screen order as [`Self::anchors`], without building its list.
@@ -1028,12 +1033,16 @@ impl Model {
     }
 
     fn window_start(&self) -> usize {
-        window_start(&self.start, &self.specs, &self.weights)
+        window_index(&self.start_index, self.start, || window_start(&self.start, &self.specs, &self.weights))
     }
 
     /// The row after the last mounted one.
     fn window_end(&self) -> usize {
-        window_end(self.end.map(|end| end.index(&self.specs)), self.window_start(), self.specs.len())
+        let end = self.end.map(|end| match end {
+            End::Index(index) => index,
+            End::After(..) => window_index(&self.end_index, end, || end.index(&self.specs)),
+        });
+        window_end(end, self.window_start(), self.specs.len())
     }
 
     /// The window reaches the newest row, and the loaded messages reach the tail.
@@ -1119,12 +1128,14 @@ impl Model {
 
     fn window(&self, rows: Rows, legacy: bool, layout: (f32, u64)) -> Plan {
         let specs = rows.specs();
-        let weights = match &rows {
-            Rows::Current(_) => &self.weights,
-            Rows::New { weights, .. } => weights,
+        let window = match &rows {
+            Rows::Current(_) => self.window_start()..self.window_end(),
+            Rows::New { weights, .. } => {
+                let start = window_start(&self.start, specs, weights);
+                start..window_end(self.end.map(|end| end.index(specs)), start, specs.len())
+            }
         };
-        let start = window_start(&self.start, specs, weights);
-        let window = start..window_end(self.end.map(|end| end.index(specs)), start, specs.len());
+        let start = window.start;
         let wanted: HashSet<RowKey> = specs[window.clone()].iter().map(Spec::key).collect();
         // Rows mounting above the first mounted one would push the reader's rows down; the next layout scrolls by
         // what they add (`pinAbove`).
@@ -1148,6 +1159,8 @@ impl Model {
                 None => self.specs = Rc::new(specs),
             }
             self.weights = weights;
+            self.start_index.set(None);
+            self.end_index.set(None);
             self.legacy = plan.legacy;
             self.projected_at = Some(revision);
         }
@@ -1187,6 +1200,7 @@ impl Model {
         self.end =
             self.end.filter(|_| end > 0 && end < self.specs.len()).map(|_| End::After(self.specs[end - 1].key(), end));
         self.mounted = mounted;
+        self.mounted_window = plan.window;
         self.revision += 1;
     }
 }
@@ -1828,7 +1842,10 @@ impl Inner {
         if !self.find_pinned.borrow().is_empty()
             && tui.data.read(|state| {
                 let pinned = self.find_pinned.borrow();
-                pinned_messages_changed(changes.message_keys(state, session), pinned.keys().copied().filter_map(RowKey::message))
+                pinned_messages_changed(
+                    changes.message_keys(state, session),
+                    pinned.keys().copied().filter_map(RowKey::message),
+                )
             })
         {
             return false;
@@ -1892,14 +1909,17 @@ impl Inner {
         let Some(session) = self.model.borrow().session.clone() else { return Vec::new() };
         let (paint, keys) = self.look(tui);
         let find = self.find.borrow().snapshot();
-        let (specs, legacy) = {
+        let (specs, mounted, legacy) = {
             let model = self.model.borrow();
-            (model.specs.clone(), model.legacy)
+            (model.specs.clone(), model.mounted_window.clone(), model.legacy)
         };
+        // A normal resize or theme update only visits the widgets that were actually mounted.
+        // Find can keep additional widgets outside that window; preserve their transcript order.
+        let refresh = if self.find_pinned.borrow().is_empty() { &specs[mounted] } else { specs.as_slice() };
         tui.data.read(|state| {
             let visible = Visible::of(state, &session);
             let cx = self.context(tui, state, &visible, (&paint, &keys), legacy, find.as_ref());
-            self.update(&cx, specs.iter(), each);
+            self.update(&cx, refresh.iter(), each);
             self.trailing(tui, &visible, &keys);
             let check = check.then(|| self.limits.check(visible.lookup.visible, &|id| state.has_input(&session, id)));
             check.unwrap_or_default()
@@ -1930,10 +1950,10 @@ impl Inner {
         let revert = visible
             .info
             .and_then(|info| info.revert.as_ref())
-            .filter(|revert| !detached || visible.all.iter().any(|message| message.id() == revert.message_id.as_str()))
-            .map(|revert| (revert.message_id.as_str(), revert.files.as_deref().unwrap_or_default()));
+            .filter(|_| !detached || visible.reverted.is_some())
+            .map(|revert| (visible.reverted.unwrap_or_default(), revert.files.as_deref().unwrap_or_default()));
         let width = usize::from(self.model.borrow().content_width(tui));
-        self.revert.update(visible.session, revert, visible.all, detached, keys.redo.as_deref(), width);
+        self.revert.update(visible.session, revert, detached, keys.redo.as_deref(), width);
     }
 
     fn context<'a>(
@@ -2349,6 +2369,17 @@ fn pinned_messages_changed(
     pinned.any(|key| changed.contains(&key))
 }
 
+fn window_index<K: Copy + PartialEq>(cache: &Cell<Option<(K, usize)>>, key: K, find: impl FnOnce() -> usize) -> usize {
+    if let Some((last, index)) = cache.get()
+        && last == key
+    {
+        return index;
+    }
+    let index = find();
+    cache.set(Some((key, index)));
+    index
+}
+
 /// The first mounted row: the tail, or earlier while the reader is away from the bottom.
 fn window_start(start: &Start, specs: &[Spec], weights: &[usize]) -> usize {
     let tail = grouping::rows_before(weights, specs.len(), TAIL_ROWS);
@@ -2386,7 +2417,8 @@ impl Keys {
 struct Visible<'a> {
     session: &'a SessionID,
     info: Option<&'a SessionInfo>,
-    all: &'a [SessionMessageInfo],
+    /// The suffix from the exact revert boundary, if it is loaded. An ID fallback does not locate that boundary.
+    reverted: Option<&'a [SessionMessageInfo]>,
     /// Visible messages before the revert boundary.
     lookup: Messages<'a>,
 }
@@ -2396,21 +2428,27 @@ impl<'a> Visible<'a> {
         let transcript = state.transcript(session);
         let all = transcript.map(opencode_store::Transcript::items).unwrap_or_default();
         let info = state.session(session);
-        let messages = match info.and_then(|info| info.revert.as_ref()) {
-            Some(revert) => {
-                let boundary = revert.message_id.as_str();
-                // IDs don't follow the transcript (queued prompts keep their admission ID, automation prompts are
-                // `msg_aut_*`), so hide from the boundary's place. Only a boundary that isn't loaded falls back to IDs.
-                let position = transcript.and_then(|transcript| transcript.first_id_position(boundary));
-                &all[..position
-                    .or_else(|| all.iter().position(|message| message.id() >= boundary))
-                    .unwrap_or(all.len())]
-            }
-            None => all,
-        };
+        let boundary = info.and_then(|info| info.revert.as_ref()).map(|revert| revert.message_id.as_str());
+        let (messages, reverted) =
+            revert_window(all, boundary, |id| transcript.and_then(|transcript| transcript.first_id_position(id)));
         let lookup = Messages { transcript, visible: messages };
-        Self { session, info, all, lookup }
+        Self { session, info, reverted, lookup }
     }
+}
+
+fn revert_window<'a>(
+    all: &'a [SessionMessageInfo],
+    boundary: Option<&str>,
+    locate: impl FnOnce(&str) -> Option<usize>,
+) -> (&'a [SessionMessageInfo], Option<&'a [SessionMessageInfo]>) {
+    let Some(boundary) = boundary else { return (all, None) };
+    // IDs don't follow transcript order; only an unloaded boundary falls back to comparing them.
+    if let Some(position) = locate(boundary) {
+        let (visible, reverted) = all.split_at(position);
+        return (visible, Some(reverted));
+    }
+    let end = all.iter().position(|message| message.id() >= boundary).unwrap_or(all.len());
+    (&all[..end], None)
 }
 
 /// The visible messages, found by key.
@@ -3081,8 +3119,8 @@ impl Row {
                 }
             }
             (Body::Compaction(view), Spec::Message(id)) => {
-                if let Some(info @ SessionMessageInfo::Compaction(_)) = cx.message(*id) {
-                    view.update_find(cx, info.id());
+                if let Some(info @ SessionMessageInfo::Compaction(message)) = cx.message(*id) {
+                    view.update_find(cx, info.id(), message);
                 }
             }
             (Body::Text(view), Spec::Part { message, part }) => {
@@ -3103,7 +3141,7 @@ impl Body {
         match spec {
             Spec::Message(id) => match cx.message(*id) {
                 Some(SessionMessageInfo::User(_)) => Body::User(user::User::new(cx)),
-                Some(SessionMessageInfo::Shell(_)) => Body::Shell(shell::Shell::new(cx)),
+                Some(SessionMessageInfo::Shell(_)) => Body::Shell(shell::Shell::new(cx, *id)),
                 Some(SessionMessageInfo::Compaction(_)) => Body::Compaction(compaction::Compaction::new(cx)),
                 Some(SessionMessageInfo::Idle(_)) => Body::Error(errors::ExecutionError::new(cx)),
                 Some(SessionMessageInfo::Assistant(_)) => Body::StepError(errors::StepError::new(cx)),
@@ -3204,7 +3242,9 @@ mod tests {
                     let mut status = 404;
                     let mut body = json!({ "_tag": "NotFound", "message": "unused fixture route" });
                     if request.method == "GET" && request.url.path() == "/api/session/ses_pages/message" {
-                        let page = request.url.query_pairs()
+                        let page = request
+                            .url
+                            .query_pairs()
                             .find_map(|(key, value)| (key == "cursor").then(|| value.into_owned()));
                         let start = match page.as_deref() {
                             None => 0,
@@ -3216,8 +3256,10 @@ mod tests {
                             _ => panic!("unexpected page: {page:?}"),
                         };
                         let rows: Vec<_> = (start..start + opencode_store::PAGE_SIZE)
-                            .map(|i| json!({ "id": format!("msg_{i}"), "type": "user",
-                                            "text": format!("Row {i}"), "time": { "created": i } }))
+                            .map(|i| {
+                                json!({ "id": format!("msg_{i}"), "type": "user",
+                                            "text": format!("Row {i}"), "time": { "created": i } })
+                            })
                             .collect();
                         let next = if start == 0 { "next" } else { "later" };
                         body = json!({ "data": rows, "cursor": { "next": next } });
@@ -3252,11 +3294,14 @@ mod tests {
         // Keep Home's tab retention from evicting its pages between store publications.
         tui.hold_sync(true);
         let session = SessionID("ses_pages".into());
-        tui.data.remember(serde_json::from_value(json!({
-            "id": session, "projectID": "project", "cost": 0,
-            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
-            "time": { "created": 1, "updated": 1 }, "location": { "directory": "/work" },
-        })).unwrap());
+        tui.data.remember(
+            serde_json::from_value(json!({
+                "id": session, "projectID": "project", "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 }, "location": { "directory": "/work" },
+            }))
+            .unwrap(),
+        );
         let window = tui.data.message_window(&session, Window::First, None);
         let opened = Rc::new(Cell::new(false));
         let published = opened.clone();
@@ -3367,10 +3412,12 @@ mod tests {
 
     #[test]
     fn running_compactions_stay_after_the_messages_and_before_the_visible_tail_footer() {
-        let running = |id| json!({
-            "id": id, "type": "compaction", "status": "running", "reason": "auto",
-            "summary": "", "time": { "created": 1 },
-        });
+        let running = |id| {
+            json!({
+                "id": id, "type": "compaction", "status": "running", "reason": "auto",
+                "summary": "", "time": { "created": 1 },
+            })
+        };
         let list = messages(json!([
             running("msg_0"),
             { "id": "msg_1", "type": "user", "text": "hi", "time": { "created": 1 } },
@@ -3380,11 +3427,8 @@ mod tests {
         ]));
         let window = Messages::of(&list);
         let queued = HashSet::from([MessageKey(2)]);
-        let mut expected = vec![
-            Spec::Message(MessageKey(1)),
-            Spec::Message(MessageKey(0)),
-            Spec::Message(MessageKey(4)),
-        ];
+        let mut expected =
+            vec![Spec::Message(MessageKey(1)), Spec::Message(MessageKey(0)), Spec::Message(MessageKey(4))];
         assert_eq!(reduce_window(window, false, false, &queued), expected);
         expected.push(Spec::Footer(MessageKey(3)));
         assert_eq!(reduce_window(window, false, true, &queued), expected);
@@ -3465,6 +3509,21 @@ mod tests {
     }
 
     #[test]
+    fn a_revert_id_fallback_filters_messages_without_claiming_the_boundary_was_loaded() {
+        let list = messages(json!([
+            {"id":"msg_aut_first", "type":"user", "text":"a", "time":{"created":1}},
+            {"id":"msg_later", "type":"user", "text":"b", "time":{"created":2}},
+            {"id":"msg_earlier", "type":"user", "text":"c", "time":{"created":3}}
+        ]));
+        let (visible, reverted) = revert_window(&list, Some("msg_earlier"), |_| Some(2));
+        assert_eq!(visible, &list[..2]);
+        assert_eq!(reverted, Some(&list[2..]));
+        let (visible, reverted) = revert_window(&list, Some("msg_earlier"), |_| None);
+        assert_eq!(visible, &list[..1]);
+        assert!(reverted.is_none());
+    }
+
+    #[test]
     fn a_window_move_reindexes_rows_without_reusing_another_page() {
         let state = State::default();
         let session: SessionID = "ses_window".into();
@@ -3474,7 +3533,7 @@ mod tests {
                 .collect(),
         ));
         let lookup = Messages::of(&list);
-        let visible = Visible { session: &session, info: None, all: &list, lookup };
+        let visible = Visible { session: &session, info: None, reverted: None, lookup };
         let groups = grouping::Settings::new(&Default::default());
         let toggles = Toggles::default();
         let plan = |model: &Model, revision| model.plan(&state, &visible, &groups, &toggles, (40., 1), revision);
@@ -3496,6 +3555,38 @@ mod tests {
         let empty = model.plan(&state, &next, &groups, &toggles, (40., 2), 1);
         assert!(empty.rows.specs().is_empty());
         assert_eq!(empty.window, 0..0);
+    }
+
+    #[test]
+    fn anchor_positions_follow_replaced_specs_even_when_anchor_keys_are_unchanged() {
+        let mut model = Model {
+            start: Start::Row(RowKey::Message(MessageKey(27))),
+            end: Some(End::After(RowKey::Message(MessageKey(75)), 76)),
+            ..Default::default()
+        };
+        let specs = |first: u32, end: u32| (first..end).map(|key| Spec::Message(MessageKey(key))).collect::<Vec<_>>();
+        let commit = |model: &mut Model, specs: Vec<Spec>, revision: u64, expected: Range<usize>| {
+            let weights = vec![1; specs.len()];
+            let layout = (40., 1);
+            let plan = model.window(Rows::New { specs, weights, revision }, false, layout);
+            assert_eq!(plan.window, expected);
+            let keys = plan.rows.specs()[expected.clone()].iter().map(Spec::key).collect();
+            model.commit(plan, keys, Messages::of(&[]));
+            assert_eq!(model.window_start()..model.window_end(), expected);
+            let current = model.window(Rows::Current(model.specs.clone()), false, layout);
+            assert_eq!(current.window, expected);
+        };
+        commit(&mut model, specs(0, 160), 1, 27..76);
+        let mut prepended = specs(1000, 1010);
+        prepended.extend(specs(0, 160));
+        commit(&mut model, prepended, 2, 37..86);
+        // Remounts within one projection still obey a newly requested start and end.
+        model.start = Start::Top;
+        model.end = Some(End::Index(20));
+        assert_eq!(model.window_start()..model.window_end(), 0..20);
+        model.start = Start::Row(RowKey::Message(MessageKey(27)));
+        model.end = Some(End::After(RowKey::Message(MessageKey(75)), 76));
+        assert_eq!(model.window_start()..model.window_end(), 37..86);
     }
 
     #[test]

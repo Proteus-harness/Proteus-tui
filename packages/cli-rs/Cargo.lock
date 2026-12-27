@@ -824,6 +824,7 @@ dependencies = [
  "indexmap",
  "libc",
  "log",
+ "memchr",
  "miniz_oxide",
  "opencode-api",
  "opencode-drive",

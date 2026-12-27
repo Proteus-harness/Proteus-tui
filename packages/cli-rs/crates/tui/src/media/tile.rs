@@ -50,6 +50,21 @@ impl Strip {
         }
     }
 
+    /// Releases this strip's tiles and gallery without touching an already-open viewer's copy.
+    pub(crate) fn clear(&self) {
+        self.root.clear();
+        self.tiles.take();
+        self.more.take();
+        self.rendered.take();
+        self.on_open.take();
+    }
+
+    /// Borrows the shown contents so a replacement can share any unchanged media bytes.
+    pub(crate) fn with_items<R>(&self, use_items: impl FnOnce(&[MediaItem]) -> R) -> R {
+        let rendered = self.rendered.borrow();
+        use_items(rendered.as_ref().map_or(&[], |(items, _, _)| items.as_slice()))
+    }
+
     /// Shows `items` in tiles `height` rows tall within `width` columns. Unchanged items keep their tiles.
     pub fn update(&self, items: Rc<Vec<MediaItem>>, width: u16, height: u16, on_open: OnOpen) {
         *self.on_open.borrow_mut() = Some(on_open);

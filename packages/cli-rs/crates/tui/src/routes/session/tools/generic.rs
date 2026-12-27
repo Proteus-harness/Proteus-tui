@@ -1,15 +1,50 @@
 //! Keep inputs on the tool line. Only materialize a result when that call is open.
 use super::dispatch::{Inline, InlineTool, Props, Status};
 use super::inline;
-use super::output::{Panel, clean, one_line};
+use super::output::{Panel, one_line};
+use crate::features::terminal_text::strip_ansi;
 use crate::prelude::*;
 use crate::routes::session::messages::list::{Context, RowEvent};
 use opencode_ui::tool_info::{ToolInput, ToolKind};
 use serde_json::Value;
 
+const COMPACT_BYTES: usize = 768;
+
+/// Whether the output could fit before JSON string escaping. The byte writer alone cannot stop serde_json from
+/// looking for escapes through a long string (or object key) before its first write. A lower bound keeps that work
+/// within the preview budget, while serde_json still makes the exact decision for escapes and numbers.
+fn fits_compact(value: &Value, left: &mut usize) -> bool {
+    fn fits(left: &mut usize, bytes: usize) -> bool {
+        match left.checked_sub(bytes) {
+            Some(remaining) => {
+                *left = remaining;
+                true
+            }
+            None => false,
+        }
+    }
+    match value {
+        Value::Null => fits(left, 4),
+        Value::Bool(value) => fits(left, if *value { 4 } else { 5 }),
+        Value::Number(_) => fits(left, 1),
+        Value::String(text) => fits(left, text.len() + 2),
+        Value::Array(values) => {
+            fits(left, 2 + values.len().saturating_sub(1)) && values.iter().all(|value| fits_compact(value, left))
+        }
+        Value::Object(entries) => {
+            fits(left, 2 + entries.len().saturating_sub(1))
+                && entries.iter().all(|(key, value)| fits(left, key.len() + 3) && fits_compact(value, left))
+        }
+    }
+}
+
 /// Avoid formatting huge arrays or nested JSON in a collapsed transcript.
 fn compact(value: &Value) -> String {
-    let mut bytes = [0; 768];
+    let mut left = COMPACT_BYTES;
+    if !fits_compact(value, &mut left) {
+        return "…".to_owned();
+    }
+    let mut bytes = [0; COMPACT_BYTES];
     let mut out = std::io::Cursor::new(bytes.as_mut_slice());
     if serde_json::to_writer(&mut out, value).is_err() {
         return "…".to_string();
@@ -115,7 +150,7 @@ impl Generic {
             self.panel.close();
         }
         let limit = width.saturating_sub(8).max(1);
-        let heading = clean(&inline.text);
+        let heading = strip_ansi(&inline.text);
         let short = one_line(&heading, limit);
         let long = short.as_str() != heading.as_ref();
         inline.text =
@@ -142,8 +177,7 @@ impl Generic {
         self.inline.set(inline);
         if open {
             let code = code_mode.then(|| ToolInput::of(&props.part.state).get("code").str()).flatten();
-            let output = props.output().unwrap_or_default();
-            self.panel.show_code(id, width, &output, props.error(), props.error().is_some(), code);
+            self.panel.show_tool(width, props, props.error().is_some(), code);
         } else {
             self.panel.clear();
         }
@@ -167,6 +201,28 @@ mod tests {
         assert!(shown.starts_with("poll [session_id=sess_α, field_00=0, "));
         assert!(shown.ends_with("field_14=14, …]"));
         assert!(!shown.contains("field_15"));
+    }
+
+    #[test]
+    fn compact_sanitizes_no_extra_bytes_and_uses_the_original_serialized_limit() {
+        let cases = [
+            serde_json::Value::Null,
+            json!(false),
+            json!(-1.239985127e-25),
+            json!("x".repeat(766)),
+            json!("x".repeat(767)),
+            json!("Ж".repeat(383)),
+            json!("Ж".repeat(384)),
+            json!({ "x": ["\n".repeat(379), {}] }),
+            json!({ "x": ["\n".repeat(380), false] }),
+            json!({ "x".repeat(4_096): 1 }),
+            json!({ "x": [{ "nested": "x".repeat(4_096) }] }),
+            json!(vec![0; 800]),
+        ];
+        for value in cases {
+            let full = serde_json::to_string(&value).unwrap();
+            assert_eq!(compact(&value), if full.len() <= 768 { full.as_str() } else { "…" });
+        }
     }
 
     #[test]

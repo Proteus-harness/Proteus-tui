@@ -492,7 +492,7 @@ pub fn activity_summary(items: &[Activity<'_>], instructions: usize, closed: boo
         }
         match item {
             Activity::Thought(_, part) => {
-                if !active && !reasoning::shown(part).is_empty() {
+                if !active && reasoning::visible(&part.text) {
                     add("thought");
                 }
             }
@@ -808,12 +808,11 @@ impl GroupView {
         let mut total = -0.0_f64;
         group.each_entry(&mut |spec| {
             let Some((message, part)) = thought(cx.lookup, spec) else { return };
-            let shown = reasoning::shown(part);
-            if shown.is_empty() {
+            if !reasoning::visible(&part.text) {
                 return;
             }
             count += 1;
-            last = Some((message, part, shown));
+            last = Some((message, part));
             if grouped
                 && let Some(time) = &part.time
                 && let Some(completed) = time.completed
@@ -821,12 +820,12 @@ impl GroupView {
                 total += (completed - time.created).max(0.0);
             }
         });
-        let Some((message, part, shown)) = last else { return (None, None) };
+        let Some((message, part)) = last else { return (None, None) };
         if !grouped {
             return (None, Some(Mode::Normal));
         }
         let mut latest = self.0.latest.borrow_mut();
-        match reasoning::summary(&shown) {
+        match reasoning::header_summary(&part.text) {
             Some(title) => *latest = Some(title),
             None if part.time.as_ref().and_then(|time| time.completed).is_some()
                 || message.time.completed.is_some() =>
@@ -1033,9 +1032,8 @@ impl Inner {
         pending: &[Spec],
     ) {
         // Use the same filtered stream for completion lookahead and mounting.
-        let mut nodes = nodes
-            .filter(|node| !matches!(node, ChildSpec::Entry(spec) if pending.contains(spec)))
-            .peekable();
+        let mut nodes =
+            nodes.filter(|node| !matches!(node, ChildSpec::Entry(spec) if pending.contains(spec))).peekable();
         let mut children = store.borrow_mut();
         // Common in-order updates need no index. If the prefix diverges, index the remaining old
         // children once instead of searching a shrinking suffix for every new key.
@@ -1332,7 +1330,7 @@ impl Thought {
     }
 
     fn update(&self, message: &SessionMessageAssistant, part: &SessionMessageAssistantReasoning, conceal: bool) {
-        let content = reasoning::shown(part);
+        let content = reasoning::shown(&part.text);
         self.root.visible(!content.is_empty());
         self.markdown.conceal(conceal);
         reasoning::paint_content(&self.markdown, content, self.streaming.get());

@@ -1,12 +1,13 @@
 //! History and the stash keep images and videos as files, never as bytes (`persistablePrompt`, `prunePromptMedia` of
 //! `packages/tui/src/prompt/history.tsx`). Everything here touches the disk; run it on a worker.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use opencode_local::jsonl::server_file;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// `promptMediaDirectory`: where history and the stash keep the images and videos they were given as bytes.
 pub fn prompt_media_directory(state: &Path) -> PathBuf {
@@ -22,36 +23,83 @@ pub fn prompt_server(url: &url::Url) -> String {
 /// `file://` uri, and one without a file gets one under `state` now. A server's own file keeps the server it came
 /// from, `server` unless it was recalled from another. Writes the media files; run it off the UI thread.
 pub fn persistable(prompt: &Value, state: &Path, server: &str) -> Value {
-    let mut prompt = prompt.clone();
-    persistable_in_place(&mut prompt, state, server);
-    prompt
+    persistable_view(prompt, state, server).into_owned()
 }
 
-/// Use the worker's own prompt when the caller does not need another original to compare against.
-pub(super) fn persistable_in_place(prompt: &mut Value, state: &Path, server: &str) {
+pub(super) fn persistable_view<'a>(prompt: &'a Value, state: &Path, server: &str) -> Cow<'a, Value> {
+    let Some(object) = prompt.as_object() else { return Cow::Borrowed(prompt) };
+    let Some(files) = object.get("files").and_then(Value::as_array).filter(|files| !files.is_empty()) else {
+        return Cow::Borrowed(prompt);
+    };
     let directory = prompt_media_directory(state);
-    let Some(files) = prompt.get_mut("files").and_then(Value::as_array_mut) else { return };
-    for file in files.iter_mut() {
-        if server_file(file) == Some(true) {
-            if file.get("server").is_none_or(Value::is_null) {
-                file["server"] = Value::String(server.to_owned());
-            }
-            continue;
+    let mut copy = None;
+    for (at, file) in files.iter().enumerate() {
+        let persisted = file.as_object().and_then(|file_map| {
+            persisted_fields(file, &directory, server).map(|edits| copy_with_fields(file_map, edits))
+        });
+        if let Some(persisted) = persisted {
+            let output = copy.get_or_insert_with(|| {
+                let mut output = Vec::with_capacity(files.len());
+                output.extend_from_slice(&files[..at]);
+                output
+            });
+            output.push(persisted);
+        } else if let Some(output) = &mut copy {
+            output.push(file.clone());
         }
-        let Some(uri) = file.get("uri").and_then(Value::as_str) else { continue };
-        let Some((mime, base64)) = media_data(uri) else { continue };
-        // A kept file pruned since the bytes were read back is written again from them.
-        let gone = |path: &str| Path::new(path).parent() == Some(directory.as_path()) && !Path::new(path).exists();
-        let local = match file.get("path") {
-            Some(Value::String(path)) if !gone(path) => Some(path.clone()),
-            Some(Value::String(_) | Value::Null) | None => write_media(&directory, base64, mime),
-            Some(_) => continue,
-        };
-        let Some(local) = local.filter(|local| !local.is_empty()) else { continue };
-        let Ok(url) = url::Url::from_file_path(&local) else { continue };
-        file["uri"] = Value::String(url.into());
-        file["path"] = Value::String(local);
     }
+    copy.map_or(Cow::Borrowed(prompt), |files| {
+        Cow::Owned(copy_with_fields(object, [Some(("files", Value::Array(files)))]))
+    })
+}
+
+/// Keep the original wrapper as well when there is nothing to change in its prompt.
+pub(super) fn persistable_stash<'a>(entry: &'a Value, state: &Path, server: &str) -> Cow<'a, Value> {
+    let Some(object) = entry.as_object() else { return Cow::Borrowed(entry) };
+    let Some(prompt) = object.get("prompt") else { return Cow::Borrowed(entry) };
+    match persistable_view(prompt, state, server) {
+        Cow::Borrowed(_) => Cow::Borrowed(entry),
+        Cow::Owned(prompt) => Cow::Owned(copy_with_fields(object, [Some(("prompt", prompt))])),
+    }
+}
+
+type Field = Option<(&'static str, Value)>;
+
+/// Work out which fields change using the existing payload, not a copy of the Base64 URI.
+fn persisted_fields(file: &Value, directory: &Path, server: &str) -> Option<[Field; 2]> {
+    if server_file(file) == Some(true) {
+        return file
+            .get("server")
+            .is_none_or(Value::is_null)
+            .then(|| [Some(("server", Value::String(server.to_owned()))), None]);
+    }
+    let (mime, base64) = media_data(file.get("uri")?.as_str()?)?;
+    // A kept file pruned since the bytes were read back is written again from them.
+    let gone = |path: &str| Path::new(path).parent() == Some(directory) && !Path::new(path).exists();
+    let local = match file.get("path") {
+        Some(Value::String(path)) if !gone(path) => Some(path.clone()),
+        Some(Value::String(_) | Value::Null) | None => write_media(directory, base64, mime),
+        Some(_) => None,
+    }
+    .filter(|path| !path.is_empty())?;
+    let url = url::Url::from_file_path(&local).ok()?;
+    Some([Some(("uri", Value::String(url.into()))), Some(("path", Value::String(local)))])
+}
+
+/// Replace existing fields in their original places and append new fields in edit order. Don't clone replaced data.
+fn copy_with_fields<const N: usize>(object: &Map<String, Value>, mut edits: [Field; N]) -> Value {
+    let mut copy: Map<_, _> = object
+        .iter()
+        .map(|(name, value)| {
+            let edit = edits.iter_mut().find(|edit| edit.as_ref().is_some_and(|(key, _)| *key == name));
+            let value = edit.and_then(Option::take).map_or_else(|| value.clone(), |(_, value)| value);
+            (name.clone(), value)
+        })
+        .collect();
+    for (name, value) in edits.into_iter().flatten() {
+        copy.insert(name.to_owned(), value);
+    }
+    Value::Object(copy)
 }
 
 /// The type and base64 of a `data:video/...;base64,` or `data:image/...;base64,` URI.
@@ -171,21 +219,36 @@ pub fn sendable(entry: &Value, local: bool, server: Option<&str>) -> (Value, Vec
     let mut entry = entry.clone();
     let mut left = Vec::new();
     if let Some(files) = entry.get_mut("files").and_then(Value::as_array_mut) {
-        files.retain(|file| {
-            let uri = file["uri"].as_str().unwrap_or_default();
-            let path = file["path"].as_str().filter(|path| !path.is_empty());
-            let foreign =
-                !local && server.is_some_and(|server| file["server"].as_str().is_some_and(|origin| origin != server));
-            if !uri.starts_with("file:") || !(path.is_some() || foreign) {
-                return true;
-            }
-            let base = |text: &str| Path::new(text).file_name().map(|name| name.to_string_lossy().into_owned());
-            let name = file["name"].as_str().map(str::to_owned).or_else(|| base(path.unwrap_or(uri)));
-            left.push(name.unwrap_or_else(|| uri.to_owned()));
-            false
-        });
+        files.retain(|file| keep_for_submit(file, local, server, &mut left));
     }
     (entry, left)
+}
+
+/// Project the wire files directly. The snapshot's text, pasted bodies and rejected files never need a copy.
+pub(super) fn sendable_files(
+    entry: &Value,
+    local: bool,
+    server: Option<&str>,
+    kept: Option<&Path>,
+) -> (Value, Vec<String>) {
+    let mut left = Vec::new();
+    let files = opencode_ui::prompt_input::attach::files_for_server_filtered(entry, local, kept, |file| {
+        keep_for_submit(file, local, server, &mut left)
+    });
+    (files, left)
+}
+
+fn keep_for_submit(file: &Value, local: bool, server: Option<&str>, left: &mut Vec<String>) -> bool {
+    let uri = file["uri"].as_str().unwrap_or_default();
+    let path = file["path"].as_str().filter(|path| !path.is_empty());
+    let foreign = !local && server.is_some_and(|server| file["server"].as_str().is_some_and(|origin| origin != server));
+    if !uri.starts_with("file:") || !(path.is_some() || foreign) {
+        return true;
+    }
+    let base = |text: &str| Path::new(text).file_name().map(|name| name.to_string_lossy().into_owned());
+    let name = file["name"].as_str().map(str::to_owned).or_else(|| base(path.unwrap_or(uri)));
+    left.push(name.unwrap_or_else(|| uri.to_owned()));
+    false
 }
 
 /// Only the metadata the restore worker needs. The draft still owns all inline payloads.
@@ -217,7 +280,6 @@ impl KeptFile {
 }
 
 pub(super) fn restore_kept(files: Vec<KeptFile>, state: Option<&Path>) -> Vec<(usize, String, String)> {
-    use base64::Engine;
     if let Some(state) = state {
         keep_paths(files.iter().map(|file| file.path.as_str()), state);
     }
@@ -234,8 +296,7 @@ pub(super) fn restore_kept(files: Vec<KeptFile>, state: Option<&Path>) -> Vec<(u
             let typed = opencode_util::mime::mime_type(&path);
             let media = typed.starts_with("video/") || typed.starts_with("image/");
             let mime = if media { typed.to_owned() } else { format!("video/{extension}") };
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            Some((index, uri, format!("data:{mime};base64,{data}")))
+            Some((index, uri, opencode_ui::prompt_input::attach::inline_data_uri(&mime, &bytes)))
         })
         .collect()
 }
@@ -263,13 +324,36 @@ pub fn put_kept(prompt: &mut Value, read: Vec<(usize, String, String)>) -> bool 
 mod tests {
     use serde_json::json;
 
+    #[test]
+    fn wire_files_keep_the_old_projection_and_warning_order() {
+        use opencode_ui::prompt_input::attach::files_for_server;
+        use std::path::Path;
+
+        let entry = json!({"text": "draft", "files": [
+            {"uri": "file:///doc/a.png", "path": "/doc/a.png", "name": "a.png"},
+            {"uri": "data:image/png;base64,AA==", "path": "/kept/b.png", "name": "b.png"},
+            {"uri": "data:image/png;base64,Ag==", "path": "/doc/c.png", "name": "c.png"},
+            {"uri": "file:///upload/d.png", "server": "https://other.example"},
+        ]});
+        let kept = Some(Path::new("/kept"));
+        for (local, origin) in [(true, None), (false, None), (false, Some("https://same.example"))] {
+            let (previous, names) = super::sendable(&entry, local, origin);
+            let (files, dropped) = super::sendable_files(&entry, local, origin, kept);
+            assert_eq!(
+                serde_json::to_vec(&files).unwrap(),
+                serde_json::to_vec(&files_for_server(&previous, local, kept)).unwrap()
+            );
+            assert_eq!(dropped, names);
+        }
+    }
+
     /// A pasted image goes to history as its file and reads back; once pruned, a submit leaves it out by name.
     #[test]
     fn a_kept_image_reads_back_until_its_file_is_gone() {
         let state = opencode_util::temp::tempdir().unwrap();
         let prompt =
             json!({"text": "x", "pasted": [], "files": [{"uri": "data:image/png;base64,iVBO", "name": "a.png"}]});
-        let kept = super::persistable(&prompt, state.path(), "");
+        let kept = super::persistable_view(&prompt, state.path(), "");
         assert!(kept["files"][0]["uri"].as_str().unwrap().starts_with("file:"));
         assert_eq!(super::read_kept(&kept)[0].2, "data:image/png;base64,iVBO");
         std::fs::remove_file(kept["files"][0]["path"].as_str().unwrap()).unwrap();
@@ -283,5 +367,20 @@ mod tests {
         let mut cleared = json!({ "text": "", "files": [] });
         let read = vec![(0, "file:///s/a.png".to_owned(), "data:image/png;base64,iVBO".to_owned())];
         assert!(!super::put_kept(&mut cleared, read));
+    }
+
+    #[test]
+    fn unchanged_persistence_borrows_the_prompt_and_stash_record() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let prompt = json!({"text": "draft", "pasted": [{"text": "x".repeat(4096)}], "files": [
+            {"uri":"file:///already-named.png", "server":"https://worker.example"},
+            {"uri":"data:image/png;base64,!"}, null, {"uri":42}
+        ]});
+        let projected = super::persistable_view(&prompt, state.path(), "https://fixture.example");
+        assert!(std::ptr::eq(projected.as_ref(), &prompt));
+        let stash = json!({"timestamp":12,"prompt":prompt,"unknown":[false]});
+        let projected = super::persistable_stash(&stash, state.path(), "https://fixture.example");
+        assert!(std::ptr::eq(projected.as_ref(), &stash));
+        assert!(!state.path().join("prompt-media").exists());
     }
 }

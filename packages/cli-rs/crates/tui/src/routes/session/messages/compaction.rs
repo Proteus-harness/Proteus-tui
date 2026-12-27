@@ -19,15 +19,15 @@ pub struct Compaction {
     markdown: Markdown,
     _links: Rc<Links>,
     find: FindMarkdown,
-    rendered: RefCell<Option<Rendered>>,
+    header: RefCell<Option<Header>>,
     stale: Cell<bool>,
 }
 
-struct Rendered {
+#[derive(PartialEq)]
+struct Header {
     status: Status,
     title: &'static str,
     usage: Option<String>,
-    content: Rc<str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +56,7 @@ impl Compaction {
             markdown,
             _links: links,
             find: FindMarkdown::default(),
-            rendered: RefCell::default(),
+            header: RefCell::default(),
             stale: Cell::new(false),
         }
     }
@@ -72,83 +72,88 @@ impl Compaction {
     }
 
     pub fn update(&self, cx: &Context<'_>, message_id: &str, message: &SessionMessageCompaction) {
-        let (status, text, tokens, native) = match message {
-            SessionMessageCompaction::Running(_) => (Status::Running, "", None, false),
+        let (status, tokens, native) = match message {
+            SessionMessageCompaction::Running(_) => (Status::Running, None, false),
             SessionMessageCompaction::Completed(done) => (
                 Status::Completed,
-                done.summary.as_str(),
                 done.tokens.as_ref(),
                 done.native.as_ref().is_some_and(|native| native.get("messages").is_some_and(truthy)),
             ),
             SessionMessageCompaction::Failed(failed) if failed.error.r#type == "aborted" => {
-                (Status::Cancelled, "", failed.tokens.as_ref(), false)
+                (Status::Cancelled, failed.tokens.as_ref(), false)
             }
-            SessionMessageCompaction::Failed(failed) => {
-                (Status::Failed, failed.error.message.as_str(), failed.tokens.as_ref(), false)
-            }
+            SessionMessageCompaction::Failed(failed) => (Status::Failed, failed.tokens.as_ref(), false),
             SessionMessageCompaction::Unknown(_) => return,
         };
         let title = if native { "Provider compaction" } else { "Compaction" };
-        let usage = (status != Status::Running).then(|| tokens.and_then(usage)).flatten();
-        let content = text.trim();
+        let header = Header { status, title, usage: tokens.and_then(usage) };
         self.markdown.conceal(cx.conceal);
-        let unchanged = !self.stale.replace(false)
-            && self.rendered.borrow().as_ref().is_some_and(|old| {
-                old.status == status && old.title == title && old.usage == usage && old.content.as_ref() == content
-            });
-        if unchanged {
-            if !content.is_empty() {
-                self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
+        if self.stale.replace(false) || self.header.borrow().as_ref() != Some(&header) {
+            let theme = cx.theme;
+            let color = if status == Status::Failed { theme.text.feedback.error.base } else { theme.text.muted };
+            self.left.border_color(color);
+            self.right.border_color(color);
+            self.label.clear();
+            match status {
+                Status::Running => {
+                    self.label.add(&Spinner::new(cx.app).color(color));
+                }
+                Status::Failed => {
+                    self.label.add(&Text::new(cx.app, "✗").fg(color));
+                }
+                _ => {}
             }
+            self.label.add(&Text::new(cx.app, title).fg(color));
+            if status == Status::Cancelled {
+                self.label.add(&Text::new(cx.app, "· cancelled").fg(color));
+            }
+            if let Some(usage) = &header.usage {
+                self.label.add(&Text::new(cx.app, format!("· {usage}")).fg(color));
+            }
+            // Streams only while it runs, so a finished summary's last line is final (#63989).
+            self.markdown.streaming(status == Status::Running);
+            *self.header.borrow_mut() = Some(header);
+        }
+        let content = summary_text(message);
+        let visible = !content.is_empty();
+        let defer_feed = cx.find.is_some() && visible && self.markdown.with_markdown(str::is_empty);
+        if !defer_feed {
+            // On a visible row, sync also restores untagged text when Find closes.
+            self.find.feed(&self.markdown, content, visible || cx.find.is_some());
+        }
+        if self.body.is_visible() != visible {
+            self.body.visible(visible);
+        }
+        if visible {
+            self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
+        }
+    }
+
+    pub fn update_find(&self, cx: &Context<'_>, message_id: &str, message: &SessionMessageCompaction) {
+        if !self.body.is_visible() {
             return;
         }
-        let theme = cx.theme;
-        let color = if status == Status::Failed { theme.text.feedback.error.base } else { theme.text.muted };
-        self.left.border_color(color);
-        self.right.border_color(color);
-        self.label.clear();
-        match status {
-            Status::Running => {
-                self.label.add(&Spinner::new(cx.app).color(color));
-            }
-            Status::Failed => {
-                self.label.add(&Text::new(cx.app, "✗").fg(color));
-            }
-            _ => {}
-        }
-        self.label.add(&Text::new(cx.app, title).fg(color));
-        if status == Status::Cancelled {
-            self.label.add(&Text::new(cx.app, "· cancelled").fg(color));
-        }
-        if let Some(usage) = &usage {
-            self.label.add(&Text::new(cx.app, format!("· {usage}")).fg(color));
-        }
-        // Streams only while it runs, so a finished summary's last line is final (#63989).
-        self.markdown.streaming(status == Status::Running);
-        // A header or theme change can keep the entire existing summary.
-        let previous_content = self
-            .rendered
-            .borrow()
-            .as_ref()
-            .filter(|previous| previous.content.as_ref() == content)
-            .map(|previous| Rc::clone(&previous.content));
-        let defer_feed = cx.find.is_some() && !content.is_empty() && self.markdown.with_markdown(str::is_empty);
-        if !defer_feed && previous_content.is_none() {
-            self.find.feed(&self.markdown, content, cx.find.is_some());
-        }
-        self.body.visible(!content.is_empty());
+        let previous;
+        let content = if matches!(message, SessionMessageCompaction::Unknown(_)) {
+            // Unknown statuses leave the last rendered body alone. Only this exceptional case
+            // needs a temporary copy of its source to let Find restore or repaint it.
+            previous = self.find.copy_source(&self.markdown);
+            &previous
+        } else {
+            summary_text(message)
+        };
         if !content.is_empty() {
             self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, content);
         }
-        let content = previous_content.unwrap_or_else(|| Rc::from(content));
-        *self.rendered.borrow_mut() = Some(Rendered { status, title, usage, content });
     }
+}
 
-    pub fn update_find(&self, cx: &Context<'_>, message_id: &str) {
-        let content = self.rendered.borrow().as_ref().map(|r| r.content.clone());
-        if let Some(content) = content.filter(|content| !content.is_empty()) {
-            self.find.sync(cx, &self.markdown, &self._links, message_id, FindPartId::Message, &content);
-        }
+/// The store owns the raw source displayed and searched by a compaction row.
+pub(in crate::routes::session) fn summary_text(message: &SessionMessageCompaction) -> &str {
+    match message {
+        SessionMessageCompaction::Completed(done) => done.summary.trim(),
+        SessionMessageCompaction::Failed(failed) if failed.error.r#type != "aborted" => failed.error.message.trim(),
+        _ => "",
     }
 }
 

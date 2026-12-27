@@ -1,6 +1,12 @@
 //! Renders tool patches as split or unified diffs.
 
+mod window;
+
+use self::window::{Mounted, window};
 use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use opentui::prelude::*;
@@ -264,7 +270,13 @@ pub struct AddedChunk {
 /// `splitAddedPatch`: a patch that only adds one whole file, in chunks of `size` lines, each with the file headers
 /// and its own `@@` line. `None` for any other patch.
 pub fn split_added(patch: &str, size: usize) -> Option<Vec<AddedChunk>> {
-    Some(added_file(patch)?.chunks(size).collect())
+    let file = added_file(patch)?;
+    let prefix_end = file.prefix_end;
+    Some(
+        file.ranges(size)
+            .map(|range| AddedChunk { patch: range.render(patch, prefix_end), rows: range.rows })
+            .collect(),
+    )
 }
 
 /// Whether [`Chunked::new`] takes `patch`: it adds one whole file of more than 3,000 lines.
@@ -283,8 +295,9 @@ pub fn added_lines(patch: &str) -> Option<usize> {
 }
 
 struct AddedFile<'a> {
-    prefix: &'a str,
-    body: &'a str,
+    patch: &'a str,
+    prefix_end: usize,
+    body: Range<usize>,
     lines: usize,
 }
 
@@ -303,22 +316,70 @@ fn added_file(patch: &str) -> Option<AddedFile<'_>> {
     {
         return None;
     }
-    Some(AddedFile { prefix: &patch[..start], body, lines })
+    let body_start = start + tag.len() + header.len() + 1;
+    Some(AddedFile { patch, prefix_end: start, body: body_start..body_start + body.len(), lines })
+}
+
+struct AddedRange {
+    body: Range<usize>,
+    first: usize,
+    rows: usize,
 }
 
 impl<'a> AddedFile<'a> {
-    fn chunks(self, size: usize) -> impl Iterator<Item = AddedChunk> + 'a {
-        let Self { prefix, body, lines } = self;
-        let mut cuts = body.match_indices('\n');
-        let mut start = 0;
+    fn ranges(self, size: usize) -> impl Iterator<Item = AddedRange> + 'a {
+        let Self { patch, body, lines, .. } = self;
+        let mut cuts = patch[body.clone()].match_indices('\n');
+        let mut start = body.start;
         (0..lines).step_by(size).map(move |first| {
             let rows = size.min(lines - first);
             // Keep an optional no-newline marker on the last chunk only.
-            let end = if first + rows == lines { body.len() } else { cuts.nth(rows - 1).expect("validated rows").0 };
-            let text = &body[start..end];
+            let end = if first + rows == lines {
+                body.end
+            } else {
+                body.start + cuts.nth(rows - 1).expect("validated rows").0
+            };
+            let range = AddedRange { body: start..end, first: first + 1, rows };
             start = end + 1;
-            AddedChunk { patch: format!("{prefix}@@ -0,0 +{},{rows} @@\n{text}", first + 1), rows }
+            range
         })
+    }
+}
+
+impl AddedRange {
+    fn render(&self, patch: &str, prefix_end: usize) -> String {
+        let prefix = &patch[..prefix_end];
+        let text = &patch[self.body.clone()];
+        let Self { first, rows, .. } = self;
+        // Like cloning a ready String, use one allocation when mounting a chunk.
+        let header_len = "@@ -0,0 +, @@\n".len() + (first.ilog10() + rows.ilog10() + 2) as usize;
+        let mut rendered = String::with_capacity(prefix.len() + header_len + text.len());
+        rendered.push_str(prefix);
+        writeln!(rendered, "@@ -0,0 +{first},{rows} @@").expect("writing to String cannot fail");
+        rendered.push_str(text);
+        rendered
+    }
+}
+
+/// Never retain generated hunk text outside its mounted diff. Slots only point into the original patch.
+struct ChunkContent {
+    patch: Rc<str>,
+    prefix_end: usize,
+    slots: Vec<(View, AddedRange)>,
+}
+
+impl ChunkContent {
+    fn attach(root: &View, app: &App, file: AddedFile<'_>, patch: Rc<str>) -> Self {
+        let prefix_end = file.prefix_end;
+        let slots = file
+            .ranges(CHUNK_LINES)
+            .map(|range| {
+                let slot = View::new(app).height(range.rows as u32).shrink(0.0);
+                root.add(&slot);
+                (slot, range)
+            })
+            .collect();
+        Self { patch, prefix_end, slots }
     }
 }
 
@@ -329,9 +390,8 @@ pub struct Chunked {
     app: App,
     filetype: Option<String>,
     gutter_padding: u32,
-    /// Each chunk's slot and patch, and its diff while mounted.
-    chunks: RefCell<Vec<(View, String)>>,
-    mounted: RefCell<Vec<Option<Diff>>>,
+    content: RefCell<ChunkContent>,
+    mounted: RefCell<Mounted<Diff>>,
     gutter: std::cell::Cell<DiffGutter>,
     look: std::cell::Cell<Look>,
     syntax: RefCell<Arc<SyntaxTheme>>,
@@ -347,18 +407,50 @@ impl Chunked {
         filetype: Option<&str>,
         gutter_padding: u32,
     ) -> Option<Self> {
+        let file = chunked_file(patch)?;
+        Some(Self::from_file(app, theme, syntax, file, Rc::from(patch), filetype, gutter_padding))
+    }
+
+    /// Like [`Self::new`], sharing the caller's existing patch allocation.
+    pub fn new_from_rc(
+        app: &App,
+        theme: &Theme,
+        syntax: &Arc<SyntaxTheme>,
+        patch: &Rc<str>,
+        filetype: Option<&str>,
+        gutter_padding: u32,
+    ) -> Option<Self> {
+        let file = chunked_file(patch)?;
+        Some(Self::from_file(app, theme, syntax, file, patch.clone(), filetype, gutter_padding))
+    }
+
+    fn from_file(
+        app: &App,
+        theme: &Theme,
+        syntax: &Arc<SyntaxTheme>,
+        file: AddedFile<'_>,
+        patch: Rc<str>,
+        filetype: Option<&str>,
+        gutter_padding: u32,
+    ) -> Self {
+        crate::grammars::register();
+        let root = View::new(app).width(Length::Percent(100.0));
+        let gutter = chunk_gutter(gutter_padding, file.lines);
+        let content = ChunkContent::attach(&root, app, file, patch);
         let chunked = Self {
-            root: View::new(app).width(Length::Percent(100.0)),
+            root,
             app: app.clone(),
             filetype: filetype.map(str::to_owned),
             gutter_padding,
-            chunks: RefCell::default(),
+            content: RefCell::new(content),
             mounted: RefCell::default(),
-            gutter: std::cell::Cell::new(DiffGutter { padding_left: 1 + gutter_padding, min_digits: None }),
+            gutter: std::cell::Cell::new(gutter),
             look: std::cell::Cell::new(look(theme)),
             syntax: RefCell::new(syntax.clone()),
         };
-        chunked.set_patch(patch).then_some(chunked)
+        // Until the first `show`, the first chunks, as TS's first frame has them.
+        chunked.show(0, 0);
+        chunked
     }
 
     pub fn root(&self) -> &View {
@@ -369,25 +461,24 @@ impl Chunked {
     /// nothing, for any other patch.
     pub fn set_patch(&self, patch: &str) -> bool {
         let Some(file) = chunked_file(patch) else { return false };
-        crate::grammars::register();
-        self.gutter.set(DiffGutter {
-            padding_left: 1 + self.gutter_padding,
-            min_digits: Some(file.lines.to_string().len() as u32),
-        });
-        self.root.clear();
-        let chunks: Vec<(View, String)> = file
-            .chunks(CHUNK_LINES)
-            .map(|chunk| {
-                let slot = View::new(&self.app).height(chunk.rows as u32).shrink(0.0);
-                self.root.add(&slot);
-                (slot, chunk.patch)
-            })
-            .collect();
-        *self.mounted.borrow_mut() = vec![None; chunks.len()];
-        *self.chunks.borrow_mut() = chunks;
-        // Until the first `show`, the first chunks, as TS's first frame has them.
-        self.show(0, 0);
+        self.replace(file, Rc::from(patch));
         true
+    }
+
+    /// Like [`Self::set_patch`], sharing the caller's existing patch allocation.
+    pub fn set_patch_from_rc(&self, patch: &Rc<str>) -> bool {
+        let Some(file) = chunked_file(patch) else { return false };
+        self.replace(file, patch.clone());
+        true
+    }
+
+    fn replace(&self, file: AddedFile<'_>, patch: Rc<str>) {
+        crate::grammars::register();
+        self.gutter.set(chunk_gutter(self.gutter_padding, file.lines));
+        self.root.clear();
+        *self.mounted.borrow_mut() = Mounted::default();
+        *self.content.borrow_mut() = ChunkContent::attach(&self.root, &self.app, file, patch);
+        self.show(0, 0);
     }
 
     /// Paints the mounted chunks in `theme`, whose syntax theme is `syntax`, and the ones mounted from now on.
@@ -395,12 +486,12 @@ impl Chunked {
         let look = look(theme);
         self.look.set(look);
         *self.syntax.borrow_mut() = syntax.clone();
-        for diff in self.mounted.borrow().iter().flatten() {
+        for diff in self.mounted.borrow().items() {
             look.restyle(diff, syntax);
         }
     }
 
-    fn make(&self, patch: &str) -> Diff {
+    fn make(&self, patch: String) -> Diff {
         let look = self.look.get();
         let diff = Diff::new(&self.app)
             .view(DiffView::Unified)
@@ -413,36 +504,30 @@ impl Chunked {
     /// Mounts the chunks that rows `top..top + height` of the file overlap, and one on each side, and unmounts the
     /// others; whether it mounted or unmounted any.
     pub fn show(&self, top: i64, height: i64) -> bool {
-        let size = CHUNK_LINES as i64;
-        let (first, last) = (top.div_euclid(size) - 1, top.saturating_add(height).div_euclid(size) + 1);
-        let chunks = self.chunks.borrow();
-        let mut mounted = self.mounted.borrow_mut();
-        let mut changed = false;
-        for (index, ((slot, patch), diff)) in chunks.iter().zip(mounted.iter_mut()).enumerate() {
-            let near = (first..=last).contains(&(index as i64));
-            match (near, diff.is_some()) {
-                (true, false) => {
-                    let made = self.make(patch);
-                    slot.add(&made);
-                    *diff = Some(made);
-                    changed = true;
-                }
-                (false, true) => {
-                    slot.clear();
-                    *diff = None;
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        changed
+        let content = self.content.borrow();
+        self.mounted.borrow_mut().show(
+            window(top, height, CHUNK_LINES as i64, content.slots.len()),
+            |i| {
+                let (slot, range) = &content.slots[i];
+                let made = self.make(range.render(&content.patch, content.prefix_end));
+                slot.add(&made);
+                made
+            },
+            |i| {
+                content.slots[i].0.clear();
+            },
+        )
     }
 
     /// The patch lines of the mounted chunks.
     pub fn mounted_lines(&self) -> usize {
         let mounted = self.mounted.borrow();
-        mounted.iter().flatten().map(|diff| diff.diff().lines().count()).sum()
+        mounted.items().map(|diff| diff.diff().lines().count()).sum()
     }
+}
+
+fn chunk_gutter(padding: u32, lines: usize) -> DiffGutter {
+    DiffGutter { padding_left: 1 + padding, min_digits: Some(lines.to_string().len() as u32) }
 }
 
 /// [`view`] in the colors of `look`, for clients with their own theme roles (mini).
@@ -539,6 +624,7 @@ fn last_line(patch: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentui::testing::TestApp;
 
     // A patch from a tool is untrusted text: a line that only looks like a hunk header starts no hunk.
     #[test]
@@ -546,5 +632,51 @@ mod tests {
         for line in ["@@ -1, +1 @@", "@@ -a +1 @@", "@@ -1 +1@@", " @@ -1 +1 @@"] {
             assert!(!is_hunk_header(line), "{line}");
         }
+    }
+
+    #[test]
+    fn indexed_addition_keeps_unicode_and_the_final_no_newline_marker() {
+        let prefix = "diff --git a/é b/é\r\n--- /dev/null\r\n+++ b/é\r\n";
+        let no_newline = "\\ No newline at end of file";
+        for tail in ["", "\n"] {
+            let patch = format!("{prefix}@@ -0,0 +1,3 @@\r\n+я\r\n+😀\r\n+é\r\n{no_newline}{tail}");
+            assert_eq!(
+                split_added(&patch, 2).unwrap(),
+                vec![
+                    AddedChunk { patch: format!("{prefix}@@ -0,0 +1,2 @@\n+я\r\n+😀\r"), rows: 2 },
+                    AddedChunk { patch: format!("{prefix}@@ -0,0 +3,1 @@\n+é\r\n{no_newline}"), rows: 1 },
+                ]
+            );
+            assert!(split_added(&format!("{patch}\n+unexpected"), 2).is_none());
+        }
+    }
+
+    #[test]
+    fn chunked_widget_shares_source_instead_of_retaining_offscreen_patch_copies() {
+        let app = TestApp::new(80, 24);
+        let theme = crate::theme::Catalog::default().load("opencode", crate::theme::ThemeMode::Dark).unwrap().theme;
+        let syntax = crate::code::syntax_theme(&theme);
+        let mut source = String::from("--- /dev/null\n+++ b/large\n@@ -0,0 +1,8192 @@\n");
+        let offscreen_row = "x".repeat(1152);
+        for i in 0..8192 {
+            source.push('+');
+            source.push_str(if i < CHUNK_LINES * 2 { "visible" } else { &offscreen_row });
+            source.push('\n');
+        }
+        let source = Rc::<str>::from(source);
+        let widget = Chunked::new_from_rc(app.app(), &theme, &syntax, &source, None, 0).unwrap();
+        let content = widget.content.borrow();
+        assert!(Rc::ptr_eq(&content.patch, &source));
+        assert_eq!(content.slots.len(), 64);
+
+        // Before: one owned patch String per slot, even if never shown. After: one range per slot. This counts
+        // retained chunk storage beyond the caller's original source, not mounted widgets or process RSS.
+        let eager = split_added(&source, CHUNK_LINES).unwrap();
+        let eager_bytes = eager.iter().map(|chunk| chunk.patch.len()).sum::<usize>()
+            + eager.len() * std::mem::size_of::<(View, String)>();
+        let indexed_bytes =
+            std::mem::size_of::<ChunkContent>() + content.slots.capacity() * std::mem::size_of::<(View, AddedRange)>();
+        assert!(eager_bytes - indexed_bytes > 8 * 1024 * 1024, "{eager_bytes} -> {indexed_bytes} bytes");
+        eprintln!("retained chunk storage (eager lower bound): {eager_bytes} -> {indexed_bytes} bytes");
     }
 }

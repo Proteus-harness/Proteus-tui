@@ -1,5 +1,7 @@
 //! Vertical session tab rail.
 
+use std::collections::HashSet;
+
 use opencode_store::Location;
 use opencode_ui::theme::tint;
 use opentui::input::{MouseButton, MouseEvent, MouseEventKind};
@@ -8,9 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
 use super::motion::Motion;
-use super::paint::{
-    FADE_WIDTH, TabIndicator, draw_chars, fade, feedback, indicator, paint_pulse, take_width,
-};
+use super::paint::{FADE_WIDTH, TabIndicator, draw_chars, fade, feedback, indicator, paint_pulse, take_width};
 use super::pulse::{self, Pulse};
 use super::{Status, Unread};
 use crate::frame::layout::SESSION_TABS_COMPACT_BREAKPOINT;
@@ -63,6 +63,9 @@ impl Component for Tooltip {
     }
 }
 
+type HitRow = (i32, i32, Option<String>);
+type Titles = HashMap<String, (String, usize)>;
+
 pub struct Rail {
     tui: Weak<Tui>,
     hovered: Option<String>,
@@ -77,12 +80,12 @@ pub struct Rail {
     preview: Option<(String, usize)>,
     scroll: Cell<usize>,
     /// The last painted rows, for hit tests: `(y, height, session)`; the add row is `None`.
-    rows: RefCell<Vec<(i32, i32, Option<String>)>>,
+    rows: RefCell<Vec<HitRow>>,
     motion: Motion<(String, u8)>,
     /// The hovered tab's scrolling title.
     marquee: Marquee,
     /// Per painted tab: its title and the cells it has while hovered, unbounded in compact mode, which shows none.
-    titles: RefCell<HashMap<String, (String, usize)>>,
+    titles: RefCell<Titles>,
     /// The mode of the last paint: switching it ends the marquee.
     was_compact: Cell<Option<bool>>,
     /// The active tab and viewport last revealed, so wheel scrolling is not pulled back to the active tab.
@@ -186,6 +189,55 @@ struct Item<'a> {
     detail: String,
     selected: bool,
     glows: bool,
+}
+
+fn hit_row(rows: &mut Vec<HitRow>, index: usize, y: i32, height: i32, session: Option<&str>) {
+    if let Some(row) = rows.get_mut(index) {
+        (row.0, row.1) = (y, height);
+        if row.2.as_deref() != session {
+            row.2 = session.map(str::to_owned);
+        }
+    } else {
+        rows.push((y, height, session.map(str::to_owned)));
+    }
+}
+
+fn remember_title(titles: &mut Titles, session: &str, title: &str, width: usize) {
+    if let Some((shown, was_width)) = titles.get_mut(session) {
+        if *shown != title {
+            *shown = title.to_owned();
+        }
+        *was_width = width;
+    } else {
+        titles.insert(session.to_owned(), (title.to_owned(), width));
+    }
+}
+
+/// Motion and title tables all have the same lifetime check, but only the last tab owns
+/// the extra lower edge. A larger rail indexes the borrowed IDs once, not once per effect.
+fn retain_rail(
+    items: &[Item<'_>],
+    compact: bool,
+    pulses: &mut HashMap<(String, u8), Pulse>,
+    markers: &mut HashMap<String, TabIndicator>,
+    titles: &mut Titles,
+) {
+    let indexed: Option<HashSet<&str>> =
+        (items.len() > 8).then(|| items.iter().map(|item| item.tab.session_id.as_str()).collect());
+    let open = |id: &str| {
+        indexed.as_ref().map_or_else(|| items.iter().any(|item| item.tab.session_id == id), |index| index.contains(id))
+    };
+    let last = items.last().map(|item| item.tab.session_id.as_str());
+    if compact {
+        pulses.clear();
+    } else {
+        pulses.retain(|(session, slot), _| open(session) && (!matches!(slot, 2 | 3) || last == Some(session.as_str())));
+    }
+    markers.retain(|session, _| open(session));
+    titles.retain(|session, _| open(session));
+    if titles.capacity() > titles.len().saturating_mul(4).max(64) {
+        titles.shrink_to_fit();
+    }
 }
 
 impl Rail {
@@ -414,27 +466,28 @@ impl Component for Rail {
         let offset = top - scroll as i32;
         let number_width = items.len().to_string().len().max(2);
         let prefix = number_width + 1;
+        let selected = active_index.and_then(|index| items.get(index)).map(|item| item.tab.session_id.as_str());
         let highlighted = |session: Option<&str>| {
             session.is_some_and(|session| {
-                items.iter().any(|item| item.tab.session_id == session && item.selected)
+                selected == Some(session)
                     || self.hovered.as_deref() == Some(session)
                     || (self.dragged && self.pressed.as_deref() == Some(session))
             })
         };
         let add_highlighted = new_tab || self.add_hovered;
-        let mut rows = Vec::new();
+        let mut rows = self.rows.take();
         let mut pulses = self.motion.pulses.borrow_mut();
         let mut markers = self.motion.indicators.borrow_mut();
         let mut spin = false;
         let now = tui.app.now();
 
-        let mut titles = HashMap::new();
+        let mut titles = self.titles.take();
         for (index, item) in items.iter().enumerate() {
             let y = offset + index as i32 * stride;
             let session = item.tab.session_id.as_str();
             // `hoveredTitleWidth`; compact mode enters with `Infinity`, so nothing scrolls there.
             let hovered_width = (width as usize).saturating_sub(prefix + 1).max(1).saturating_sub(1).max(1);
-            titles.insert(session.to_owned(), (item.title.clone(), if compact { usize::MAX } else { hovered_width }));
+            remember_title(&mut titles, session, &item.title, if compact { usize::MAX } else { hovered_width });
             let hovered = self.hovered.as_deref() == Some(session);
             let dragged = self.dragged && self.pressed.as_deref() == Some(session);
             let status = item.status;
@@ -477,7 +530,7 @@ impl Component for Rail {
                 (glyph.to_owned(), unread)
             };
             let unread = glyph_text("").1;
-            rows.push((y, if compact { 1 } else { 2 }, Some(session.to_owned())));
+            hit_row(&mut rows, index, y, if compact { 1 } else { 2 }, Some(session));
             if compact {
                 if highlighted(Some(session)) {
                     let above = if highlighted(
@@ -579,7 +632,7 @@ impl Component for Rail {
                     glow: previous_glows,
                 },
             );
-            paint_cells(painter, y - 1, pulse::paint(&inner, &lower, Some((&outer, &upper, true)), width as usize));
+            paint_cells(painter, y - 1, || pulse::paint(&inner, &lower, Some((&outer, &upper, true)), width as usize));
             if index + 1 == items.len() {
                 let below = colors(
                     tint(background, theme.text.base, 0.04),
@@ -599,11 +652,9 @@ impl Component for Rail {
                 );
                 let inner = voice(2, input(item.glows));
                 let outer = voice(3, pulse::Input::default());
-                paint_cells(
-                    painter,
-                    y + 2,
-                    pulse::paint(&inner, &below, Some((&outer, &quiet, false)), width as usize),
-                );
+                paint_cells(painter, y + 2, || {
+                    pulse::paint(&inner, &below, Some((&outer, &quiet, false)), width as usize)
+                });
             }
 
             painter.fill(0, y, width, 2, pulse_bg);
@@ -620,7 +671,7 @@ impl Component for Rail {
                     pulse_bg,
                 )
             };
-            paint_cells(painter, y, pulse::paint(&title_pulse, &title_colors, None, width as usize));
+            paint_cells(painter, y, || pulse::paint(&title_pulse, &title_colors, None, width as usize));
             let sweep = title_pulse.level(width as usize);
             let number = if sweep == 0.0 { number } else { tint(number, theme.text.base, 0.35 * sweep) };
             let (glyph, _) = glyph_text("");
@@ -671,7 +722,7 @@ impl Component for Rail {
                 10,
                 pulse_bg,
             );
-            paint_cells(painter, y + 1, pulse::paint(&detail_pulse, &detail_colors, None, width as usize));
+            paint_cells(painter, y + 1, || pulse::paint(&detail_pulse, &detail_colors, None, width as usize));
             let detail_color = tint(theme.text.muted, pulse_bg, 0.35);
             let visible: Vec<char> = take_width(&item.detail, title_width).collect();
             let fades = item.detail.width() > title_width && title_width > FADE_WIDTH;
@@ -680,17 +731,11 @@ impl Component for Rail {
                 Style::new().fg(if fades { fade(detail_color, pulse_bg, character, length, 0.0) } else { detail_color })
             });
         }
-        // A tab's `TabPulse`s unmount with it, the edge below with the last tab, and all of them in compact mode.
-        let last = items.last().map(|item| item.tab.session_id.as_str());
-        pulses.retain(|(session, slot), _| {
-            !compact
-                && items.iter().any(|item| item.tab.session_id == *session)
-                && (!matches!(slot, 2 | 3) || last == Some(session.as_str()))
-        });
+        // A tab's pulses, labels and markers leave with the tab; compact mode has no pulses.
+        retain_rail(&items, compact, &mut pulses, &mut markers, &mut titles);
         let live = pulses.values().any(Pulse::live);
         drop(pulses);
         self.motion.animate(&tui, spin, live, |tui| &tui.frame.rail, |rail| &rail.motion);
-        markers.retain(|session, _| items.iter().any(|item| item.tab.session_id == *session));
         Motion::<(String, u8)>::wake_markers(&tui, &markers, now);
         drop(markers);
 
@@ -723,7 +768,11 @@ impl Component for Rail {
                 painter.text(width as i32 - 2, y, "×", Style::new().fg(theme.text.muted));
             }
         }
-        rows.push((y, 1, None));
+        hit_row(&mut rows, items.len(), y, 1, None);
+        rows.truncate(items.len() + 1);
+        if rows.capacity() > rows.len().saturating_mul(4).max(64) {
+            rows.shrink_to_fit();
+        }
         // Paint the fixed top rows after the list so scrolled tabs never bleed into the header or padding.
         if compact {
             let below = items
@@ -876,6 +925,11 @@ impl Component for Rail {
     }
 }
 
-fn paint_cells(painter: &mut Painter<'_>, y: i32, cells: Option<Vec<(Option<char>, Color, Color)>>) {
-    paint_pulse(painter, 0, y, cells);
+fn paint_cells(painter: &mut Painter<'_>, y: i32, cells: impl FnOnce() -> Option<Vec<(Option<char>, Color, Color)>>) {
+    // Offscreen tabs still advance their pulses, but neither color interpolation nor native
+    // cell recording is needed until the whole row or one of its edges intersects the clip.
+    let (_, top, width, height) = painter.visible_rect();
+    if width != 0 && y >= top && ((y - top) as u32) < height {
+        paint_pulse(painter, 0, y, cells());
+    }
 }

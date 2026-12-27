@@ -10,15 +10,13 @@ use opencode_ui::prompt_input::attach::data_uri;
 
 use super::list::Context;
 
-use crate::media::model::{AttachmentDisplay, attachment_uri, media_hash};
+use crate::media::model::{AttachmentDisplay, attachment_uri, media_hash, tool_media_reusing};
 use crate::media::preview::{self, Gallery};
 use crate::prelude::*;
 
 pub struct Images {
-    /// The media tiles that replace the images under the `rich_media` flag (`SessionMedia`).
-    strip: Box<crate::media::tile::Strip>,
-    /// Whether the root holds the strip rather than images.
-    tiles: Cell<bool>,
+    /// The rich-media strip only while it is shown. Most transcript rows have no media.
+    strip: RefCell<Option<Rc<crate::media::tile::Strip>>>,
     padding_left: u16,
     app: App,
     data: Data,
@@ -26,9 +24,15 @@ pub struct Images {
     root: View,
     /// The images shown, and the height of their cells.
     rendered: RefCell<Option<(Gallery, u16)>>,
-    /// Bytes read for `media:` refs, by URI, shared by the row's images.
-    media: Rc<RefCell<HashMap<String, Bytes>>>,
-    texts: Rc<RefCell<Vec<Text>>>,
+    inline: RefCell<Option<Rc<Inline>>>,
+}
+
+/// The inline strip's own cache and fallback labels. Hidden or replaced strips drop their caches, and
+/// an old pending thumbnail read cannot populate a new strip.
+#[derive(Default)]
+struct Inline {
+    media: RefCell<HashMap<String, Bytes>>,
+    texts: RefCell<Vec<Text>>,
 }
 
 impl Images {
@@ -43,16 +47,14 @@ impl Images {
             .padding_edge(Edge::Bottom, 1)
             .visible(false);
         Self {
-            strip: Box::new(crate::media::tile::Strip::new(cx.tui)),
-            tiles: Cell::new(false),
+            strip: RefCell::default(),
             padding_left,
             app: cx.app.clone(),
             data: cx.tui.data.clone(),
             tui: cx.tui.weak(),
             root,
             rendered: RefCell::default(),
-            media: Rc::default(),
-            texts: Rc::default(),
+            inline: RefCell::default(),
         }
     }
 
@@ -61,28 +63,43 @@ impl Images {
     }
 
     pub fn restyle(&self, theme: &Theme) {
-        self.strip.restyle(theme);
-        for text in self.texts.borrow().iter() {
-            text.fg(theme.text.base);
+        if let Some(strip) = self.strip.borrow().as_ref() {
+            strip.restyle(theme);
+        }
+        if let Some(inline) = self.inline.borrow().as_ref() {
+            for text in inline.texts.borrow().iter() {
+                text.fg(theme.text.base);
+            }
         }
     }
 
     /// `SessionMedia`: the session's media `items` in tiles. A tile opens the viewer over the whole session's gallery
     /// at that item, while the transcript shows media.
-    pub fn update_media(&self, cx: &Context<'_>, items: Vec<crate::media::model::MediaItem>) {
-        if !self.tiles.replace(true) {
-            self.root.clear();
-            self.texts.borrow_mut().clear();
-            self.rendered.take();
-            self.root.add(self.strip.root());
+    pub fn update_media(&self, cx: &Context<'_>, build: impl FnOnce() -> Vec<crate::media::model::MediaItem>) {
+        if !cx.image_preview {
+            self.hide();
+            return;
         }
-        let items = Rc::new(if cx.image_preview { items } else { Vec::new() });
-        self.root.visible(!items.is_empty());
+        let items = build();
+        if items.is_empty() {
+            self.hide();
+            return;
+        }
+        let existing = self.strip.borrow().clone();
+        let strip = existing.unwrap_or_else(|| {
+            self.clear_inline();
+            let strip = Rc::new(crate::media::tile::Strip::new(cx.tui));
+            self.root.add(strip.root());
+            self.strip.replace(Some(strip.clone()));
+            strip
+        });
+        let items = Rc::new(items);
+        self.root.visible(true);
         let height = preview::height(cx.app);
         // The left border of a user message takes one more cell.
         let width = cx.content.saturating_sub(self.padding_left + 3);
         let (session, shown) = (cx.session.clone(), items.clone());
-        self.strip.update(
+        strip.update(
             items,
             width,
             height,
@@ -90,23 +107,59 @@ impl Images {
         );
     }
 
-    pub fn update(&self, cx: &Context<'_>, uris: Vec<String>) {
-        if self.tiles.replace(false) {
-            self.root.clear();
-        }
-        let uris = if cx.image_preview { uris } else { Vec::new() };
-        let height = preview::height(cx.app);
-        let same = |(shown, at): &(Gallery, u16)| *at == height && shown.iter().map(|(uri, _)| uri).eq(&uris);
-        if self.rendered.borrow().as_ref().is_some_and(same) {
+    pub(crate) fn update_tool(&self, cx: &Context<'_>, message: &str, tool: &SessionMessageAssistantTool) {
+        if cx.rich_media {
+            self.update_media(cx, || {
+                let strip = self.strip.borrow();
+                match strip.as_ref() {
+                    Some(strip) => strip.with_items(|prior| tool_media_reusing(message, tool, prior)),
+                    None => tool_media_reusing(message, tool, &[]),
+                }
+            });
             return;
         }
+        if !cx.image_preview {
+            self.hide();
+            return;
+        }
+        if let Some(height) = self.inline_height(cx, tool_images(tool)) {
+            self.show_inline(tool_images(tool).map(str::to_owned), height);
+        }
+    }
+
+    pub fn update(&self, cx: &Context<'_>, build: impl FnOnce() -> Vec<String>) {
+        if !cx.image_preview {
+            self.hide();
+            return;
+        }
+        let uris = build();
+        if let Some(height) = self.inline_height(cx, uris.iter().map(String::as_str)) {
+            self.show_inline(uris.into_iter(), height);
+        }
+    }
+
+    /// Check the displayed URI bytes before owning any new ones for a tool's gallery.
+    fn inline_height<'a>(&self, cx: &Context<'_>, uris: impl Iterator<Item = &'a str>) -> Option<u16> {
+        let mut uris = uris.peekable();
+        if uris.peek().is_none() {
+            self.hide();
+            return None;
+        }
+        self.clear_tiles();
+        let height = preview::height(cx.app);
+        let same = |(shown, at): &(Gallery, u16)| *at == height && shown.iter().map(|(uri, _)| uri.as_str()).eq(uris);
+        (!self.rendered.borrow().as_ref().is_some_and(same)).then_some(height)
+    }
+
+    fn show_inline(&self, uris: impl Iterator<Item = String>, height: u16) {
         self.root.clear();
-        self.texts.borrow_mut().clear();
-        self.root.visible(!uris.is_empty());
+        let inline = self.inline.borrow_mut().get_or_insert_with(Rc::default).clone();
+        inline.texts.borrow_mut().clear();
+        self.root.visible(true);
         // The row, its click handlers, and an open viewer share the same immutable gallery.
-        let images: Gallery = uris.into_iter().map(|uri| (uri, None)).collect();
+        let images: Gallery = uris.map(|uri| (uri, None)).collect();
         let overflow = preview::row(&self.app, &self.root, &images, height, |cell, uri, index| {
-            self.show(cell, uri);
+            self.show(cell, uri, &inline);
             let (tui, images) = (self.tui.clone(), images.clone());
             cell.mouse_pointer(MousePointer::POINTER).on_mouse(move |cx, event| {
                 if event.kind != MouseEventKind::Up(MouseButton::Left) {
@@ -120,32 +173,56 @@ impl Images {
         });
         if let Some((cell, more)) = overflow {
             self.root.add(&cell.child(&more));
-            self.texts.borrow_mut().push(more);
+            inline.texts.borrow_mut().push(more);
         }
         *self.rendered.borrow_mut() = Some((images, height));
     }
 
+    pub fn hide(&self) {
+        self.clear_tiles();
+        self.clear_inline();
+        self.root.visible(false);
+    }
+
+    fn clear_tiles(&self) {
+        if let Some(strip) = self.strip.take() {
+            self.root.clear();
+            strip.clear();
+        }
+    }
+
+    fn clear_inline(&self) {
+        if self.rendered.take().is_some() {
+            self.root.clear();
+            self.inline.take();
+        }
+    }
+
     /// Puts the image, or `No preview` when it cannot load, into `cell`.
-    fn show(&self, cell: &View, uri: &str) {
+    fn show(&self, cell: &View, uri: &str, inline: &Rc<Inline>) {
         if let Some(hash) = media_hash(uri) {
-            if let Some(bytes) = self.media.borrow().get(uri) {
-                place(&self.app, cell, Some(bytes), &self.texts);
+            if let Some(bytes) = inline.media.borrow().get(uri) {
+                place(&self.app, cell, Some(bytes), &inline.texts);
                 return;
             }
             let client = self.data.client().clone();
             let input = ExperimentalMediaGetInput { hash: MediaHash(hash.to_owned()) };
-            let (cell, media, uri, app) = (cell.clone(), self.media.clone(), uri.to_owned(), self.app.clone());
-            let texts = self.texts.clone();
+            let (cell, inline, uri, app) = (cell.clone(), Rc::downgrade(inline), uri.to_owned(), self.app.clone());
             self.app.spawn(async move { client.experimental_media_get(&input).await }, move |_, result| {
+                let Some(inline) = inline.upgrade() else { return };
+                // An update can replace the cells while keeping the same inline cache.
+                if cell.parent().is_none() {
+                    return;
+                }
                 let bytes = result.ok();
-                place(&app, &cell, bytes.as_deref(), &texts);
+                place(&app, &cell, bytes.as_deref(), &inline.texts);
                 if let Some(bytes) = bytes {
-                    media.borrow_mut().insert(uri, bytes);
+                    inline.media.borrow_mut().insert(uri, bytes);
                 }
             });
             return;
         }
-        place(&self.app, cell, data_uri(uri).as_deref(), &self.texts);
+        place(&self.app, cell, data_uri(uri).as_deref(), &inline.texts);
     }
 }
 
@@ -161,26 +238,23 @@ pub fn user_images(files: &[PromptFileAttachment]) -> Vec<String> {
     AttachmentDisplay::Images.files(files).map(|(_, file)| attachment_uri(file)).collect()
 }
 
-pub fn tool_images(tool: &SessionMessageAssistantTool) -> Vec<String> {
+fn tool_images(tool: &SessionMessageAssistantTool) -> impl Iterator<Item = &str> {
     let content = match &tool.state {
         SessionMessageAssistantToolState::Completed(done) => done.content.as_slice(),
         SessionMessageAssistantToolState::Error(failed) => failed.content.as_deref().unwrap_or_default(),
         _ => &[],
     };
-    content
-        .iter()
-        .filter_map(|item| match item {
-            ToolContent::File(file)
-                if file.mime.starts_with("image/")
+    content.iter().filter_map(|item| match item {
+        ToolContent::File(file)
+            if file.mime.starts_with("image/")
                     // An empty data URI marks a payload discarded while previews are off.
                     && ((file.uri.starts_with("data:image/") && !file.uri.ends_with(','))
                         || media_hash(&file.uri).is_some()) =>
-            {
-                Some(file.uri.clone())
-            }
-            _ => None,
-        })
-        .collect()
+        {
+            Some(file.uri.as_str())
+        }
+        _ => None,
+    })
 }
 
 #[cfg(test)]

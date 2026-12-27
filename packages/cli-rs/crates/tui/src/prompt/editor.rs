@@ -296,11 +296,12 @@ pub struct Inner {
     /// The scanner, only while the session runs, as `<Show when={busy}>` mounts it; dropping it stops its timer.
     spinner: RefCell<Option<Spinner>>,
     pub(crate) mode: Cell<Mode>,
+    /// Draft metadata and attachments. While mounted, the text lives in the textarea.
     pub(crate) prompt: RefCell<Value>,
     /// Counts restores and resets, so asynchronous work for an earlier draft does not change this one.
     restores: Cell<u64>,
-    /// While kept files are read again: the restore they belong to, and a submit that waits for them.
-    pub(crate) kept: RefCell<Option<(u64, Option<SessionInboxDelivery>)>>,
+    /// While kept files are read again, a submit may wait for them with its exact text.
+    kept: RefCell<Option<KeptRead>>,
     interrupt: Cell<u32>,
     interrupt_timer: Cell<Option<TimerId>>,
     pub(crate) submitting: Cell<bool>,
@@ -405,9 +406,13 @@ impl Drop for Prompt {
         let Some(tui) = inner.tui.upgrade() else { return };
         let text = inner.textarea.text();
         if !text.is_empty() {
-            let mut prompt = inner.prompt.borrow().clone();
+            let cursor = inner.textarea.cursor_offset();
+            // Ordinarily only this mount owns the retiring draft, so hand its attachments to the next mount.
+            // A command can still have the editor alive while it navigates; preserve its snapshot in that case.
+            let mut prompt =
+                if Rc::strong_count(inner) == 1 { inner.prompt.take() } else { inner.prompt.borrow().clone() };
             prompt["text"] = Value::String(text);
-            tui.prompt.drafts.save(inner.session.as_ref(), Draft { prompt, cursor: inner.textarea.cursor_offset() });
+            tui.prompt.drafts.save(inner.session.as_ref(), Draft { prompt, cursor });
         }
         let mut slot = tui.textarea.borrow_mut();
         if slot.as_ref().is_some_and(|textarea| textarea.id() == inner.textarea.id()) {
@@ -609,6 +614,32 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
     Prompt { inner }
 }
 
+#[derive(Default)]
+struct KeptRead {
+    waiting: Option<(SessionInboxDelivery, String)>,
+}
+
+impl KeptRead {
+    fn edited(&mut self, text: &str) {
+        // An equal-text edit must not cancel a pending send.
+        if self.waiting.as_ref().is_some_and(|(_, submitted)| submitted != text) {
+            self.waiting = None;
+        }
+    }
+
+    fn delivery(self) -> Option<SessionInboxDelivery> {
+        self.waiting.map(|(delivery, _)| delivery)
+    }
+}
+
+fn take_draft_text(prompt: &mut Value) -> String {
+    // Leave the empty field in place so serialization of the snapshot keeps its original field order.
+    match prompt.get_mut("text") {
+        Some(Value::String(text)) => std::mem::take(text),
+        _ => String::new(),
+    }
+}
+
 impl Inner {
     pub(crate) fn rc(&self) -> Option<Rc<Inner>> {
         self.this.upgrade()
@@ -623,13 +654,12 @@ impl Inner {
         self.paste.discard_queued();
     }
 
-    pub(crate) fn restore(&self, prompt: Value) {
-        let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
+    pub(crate) fn restore(&self, mut prompt: Value) {
         let mode = match prompt.get("mode").and_then(Value::as_str) {
             Some("shell") => Mode::Shell,
             _ => Mode::Normal,
         };
-        self.textarea.set_text(text);
+        self.textarea.set_text(take_draft_text(&mut prompt));
         *self.prompt.borrow_mut() = prompt;
         self.retire_draft_work();
         parts::restore(self);
@@ -649,12 +679,12 @@ impl Inner {
         }
         let restore = self.restores.get();
         let kept = files.iter().any(super::media::KeptFile::needs_read);
-        *self.kept.borrow_mut() = kept.then_some((restore, None));
+        *self.kept.borrow_mut() = kept.then(KeptRead::default);
         let (weak, state) = (self.this.clone(), self.tui.upgrade().and_then(|tui| tui.state_dir()));
         let read = move || super::media::restore_kept(files, state.as_deref());
         self.app.spawn(async move { tokio::task::spawn_blocking(read).await.unwrap_or_default() }, move |_, read| {
             let Some(inner) = weak.upgrade().filter(|inner| inner.restores.get() == restore) else { return };
-            let waiting = inner.kept.take().and_then(|(_, waiting)| waiting);
+            let waiting = inner.kept.take().and_then(KeptRead::delivery);
             let changed = super::media::put_kept(&mut inner.prompt.borrow_mut(), read);
             if changed {
                 inner.parts_changed();
@@ -663,6 +693,13 @@ impl Inner {
                 super::submit::submit(&inner, delivery);
             }
         });
+    }
+
+    pub(super) fn wait_for_kept(&self, delivery: &SessionInboxDelivery) -> bool {
+        let mut kept = self.kept.borrow_mut();
+        let Some(read) = kept.as_mut() else { return false };
+        read.waiting = Some((delivery.clone(), self.textarea.text()));
+        true
     }
 
     pub(crate) fn set_text(&self, text: &str) {
@@ -716,8 +753,18 @@ impl Inner {
     }
 
     pub(crate) fn snapshot(&self) -> Value {
-        let mut prompt = self.prompt.borrow().clone();
-        prompt["text"] = Value::String(self.textarea.text());
+        let prompt = self.prompt.borrow().clone();
+        self.draft_with_text(prompt, self.textarea.text())
+    }
+
+    /// Called only after the history cursor accepted a step. The same event
+    /// immediately replaces the editor, whose set_text does not notify changes.
+    pub(super) fn park_history_draft(&self, text: String) -> Value {
+        self.draft_with_text(self.prompt.take(), text)
+    }
+
+    fn draft_with_text(&self, mut prompt: Value, text: String) -> Value {
+        prompt["text"] = Value::String(text);
         prompt["mode"] = Value::String(self.mode.get().as_str().to_owned());
         prompt
     }
@@ -1050,13 +1097,9 @@ fn connect(inner: &Rc<Inner>) {
     inner.textarea.on_change(bind!(inner, |prompt, _, text| {
         // Enter while attachments load applies to this text, not to the next edit. Keep
         // the read alive: a new Enter must still wait for it.
-        if let Some((_, waiting)) = prompt.kept.borrow_mut().as_mut()
-            && waiting.is_some()
-            && prompt.prompt.borrow()["text"].as_str() != Some(text)
-        {
-            *waiting = None;
+        if let Some(read) = prompt.kept.borrow_mut().as_mut() {
+            read.edited(text);
         }
-        prompt.prompt.borrow_mut()["text"] = Value::String(text.to_owned());
         parts::sync(&prompt);
         prompt.parts_changed();
         if let Some(complete) = prompt.autocomplete.get() {
@@ -1299,6 +1342,26 @@ fn scanner(color: Color) -> ScannerOptions {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn restoring_a_draft_keeps_its_parts_but_transfers_the_text() {
+        let mut draft = json!({"text": "read @a", "files": [{"uri": "file:///a"}], "extra": [1, 2]});
+        assert_eq!(take_draft_text(&mut draft), "read @a");
+        assert_eq!(draft, json!({"text": "", "files": [{"uri": "file:///a"}], "extra": [1, 2]}));
+    }
+
+    #[test]
+    fn only_a_text_change_cancels_enter_waiting_for_kept_files() {
+        let read = || KeptRead { waiting: Some((SessionInboxDelivery::Queue, "read 🧪".into())) };
+        let mut same = read();
+        same.edited("read 🧪");
+        assert_eq!(same.delivery(), Some(SessionInboxDelivery::Queue));
+
+        let mut changed = read();
+        changed.edited("read 🧪 again");
+        changed.edited("read 🧪");
+        assert_eq!(changed.delivery(), None);
+    }
 
     fn message(value: Value) -> SessionMessageInfo {
         serde_json::from_value(value).unwrap()

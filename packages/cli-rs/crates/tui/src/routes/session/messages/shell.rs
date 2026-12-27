@@ -1,7 +1,9 @@
 //! Shell commands with their collapsible output and exit status.
 
-use opencode_api::generated::{SessionMessageShell, SessionMessageShellExit, SessionMessageShellStatus, ShellID};
-use opencode_store::Data;
+use opencode_api::generated::{
+    SessionMessageInfo, SessionMessageShell, SessionMessageShellExit, SessionMessageShellStatus, ShellID,
+};
+use opencode_store::{Data, MessageKey};
 
 use super::list::Context;
 use crate::routes::session::shell_output::Output;
@@ -15,11 +17,12 @@ pub struct Shell(Rc<Inner>);
 struct Inner {
     app: App,
     data: Data,
+    session: SessionID,
+    key: MessageKey,
     row: CommandRow,
     props: RefCell<Option<Props>>,
-    /// The message's output once the shell ended: kept apart from [`Props`], so an update that changes nothing
-    /// compares it instead of copying it.
-    printed: RefCell<Option<String>>,
+    /// Exact comparison for open rows whose recorded bytes aren't already in their result block (e.g. ANSI).
+    displayed_printed: RefCell<Option<String>>,
     read: RefCell<Read>,
     this: Weak<Inner>,
 }
@@ -34,6 +37,8 @@ struct Props {
     background: bool,
     location: Option<String>,
     width: usize,
+    printed: bool,
+    printed_has_text: bool,
 }
 
 #[derive(Default)]
@@ -44,13 +49,15 @@ struct Read {
 }
 
 impl Shell {
-    pub fn new(cx: &Context<'_>) -> Self {
+    pub fn new(cx: &Context<'_>, key: MessageKey) -> Self {
         let inner = Rc::new_cyclic(|this| Inner {
             app: cx.app.clone(),
             data: cx.tui.data.clone(),
+            session: cx.session.clone(),
+            key,
             row: CommandRow::new(cx),
             props: RefCell::default(),
-            printed: RefCell::default(),
+            displayed_printed: RefCell::default(),
             read: RefCell::default(),
             this: this.clone(),
         });
@@ -60,7 +67,7 @@ impl Shell {
                 let background = inner.props.borrow().as_ref().is_some_and(|props| props.background);
                 inner.load(!background);
             }
-            inner.render();
+            inner.render_current();
         }));
         Self(inner)
     }
@@ -86,6 +93,7 @@ impl Shell {
             },
         };
         let shell = cx.state.shell(&message.shell_id);
+        let printed = message.output.as_ref().map(|output| output.output.as_str());
         let props = Props {
             id: message.id.0.clone(),
             shell: message.shell_id.clone(),
@@ -96,11 +104,15 @@ impl Shell {
             // A session can move while its shell still runs in the original location.
             location: shell.map(|shell| shell.location.directory.clone()).or_else(|| cx.directory.map(str::to_owned)),
             width: cx.content_width(),
+            printed: printed.is_some(),
+            printed_has_text: printed.is_some_and(|text| !text.trim().is_empty()),
         };
-        let printed = message.output.as_ref().map(|output| output.output.as_str());
-        if self.0.printed.borrow().as_deref() != printed {
-            *self.0.printed.borrow_mut() = printed.map(str::to_owned);
-        } else if self.0.props.borrow().as_ref() == Some(&props) {
+        // A folded row only needs the presence of output for its disclosure.
+        if self.0.props.borrow().as_ref() == Some(&props)
+            && (!self.0.row.expanded.get()
+                || self.0.displayed_printed.borrow().as_deref() == printed
+                || (!props.running && printed.is_some_and(|text| self.0.row.shows_result(&props.id, text))))
+        {
             return;
         }
         let background = props.background;
@@ -111,7 +123,7 @@ impl Shell {
             self.0.load(!background);
         }
         self.0.poll(background);
-        self.0.render();
+        self.0.render(printed);
     }
 }
 
@@ -152,7 +164,7 @@ impl Inner {
         let (shell, location) = {
             let props = self.props.borrow();
             let Some(props) = props.as_ref() else { return };
-            if !props.running && self.printed.borrow().is_some() {
+            if !props.running && props.printed {
                 return;
             }
             (props.shell.clone(), props.location.clone())
@@ -165,7 +177,7 @@ impl Inner {
                 let read = inner.read.borrow_mut().output.finish(pages);
                 // A poll of a running shell that read nothing shows nothing new.
                 if read.changed {
-                    inner.render();
+                    inner.render_current();
                 }
                 if read.again {
                     inner.load(true);
@@ -174,14 +186,36 @@ impl Inner {
         );
     }
 
-    fn render(&self) {
+    /// Borrow the mounted message for deferred reads and clicks. A replaced window may reuse the key.
+    fn render_current(&self) {
+        if !self.row.expanded.get() {
+            self.displayed_printed.take();
+        }
         let props = self.props.borrow();
         let Some(props) = props.as_ref() else { return };
+        self.data.read(|state| {
+            if let Some(SessionMessageInfo::Shell(message)) =
+                state.transcript(&self.session).and_then(|transcript| transcript.by_key(self.key))
+                && message.id.as_str() == props.id
+                && message.shell_id == props.shell
+            {
+                self.render(message.output.as_ref().map(|output| output.output.as_str()));
+            }
+        });
+    }
+
+    fn render(&self, printed: Option<&str>) {
+        let props = self.props.borrow();
+        let Some(props) = props.as_ref() else { return };
+        let expanded = self.row.expanded.get();
+        let cached = self.displayed_printed.borrow().as_deref() == printed;
+        if !expanded || !cached {
+            self.displayed_printed.take();
+        }
         let running = props.running || props.background;
-        let printed = self.printed.borrow();
         let read = self.read.borrow();
         let use_page = props.running || printed.is_none();
-        let output = read.output.display(printed.as_deref(), use_page, || self.row.expanded.get());
+        let output = read.output.display(printed, use_page, || self.row.expanded.get());
         let command = format!("{}{}", if running { "" } else { "$ " }, props.command);
         self.row.paint(Command {
             id: &props.id,
@@ -191,8 +225,14 @@ impl Inner {
             background: props.background,
             permission: false,
             has_pages: printed.is_none(),
-            output: &output,
+            output,
             error: props.error.as_deref(),
         });
+        // For finished plain output, Copy already owns every byte. Keep a separate raw snapshot only if
+        // the panel uses a live page or doesn't represent those exact bytes (ANSI stripping, blank output).
+        let separate = printed.filter(|text| expanded && (use_page || !self.row.shows_result(&props.id, text)));
+        if separate.is_none() || !cached {
+            self.displayed_printed.replace(separate.map(str::to_owned));
+        }
     }
 }

@@ -3,7 +3,7 @@
 mod accents;
 
 use opencode_api_types::js::is_whitespace;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 
 const NEG: f64 = f64::NEG_INFINITY;
@@ -19,6 +19,8 @@ struct Prepared {
     lower: Vec<u16>,
     bitflags: u32,
     next: Vec<usize>,
+    /// Number of runs in `next`, before a word search inserts extra boundaries.
+    beginnings: usize,
 }
 
 /// Prepared target strings kept across searches, as fuzzysort keeps `prepare`d targets, so a list searched on
@@ -57,6 +59,10 @@ impl<const N: usize> Targets<N> {
             })
             .collect();
         Self { strings, keys }
+    }
+
+    fn prepared(&self) -> impl Iterator<Item = [Option<&Prepared>; N]> {
+        self.keys.iter().map(|keys| keys.map(|key| key.map(|key| &self.strings[key as usize])))
     }
 }
 
@@ -125,9 +131,18 @@ pub fn go_prepared<const N: usize>(
     threshold: f64,
     limit: usize,
 ) -> Vec<usize> {
-    let strings = &targets.strings;
-    let prepared = targets.keys.iter().map(|keys| keys.map(|key| key.map(|key| &strings[key as usize])));
-    scan(search, prepared, score, threshold, limit)
+    scan(search, targets.prepared(), score, threshold, limit)
+}
+
+/// The same match admission as [`go_prepared`], in input order. Use this when the caller owns the ranking.
+pub fn matching_prepared<const N: usize>(
+    search: &str,
+    targets: &Targets<N>,
+    score: impl Fn(&[f64; N], f64, usize) -> f64,
+) -> Vec<usize> {
+    let mut matches = Vec::new();
+    for_each_match(search, targets.prepared(), score, 0.0, |index, _| matches.push(index));
+    matches
 }
 
 /// The keys a search reads: empty strings match nothing.
@@ -139,7 +154,7 @@ fn searchable<const N: usize>(keys: [Option<&str>; N]) -> [Option<&str>; N] {
 #[derive(Default)]
 struct Scratch {
     matched: Match,
-    /// The target's beginnings as a word search moves them.
+    /// Only the extra word starts for the current target, in ascending order.
     moved: Vec<usize>,
 }
 
@@ -158,12 +173,39 @@ fn scan<P: Borrow<Prepared>, const N: usize>(
     threshold: f64,
     limit: usize,
 ) -> Vec<usize> {
+    let mut heap = Vec::new();
+    for_each_match(search, targets, score, threshold, |index, total| {
+        if heap.len() < limit {
+            let leaf = heap.len();
+            heap.push((total, index));
+            sift(&mut heap, leaf);
+        } else if total > heap[0].0 {
+            heap[0] = (total, index);
+            sift(&mut heap, 0);
+        }
+    });
+    let mut out = vec![0; heap.len()];
+    for slot in out.iter_mut().rev() {
+        *slot = heap.swap_remove(0).1;
+        if !heap.is_empty() {
+            sift(&mut heap, 0);
+        }
+    }
+    out
+}
+
+fn for_each_match<P: Borrow<Prepared>, const N: usize>(
+    search: &str,
+    targets: impl Iterator<Item = [Option<P>; N]>,
+    score: impl Fn(&[f64; N], f64, usize) -> f64,
+    threshold: f64,
+    mut found: impl FnMut(usize, f64),
+) {
     if search.is_empty() {
-        return Vec::new();
+        return;
     }
     let search = prepare_search(search);
     let threshold = denormalize(threshold);
-    let mut heap = Vec::new();
     let mut partial = vec![NEG; search.spaces.len()];
     let mut best = vec![NEG; search.spaces.len()];
     let mut scratch = Scratch::default();
@@ -223,23 +265,8 @@ fn scan<P: Borrow<Prepared>, const N: usize>(
         if total < threshold {
             continue;
         }
-        if heap.len() < limit {
-            let leaf = heap.len();
-            heap.push((total, index));
-            sift(&mut heap, leaf);
-        } else if total > heap[0].0 {
-            heap[0] = (total, index);
-            sift(&mut heap, 0);
-        }
+        found(index, total);
     }
-    let mut out = vec![0; heap.len()];
-    for slot in out.iter_mut().rev() {
-        *slot = heap.swap_remove(0).1;
-        if !heap.is_empty() {
-            sift(&mut heap, 0);
-        }
-    }
-    out
 }
 
 fn normalize(score: f64) -> f64 {
@@ -271,19 +298,21 @@ fn lower_info(folded: &str) -> (Vec<u16>, u32, bool) {
     let mut bitflags = 0u32;
     let mut space = false;
     for &code in &lower {
-        if code == 32 {
-            space = true;
-            continue;
-        }
-        let bit = match code {
-            97..=122 => code - 97,
-            48..=57 => 26,
-            0..=127 => 30,
-            _ => 31,
-        };
-        bitflags |= 1 << bit;
+        space |= code == 32;
+        bitflags |= flag(code);
     }
     (lower, bitflags, space)
+}
+
+fn flag(code: u16) -> u32 {
+    let bit = match code {
+        32 => return 0,
+        97..=122 => code - 97,
+        48..=57 => 26,
+        0..=127 => 30,
+        _ => 31,
+    };
+    1 << bit
 }
 
 fn prepare_search(search: &str) -> Search {
@@ -304,29 +333,72 @@ fn prepare_search(search: &str) -> Search {
 }
 
 fn prepare(target: &str) -> Prepared {
-    let folded = remove_accents(target);
-    let (lower, bitflags, _) = lower_info(&folded);
+    let folded = match remove_accents(target) {
+        // A borrowed result is ASCII. Paths and command names need no intermediate lowercase String or UTF-16 pass.
+        Cow::Borrowed(ascii) => return prepare_ascii(ascii),
+        Cow::Owned(folded) => folded,
+    };
+    prepare_folded(&folded)
+}
 
-    // Beginnings use UTF-16 positions before lowercasing. Each new boundary ends the previous run.
-    let mut next = Vec::with_capacity(lower.len());
-    let (mut was_upper, mut was_alnum) = (false, false);
+fn prepare_ascii(target: &str) -> Prepared {
+    let mut lower = Vec::with_capacity(target.len());
+    let mut bitflags = 0;
+    let mut next = Beginnings::new(target.len());
+    for (index, byte) in target.bytes().enumerate() {
+        let code = u16::from(byte.to_ascii_lowercase());
+        lower.push(code);
+        bitflags |= flag(code);
+        next.add(index, u16::from(byte));
+    }
+    let (next, beginnings) = next.finish(target.len());
+    Prepared { lower, bitflags, next, beginnings }
+}
+
+fn prepare_folded(folded: &str) -> Prepared {
+    let (lower, bitflags, _) = lower_info(folded);
+    let mut next = Beginnings::new(lower.len());
     let mut len = 0;
     for (i, code) in folded.encode_utf16().enumerate() {
-        let upper = (65..=90).contains(&code);
-        let alnum = upper || (97..=122).contains(&code) || (48..=57).contains(&code);
-        if upper && !was_upper || !was_alnum || !alnum {
-            next.resize(i, i);
-        }
-        was_upper = upper;
-        was_alnum = alnum;
+        next.add(i, code);
         len = i + 1;
     }
-    next.resize(len, len);
-    Prepared { lower, bitflags, next }
+    let (next, beginnings) = next.finish(len);
+    Prepared { lower, bitflags, next, beginnings }
+}
+
+/// Beginnings use UTF-16 positions before lowercasing. Each new boundary ends the previous run.
+struct Beginnings {
+    next: Vec<usize>,
+    runs: usize,
+    was_upper: bool,
+    was_alnum: bool,
+}
+
+impl Beginnings {
+    fn new(capacity: usize) -> Self {
+        Self { next: Vec::with_capacity(capacity), runs: 0, was_upper: false, was_alnum: false }
+    }
+
+    fn add(&mut self, index: usize, code: u16) {
+        let upper = (65..=90).contains(&code);
+        let alnum = upper || (97..=122).contains(&code) || (48..=57).contains(&code);
+        if upper && !self.was_upper || !self.was_alnum || !alnum {
+            self.runs += usize::from(index != 0);
+            self.next.resize(index, index);
+        }
+        self.was_upper = upper;
+        self.was_alnum = alnum;
+    }
+
+    fn finish(mut self, len: usize) -> (Vec<usize>, usize) {
+        self.next.resize(len, len);
+        (self.next, self.runs + usize::from(len != 0))
+    }
 }
 
 /// `remove_accents`: Latin letters decomposed, and the marks U+0300 to U+036F dropped.
-fn remove_accents(text: &str) -> std::borrow::Cow<'_, str> {
+fn remove_accents(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return text.into();
     }
@@ -347,8 +419,29 @@ fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     (from..haystack.len().saturating_sub(needle.len() - 1)).find(|&i| haystack[i..].starts_with(needle))
 }
 
+fn next_beginning(original: &[usize], moved: &[usize], index: usize) -> usize {
+    let original = original[index];
+    let extra = match moved {
+        [] => None,
+        [only] => (*only > index).then_some(*only),
+        several => several.get(several.partition_point(|&at| at <= index)).copied(),
+    };
+    extra.map_or(original, |at| original.min(at))
+}
+
+fn move_beginning(original: &[usize], moved: &mut Vec<usize>, beginning: usize) {
+    if original[beginning - 1] != beginning
+        && let Err(at) = moved.binary_search(&beginning)
+    {
+        moved.insert(at, beginning);
+    }
+}
+
 // `algorithm`: the score of one search against one target, or `None`. Leaves the match indexes in `matched.best`.
-fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) -> Option<f64> {
+fn single(search: &[u16], target: &Prepared, moved: &[usize], matched: &mut Match) -> Option<f64> {
+    let codes = &target.lower;
+    let next_len = target.next.len();
+    let next = |index| next_beginning(&target.next, moved, index);
     let search_len = search.len();
     let target_len = codes.len();
     if search_len == 0 || target_len == 0 {
@@ -373,7 +466,7 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
     }
     let mut success = false;
     search_i = 0;
-    target_i = if simple[0] == 0 { 0 } else { next[simple[0] - 1] };
+    target_i = if simple[0] == 0 { 0 } else { next(simple[0] - 1) };
     let mut backtracks = 0;
     if target_i != target_len {
         loop {
@@ -387,7 +480,7 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
                 }
                 search_i -= 1;
                 let last = strict.pop().expect("a match to undo");
-                target_i = next[last];
+                target_i = next(last);
             } else if search[search_i] == codes[target_i] {
                 strict.push(target_i);
                 search_i += 1;
@@ -397,21 +490,21 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
                 }
                 target_i += 1;
             } else {
-                target_i = next[target_i];
+                target_i = next(target_i);
             }
         }
     }
     let mut substring = if search_len <= 1 { None } else { find(codes, search, simple[0]) };
-    let mut substring_beginning = substring.is_some_and(|i| i == 0 || next[i - 1] == i);
+    let mut substring_beginning = substring.is_some_and(|i| i == 0 || next(i - 1) == i);
     if let Some(found) = substring.filter(|_| !substring_beginning) {
         let mut i = 0;
-        while i < next.len() {
+        while i < next_len {
             if i > found && (0..search_len).all(|s| codes.get(i + s) == Some(&search[s])) {
                 substring = Some(i);
                 substring_beginning = true;
                 break;
             }
-            i = next[i];
+            i = next(i);
         }
     }
     let is_substring = substring.is_some();
@@ -432,12 +525,17 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
         if !success {
             score *= 1000.0;
         } else {
-            let mut unique = 1;
-            let mut i = next[0];
-            while i < target_len {
-                unique += 1;
-                i = next[i];
-            }
+            let unique = if next_len == target_len {
+                target.beginnings + moved.len()
+            } else {
+                // Beginnings use the original encoding, but matching uses lowercase positions.
+                let (mut unique, mut i) = (1, next(0));
+                while i < target_len {
+                    unique += 1;
+                    i = next(i);
+                }
+                unique
+            };
             if unique > 24 {
                 score *= (unique - 24) as f64 * 10.0;
             }
@@ -470,36 +568,23 @@ fn single(search: &[u16], codes: &[u16], next: &[usize], matched: &mut Match) ->
 
 fn algorithm(search: &Search, target: &Prepared, partial: &mut [f64], scratch: &mut Scratch) -> Option<f64> {
     if !search.contains_space {
-        return single(&search.lower, &target.lower, &target.next, &mut scratch.matched);
+        return single(&search.lower, target, &[], &mut scratch.matched);
     }
-    // A word search combines partial matches across keys. Move the target's beginnings past
-    // contiguous words on a scratch copy, leaving prepared and cached targets intact.
+    // A contiguous match splits a run just after the word. The next start is the nearer of
+    // the original boundary and the extra one, so there is no need to copy any original runs.
     let Scratch { matched, moved } = scratch;
+    moved.clear();
     let mut score = 0.0;
     let mut first_seen = 0usize;
     let count = search.spaces.len();
-    let mut copied = false;
     let mut any = false;
     for (i, word) in search.spaces.iter().enumerate() {
         partial[i] = NEG;
-        let next = if copied { moved.as_slice() } else { target.next.as_slice() };
-        let Some(result) = single(word, &target.lower, next, matched) else { continue };
+        let Some(result) = single(word, target, moved, matched) else { continue };
         any = true;
         let indexes = &matched.best;
         if i != count - 1 && indexes.windows(2).all(|pair| pair[1] - pair[0] == 1) {
-            let beginning = indexes[indexes.len() - 1] + 1;
-            if !copied {
-                moved.clear();
-                moved.extend_from_slice(&target.next);
-                copied = true;
-            }
-            let replace = moved[beginning - 1];
-            for at in (0..beginning).rev() {
-                if moved[at] != replace {
-                    break;
-                }
-                moved[at] = beginning;
-            }
+            move_beginning(&target.next, moved, indexes[indexes.len() - 1] + 1);
         }
         score += result / count as f64;
         partial[i] = result / count as f64;
@@ -511,7 +596,7 @@ fn algorithm(search: &Search, target: &Prepared, partial: &mut [f64], scratch: &
     if !any {
         return None;
     }
-    if let Some(whole) = single(&search.lower, &target.lower, &target.next, matched).filter(|whole| *whole > score) {
+    if let Some(whole) = single(&search.lower, target, &[], matched).filter(|whole| *whole > score) {
         partial.fill(whole / count as f64);
         return Some(whole);
     }
@@ -543,6 +628,51 @@ fn sift(heap: &mut [(f64, usize)], mut slot: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_preparation_preserves_lowercase_flags_and_word_boundaries() {
+        let check = |text: &str| {
+            let Prepared { lower, bitflags, next, beginnings } = prepare(text);
+            let previous = prepare_folded(text);
+            assert_eq!(lower, previous.lower, "{text:?}");
+            assert_eq!(bitflags, previous.bitflags, "{text:?}");
+            assert_eq!(next, previous.next, "{text:?}");
+            assert_eq!(
+                beginnings,
+                usize::from(!next.is_empty()) + next.windows(2).filter(|run| run[0] != run[1]).count()
+            );
+        };
+        for a in 0..128 {
+            for b in 0..128 {
+                check(str::from_utf8(&[a, b]).unwrap());
+            }
+        }
+        check("");
+        check("/ChangeModel command_list/ABC001.rs:99");
+        check(&"SessionName_12 ".repeat(1024));
+    }
+
+    #[test]
+    fn moved_beginnings_split_runs_without_a_copy() {
+        // Includes repeat starts, original boundaries and an earlier split after a later one.
+        let original = [5, 5, 5, 5, 5, 12, 12, 12, 12, 12, 12, 12];
+        let mut dense = original;
+        let mut moved = Vec::new();
+        for beginning in [9, 3, 7, 9, 1, 4, 5, 12] {
+            let replace = dense[beginning - 1];
+            for at in (0..beginning).rev() {
+                if dense[at] != replace {
+                    break;
+                }
+                dense[at] = beginning;
+            }
+            move_beginning(&original, &mut moved, beginning);
+            for (index, expected) in dense.into_iter().enumerate() {
+                assert_eq!(next_beginning(&original, &moved, index), expected);
+            }
+            assert_eq!(2 + moved.len(), 1 + dense.windows(2).filter(|run| run[0] != run[1]).count());
+        }
+    }
 
     #[test]
     fn accents_fold_before_matching_as_remove_accents_does() {
@@ -601,5 +731,27 @@ mod tests {
         // Strings the last search did not see are dropped.
         go_cached(&mut cache, "s", &targets[..1], keys, score, 0.0);
         assert_eq!(cache.prepared.len(), 3);
+    }
+
+    #[test]
+    fn unranked_prepared_matches_share_admission_with_ranked_results() {
+        let rows = [
+            ["GPT 6.3A", "OpenCode", "gpt-6.3-a"],
+            ["Alpha Light", "Éclair AI", "alpha/light"],
+            ["Alpha-light", "opencode", "provider/alpha-light"],
+            ["ΑΛΦΑ / 小模型", "Other", "alpha"],
+            ["Alpha-light", "opencode", "provider/alpha-light"],
+        ];
+        let targets = Targets::new(&rows, |row| row.map(Some));
+        for query in ["", "a", "al", "light", "ALPHA light", "eclair", "αλφα", "小模型", "/alpha", "nothing"] {
+            for key in [None, Some(0), Some(1), Some(2)] {
+                let score = |keys: &[f64; 3], total: f64, index| {
+                    if index == 2 { 0.0 } else { key.map_or(total, |key| keys[key]) }
+                };
+                let mut ranked = go_prepared(query, &targets, score, 0.0, usize::MAX);
+                ranked.sort_unstable();
+                assert_eq!(matching_prepared(query, &targets, score), ranked, "{query:?} {key:?}");
+            }
+        }
     }
 }

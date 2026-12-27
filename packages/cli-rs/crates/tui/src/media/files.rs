@@ -13,16 +13,17 @@ use futures_util::future::{BoxFuture, Shared};
 use opencode_api::calls;
 use opencode_api::client::{Call, Client};
 use opencode_api::generated::{
-    ExperimentalMediaGetInput, FileReadInput, LocationQueryInput, MediaHash, SessionID, SessionMessageGetInput,
-    SessionMessageID,
+    ExperimentalMediaGetInput, FileReadInput, LocationQueryInput, MediaHash, SessionID,
+    SessionMessageAssistantContentItem, SessionMessageGetInput, SessionMessageID, SessionMessageInfo,
 };
 use opencode_plugin::image::Pixels;
-use opencode_ui::prompt_input::attach::data_uri;
+use opencode_ui::{prompt_input::attach::data_uri, tool_info::tool_display_content};
 
 use tokio::io::AsyncWriteExt;
 
 use super::model::{
-    MEDIA_EXTENSIONS, MediaItem, lazy, location_path, media_hash, media_mime, message_media, percent_decode,
+    MEDIA_EXTENSIONS, MediaItem, MediaKind, attachment_uri, display_tool_file, lazy, location_path, media_hash,
+    media_kind, media_mime, percent_decode, visible_files,
 };
 use opencode_util::path::Flavor;
 
@@ -263,9 +264,14 @@ async fn open(
 
 /// The extension of the item's file in the media files.
 fn extension(item: &MediaItem) -> &'static str {
+    extension_for(&item.mime, item.path.as_deref().or(item.name.as_deref()))
+}
+
+fn extension_for(mime: &str, name: Option<&str>) -> &'static str {
     let find = |mime: &str| MEDIA_EXTENSIONS.iter().find(|(_, known)| *known == mime).map(|(extension, _)| *extension);
-    let named = item.path.as_deref().or(item.name.as_deref()).unwrap_or_default();
-    find(&item.mime.to_lowercase()).or_else(|| media_mime(named, Flavor::NATIVE).and_then(find)).unwrap_or(".mp4")
+    find(&mime.to_lowercase())
+        .or_else(|| name.and_then(|name| media_mime(name, Flavor::NATIVE)).and_then(find))
+        .unwrap_or(".mp4")
 }
 
 /// A [`lazy`] item as its file in the media files, unless the file it was read from is here: from there, or from its
@@ -307,12 +313,10 @@ async fn read_message(sources: &Sources, session: &str, message: &str) -> Result
                 let read = async move {
                     let message = client.session_message_get(&input).await.map_err(|error| error.to_string())?;
                     blocking(move || {
-                        for item in message_media(&message, None, false) {
-                            if let Some(bytes) = item.uri.starts_with("data:").then(|| data_uri(&item.uri)).flatten() {
-                                files.write(&bytes, extension(&item)).map_err(|error| error.to_string())?;
-                            }
-                        }
-                        Ok(())
+                        save_inline(&message, |bytes, extension| {
+                            files.write(bytes, extension).map_err(|error| error.to_string())?;
+                            Ok(())
+                        })
                     })
                     .await
                 };
@@ -336,6 +340,50 @@ async fn read_message(sources: &Sources, session: &str, message: &str) -> Result
             .retain(|(_, _, cached)| !cached.ptr_eq(&read));
     }
     result
+}
+
+/// Inline recovery needs only the encoded input, not the gallery's owned items. Decode and save
+/// each admitted file before visiting the next, borrowing all the encoded bytes from the message.
+fn save_inline(
+    message: &SessionMessageInfo,
+    mut save: impl FnMut(&[u8], &'static str) -> Result<(), String>,
+) -> Result<(), String> {
+    match message {
+        SessionMessageInfo::User(user) => {
+            for (_, file) in visible_files(user.files.as_deref().unwrap_or_default()) {
+                let name = file.name.as_deref();
+                if media_kind(&file.mime, name) == MediaKind::Other || media_hash(&file.data.0).is_some() {
+                    continue;
+                }
+                let bytes = if file.mime.contains(',') {
+                    // Preserve the URI parser's behavior for a noncanonical MIME value, too.
+                    data_uri(&attachment_uri(file))
+                } else {
+                    base64::engine::general_purpose::STANDARD.decode(file.data.0.trim()).ok()
+                };
+                if let Some(bytes) = bytes {
+                    save(&bytes, extension_for(&file.mime, name))?;
+                }
+            }
+        }
+        SessionMessageInfo::Assistant(assistant) => {
+            for part in &assistant.content {
+                let SessionMessageAssistantContentItem::Tool(tool) = part else { continue };
+                for file in tool_display_content(&tool.state).iter().filter_map(display_tool_file) {
+                    let name = file.name.as_ref().and_then(Option::as_deref);
+                    if file.uri.starts_with("data:")
+                        && media_kind(&file.mime, name) != MediaKind::Other
+                        && let Some(bytes) = data_uri(&file.uri)
+                    {
+                        save(&bytes, extension_for(&file.mime, name))?;
+                    }
+                }
+            }
+        }
+        // Generated-image notices point to files, not inline payloads.
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Streams the reply to `call` into the media files, without holding it in memory: under `hash`, else under the URL and

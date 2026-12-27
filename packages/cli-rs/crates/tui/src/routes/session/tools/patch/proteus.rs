@@ -10,8 +10,9 @@ use super::{
     targets,
 };
 use crate::dialogs::open::truncate_file_path;
+use crate::features::terminal_text::strip_ansi;
 use crate::prelude::*;
-use crate::routes::session::tools::output::{clean, one_line};
+use crate::routes::session::tools::output::one_line;
 
 pub(super) fn input<'a>(props: &Props<'a>) -> Option<&'a str> {
     if let SessionMessageAssistantToolState::Streaming(state) = &props.part.state {
@@ -62,58 +63,82 @@ impl Change {
 
 fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
     let mut files: Vec<Change> = vec![];
-    for line in raw.lines() {
+    let mut lines = raw.lines();
+    // The iterator at the last file header's end borrows its body from the
+    // original patch. Synthesizing local hunk headers needs no staging String.
+    let mut body = lines.clone();
+    let mut count = 0;
+    let mut unified = None;
+    while let Some(line) = lines.next() {
         if line == "*** End Patch" {
             break;
         }
         if let Some((op, path)) = header(line) {
+            if open {
+                if unified == Some(false)
+                    && let Some(file) = files.last_mut()
+                {
+                    render_patch_body(file, body.take(count));
+                }
+                body = lines.clone();
+                count = 0;
+                unified = None;
+            }
             files.push(Change { path: path.to_owned(), operation: op, ..Change::default() });
         } else if let Some(file) = files.last_mut() {
+            count += usize::from(open && unified != Some(true));
             if let Some(to) = line.strip_prefix("*** Move to: ") {
                 file.path.push_str(" → ");
                 file.path.push_str(to.trim());
             } else if !matches!(line, "*** End of File" | "*** Begin Patch") {
-                file.line(line, open);
+                // Absolute hunks already have display headers. Keep the existing one-pass construction.
+                let copy = open && *unified.get_or_insert_with(|| line.starts_with("@@ -"));
+                file.line(line, copy);
             }
         }
     }
-    for file in &mut files {
-        if file.text.is_empty() || file.text.starts_with("@@ -") {
-            continue;
-        }
-        // The Codex patch grammar anchors updates by context and includes no
-        // absolute line positions. Label the numbers as local to each fragment.
-        file.relative = file.operation != "+";
-        let body = std::mem::take(&mut file.text);
-        let mut lines = body.lines().peekable();
-        let mut hunk_header = String::new();
-        while lines.peek().is_some() {
-            let mut label = "";
-            while let Some(l) = lines.next_if(|s| s.starts_with("@@")) {
-                if l.len() > 2 {
-                    label = &l[2..];
-                }
-            }
-            let start = file.text.len();
-            let (mut old, mut new) = (0, 0);
-            while let Some(l) = lines.next_if(|s| !s.starts_with("@@")) {
-                old += usize::from(!l.starts_with('+'));
-                new += usize::from(!l.starts_with('-'));
-                if !l.starts_with(['+', '-', ' ']) {
-                    file.text.push(' ');
-                }
-                file.text.push_str(l);
-                file.text.push('\n');
-            }
-            if file.text.len() != start {
-                hunk_header.clear();
-                let _ =
-                    writeln!(hunk_header, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
-                file.text.insert_str(start, &hunk_header);
-            }
-        }
+    if unified == Some(false)
+        && let Some(file) = files.last_mut()
+    {
+        render_patch_body(file, body.take(count));
     }
     files
+}
+
+fn render_patch_body<'a>(file: &mut Change, lines: impl Iterator<Item = &'a str>) {
+    // Codex patch hunks have no absolute positions. Preserve the old local
+    // headers, including normalizing the CR of a line's second pass.
+    file.relative = file.operation != "+";
+    let mut lines = lines
+        .filter(|line| !matches!(*line, "*** End of File" | "*** Begin Patch") && !line.starts_with("*** Move to: "))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .peekable();
+    let mut hunk_header = String::new();
+    while lines.peek().is_some() {
+        let mut label = "";
+        while let Some(l) = lines.next_if(|s| s.starts_with("@@")) {
+            if l.len() > 2 {
+                label = &l[2..];
+            }
+        }
+        let start = file.text.len();
+        let (mut old, mut new) = (0, 0);
+        while let Some(l) = lines.next_if(|s| !s.starts_with("@@")) {
+            old += usize::from(!l.starts_with('+'));
+            new += usize::from(!l.starts_with('-'));
+            if !l.starts_with(['+', '-', ' ']) {
+                file.text.push(' ');
+            }
+            file.text.push_str(l);
+            file.text.push('\n');
+        }
+        if file.text.len() != start {
+            hunk_header.clear();
+            let _ =
+                writeln!(hunk_header, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
+            file.text.insert_str(start, &hunk_header);
+        }
+    }
 }
 
 fn parse_git(raw: &str, open: bool) -> Vec<Change> {
@@ -279,7 +304,7 @@ impl<'a> Source<'a> {
             _ => None,
         };
         if let Some(path) = path {
-            let path = format_path(cx, Some(&clean(path)));
+            let path = format_path(cx, Some(&strip_ansi(path)));
             let budget = width.saturating_sub(title.len() + 1);
             if budget > 0 {
                 title.push(' ');
@@ -407,7 +432,7 @@ fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: 
     let toggle = cx.toggles.switch();
     toggle.key(format!("{} {index} {}", shown.id, file.path));
     let arrow = Text::new(cx.app, "").width(1).selectable(false);
-    let path = format_path(cx, Some(&clean(&file.path)));
+    let path = format_path(cx, Some(&strip_ansi(&file.path)));
     let label = if file.operation.is_empty() { path } else { format!("{} {path}", file.operation) };
     let name = Text::new(cx.app, label).min_width(0).grow(1.).wrap(WrapMode::None).selectable(false).truncate(true);
     let count =

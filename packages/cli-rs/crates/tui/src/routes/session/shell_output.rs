@@ -1,15 +1,16 @@
 //! Shell page retention and command previews shared by messages, tools and automation cards.
 
+mod retained;
+
 use std::borrow::Cow;
 
 use opencode_api::client::Client;
 use opencode_api::generated::{LocationQueryInput, ShellID, ShellOutputInput};
-use opencode_util::text_boundary;
 use opentui::input::strip_ansi_sequences;
 use unicode_width::UnicodeWidthChar;
 
-/// Output retention and request limit, in UTF-16 code units.
-const LIMIT: usize = 1024 * 1024;
+use self::retained::{LIMIT, Tail};
+
 /// Publish progress between bounded batches if a busy shell keeps growing while it drains.
 const DRAIN_PAGE_BUDGET: usize = 4;
 
@@ -17,9 +18,7 @@ const DRAIN_PAGE_BUDGET: usize = 4;
 /// text.
 #[derive(Default)]
 pub(crate) struct Output {
-    text: String,
-    /// UTF-16 length of the stripped text. Appending a page need not rescan the retained tail.
-    units: usize,
+    tail: Tail,
     truncated: bool,
     cursor: i64,
     reading: Reading,
@@ -57,7 +56,8 @@ impl Output {
         use_page: bool,
         expanded: impl FnOnce() -> bool,
     ) -> Cow<'a, str> {
-        let text = if use_page && !self.text.is_empty() { &self.text } else { printed.unwrap_or_default() };
+        let live = self.tail.as_str();
+        let text = if use_page && !live.is_empty() { live } else { printed.unwrap_or_default() };
         if use_page && self.truncated && expanded() {
             Cow::Owned(format!("[Начало вывода пропущено]\n{text}"))
         } else {
@@ -124,56 +124,19 @@ impl Output {
 
     /// Appends the finished read.
     pub(crate) fn finish(&mut self, Pages { chunks, cursor, skipped, more }: Pages) -> Finished {
-        let mut changed = skipped && (!self.truncated || !self.text.is_empty());
+        let mut changed = skipped && (!self.truncated || !self.tail.as_str().is_empty());
         if skipped {
-            self.text.clear();
-            self.units = 0;
+            self.tail.clear();
         }
         for chunk in chunks {
             // The retained tail has already been stripped: a new page cannot continue an escape from it.
-            let chunk = strip_ansi_sequences(&chunk);
+            let chunk =
+                if crate::features::terminal_text::has_ansi(&chunk) { strip_ansi_sequences(&chunk) } else { chunk };
             if chunk.is_empty() {
                 continue;
             }
             changed = true;
-            let units = chunk.encode_utf16().take(LIMIT + 1).count();
-            if units == LIMIT {
-                // The page fits exactly. Only discarding earlier text counts as clipping.
-                self.truncated |= !self.text.is_empty();
-                self.text = chunk;
-                // Stripping ANSI can leave a much larger allocation than the visible page.
-                self.text.shrink_to(LIMIT * 3);
-                self.units = LIMIT;
-                continue;
-            }
-            if units > LIMIT {
-                self.truncated = true;
-                self.text = text_boundary::tail(&chunk, LIMIT).to_owned();
-                self.units = self.text.encode_utf16().count();
-                continue;
-            }
-            self.units += units;
-            if self.units > LIMIT {
-                self.truncated = true;
-                // Drop whole scalars even when the cut would bisect a surrogate pair.
-                let mut cut = 0;
-                for ch in self.text.chars() {
-                    cut += ch.len_utf8();
-                    self.units -= ch.len_utf16();
-                    if self.units <= LIMIT {
-                        break;
-                    }
-                }
-                self.text.drain(..cut);
-            }
-            let capacity = self.text.capacity();
-            let needed = self.text.len() + chunk.len();
-            if needed > capacity {
-                // Grow amortized, without reserving past the maximum UTF-8 bytes in the UTF-16 budget.
-                let target = needed.max((capacity * 2).min(LIMIT * 3));
-                self.text.reserve_exact(target - self.text.len());
-            }
-            self.text.push_str(&chunk);
+            self.truncated |= self.tail.push(chunk);
         }
         self.truncated |= skipped;
         self.cursor = cursor;
@@ -190,7 +153,7 @@ pub struct Collapsed {
 
 pub fn collapse_shell_output(input: &str, output: &str, max_lines: usize, max_chars: usize) -> Collapsed {
     if input.is_empty() {
-        let (output, overflow) = tail_preview(output, max_lines, max_chars);
+        let (output, overflow) = PreviewLines::new(output).tail(max_lines, max_chars);
         return Collapsed { input: String::new(), output, overflow };
     }
     let line_chars = (max_chars / max_lines.max(1)).max(1);
@@ -200,12 +163,8 @@ pub fn collapse_shell_output(input: &str, output: &str, max_lines: usize, max_ch
     }
     let lines = max_lines.saturating_sub(command_lines + 1).max(1);
     let chars = max_chars.saturating_sub(command.chars().count() + 2).max(1);
-    let (output, overflow) = tail_preview(output, lines, chars);
+    let (output, overflow) = PreviewLines::new(output).tail(lines, chars);
     Collapsed { input: command, output, overflow: command_overflow || overflow }
-}
-
-fn newlines(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
-    text.bytes().enumerate().filter_map(|(at, byte)| (byte == b'\n').then_some(at))
 }
 
 /// `collapseToolOutput`: the first `max_lines` lines and `max_chars` characters, and whether it cut.
@@ -298,24 +257,41 @@ fn command_fit(
     (overflow.map(|end| if width >= line_width { last } else { end }), lines)
 }
 
-/// `collapseTail`: `(N earlier lines)` and the last lines that fit.
-pub(crate) fn collapse_tail(output: &str, max_lines: usize, max_chars: usize) -> String {
-    tail_preview(output, max_lines, max_chars).0
+/// A borrowed output with its line count, shared by the heading and preview.
+pub(crate) struct PreviewLines<'a> {
+    output: &'a str,
+    newlines: usize,
 }
 
-fn tail_preview(output: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
-    // The label needs the exact newline count; find the tail's start on that same pass.
-    let mut start = 0;
-    let mut lines = 1;
-    for (i, at) in newlines(output).rev().enumerate() {
-        lines += 1;
-        if max_lines >= 2 && i == max_lines - 2 {
-            start = at + 1;
-        }
+impl<'a> PreviewLines<'a> {
+    pub(crate) fn new(output: &'a str) -> Self {
+        Self { output, newlines: memchr::memchr_iter(b'\n', output.as_bytes()).count() }
     }
+
+    pub(crate) fn as_str(&self) -> &'a str {
+        self.output
+    }
+
+    /// The same line count as `str::lines`, which does not show the final empty line.
+    pub(crate) fn count(&self) -> usize {
+        self.newlines + usize::from(!self.output.is_empty() && !self.output.ends_with('\n'))
+    }
+
+    /// `collapseTail`: `(N earlier lines)` and the last lines that fit.
+    pub(crate) fn tail(&self, max_lines: usize, max_chars: usize) -> (String, bool) {
+        tail_preview(self.output, self.newlines + 1, max_lines, max_chars)
+    }
+}
+
+fn tail_preview(output: &str, lines: usize, max_lines: usize, max_chars: usize) -> (String, bool) {
     if lines <= max_lines && output.chars().nth(max_chars).is_none() {
         return (output.to_owned(), false);
     }
+    let start = if max_lines >= 2 && lines >= max_lines {
+        memchr::memrchr_iter(b'\n', output.as_bytes()).nth(max_lines - 2).map_or(0, |at| at + 1)
+    } else {
+        0
+    };
     let preview = &output[start..];
     let omitted = lines.saturating_sub(max_lines.saturating_sub(1));
     const EARLIER_OUTPUT: &str = "(earlier output)";
@@ -328,7 +304,8 @@ fn tail_preview(output: &str, max_lines: usize, max_chars: usize) -> (String, bo
         return (label, true);
     }
     let fits = |label: &str| {
-        max_chars.checked_sub(label.chars().count() + 1)
+        max_chars
+            .checked_sub(label.chars().count() + 1)
             .is_some_and(|remaining| preview.chars().nth(remaining).is_none())
     };
     // The character budget can remove additional lines or part of a line.
@@ -347,6 +324,7 @@ fn tail_preview(output: &str, max_lines: usize, max_chars: usize) -> (String, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencode_util::text_boundary;
 
     #[test]
     fn only_active_clipped_pages_show_the_note_even_while_falling_back_to_printed_text() {
@@ -357,6 +335,16 @@ mod tests {
         assert_eq!(out.display(Some("old"), true, || false), "live");
         assert_eq!(out.display(Some("old"), false, || unreachable!()), "old");
         assert_eq!(out.display(None, false, || unreachable!()), "");
+    }
+
+    #[test]
+    fn preview_line_count_and_tail_keep_their_distinct_trailing_newline_rules() {
+        let output = PreviewLines::new("a\r\nb\nc\n");
+        assert_eq!(output.count(), 3);
+        assert_eq!(output.tail(2, 100), ("(3 earlier lines)\n".into(), true));
+        assert_eq!(output.tail(3, 100), ("(2 earlier lines)\nc\n".into(), true));
+        assert_eq!(output.tail(4, 100), ("a\r\nb\nc\n".into(), false));
+        assert_eq!(PreviewLines::new("").count(), 0);
     }
 
     #[tokio::test]
@@ -398,17 +386,17 @@ mod tests {
 
         let first = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
         assert!(output.finish(first).again);
-        assert_eq!(output.text, "1234");
+        assert_eq!(output.tail.as_str(), "1234");
         assert_eq!(*transport.0.lock().unwrap(), [0, 1, 2, 3]);
 
         let second = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
         assert!(output.finish(second).again);
-        assert_eq!(output.text, "12345678");
+        assert_eq!(output.tail.as_str(), "12345678");
         assert_eq!(*transport.0.lock().unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
 
         let last = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
         assert!(!output.finish(last).again);
-        assert_eq!(output.text, "123456789");
+        assert_eq!(output.tail.as_str(), "123456789");
         assert_eq!(output.cursor, 9);
         assert!(!output.truncated);
     }
@@ -419,16 +407,16 @@ mod tests {
         out.finish(Pages { chunks: vec!["before🌊".into()], cursor: 8, skipped: false, more: false });
         out.finish(Pages { chunks: vec!["after".into()], cursor: 50, skipped: true, more: false });
         assert_eq!(out.display(None, true, || true), "[Начало вывода пропущено]\nafter");
-        assert_eq!(out.units, 5);
+        assert_eq!(out.tail.units(), 5);
 
         let change = out.finish(Pages { chunks: vec![], cursor: 100, skipped: true, more: true });
         assert!(change.changed && change.again);
-        assert!(out.text.is_empty());
-        assert_eq!(out.units, 0);
+        assert!(out.tail.as_str().is_empty());
+        assert_eq!(out.tail.units(), 0);
         assert_eq!(out.cursor, 100);
         out.finish(Pages { chunks: vec!["next🌊".into()], cursor: 106, skipped: false, more: false });
-        assert_eq!(out.text, "next🌊");
-        assert_eq!(out.units, 6);
+        assert_eq!(out.tail.as_str(), "next🌊");
+        assert_eq!(out.tail.units(), 6);
     }
 
     // `tput sgr0` resets the character set before the SGR reset; neither sequence produces text.
@@ -436,7 +424,7 @@ mod tests {
     fn the_output_drops_a_charset_reset() {
         let mut output = Output::default();
         output.finish(Pages { chunks: vec!["ok\u{1b}(B\u{1b}[mdone".into()], cursor: 1, skipped: false, more: false });
-        assert_eq!(output.text, "okdone");
+        assert_eq!(output.tail.as_str(), "okdone");
     }
 
     // The cap falls between the emoji's surrogate halves.
@@ -446,11 +434,11 @@ mod tests {
         let mut output = Output::default();
         output.finish(Pages { chunks: vec!["😀".into(), rest.clone()], cursor: 1, skipped: false, more: false });
         assert!(output.truncated);
-        assert_eq!(output.text, rest);
-        assert_eq!(output.units, LIMIT - 1);
+        assert_eq!(output.tail.as_str(), rest);
+        assert_eq!(output.tail.units(), LIMIT - 1);
         output.finish(Pages { chunks: vec!["ß".into(), "😀".into()], cursor: 2, skipped: false, more: false });
-        assert_eq!(output.units, LIMIT);
-        assert_eq!(output.text, format!("{}ß😀", &rest[2..]));
+        assert_eq!(output.tail.units(), LIMIT);
+        assert_eq!(output.tail.as_str(), format!("{}ß😀", &rest[2..]));
     }
 
     #[test]
@@ -459,17 +447,17 @@ mod tests {
         let full = "😀".repeat(LIMIT / 2);
         output.finish(Pages { chunks: vec![format!("\x1b[32m{full}\x1b[0m")], cursor: 1, skipped: false, more: false });
         assert!(!output.truncated);
-        assert_eq!(output.text, full);
-        assert_eq!(output.units, LIMIT);
+        assert_eq!(output.tail.as_str(), full);
+        assert_eq!(output.tail.units(), LIMIT);
 
         output.finish(Pages { chunks: vec!["a".repeat(LIMIT), "ß".into()], cursor: 2, skipped: false, more: false });
         assert!(output.truncated);
-        assert_eq!(output.text, format!("{}ß", "a".repeat(LIMIT - 1)));
-        assert_eq!(output.units, LIMIT);
+        assert_eq!(output.tail.as_str(), format!("{}ß", "a".repeat(LIMIT - 1)));
+        assert_eq!(output.tail.units(), LIMIT);
 
         output.finish(Pages { chunks: vec![full.clone(), "x".into()], cursor: 3, skipped: false, more: false });
-        assert_eq!(output.text, format!("{}x", &full['😀'.len_utf8()..]));
-        assert_eq!(output.units, LIMIT - 1);
+        assert_eq!(output.tail.as_str(), format!("{}x", &full['😀'.len_utf8()..]));
+        assert_eq!(output.tail.units(), LIMIT - 1);
         assert!(output.truncated);
 
         let mut skipped = Output::default();
@@ -506,8 +494,8 @@ mod tests {
             output.reading = Reading::ThenDrain;
             let cursor = (i * 17) as i64;
             let finished = output.finish(Pages { chunks, cursor, skipped, more: false });
-            assert_eq!(output.text, text);
-            assert_eq!(output.units, text.encode_utf16().count());
+            assert_eq!(output.tail.as_str(), text);
+            assert_eq!(output.tail.units(), text.encode_utf16().count());
             assert_eq!(output.truncated, clipped);
             assert_eq!(output.cursor, cursor);
             assert_eq!(finished.changed, changed);

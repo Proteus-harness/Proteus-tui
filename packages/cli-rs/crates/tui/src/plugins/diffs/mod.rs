@@ -280,20 +280,20 @@ impl Diffs {
     }
 
     fn pressed(&self, host: &dyn Host, viewer: &mut Viewer, pointer: &abi::interact::Pointer) -> Handled {
-        let row =
-            pointer.node.strip_prefix("t:").and_then(|id| id.parse::<usize>().ok()).and_then(|id| {
-                tree::flatten(&viewer.tree, Some(&viewer.expanded)).into_iter().find(|row| row.id == id)
-            });
-        let file = row.as_ref().map_or_else(|| viewer.file_of(&pointer.node), |row| row.file);
+        let row = |viewer: &Viewer| {
+            let id = pointer.node.strip_prefix("t:")?.parse::<usize>().ok()?;
+            tree::shown_node(&viewer.tree, &viewer.expanded, id).map(|node| (node.id, node.file))
+        };
         match (pointer.kind, pointer.button) {
-            (PointerKind::Down, Some(Button::Right)) => match file {
-                Some(file) => viewer.open_menu(host, file, pointer.screen_x, pointer.screen_y),
-                None => return Handled::Pass,
-            },
-            (PointerKind::Up, Some(Button::Left)) => match &row {
-                Some(row) => viewer.pick_row(host, row),
-                None => return Handled::Pass,
-            },
+            (PointerKind::Down, Some(Button::Right)) => {
+                let file = row(viewer).map_or_else(|| viewer.file_of(&pointer.node), |(_, file)| file);
+                let Some(file) = file else { return Handled::Pass };
+                viewer.open_menu(host, file, pointer.screen_x, pointer.screen_y);
+            }
+            (PointerKind::Up, Some(Button::Left)) => {
+                let Some((id, file)) = row(viewer) else { return Handled::Pass };
+                viewer.pick_row(host, id, file);
+            }
             _ => return Handled::Pass,
         }
         Handled::Consume

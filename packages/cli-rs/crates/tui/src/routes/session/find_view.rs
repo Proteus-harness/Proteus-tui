@@ -910,7 +910,7 @@ pub struct FindMarkdown {
     inner: RefCell<Option<Rc<RefCell<FindMarkdownInner>>>>,
 }
 
-#[derive(Clone)]
+// Temporary until the completed render hands it to the deferred row locator.
 enum MatchLoc {
     Code { widget: WeakWidget, code: String, byte_offset: usize },
     Prose { top_index: usize, shown: String, byte_offset: usize },
@@ -951,18 +951,26 @@ struct FindMarkdownInner {
     current_loc: Option<MatchLoc>,
 }
 
-fn feed_raw(markdown: &Markdown, text: &str) {
-    let kept =
-        markdown.with_markdown(|shown| (shown != text).then(|| if text.starts_with(shown) { shown.len() } else { 0 }));
-    match kept {
-        Some(0) => {
-            markdown.set_markdown(text);
-        }
-        Some(len) => {
+/// Checks an append (or no change) against the native document without copying its source.
+pub(super) fn raw_prefix(markdown: &Markdown, text: &str) -> Option<usize> {
+    markdown.with_markdown(|shown| text.starts_with(shown).then_some(shown.len()))
+}
+
+/// Uses a prefix from `raw_prefix` for the same unchanged widget and input text.
+pub(super) fn feed_prefixed(markdown: &Markdown, text: &str, prefix: Option<usize>) {
+    match prefix {
+        Some(len) if len == text.len() => {}
+        Some(len) if len != 0 => {
             markdown.append(&text[len..]);
         }
-        None => {}
+        _ => {
+            markdown.set_markdown(text);
+        }
     }
+}
+
+fn feed_raw(markdown: &Markdown, text: &str) {
+    feed_prefixed(markdown, text, raw_prefix(markdown, text));
 }
 
 impl FindMarkdown {
@@ -980,13 +988,22 @@ impl FindMarkdown {
     }
 
     /// Feeds Markdown content into `markdown`. When Find is closed, keeps the exact streaming fast
-    /// path with zero extra work; when Find is open and untagged code blocks are tagged, defers to
-    /// `sync` to feed the updated tagged text once.
-    pub fn feed(&self, markdown: &Markdown, text: &str, find_active: bool) {
-        if find_active && self.tagged_plain.get() {
+    /// path with zero extra work. Defer a tagged document if `sync` is handling its update or restore.
+    pub fn feed(&self, markdown: &Markdown, text: &str, defer_tagged: bool) {
+        if defer_tagged && self.tagged_plain.get() {
             return;
         }
         feed_raw(markdown, text);
+    }
+
+    /// Recovers the raw source of a preserved widget when its backing message is unrecognized.
+    pub(super) fn copy_source(&self, markdown: &Markdown) -> String {
+        if self.tagged_plain.get()
+            && let Some(state) = self.inner.borrow().as_ref()
+        {
+            return state.borrow().last_source.clone();
+        }
+        markdown.markdown()
     }
 
     /// Synchronizes Find highlights and counts on `markdown` using the shared native Markdown parser.
@@ -1340,8 +1357,10 @@ impl FindMarkdown {
             }
         }
         let (total, has_dynamic, loc) = {
-            let inner = state.borrow();
-            (inner.actual_total, inner.has_dynamic, inner.current_loc.clone())
+            let mut inner = state.borrow_mut();
+            // The scroll callback owns the text used for wrapping after layout.
+            // No later paint reads the locator again: prepare_pass replaces it.
+            (inner.actual_total, inner.has_dynamic, inner.current_loc.take())
         };
         active.counted(part_key.clone(), source, cx.conceal, has_links, has_dynamic, total);
         if let Some(occurrence) = my_current {

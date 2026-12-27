@@ -4,7 +4,7 @@ use opencode_api::generated::{AbsolutePath, LocationRef, SessionMessageAssistant
 use opentui::widget::Markdown;
 
 use super::super::find::FindPartId;
-use super::super::find_view::FindMarkdown;
+use super::super::find_view::{FindMarkdown, feed_prefixed, raw_prefix};
 use super::images::Images;
 use super::list::{Context, RowEvent};
 use crate::features::session_links::{self, Links};
@@ -18,6 +18,8 @@ pub struct TextPart {
     _links: Rc<Links>,
     /// Hook-free until the text first may hold inline math or a session ID.
     find: FindMarkdown,
+    /// This widget's raw document was examined by `show`, not set by Find.
+    inline_checked: Cell<bool>,
     streaming: Cell<bool>,
     /// The videos the text names, under it, while the transcript shows media.
     images: Images,
@@ -26,6 +28,11 @@ pub struct TextPart {
     /// Renders the part's row again once a check finds a file it names.
     found: Rc<dyn Fn(&Tui)>,
     key: Rc<Cell<Option<opencode_store::MessageKey>>>,
+}
+
+/// Look behind the verified prefix by up to one marker minus one byte: `ses_` is longest.
+fn inline_probe(text: &str, checked: usize) -> &str {
+    &text[text.floor_char_boundary(checked.saturating_sub("ses_".len() - 1))..]
 }
 
 impl TextPart {
@@ -48,6 +55,7 @@ impl TextPart {
             markdown,
             _links: links,
             find: FindMarkdown::hook_free(),
+            inline_checked: Cell::new(false),
             streaming: Cell::new(true),
             images,
             asked: RefCell::default(),
@@ -88,6 +96,7 @@ impl TextPart {
         ordinal: usize,
         part: &SessionMessageAssistantText,
     ) {
+        self.inline_checked.set(false);
         let text = part.text.trim();
         if text.is_empty() {
             return;
@@ -104,15 +113,22 @@ impl TextPart {
     ) {
         let text = part.text.trim();
         self.root.visible(!text.is_empty());
-        if self.find.is_hook_free()
-            && (opencode_ui::markdown::may_hold_math(text, cx.renderers) || text.contains("ses_"))
-        {
-            self._links.hook(cx.tui, cx.renderers);
-            self.find.hooked();
+        let find_active = cx.find.is_some();
+        let prefix = if find_active { None } else { raw_prefix(&self.markdown, text) };
+        if self.find.is_hook_free() {
+            // The renderer set does not change during the lifetime of this transcript. If the
+            // checked document is a prefix, only a new suffix (including split markers) can need a hook.
+            let checked = if !find_active && self.inline_checked.get() { prefix.unwrap_or(0) } else { 0 };
+            let probe = inline_probe(text, checked);
+            if opencode_ui::markdown::may_hold_math(probe, cx.renderers) || probe.contains("ses_") {
+                self._links.hook(cx.tui, cx.renderers);
+                self.find.hooked();
+            }
         }
+        self.inline_checked.set(!find_active);
         self.markdown.conceal(cx.conceal);
         let streaming = message.time.completed.is_none();
-        if cx.find.is_some() && !text.is_empty() && self.markdown.with_markdown(str::is_empty) {
+        if find_active && !text.is_empty() && self.markdown.with_markdown(str::is_empty) {
             if self.streaming.replace(streaming) != streaming {
                 self.markdown.streaming(streaming);
             }
@@ -120,7 +136,11 @@ impl TextPart {
             return;
         }
         // Content goes in before streaming ends, so completion keeps the final tokens.
-        self.find.feed(&self.markdown, text, cx.find.is_some());
+        if find_active {
+            self.find.feed(&self.markdown, text, true);
+        } else {
+            feed_prefixed(&self.markdown, text, prefix);
+        }
         if self.streaming.replace(streaming) != streaming {
             self.markdown.streaming(streaming);
         }
@@ -133,25 +153,22 @@ impl TextPart {
     /// The existing videos this text names, once the reply has finished (`SessionMedia` under `TextPart`).
     fn show_media(&self, cx: &Context<'_>, message: &SessionMessageAssistant, ordinal: usize) {
         self.key.set(cx.lookup.key(&message.id.0));
-        let items = match cx.directory.filter(|_| cx.rich_media && message.time.completed.is_some()) {
-            Some(directory) => {
-                let location = LocationRef { directory: AbsolutePath(directory.to_owned()), workspace_id: None };
-                let exists = |file: &str, location: &LocationRef| {
-                    crate::media::checks::exists(cx.tui, file, location, &self.asked, &self.found)
-                };
-                crate::media::model::reply_media_for_part(
-                    message,
-                    &location,
-                    &crate::media::mentioned(cx.tui, &exists),
-                    ordinal,
-                )
-            }
-            None => Vec::new(),
-        };
-        if cx.rich_media {
-            self.images.update_media(cx, items);
-        } else {
-            self.images.root().visible(false);
+        if !cx.rich_media {
+            self.images.hide();
+            return;
         }
+        self.images.update_media(cx, || {
+            let Some(directory) = cx.directory.filter(|_| message.time.completed.is_some()) else { return Vec::new() };
+            let location = LocationRef { directory: AbsolutePath(directory.to_owned()), workspace_id: None };
+            let exists = |file: &str, location: &LocationRef| {
+                crate::media::checks::exists(cx.tui, file, location, &self.asked, &self.found)
+            };
+            crate::media::model::reply_media_for_part(
+                message,
+                &location,
+                &crate::media::mentioned(cx.tui, &exists),
+                ordinal,
+            )
+        });
     }
 }

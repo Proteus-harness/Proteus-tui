@@ -382,11 +382,7 @@ impl Viewer {
 
     /// The files the cards show: every file in tree order, or the one file of the single view.
     pub fn visible(&self, read: &dyn Read) -> Vec<usize> {
-        if self.single {
-            self.single_file(read).into_iter().collect()
-        } else {
-            self.patch_files()
-        }
+        if self.single { self.single_file(read).into_iter().collect() } else { self.patch_files() }
     }
 
     fn single_file(&self, read: &dyn Read) -> Option<usize> {
@@ -615,8 +611,8 @@ impl Viewer {
         self.scroll_to_card(host, next, ScrollAlign::Start);
     }
 
-    pub fn pick_row(&mut self, host: &dyn Host, row: &tree::Row) {
-        match row.file {
+    pub fn pick_row(&mut self, host: &dyn Host, id: usize, file: Option<usize>) {
+        match file {
             Some(file) => {
                 self.forget(host);
                 self.scroll_to_file(host, Some(file));
@@ -624,7 +620,7 @@ impl Viewer {
                     self.scroll(host, Scroll::Offset { offset: 0 });
                 }
             }
-            None => self.expanded = tree::toggle(&self.tree, &self.expanded, row.id),
+            None => self.expanded = tree::toggle(&self.tree, &self.expanded, id),
         }
     }
 

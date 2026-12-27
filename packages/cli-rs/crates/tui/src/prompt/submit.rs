@@ -1,7 +1,5 @@
 //! Submit, queue, and steer prompts. Restore the snapshot on failure only if the user has not started a new draft.
 
-use std::borrow::Cow;
-
 use indexmap::IndexMap;
 use opencode_api::client::Client;
 use opencode_api::generated::{
@@ -113,8 +111,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return false;
     }
     // Kept files still being read again go once they are read (`await readKeptAttachments`).
-    if let Some((_, waiting)) = prompt.kept.borrow_mut().as_mut() {
-        *waiting = Some(delivery);
+    if prompt.wait_for_kept(&delivery) {
         return true;
     }
     // Snapshot before starting the request so new typing survives and history records the sent content.
@@ -122,26 +119,15 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     // Files history or the stash kept as local paths go as the bytes read again, never as this machine's paths.
     let local = tui.startup.args.local;
     let server = super::media::prompt_server(tui.data.client().base_url());
-    // A plain draft has no files to filter. Borrow it instead of copying every pasted body;
-    // still use the ordinary wire conversion so missing and empty stay distinct.
     let origin = tui.rich_media().then_some(server.as_str());
-    let (sent, unreadable) = if entry["files"].as_array().is_some_and(Vec::is_empty) {
-        (Cow::Borrowed(&entry), Vec::new())
-    } else {
-        let (sent, unreadable) = super::media::sendable(&entry, local, origin);
-        (Cow::Owned(sent), unreadable)
-    };
+    let kept = tui.state_dir().map(|state| super::media::prompt_media_directory(&state));
+    let (files, unreadable) = super::media::sendable_files(&entry, local, origin, kept.as_deref());
     if !unreadable.is_empty() {
         let them = if unreadable.len() == 1 { "it" } else { "them" };
         let message = format!("Could not read {} again, so the prompt was sent without {them}", unreadable.join(", "));
         tui.toasts.show(ToastOptions::new(Variant::Warning, message));
     }
-    let kept = tui.state_dir().map(|state| super::media::prompt_media_directory(&state));
-    let (files, agents, skills) = (
-        serde_json::from_value(super::attach::files_for_server(&sent, local, kept.as_deref())).ok(),
-        parts::agents(&entry),
-        parts::skills(&entry),
-    );
+    let (files, agents, skills) = (serde_json::from_value(files).ok(), parts::agents(&entry), parts::skills(&entry));
     if !empty {
         prompt.reset();
         let hook = prompt.on_submit.borrow().clone();
@@ -208,7 +194,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         let (owner, weak) = (tui.weak(), prompt.this.clone());
         tui.app.spawn(async move { commit.run().await }, move |_, result| {
             if let Err(error) = result {
-                fail(&owner, &weak, "Failed to prepare session", &error, entry);
+                fail(&owner, &weak, "Failed to prepare session", &error, || entry);
             } else if let Some(tui) = weak.upgrade().and_then(|prompt| prompt.tui.upgrade())
                 && let Some(session) = weak.upgrade().and_then(|prompt| prompt.session.clone())
             {
@@ -218,7 +204,9 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return true;
     }
 
-    tui.prompt.history.append(&tui.app, entry.clone(), server);
+    // History, its writer, and recovery all retain the same immutable snapshot.
+    let entry = RecoveryDraft::new(entry);
+    tui.prompt.history.append_shared(entry.clone(), server);
     prompt.history.reset();
     let failure = Failure {
         tui: tui.weak(),
@@ -303,7 +291,9 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                         match result {
                             Ok(()) => send(&tui, failure),
                             Err(error) => {
-                                fail(&failure.tui, &failure.prompt, "Failed to commit revert", &error, failure.entry)
+                                fail(&failure.tui, &failure.prompt, "Failed to commit revert", &error, || {
+                                    RecoveryDraft::unwrap_or_clone(failure.entry)
+                                })
                             }
                         }
                     },
@@ -360,19 +350,21 @@ impl Commit {
     }
 }
 
+type RecoveryDraft = std::sync::Arc<Value>;
+
 struct Failure {
     tui: std::rc::Weak<Tui>,
     prompt: std::rc::Weak<Inner>,
     session: Option<SessionID>,
     startup_id: Option<SessionID>,
-    entry: Value,
+    entry: RecoveryDraft,
 }
 
 impl Failure {
     fn check<T>(self, title: &str, result: Result<T, Error>) {
         let Err(error) = result else { return };
         let Some(session) = self.session else {
-            fail(&self.tui, &self.prompt, title, &error, self.entry);
+            fail(&self.tui, &self.prompt, title, &error, || RecoveryDraft::unwrap_or_clone(self.entry));
             return;
         };
         let Some(tui) = self.tui.upgrade() else { return };
@@ -388,7 +380,11 @@ impl Failure {
         let typed = active.as_ref().map(|inner| inner.snapshot()).filter(|prompt| prompt["text"] != "");
         let draft = match typed {
             Some(prompt) => Draft { prompt, cursor: u32::MAX },
-            None => tui.prompt.drafts.take(Some(&session)).unwrap_or(Draft { prompt: self.entry, cursor: u32::MAX }),
+            None => tui
+                .prompt
+                .drafts
+                .take(Some(&session))
+                .unwrap_or_else(|| Draft { prompt: RecoveryDraft::unwrap_or_clone(self.entry), cursor: u32::MAX }),
         };
         tui.prompt.drafts.save(None, draft);
         if let Some(active) = active {
@@ -403,7 +399,13 @@ impl Failure {
 }
 
 /// Report submission failure even after unmount; restore the draft only if no new input replaces it.
-fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, error: &Error, entry: Value) {
+fn fail(
+    tui: &std::rc::Weak<Tui>,
+    prompt: &std::rc::Weak<Inner>,
+    title: &str,
+    error: &Error,
+    recover: impl FnOnce() -> Value,
+) {
     let Some(tui) = tui.upgrade() else { return };
     tui.toasts.show(ToastOptions::new(Variant::Error, error.tui_message()).title(title));
     let Some(prompt) = prompt.upgrade() else { return };
@@ -414,7 +416,7 @@ fn fail(tui: &std::rc::Weak<Tui>, prompt: &std::rc::Weak<Inner>, title: &str, er
             .any(|key| draft.get(*key).and_then(Value::as_array).is_some_and(|parts| !parts.is_empty()))
     };
     if !attached && prompt.textarea.text().is_empty() {
-        prompt.restore(entry);
+        prompt.restore(recover());
         prompt.textarea.set_cursor_offset(prompt.text_end());
     }
 }

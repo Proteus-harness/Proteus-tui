@@ -10,7 +10,7 @@ pub(crate) enum Files {
     Omit,
 }
 
-pub(super) fn parts(content: &[ToolContent], files: Files) -> impl Iterator<Item = &str> + Clone {
+pub(super) fn parts(content: &[ToolContent], files: Files) -> impl DoubleEndedIterator<Item = &str> + Clone {
     content.iter().filter_map(move |item| match item {
         ToolContent::Text(text) => Some(text.text.as_str()),
         ToolContent::File(file) if matches!(files, Files::Label) => {
@@ -18,6 +18,19 @@ pub(super) fn parts(content: &[ToolContent], files: Files) -> impl Iterator<Item
         }
         _ => None,
     })
+}
+
+/// Compares the same delimiters and contents as `joined`, without owning the result.
+pub(super) fn joined_is<'a>(parts: impl Iterator<Item = &'a str>, mut shown: &str) -> bool {
+    parts.enumerate().all(|(index, text)| {
+        let next = if index == 0 { Some(shown) } else { shown.strip_prefix('\n') };
+        next.and_then(|next| next.strip_prefix(text)).inspect(|rest| shown = rest).is_some()
+    }) && shown.is_empty()
+}
+
+/// Compare a joined display snapshot by its borrowed inputs.
+pub(crate) fn matches_join(content: &[ToolContent], files: Files, shown: &str) -> bool {
+    joined_is(parts(content, files), shown)
 }
 
 pub(crate) fn joined(content: &[ToolContent], files: Files) -> Cow<'_, str> {

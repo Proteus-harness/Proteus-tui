@@ -21,6 +21,9 @@ use crate::list::List;
 use crate::node::{Act, bordered, clickable, color, lay_out, style_box, styled, wrap_mode};
 use crate::{Host, SlotMount};
 
+#[cfg(test)]
+mod text_tests;
+
 /// What reconciling did to widgets, counted since the thread started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
@@ -309,18 +312,18 @@ pub(crate) enum Extra {
     Spinner(opencode_ui::motion::Spinner),
     Scroll(ScrollBox),
     /// The patch, and the text it shows.
-    Diff(Patch, Rc<str>),
+    Diff(Patch, ShownText),
     /// An added file over 3,000 lines, in chunks mounted near the view, and the text it shows.
     Chunked(Rc<opencode_ui::diff::Chunked>, Rc<str>),
     /// The Markdown, and the text it shows.
-    Markdown(opentui::widget::Markdown, Rc<str>),
+    Markdown(opentui::widget::Markdown, ShownText),
     Slot(Option<SlotMount>),
     Canvas(Canvas),
     /// The field, the value the tree gave it last, and the edits it reported as `change` since ([`Edits`]).
     Input(Field, RefCell<String>, Edits),
     List(Box<List>),
     /// The code and the text it shows.
-    Code(opentui::widget::Code, Rc<str>),
+    Code(opentui::widget::Code, ShownText),
     /// The box that holds the host's code view of the claimed fence: its background restyles with the theme.
     Fence(View),
     /// The image.
@@ -328,6 +331,40 @@ pub(crate) enum Extra {
     /// In the tree before, a subtree that the tree being adopted holds again; its widget moved to wherever the tree
     /// has its id now.
     Taken,
+}
+
+/// A rendered snapshot. An unchanged inline value is already owned by the mounted node's source.
+pub(crate) enum ShownText {
+    Inline,
+    Resolved(Rc<str>),
+}
+
+impl ShownText {
+    fn new(source: &Source, text: Rc<str>) -> Self {
+        if matches!(source, Source::Text(inline) if inline == text.as_ref()) {
+            Self::Inline
+        } else {
+            Self::Resolved(text)
+        }
+    }
+
+    fn get<'a>(&'a self, source: &'a Source) -> &'a str {
+        match (self, source) {
+            (Self::Inline, Source::Text(text)) => text,
+            (Self::Resolved(text), _) => text,
+            (Self::Inline, _) => unreachable!("an inline snapshot accompanies its literal node"),
+        }
+    }
+
+    fn update(&mut self, was: &Source, source: &Source, text: Rc<str>, rebuild: bool, show: impl FnOnce(&str)) -> bool {
+        let changed = rebuild || self.get(was) != text.as_ref();
+        if changed {
+            show(&text);
+        }
+        // A source can change kind without changing what it shows; rebind even then.
+        *self = Self::new(source, text);
+        changed
+    }
 }
 
 /// The most edits a field remembers having reported as `change` that its plugin's tree has not answered: a plugin that
@@ -585,10 +622,7 @@ impl Tree {
     /// lists with widgets included.
     pub fn each_source(&self, f: &mut dyn FnMut(&Source)) {
         each(&self.nodes, &mut |node| {
-            if let Node::Markdown { source, .. }
-            | Node::Diff { content: source, .. }
-            | Node::Code { content: source, .. } = &node.node
-            {
+            if let Some(source) = source_of(&node.node) {
                 f(source);
             }
         });
@@ -1665,7 +1699,7 @@ impl Pass<'_, '_> {
                 if let (Extra::Chunked(chunked, shown), true) = (&mut old.extra, (had, padded) == (filetype, padding)) {
                     match text.filter(|text| text != shown) {
                         None => {}
-                        Some(text) if chunked.set_patch(&text) => {
+                        Some(text) if chunked.set_patch_from_rc(&text) => {
                             *shown = text;
                             count(|work| {
                                 work.parses += 1;
@@ -1784,15 +1818,19 @@ impl Pass<'_, '_> {
                     code.line_numbers(*numbers);
                     count(|work| work.set += 1);
                 }
-                if let Some(text) = text.filter(|text| text != shown) {
-                    code.set_code(text.to_string());
-                    *shown = text;
+                if text.is_some_and(|text| {
+                    shown.update(was, content, text, false, |text| {
+                        code.set_code(text.to_owned());
+                    })
+                }) {
                     count(|work| {
                         work.parses += 1;
                         work.set += 1;
                     });
                 }
-                old.node = new.clone();
+                if old.node != *new {
+                    old.node = new.clone();
+                }
                 old.dynamic = dynamic(new, &[]);
                 if self.restyle {
                     self.restyle(&old);
@@ -1852,9 +1890,11 @@ impl Pass<'_, '_> {
                         if (had, wrapped, padded) != (filetype, wrap, padding));
                 let view_changed = matches!((&old.node, new),
                     (Node::Diff { view: had, .. }, Node::Diff { view, .. }) if had != view);
-                old.node = new.clone();
+                self.show(&mut old, Some(new), text, filetype_changed, view_changed);
+                if old.node != *new {
+                    old.node = new.clone();
+                }
                 old.dynamic = dynamic(new, &[]);
-                self.show(&mut old, text, filetype_changed, view_changed);
                 Ok(old)
             }
             (Node::Canvas { layout: was, .. }, Node::Canvas { layout, version, animate, .. }) => {
@@ -1905,46 +1945,55 @@ impl Pass<'_, '_> {
 
     /// Shows a patch's or a Markdown's node in its widget: `text` when it is new, else its view when it changed and
     /// its theme. OpenTUI's diff builds its lines again on any setter, so nothing unchanged is set.
-    fn show(&mut self, mounted: &mut Mounted, text: Option<Rc<str>>, rebuild: bool, view_changed: bool) {
+    fn show(
+        &mut self,
+        mounted: &mut Mounted,
+        next: Option<&Node>,
+        text: Option<Rc<str>>,
+        rebuild: bool,
+        view_changed: bool,
+    ) {
         let env = self.env;
         let syntax = self.syntax();
-        match (&mounted.node, &mut mounted.extra) {
-            (Node::Diff { view, filetype, wrap, padding, .. }, Extra::Diff(patch, shown)) => {
-                let text = text.filter(|text| rebuild || text != shown);
-                match text {
-                    Some(text) => {
+        match (&mounted.node, next.unwrap_or(&mounted.node), &mut mounted.extra) {
+            (
+                Node::Diff { content: was, .. },
+                Node::Diff { content: source, view, filetype, wrap, padding, .. },
+                Extra::Diff(patch, shown),
+            ) => {
+                if text.is_some_and(|text| {
+                    shown.update(was, source, text, rebuild, |text| {
                         patch.set_patch(
                             env.host.app(),
                             env.theme,
                             &syntax,
-                            &text,
+                            text,
                             diff_view(*view),
                             filetype.as_deref(),
                             wrap_mode(*wrap),
                             u32::from(*padding),
                         );
-                        *shown = text;
-                        count(|work| {
-                            work.parses += 1;
-                            work.set += 1;
-                        });
+                    })
+                }) {
+                    count(|work| {
+                        work.parses += 1;
+                        work.set += 1;
+                    });
+                } else {
+                    if view_changed {
+                        patch.set_view(diff_view(*view));
+                        count(|work| work.set += 1);
                     }
-                    None => {
-                        if view_changed {
-                            patch.set_view(diff_view(*view));
-                            count(|work| work.set += 1);
-                        }
-                        if self.restyle {
-                            patch.restyle(env.theme, &syntax);
-                            count(|work| work.set += 1);
-                        }
+                    if self.restyle {
+                        patch.restyle(env.theme, &syntax);
+                        count(|work| work.set += 1);
                     }
                 }
             }
-            (Node::Diff { .. }, Extra::Chunked(chunked, shown)) => {
+            (_, Node::Diff { .. }, Extra::Chunked(chunked, shown)) => {
                 // A kept large added file whose new text is not one stays as it was.
                 match text.filter(|text| text != shown) {
-                    Some(text) if chunked.set_patch(&text) => {
+                    Some(text) if chunked.set_patch_from_rc(&text) => {
                         *shown = text;
                         count(|work| {
                             work.parses += 1;
@@ -1959,15 +2008,17 @@ impl Pass<'_, '_> {
                     count(|work| work.set += 1);
                 }
             }
-            (Node::Markdown { .. }, Extra::Markdown(markdown, shown)) => {
+            (Node::Markdown { source: was, .. }, Node::Markdown { source, .. }, Extra::Markdown(markdown, shown)) => {
                 if self.restyle {
                     let colors = opencode_ui::markdown::view_colors(env.theme, &syntax);
                     opencode_ui::markdown::restyle(markdown, env.theme, colors, &syntax);
                     count(|work| work.set += 1);
                 }
-                if let Some(text) = text.filter(|text| text != shown) {
-                    markdown.set_markdown(&*text);
-                    *shown = text;
+                if text.is_some_and(|text| {
+                    shown.update(was, source, text, false, |text| {
+                        markdown.set_markdown(text);
+                    })
+                }) {
                     count(|work| work.set += 1);
                 }
             }
@@ -1980,15 +2031,15 @@ impl Pass<'_, '_> {
         match &mounted.node {
             Node::Diff { content: source, .. } | Node::Markdown { source, .. } => {
                 let text = matches!(source, Source::PartOutput(_)).then(|| self.text(source));
-                self.show(mounted, text, false, false);
+                self.show(mounted, None, text, false, false);
             }
             Node::Code { content: source @ Source::PartOutput(_), .. } => {
                 let text = self.text(source);
                 if let Extra::Code(code, shown) = &mut mounted.extra
-                    && text != *shown
+                    && shown.update(source, source, text, false, |text| {
+                        code.set_code(text.to_owned());
+                    })
                 {
-                    code.set_code(text.to_string());
-                    *shown = text;
                     count(|work| {
                         work.parses += 1;
                         work.set += 1;
@@ -2204,7 +2255,7 @@ impl Pass<'_, '_> {
             Node::Markdown { source, .. } => {
                 let text = self.text(source);
                 let markdown = env.host.markdown(&text);
-                (markdown.as_any(), Extra::Markdown(markdown, text))
+                (markdown.as_any(), Extra::Markdown(markdown, ShownText::new(source, text)))
             }
             Node::Scroll { height, follow, layout, scrollbar, .. } => {
                 // A scroll may be smaller than its content, as CSS's `overflow` makes `min-height: auto` zero; one that
@@ -2289,7 +2340,7 @@ impl Pass<'_, '_> {
                     .line_number_fg(theme.text.muted);
                 lay_out(&code, layout);
                 count(|work| work.parses += 1);
-                (code.as_any(), Extra::Code(code, text))
+                (code.as_any(), Extra::Code(code, ShownText::new(content, text)))
             }
             Node::Image { content, fit, layout, .. } => {
                 let image = ImageNode {
@@ -2305,13 +2356,14 @@ impl Pass<'_, '_> {
                 count(|work| work.parses += 1);
                 let syntax = self.syntax();
                 let padding = u32::from(*padding);
-                match opencode_ui::diff::Chunked::new(app, theme, &syntax, &text, filetype.as_deref(), padding) {
+                match opencode_ui::diff::Chunked::new_from_rc(app, theme, &syntax, &text, filetype.as_deref(), padding)
+                {
                     Some(chunked) => (chunked.root().as_any(), Extra::Chunked(Rc::new(chunked), text)),
                     None => {
                         let view = diff_view(*view);
                         let wrap = wrap_mode(*wrap);
                         let patch = Patch::new(app, theme, &syntax, &text, view, filetype.as_deref(), wrap, padding);
-                        (patch.view().as_any(), Extra::Diff(patch, text))
+                        (patch.view().as_any(), Extra::Diff(patch, ShownText::new(content, text)))
                     }
                 }
             }
@@ -2408,16 +2460,19 @@ fn stands_for(mut mounted: Mounted, stood: Option<&Node>) -> Mounted {
 fn outputs(env: &Env<'_>, mounted: &Mounted, limits: &limits::Limits) -> (u64, u64, bool) {
     let over = |cost: &Cost| cost.text > limits.text || cost.hunks > limits.hunks;
     let (mut shown, mut now, mut changed) = (0, 0, false);
-    match (&mounted.stood, &mounted.extra) {
-        (Some(stood), _) => changed |= !over(&text_cost(env, stood)),
-        (None, Extra::Diff(_, text) | Extra::Chunked(_, text) | Extra::Markdown(_, text) | Extra::Code(_, text))
-            if dynamic(&mounted.node, &[]) =>
-        {
+    if let Some(stood) = &mounted.stood {
+        changed |= !over(&text_cost(env, stood));
+    } else if let Some(source @ Source::PartOutput(_)) = source_of(&mounted.node) {
+        let text = match &mounted.extra {
+            Extra::Diff(_, text) | Extra::Markdown(_, text) | Extra::Code(_, text) => Some(text.get(source)),
+            Extra::Chunked(_, text) => Some(text.as_ref()),
+            _ => None,
+        };
+        if let Some(text) = text {
             let cost = text_cost(env, &mounted.node);
             changed |= over(&cost);
             (shown, now) = (rows_of(&mounted.node, measure(text)), cost.own_rows);
         }
-        _ => {}
     }
     for child in mounted.children.iter().filter(|child| child.dynamic) {
         let (inner_shown, inner_now, inner_changed) = outputs(env, child, limits);
@@ -2426,14 +2481,18 @@ fn outputs(env: &Env<'_>, mounted: &Mounted, limits: &limits::Limits) -> (u64, u
     (shown, now, changed)
 }
 
+fn source_of(node: &Node) -> Option<&Source> {
+    match node {
+        Node::Diff { content: source, .. } | Node::Markdown { source, .. } | Node::Code { content: source, .. } => {
+            Some(source)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `node`, with `children` under it, shows a tool call's output.
 fn dynamic(node: &Node, children: &[Mounted]) -> bool {
-    matches!(
-        node,
-        Node::Diff { content: Source::PartOutput(_), .. }
-            | Node::Markdown { source: Source::PartOutput(_), .. }
-            | Node::Code { content: Source::PartOutput(_), .. }
-    ) || children.iter().any(|child| child.dynamic)
+    matches!(source_of(node), Some(Source::PartOutput(_))) || children.iter().any(|child| child.dynamic)
 }
 
 fn diff_view(view: DiffView) -> opentui::widget::DiffView {

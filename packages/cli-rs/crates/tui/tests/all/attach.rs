@@ -354,6 +354,30 @@ fn editing_text_still_allows_the_next_queued_paste_in_the_same_draft() {
 }
 
 #[test]
+fn moving_the_cursor_skips_encoding_a_stale_clipboard_image() {
+    let capture = testing::capture();
+    let setup = Setup::new();
+    setup.app.type_text("draft");
+    let mut png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+    png.resize(3 * 1024 * 1024, 0);
+    capture.0.clipboard.borrow_mut().extend([
+        ClipboardOutcome::Read { mime_type: "image/png".into(), data: png },
+        ClipboardOutcome::Read { mime_type: "text/plain".into(), data: b"next ".to_vec() },
+    ]);
+
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    setup.tui.keymap.dispatch("prompt.paste", None);
+    setup.textarea().set_cursor_offset(0);
+    let measure = support::heap::measure();
+    setup.wait_text("next draft");
+    let usage = measure.thread();
+    drop(measure);
+
+    assert!(usage.peak < 1024 * 1024, "encoded an image that could not be inserted: {usage:?}");
+    assert!(setup.submit()["files"].as_array().is_none_or(Vec::is_empty));
+}
+
+#[test]
 fn clipboard_text_pastes_and_read_errors_toast() {
     let capture = testing::capture();
     let setup = Setup::new();
@@ -389,19 +413,17 @@ fn attaching_another_image_does_not_copy_the_drafts_existing_image_payloads() {
         })
         .collect();
     for (index, data) in large.iter().enumerate() {
-        capture.0.clipboard.borrow_mut().push_back(ClipboardOutcome::Read {
-            mime_type: "image/png".into(),
-            data: data.clone(),
-        });
+        capture
+            .0
+            .clipboard
+            .borrow_mut()
+            .push_back(ClipboardOutcome::Read { mime_type: "image/png".into(), data: data.clone() });
         setup.app.press("ctrl+v");
         let text: String = (1..=index + 1).map(|index| format!("[Image {index}] ")).collect();
         setup.wait_text(&text);
     }
 
-    capture.0.clipboard.borrow_mut().push_back(ClipboardOutcome::Read {
-        mime_type: "image/png".into(),
-        data: png,
-    });
+    capture.0.clipboard.borrow_mut().push_back(ClipboardOutcome::Read { mime_type: "image/png".into(), data: png });
     let measure = support::heap::measure();
     setup.app.press("ctrl+v");
     setup.wait_text("[Image 1] [Image 2] [Image 3] [Image 4] ");
@@ -463,10 +485,7 @@ fn restoring_a_kept_image_does_not_copy_unrelated_inline_pdf_to_the_reader() {
     assert!(files[0]["uri"].as_str() == Some(pdf_uri.as_str()), "the inline PDF changed");
     assert_eq!(files[1]["uri"], format!("data:image/png;base64,{PNG}"));
     assert_eq!(files[1]["mention"]["text"], "[Image 1]");
-    assert!(
-        usage.bytes < 8 * 1024 * 1024,
-        "restoring a kept image copied an unrelated inline PDF: {usage:?}"
-    );
+    assert!(usage.bytes < 8 * 1024 * 1024, "restoring a kept image copied an unrelated inline PDF: {usage:?}");
 }
 
 #[test]
@@ -724,19 +743,15 @@ fn removing_stashed_media_before_ui_completion_does_not_resurrect_it() {
     let line = (0..300)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            setup.stash_file().split_inclusive('\n').find_map(|line| {
-                (line.ends_with('\n') && line.contains("\"duplicate\"")).then(|| line.to_owned())
-            })
+            setup
+                .stash_file()
+                .split_inclusive('\n')
+                .find_map(|line| (line.ends_with('\n') && line.contains("\"duplicate\"")).then(|| line.to_owned()))
         })
         .expect("the serialized duplicate was not written");
     assert!(line.contains("file:"), "{line:?}");
     use std::io::Write as _;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(file)
-        .unwrap()
-        .write_all(line.as_bytes())
-        .unwrap();
+    std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(line.as_bytes()).unwrap();
     assert_eq!(stash.pop(&setup.tui.app).unwrap()["prompt"]["text"], "duplicate");
 
     let mut marker = opencode_local::jsonl::empty_prompt();

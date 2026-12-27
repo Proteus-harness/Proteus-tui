@@ -165,7 +165,7 @@ fn prompt_history_under_contention() {
                 assert!(seen.contains(format!("{round}-{side}-{n}").as_str()));
             }
         }
-        assert_eq!(jsonl::History::load(dir).entries(), newest);
+        assert!(jsonl::History::load(dir).entries().iter().map(std::sync::Arc::as_ref).eq(newest));
         assert_eq!(rows(dir, HISTORY).as_slice(), newest);
     }
 }

@@ -1,5 +1,6 @@
 //! Converts pasted or dropped images and documents to prompt attachments.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use base64::Engine;
@@ -23,7 +24,7 @@ pub enum Resolved {
 /// that all have one; with `video`, videos too. Reads nothing.
 pub fn may_attach(text: &str, windows: bool, video: bool) -> bool {
     let pasted = text.trim();
-    let filepath = normalize_pasted_filepath(pasted, windows);
+    let filepath = normalized_pasted_filepath(pasted, windows);
     if is_web_url(&filepath) {
         return false;
     }
@@ -31,6 +32,7 @@ pub fn may_attach(text: &str, windows: bool, video: bool) -> bool {
     if attachable(&filepath) {
         return true;
     }
+    drop(filepath);
     let paths = parse_pasted_filepaths(pasted, windows);
     paths.len() > 1 && paths.iter().all(|path| attachable(path))
 }
@@ -75,18 +77,27 @@ pub fn resolve(text: &str, windows: bool, video: bool) -> Option<Vec<Resolved>> 
                     .unwrap_or_else(|_| filepath.clone());
                 match attachment {
                     Local::Text(content) => Resolved::Text { content, filename },
-                    Local::Binary(mime, content) => Resolved::File {
-                        uri: format!(
-                            "data:{mime};base64,{}",
-                            base64::engine::general_purpose::STANDARD.encode(content)
-                        ),
-                        filename,
-                        path: absolute,
-                    },
+                    Local::Binary(mime, content) => {
+                        Resolved::File { uri: inline_data_uri(mime, &content), filename, path: absolute }
+                    }
                 }
             })
             .collect(),
     )
+}
+
+/// Encode directly into the owned data URI, without holding a second full Base64 string.
+pub fn inline_data_uri(mime: &str, bytes: &[u8]) -> String {
+    let prefix = "data:".len() + mime.len() + ";base64,".len();
+    let size = base64::encoded_len(bytes.len(), true)
+        .and_then(|encoded| encoded.checked_add(prefix))
+        .expect("data URI length overflow");
+    let mut uri = String::with_capacity(size);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    uri
 }
 
 /// The bytes of a `data:` URI.
@@ -103,12 +114,23 @@ pub fn data_uri(uri: &str) -> Option<Vec<u8>> {
 /// A file under `kept` is the TUI's own copy of a restored video, not a source, so it goes without one. The `server`
 /// history records stays in the TUI.
 pub fn files_for_server(entry: &Value, local: bool, kept: Option<&Path>) -> Value {
+    files_for_server_filtered(entry, local, kept, |_| true)
+}
+
+/// Project only the files the caller can send, before copying their inline bytes.
+pub fn files_for_server_filtered(
+    entry: &Value,
+    local: bool,
+    kept: Option<&Path>,
+    mut send: impl FnMut(&Value) -> bool,
+) -> Value {
     let Some(files) = entry.get("files").and_then(Value::as_array) else {
         return entry.get("files").cloned().unwrap_or(Value::Null);
     };
     Value::Array(
         files
             .iter()
+            .filter(|file| send(file))
             .map(|file| {
                 let mut file = file.clone();
                 if let Some(file) = file.as_object_mut() {
@@ -300,17 +322,24 @@ fn is_web_url(path: &str) -> bool {
 
 /// `normalizePastedFilepath`: quotes trimmed, a `file://` URL decoded, and shell escapes undone.
 pub fn normalize_pasted_filepath(value: &str, windows: bool) -> String {
+    normalized_pasted_filepath(value, windows).into_owned()
+}
+
+fn normalized_pasted_filepath(value: &str, windows: bool) -> Cow<'_, str> {
     let raw = value.trim_matches(['\'', '"']);
     if let Some(path) = decode_file_url(raw, windows) {
-        return path;
+        return Cow::Owned(path);
     }
     if windows {
-        return raw.to_owned();
+        return Cow::Borrowed(raw);
     }
     if let [drive, b':', b'\\' | b'/', ..] = raw.as_bytes()
         && drive.is_ascii_alphabetic()
     {
-        return format!("/mnt/{}/{}", char::from(drive.to_ascii_lowercase()), raw[3..].replace('\\', "/"));
+        return Cow::Owned(format!("/mnt/{}/{}", char::from(drive.to_ascii_lowercase()), raw[3..].replace('\\', "/")));
+    }
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
     }
     // `raw.replace(/\\(.)/g, "$1")`: `.` stops at line terminators.
     let mut out = String::with_capacity(raw.len());
@@ -326,7 +355,7 @@ pub fn normalize_pasted_filepath(value: &str, windows: bool) -> String {
         }
         out.push(character);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// A local `file://` URL as a path; `None` for other hosts or encoded separators.
@@ -363,14 +392,16 @@ fn decode_file_url(value: &str, windows: bool) -> Option<String> {
 /// `file://` list skipped. Empty for an open quote or more than 32 paths.
 pub fn parse_pasted_filepaths(value: &str, windows: bool) -> Vec<String> {
     let input = if value.contains("file://") {
-        value
-            .split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n")
+        Cow::Owned(
+            value
+                .split('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     } else {
-        value.to_owned()
+        Cow::Borrowed(value)
     };
     let mut result = Vec::new();
     let mut current = String::new();
@@ -426,6 +457,19 @@ pub fn parse_pasted_filepaths(value: &str, windows: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_uri_keeps_standard_padding_at_the_encoder_chunk_boundary() {
+        let bytes: Vec<u8> = (0..1540).map(|i| (i * 17) as u8).collect();
+        for len in [0, 1, 2, 3, 767, 768, 769, 1535, 1536, 1537, bytes.len()] {
+            let bytes = &bytes[..len];
+            let mime = "image/png";
+            let uri = inline_data_uri(mime, bytes);
+            let expected = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+            assert_eq!(uri, expected);
+            assert_eq!(data_uri(&uri).as_deref(), Some(bytes));
+        }
+    }
 
     // Windows paste shapes, which no test on another system reaches: drive and UNC file URLs, and `\` as a separator.
     #[test]

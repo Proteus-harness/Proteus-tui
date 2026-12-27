@@ -20,10 +20,12 @@ pub(crate) type Prompt = (String, String, f64);
 pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
     let weak = tui.weak();
     with_prompts(tui, &session.clone(), move |tui, prompts| {
-        let options: Vec<_> = prompts
-            .into_iter()
-            .map(|(id, title, created)| SelectOption::new(title, id).footer(time(created)))
-            .collect();
+        let options = Rc::new(
+            prompts
+                .into_iter()
+                .map(|(id, title, created)| SelectOption::new(title, id).footer(time(created)))
+                .collect::<Vec<_>>(),
+        );
         // The page of a prompt still loading when the Timeline closes moves nothing.
         let (data, closed) = (tui.data.clone(), session.clone());
         let selection = Rc::new(Cell::new(0));
@@ -36,7 +38,7 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
         });
         tui.dialogs.replace(
             move |cx| {
-                let mut props = SelectProps::new("Timeline", options.clone());
+                let mut props = SelectProps::new("Timeline", Vec::new());
                 let on_move = on_move.clone();
 
                 props.search_in_title = true;
@@ -53,7 +55,7 @@ pub fn show(tui: &Tui, session: SessionID, on_move: OnMove) {
                     &tui,
                     option.value.clone()
                 ))));
-                select::select(cx, props).0
+                select::select_shared(cx, props, options.clone()).0
             },
             Some(on_close),
             DialogOptions::new(DialogSize::Large).key(KEY),
@@ -116,8 +118,8 @@ pub(crate) fn with_prompts(tui: &Tui, session: &SessionID, then: impl FnOnce(&Tu
         bind!(tui, |tui, _, result| {
             // Aborting removes the completion; keep the dialog and route checks for work that did finish.
             tui.timeline_listing.borrow_mut().take();
-            let current = *tui.route() == route
-                && (tui.dialogs.is_empty() || (tui.dialogs.len(), tui.dialogs.key()) == shown);
+            let current =
+                *tui.route() == route && (tui.dialogs.is_empty() || (tui.dialogs.len(), tui.dialogs.key()) == shown);
             match result {
                 Ok(prompts) if current => then(&tui, prompts),
                 Err(error) if current => tui.toasts.error(error.tui_message()),

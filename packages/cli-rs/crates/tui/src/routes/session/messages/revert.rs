@@ -107,8 +107,7 @@ impl Banner {
     pub fn update(
         &self,
         session: &SessionID,
-        revert: Option<(&str, &[FileDiffInfo])>,
-        messages: &[SessionMessageInfo],
+        revert: Option<(&[SessionMessageInfo], &[FileDiffInfo])>,
         more: bool,
         redo: Option<&str>,
         width: usize,
@@ -116,14 +115,12 @@ impl Banner {
         if self.0.session.borrow().as_ref() != Some(session) {
             *self.0.session.borrow_mut() = Some(session.clone());
         }
-        let Some((boundary, files)) = revert else {
+        let Some((reverted, files)) = revert else {
             self.0.root.visible(false);
             *self.0.rendered.borrow_mut() = None;
             return;
         };
-        let count = messages.iter().position(|message| message.id() == boundary).map_or(0, |start| {
-            messages[start..].iter().filter(|message| matches!(message, SessionMessageInfo::User(_))).count()
-        });
+        let count = reverted.iter().filter(|message| matches!(message, SessionMessageInfo::User(_))).count();
         self.0.root.visible(true);
         if self.0.rendered.borrow().as_ref().is_some_and(|props| {
             props.count == count

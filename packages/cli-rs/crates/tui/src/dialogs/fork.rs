@@ -20,14 +20,18 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
     }
     let weak = tui.weak();
     with_prompts(tui, &session.clone(), move |tui, prompts| {
-        let options: Vec<_> = std::iter::once(SelectOption::new("Full session", None))
-            .chain(prompts.into_iter().map(|(id, title, created)| {
-                SelectOption::new(title, Some(id)).footer(time(created))
-            }))
-            .collect();
+        let options = Rc::new(
+            std::iter::once(SelectOption::new("Full session", None))
+                .chain(
+                    prompts
+                        .into_iter()
+                        .map(|(id, title, created)| SelectOption::new(title, Some(id)).footer(time(created))),
+                )
+                .collect::<Vec<_>>(),
+        );
         tui.dialogs.replace(
             move |cx| {
-                let mut props = SelectProps::new("Fork session", options.clone());
+                let mut props = SelectProps::new("Fork session", Vec::new());
                 let on_move = on_move.clone();
 
                 props.current = Some(None);
@@ -44,7 +48,7 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
                     &tui,
                     option.value.clone()
                 ))));
-                select::select(cx, props).0
+                select::select_shared(cx, props, options.clone()).0
             },
             None,
             large(),
@@ -57,9 +61,9 @@ pub fn show(tui: &Tui, session: SessionID, message: Option<String>, on_move: OnM
 fn fork(tui: &Tui, session: SessionID, message: Option<String>) {
     let shown = pending(tui);
     let source = Route::Session { id: session.clone() };
-    let loaded = message.as_deref().and_then(|message| {
-        tui.data.read(|state| state.message(&session, message).map(ForkDraft::from_loaded))
-    });
+    let loaded = message
+        .as_deref()
+        .and_then(|message| tui.data.read(|state| state.message(&session, message).map(ForkDraft::from_loaded)));
     let get = message
         .clone()
         .filter(|_| loaded.is_none())

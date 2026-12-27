@@ -40,6 +40,7 @@ fn show_gallery(tui: &Tui, images: Gallery, initial: usize, on_close: Option<Box
         root: View::new(&tui.app),
         cx: RefCell::new(Weak::new()),
         media: RefCell::default(),
+        displayed: RefCell::default(),
     });
     let built = viewer.clone();
     tui.dialogs.replace(
@@ -74,6 +75,8 @@ struct Viewer {
     cx: RefCell<Weak<DialogCx>>,
     /// In-flight reads and nearby results are local to this viewer.
     media: RefCell<HashMap<String, Load>>,
+    /// One decoded view, also owned by the mounted body. Keep an index rather than cloning its URI.
+    displayed: RefCell<Option<(usize, ImageView)>>,
 }
 
 impl Viewer {
@@ -104,14 +107,20 @@ impl Viewer {
         let index = self.index.get();
         let (uri, label) = &self.images[index];
         let height = app.size().1.saturating_sub(8).max(3);
-        let (image, failed) = match self.bytes(&tui, uri) {
-            Load::Pending => (None, false),
-            Load::Failed => (None, true),
-            Load::Ready(bytes) => {
-                let view = ImageView::new(app).fit(ImageFit::Contain).width(Length::Percent(100.0)).height(height);
-                match view.load(&bytes) {
-                    Ok(view) => (Some(view), false),
-                    Err(_) => (None, true),
+        let displayed = self.displayed.take().filter(|(last, _)| self.images[*last].0 == *uri);
+        // A theme rebuild or another slot showing this same image only needs layout again.
+        let (image, failed) = if let Some((_, image)) = displayed {
+            (Some(image.height(height)), false)
+        } else {
+            match self.bytes(&tui, uri) {
+                Load::Pending => (None, false),
+                Load::Failed => (None, true),
+                Load::Ready(bytes) => {
+                    let view = ImageView::new(app).fit(ImageFit::Contain).width(Length::Percent(100.0)).height(height);
+                    match view.load(&bytes) {
+                        Ok(view) => (Some(view), false),
+                        Err(_) => (None, true),
+                    }
                 }
             }
         };
@@ -146,6 +155,7 @@ impl Viewer {
             &body,
             Some(FooterProps { primary, children: vec![footer_text.as_any()], ..FooterProps::default() }),
         ));
+        self.displayed.replace(image.map(|image| (index, image)));
         app.request_redraw();
     }
 

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use opencode_ui::theme::{Theme, tint};
-use opentui::prelude::{Color, Painter, Style};
+use opentui::prelude::{Color, PaintCell, Painter, Style};
 use unicode_width::UnicodeWidthChar;
 
 use super::{Attention, Status, Unread};
@@ -151,9 +151,18 @@ pub(super) fn take_width(text: &str, width: usize) -> impl Iterator<Item = char>
 }
 
 pub(super) fn paint_pulse(painter: &mut Painter<'_>, x: i32, y: i32, cells: Option<Vec<(Option<char>, Color, Color)>>) {
-    for (column, (glyph, fg, bg)) in cells.into_iter().flatten().enumerate() {
-        let (glyph, fg) = glyph.map_or((' ', Color::DEFAULT_FOREGROUND), |glyph| (glyph, fg));
-        painter.cell(x + column as i32, y, glyph, Style::new().fg(fg).bg(bg));
+    let Some(cells) = cells else { return };
+    // Record each run once, using bounded stack storage instead of a second heap vector.
+    let mut run = [PaintCell::default(); 64];
+    let mut column = x;
+    for chunk in cells.chunks(run.len()) {
+        let output = &mut run[..chunk.len()];
+        for (cell, &(glyph, fg, bg)) in output.iter_mut().zip(chunk) {
+            let (glyph, fg) = glyph.map_or((' ', Color::DEFAULT_FOREGROUND), |glyph| (glyph, fg));
+            *cell = PaintCell::new(glyph, Style::new().fg(fg).bg(bg));
+        }
+        painter.cells(column, y, output.len() as u32, output);
+        column += output.len() as i32;
     }
 }
 

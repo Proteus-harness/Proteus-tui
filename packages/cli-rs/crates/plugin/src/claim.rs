@@ -1,12 +1,15 @@
 //! Each claimed transcript part owns a mount, its widgets and its content handles. If the plugin declines the part
 //! or fails, the transcript shows the host renderer.
 
+mod tool;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use opencode_plugin_abi::claim::{FencePart, Part, State, ToolPart};
+use opencode_plugin_abi::types::SessionMessageAssistantTool;
 use opencode_plugin_abi::v2::{self, Node, Source};
 use opencode_plugin_abi::{self as abi};
 use opencode_ui::theme::Theme;
@@ -202,6 +205,19 @@ impl Mount {
         self.0.show(part)
     }
 
+    /// Shows a borrowed transcript tool without copying the output the claim cannot see.
+    pub fn show_tool(
+        &self,
+        session: &str,
+        message: &str,
+        state: State,
+        permission: bool,
+        part: &SessionMessageAssistantTool,
+    ) -> bool {
+        let part = Part::Tool(Box::new(tool::snapshot(session, message, state, permission, part)));
+        self.0.show_projected(part)
+    }
+
     /// Runs `switched` when a view at a paint changed whether the claim draws the part: the owner then asks
     /// [`Self::show`] again, with the part as it has it, and swaps its rows.
     pub fn on_switch(&self, switched: impl Fn() + 'static) {
@@ -316,20 +332,24 @@ impl Core {
     }
 
     fn show(self: &Rc<Self>, part: Part) -> bool {
-        let part = without_result(part);
+        self.show_projected(without_result(part))
+    }
+
+    fn show_projected(self: &Rc<Self>, part: Part) -> bool {
+        let phase = part.phase();
         // The newest revision is kept also where the host's row draws it: a fence's owner draws it from here.
-        let previous = self.part.replace(Some(part.clone()));
+        let previous = self.part.replace(Some(part));
         if self.fallen.get() {
             return false;
         }
         let Some(host) = self.claim.owner.upgrade() else { return false };
         // The same part at the width the last view got is answered: a view of it would see nothing new.
-        if previous.as_ref() == Some(&part) && self.input_width() == self.width.get() {
+        if previous.as_ref() == self.part.borrow().as_ref() && self.input_width() == self.width.get() {
             return self.shows.get();
         }
         // A part that streams is viewed as the next paint starts, whichever row shows it: once, with the newest content
         // and what the plugin's handlers changed meanwhile.
-        if previous.is_some_and(|previous| previous.phase() == part.phase()) {
+        if previous.is_some_and(|previous| previous.phase() == phase) {
             self.wait();
             return self.shows.get();
         }
@@ -665,7 +685,7 @@ impl Drawn for Core {
 fn without_result(part: Part) -> Part {
     use opencode_plugin_abi::types::SessionMessageAssistantToolState as ToolState;
     fn bounded<T: serde::Serialize + Default>(metadata: &mut T) {
-        if serde_json::to_vec(metadata).is_ok_and(|bytes| bytes.len() > abi::claim::METADATA_BYTES) {
+        if tool::oversized(metadata) {
             *metadata = T::default();
         }
     }

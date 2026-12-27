@@ -1,10 +1,12 @@
 //! The media model (`packages/tui/src/component/media/model.ts`): the images and videos a session shows, and how
 //! the viewer names them.
 
+use std::borrow::Cow;
+
 use indexmap::{IndexMap, IndexSet};
 use opencode_api::generated::{
     LocationRef, PromptFileAttachment, PromptFileSource, SessionInboxInfo, SessionMessageAssistantContentItem,
-    SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent,
+    SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent, ToolFileContent,
 };
 use opencode_ui::tool_info::tool_display_content;
 use opencode_util::path::Flavor;
@@ -166,7 +168,7 @@ fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem
                     PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
                     _ => None,
                 };
-                (format!("{id}:file:{index}"), attachment_uri(file), source)
+                (format!("{id}:file:{index}"), attachment_uri(file).into(), source)
             })
         })
         .collect()
@@ -174,21 +176,44 @@ fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem
 
 /// The images and videos a tool call returned.
 pub fn tool_media(message: &str, tool: &SessionMessageAssistantTool) -> Vec<MediaItem> {
+    tool_media_reusing(message, tool, &[])
+}
+
+/// The mounted strip can keep identical bytes without giving up its own item IDs or metadata.
+pub(crate) fn tool_media_reusing(
+    message: &str,
+    tool: &SessionMessageAssistantTool,
+    prior: &[MediaItem],
+) -> Vec<MediaItem> {
+    use std::sync::Arc;
+
+    let mut prior = prior.iter();
     tool_display_content(&tool.state)
         .iter()
         .enumerate()
-        .filter_map(|(index, content)| match content {
-            // An emptied `data:` URI is a payload the store dropped while the transcript hid tool files.
-            ToolContent::File(file)
-                if (file.uri.starts_with("data:") && !file.uri.ends_with(',')) || media_hash(&file.uri).is_some() =>
-            {
-                item(&file.mime, file.name.as_ref().and_then(Option::as_deref), || {
-                    (format!("{message}:tool:{}:{index}", tool.id), file.uri.clone(), None)
-                })
-            }
-            _ => None,
+        .filter_map(|(index, content)| {
+            let file = display_tool_file(content)?;
+            item(&file.mime, file.name.as_ref().and_then(Option::as_deref), || {
+                let uri = prior
+                    .next()
+                    .filter(|last| last.uri.as_ref() == file.uri.as_str())
+                    .map_or_else(|| Arc::from(file.uri.as_str()), |last| Arc::clone(&last.uri));
+                (format!("{message}:tool:{}:{index}", tool.id), uri, None)
+            })
         })
         .collect()
+}
+
+/// Both the gallery and inline file recovery exclude placeholders whose payload was dropped.
+pub(super) fn display_tool_file(content: &ToolContent) -> Option<&ToolFileContent> {
+    match content {
+        ToolContent::File(file)
+            if (file.uri.starts_with("data:") && !file.uri.ends_with(',')) || media_hash(&file.uri).is_some() =>
+        {
+            Some(file)
+        }
+        _ => None,
+    }
 }
 
 fn generated(
@@ -281,7 +306,11 @@ impl AttachmentDisplay {
 }
 
 /// Only build the display URI after admission. Non-media attachments can carry large inline payloads.
-fn item(mime: &str, name: Option<&str>, build: impl FnOnce() -> (String, String, Option<String>)) -> Option<MediaItem> {
+fn item(
+    mime: &str,
+    name: Option<&str>,
+    build: impl FnOnce() -> (String, std::sync::Arc<str>, Option<String>),
+) -> Option<MediaItem> {
     let kind = media_kind(mime, name);
     (kind != MediaKind::Other).then(|| {
         let (id, uri, source) = build();
@@ -289,7 +318,7 @@ fn item(mime: &str, name: Option<&str>, build: impl FnOnce() -> (String, String,
             id,
             kind,
             mime: mime.to_owned(),
-            uri: uri.into(),
+            uri,
             name: name.map(str::to_owned),
             path: None,
             source,
@@ -372,27 +401,27 @@ pub fn mentioned_videos(text: &str, directory: &str, home: Option<&str>) -> Vec<
     let flavor = Flavor::of(directory);
     let mut files = IndexSet::new();
     for line in text.split('\n').filter(|line| names_video(line)) {
-        for mention in mentions(line) {
-            if let Some(file) = mention_path(&mention, flavor, home) {
-                let file = flavor.resolve(&[directory, &file]);
-                files.insert(file);
+        visit_mentions(line, |mention| {
+            let Some(file) = mention_path(mention, flavor, home) else { return };
+            let file = flavor.resolve(&[directory, &file]);
+            // A UNC path, as in a session under `\\wsl.localhost`, has no file URL this terminal reads.
+            if file.starts_with("\\\\") {
+                return;
             }
-        }
+            if let Some(mime) = media_mime(&file, flavor).filter(|mime| PLAYABLE.contains(mime)) {
+                files.insert((file, mime));
+            }
+        });
     }
-    // A UNC path, as in a session under `\\\\wsl.localhost`, has no file URL this terminal reads.
-    files
-        .into_iter()
-        .filter_map(|file| {
-            let mime = media_mime(&file, flavor).filter(|mime| PLAYABLE.contains(mime))?;
-            (!file.starts_with("\\\\")).then_some((file, mime))
-        })
-        .collect()
+    files.into_iter().collect()
 }
 
 /// `PLAYABLE_EXTENSION`: `.mp4`, `.mov` or `.m4v` anywhere in the line, in any case.
 fn names_video(line: &str) -> bool {
-    line.as_bytes().windows(4).any(|four| {
-        four[0] == b'.' && [b"mp4", b"mov", b"m4v"].iter().any(|extension| four[1..].eq_ignore_ascii_case(*extension))
+    line.match_indices('.').any(|(dot, _)| {
+        line.as_bytes().get(dot + 1..dot + 4).is_some_and(|extension| {
+            [b"mp4", b"mov", b"m4v"].iter().any(|known| extension.eq_ignore_ascii_case(*known))
+        })
     })
 }
 
@@ -416,138 +445,124 @@ fn delimiter(c: char) -> bool {
 
 /// `MENTION` at `at`: a backtick span, a quoted span, a link's target, or a word. Returns the match's end and the
 /// mention: `Ok` for a span or word, `Err` for a link target, with its title stripped unless in angle brackets.
-fn mention_at(chars: &[char], at: usize) -> Option<(usize, Result<String, String>)> {
-    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
-    let line_end = |from: usize, stop: &dyn Fn(char) -> bool| {
-        chars[from..].iter().position(|c| stop(*c) || *c == '\n').map(|n| from + n)
-    };
-    let c = chars[at];
-    if c == '`'
-        && let Some(close) =
-            line_end(at + 1, &|c| c == '`').filter(|close| chars.get(*close) == Some(&'`') && *close > at + 1)
-    {
-        return Some((close + 1, Ok(text(at + 1, close))));
-    }
-    for quote in ['"', '\''] {
-        if c == quote && (at == 0 || !word_char(chars[at - 1])) {
-            let close =
-                line_end(at + 1, &|c| c == quote).filter(|close| chars.get(*close) == Some(&quote) && *close > at + 1);
-            if let Some(close) = close.filter(|close| chars.get(close + 1).is_none_or(|next| !word_char(*next))) {
-                return Some((close + 1, Ok(text(at + 1, close))));
-            }
+fn mention_at(line: &str, at: usize) -> Option<(usize, Result<&str, &str>)> {
+    let c = line.as_bytes()[at];
+    if c == b'`' {
+        let body = &line[at + 1..];
+        if let Some(close) = body.find(['`', '\n']).filter(|&i| i > 0 && body.as_bytes()[i] == b'`') {
+            return Some((at + close + 2, Ok(&body[..close])));
         }
     }
-    if c == '['
-        && let Some(close) = line_end(at + 1, &|c| c == '[' || c == ']').filter(|close| chars.get(*close) == Some(&']'))
-        && chars.get(close + 1) == Some(&'(')
-        && let Some((end, target, angle)) = link_target(chars, close + 2)
-    {
-        let target = if angle { target } else { strip_title(&target).to_owned() };
-        return Some((end, Err(target)));
+    if matches!(c, b'"' | b'\'') && line[..at].chars().next_back().is_none_or(|prev| !word_char(prev)) {
+        let body = &line[at + 1..];
+        if let Some(close) = body.find([char::from(c), '\n']).filter(|&i| i > 0 && body.as_bytes()[i] == c)
+            && body[close + 1..].chars().next().is_none_or(|next| !word_char(next))
+        {
+            return Some((at + close + 2, Ok(&body[..close])));
+        }
     }
-    word_at(chars, at).map(|(end, word)| (end, Ok(word)))
+    if c == b'[' {
+        let label = &line[at + 1..];
+        if let Some(close) = label.find(['[', ']', '\n']).filter(|&i| label[i..].starts_with("]("))
+            && let Some((end, target, angle)) = link_target(line, at + close + 3)
+        {
+            return Some((end, Err(if angle { target } else { strip_title(target) })));
+        }
+    }
+    word_at(line, at).map(|(end, word)| (end, Ok(word)))
 }
 
 /// A link's target after its `(`: `<target>)`, else a target with single-level parens, then `)`; whether it was in angle
 /// brackets.
-fn link_target(chars: &[char], from: usize) -> Option<(usize, String, bool)> {
-    if chars.get(from) == Some(&'<') {
-        let close = chars[from + 1..].iter().position(|c| matches!(c, '<' | '>' | '\n')).map(|n| from + 1 + n);
-        if let Some(close) = close.filter(|close| chars.get(*close) == Some(&'>') && *close > from + 1)
-            && chars.get(close + 1) == Some(&')')
-        {
-            return Some((close + 2, chars[from + 1..close].iter().collect(), true));
-        }
+fn link_target(line: &str, from: usize) -> Option<(usize, &str, bool)> {
+    if let Some(body) = line[from..].strip_prefix('<')
+        && let Some(close) = body.find(['<', '>', '\n']).filter(|&i| i > 0 && body[i..].starts_with(">)"))
+    {
+        return Some((from + close + 3, &body[..close], true));
     }
     let mut index = from;
     loop {
-        match chars.get(index)? {
-            ')' => return Some((index + 1, chars[from..index].iter().collect(), false)),
-            '\n' => return None,
-            '(' => {
-                let close =
-                    chars[index + 1..].iter().position(|c| matches!(c, '(' | ')' | '\n')).map(|n| index + 1 + n)?;
-                if chars[close] != ')' {
-                    return None;
-                }
-                index = close + 1;
+        index += line[index..].find(['(', ')', '\n'])?;
+        match line.as_bytes()[index] {
+            b')' => return Some((index + 1, &line[from..index], false)),
+            b'(' => {
+                let body = &line[index + 1..];
+                index += body.find(['(', ')', '\n']).filter(|&i| body.as_bytes()[i] == b')')? + 2;
             }
-            _ => index += 1,
+            _ => return None,
         }
     }
 }
 
 /// `WORD` at `at`: an optional `(`, then non-delimiters and paren groups such as `(1)`, then an optional `)`;
 /// the word leaves out the outer parens.
-fn word_at(chars: &[char], at: usize) -> Option<(usize, String)> {
+fn word_at(line: &str, at: usize) -> Option<(usize, &str)> {
     let body = |start: usize| -> Option<usize> {
         let mut index = start;
-        loop {
-            match chars.get(index) {
-                Some(c) if !delimiter(*c) => index += 1,
-                Some('(') => {
-                    let close = chars[index + 1..].iter().position(|c| delimiter(*c)).map(|n| index + 1 + n);
-                    match close {
-                        Some(close) if chars[close] == ')' => index = close + 1,
-                        _ => break,
-                    }
+        while let Some(c) = line[index..].chars().next() {
+            if !delimiter(c) {
+                index += c.len_utf8();
+            } else if c == '(' {
+                let group = &line[index + 1..];
+                match group.find(delimiter) {
+                    Some(close) if group.as_bytes()[close] == b')' => index += close + 2,
+                    _ => break,
                 }
-                _ => break,
+            } else {
+                break;
             }
         }
         (index > start).then_some(index)
     };
-    let (start, end) = match (chars[at] == '(').then(|| body(at + 1)).flatten() {
+    let (start, end) = match (line.as_bytes()[at] == b'(').then(|| body(at + 1)).flatten() {
         Some(end) => (at + 1, end),
         None => (at, body(at)?),
     };
-    let word = chars[start..end].iter().collect();
-    let end = if chars.get(end) == Some(&')') { end + 1 } else { end };
-    Some((end, word))
+    let next = end + usize::from(line.as_bytes().get(end) == Some(&b')'));
+    Some((next, &line[start..end]))
 }
 
 /// The paths a line's link targets, words and spans may be. A span with spaces may hold several, as in `ffmpeg -i
 /// in.mov out.mp4`, so its words count too, and only as words: nothing in a span is decoded or read as a link.
-fn mentions(line: &str) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut found = Vec::new();
+/// Lend UTF-8 slices directly to the path filter instead of collecting every word and span on a matching line.
+fn visit_mentions(line: &str, mut visit: impl FnMut(&str)) {
     let mut at = 0;
-    while at < chars.len() {
-        let Some((end, mention)) = mention_at(&chars, at) else {
-            at += 1;
+    while at < line.len() {
+        let Some((end, mention)) = mention_at(line, at) else {
+            at += line[at..].chars().next().unwrap().len_utf8();
             continue;
         };
-        at = end.max(at + 1);
+        at = end;
         match mention {
             Err(target) => {
                 // A link target is one URL: a title may follow it, and a path in it may be %-escaped.
-                let target = target.trim_matches(js_space).to_owned();
-                let file = target.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
-                found.push(if file { target } else { percent_decode(&target).unwrap_or(target) });
+                let target = target.trim_matches(js_space);
+                if !has_file_scheme(target) && target.contains('%') {
+                    visit(percent_decode(target).as_deref().unwrap_or(target));
+                } else {
+                    visit(target);
+                }
             }
             Ok(span) => {
-                let span = span.trim_matches(js_space).to_owned();
+                let span = span.trim_matches(js_space);
                 if !span.chars().any(js_space) {
-                    found.push(word(&span));
+                    visit(word(span));
                     continue;
                 }
-                let words: Vec<char> = span.chars().collect();
+                visit(span);
                 let mut index = 0;
-                let mut parts = vec![span.clone()];
-                while index < words.len() {
-                    match word_at(&words, index) {
+                while index < span.len() {
+                    match word_at(span, index) {
                         Some((end, part)) => {
-                            parts.push(word(&part));
-                            index = end.max(index + 1);
+                            visit(word(part));
+                            index = end;
                         }
-                        None => index += 1,
+                        None => index += span[index..].chars().next().unwrap().len_utf8(),
                     }
                 }
-                found.extend(parts);
             }
         }
     }
-    found
 }
 
 /// A target's title: `path "title"` at its end.
@@ -563,7 +578,7 @@ fn strip_title(target: &str) -> &str {
 
 /// `word`: a word ends before a sentence's punctuation, may be wrapped in `*` emphasis, and names the value of a
 /// `key=value` flag such as `--output=out.mp4`. A lone `*` stays, so a glob is still one.
-fn word(text: &str) -> String {
+fn word(text: &str) -> &str {
     const PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '。', '、', '，', '．', '；', '：', '！', '？', '…'];
     let bare = text.trim_end_matches(PUNCTUATION);
     let bare = bare.trim_end_matches('*');
@@ -573,16 +588,16 @@ fn word(text: &str) -> String {
         _ => bare,
     };
     let key = bare.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count();
-    if key > 0 && bare[key..].starts_with('=') { bare[key + 1..].to_owned() } else { bare.to_owned() }
+    if key > 0 && bare[key..].starts_with('=') { &bare[key + 1..] } else { bare }
 }
 
 /// `mentionPath`: the server path a mention names, if any.
-fn mention_path(mention: &str, flavor: Flavor, home: Option<&str>) -> Option<String> {
+fn mention_path<'a>(mention: &'a str, flavor: Flavor, home: Option<&str>) -> Option<Cow<'a, str>> {
     // A glob, or a URL's query, names no one file.
     if mention.contains(['*', '?']) {
         return None;
     }
-    let file = if has_file_scheme(mention) { file_url_path(mention)? } else { mention.to_owned() };
+    let file = if has_file_scheme(mention) { Cow::Owned(file_url_path(mention)?) } else { Cow::Borrowed(mention) };
     let bytes = file.as_bytes();
     // A UNC path or a protocol-relative URL names another host, which a check would contact.
     if file.is_empty() || (bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')) {
@@ -597,7 +612,7 @@ fn mention_path(mention: &str, flavor: Flavor, home: Option<&str>) -> Option<Str
         return None;
     }
     if bytes.len() >= 2 && bytes[0] == b'~' && matches!(bytes[1], b'\\' | b'/') {
-        return home.map(|home| flavor.join(&[home, &file[2..]]));
+        return home.map(|home| Cow::Owned(flavor.join(&[home, &file[2..]])));
     }
     Some(file)
 }
@@ -793,6 +808,38 @@ mod pending_tests {
     use serde_json::json;
 
     #[test]
+    fn a_tool_strip_shares_only_matching_uri_bytes_and_refreshes_its_metadata() {
+        use std::sync::Arc;
+
+        let make = |uri: &str, name: &str, status: &str| -> SessionMessageAssistantTool {
+            serde_json::from_value(json!({
+                "type": "tool", "id": "call", "name": "demo", "time": {"created": 1},
+                "state": {"status":status, "input":{}, "error":{"type":"tool","message":"failed after output"}, "content":[
+                    {"type":"text", "text":"before"},
+                    {"type":"file", "mime":"image/png", "uri":"data:image/png;base64,"},
+                    {"type":"file", "mime":"image/png", "name":name, "uri":uri}
+                ]}
+            }))
+            .unwrap()
+        };
+        let a = "data:image/png;base64,QUJD";
+        let b = "data:image/png;base64,QXJD";
+        let old = tool_media("msg", &make(a, "first.png", "completed"));
+        assert_eq!(old[0].id, "msg:tool:call:2");
+        let renamed = make(a, "renamed.png", "error");
+        let same = tool_media_reusing("msg", &renamed, &old);
+        assert_eq!(same, tool_media("msg", &renamed));
+        assert!(Arc::ptr_eq(&old[0].uri, &same[0].uri));
+        assert_eq!(same[0].name.as_deref(), Some("renamed.png"));
+        let changed = make(b, "renamed.png", "error");
+        let current = tool_media_reusing("msg", &changed, &same);
+        assert_eq!(current, tool_media("msg", &changed));
+        assert!(!Arc::ptr_eq(&same[0].uri, &current[0].uri));
+        assert_eq!(old[0].uri.as_ref(), a);
+        assert_eq!(current[0].uri.as_ref(), b);
+    }
+
+    #[test]
     fn non_media_files_are_skipped_without_changing_visible_attachment_indices() {
         let files: Vec<PromptFileAttachment> = serde_json::from_value(json!([
             { "data": "QUJD", "mime": "application/pdf", "name": "report.pdf", "source": { "type": "inline" } },
@@ -830,14 +877,17 @@ mod pending_tests {
             "data": "QUJD", "mime": "image/png", "name": "image.png", "source": { "type": "inline" },
             "mention": { "text": "@image", "start": 0, "end": 6 }
         });
-        let user = pending("user", json!({
-            "text": "ignored body",
-            "files": [attached, attached, {
-                "data": format!("media:{}", "a4".repeat(32)), "mime": "video/mp4", "name": "clip.mp4",
-                "source": { "type": "uri", "uri": "file:///work/clip.mp4" }
-            }],
-            "metadata": { "largeIgnoredValue": "ignored metadata" }
-        }));
+        let user = pending(
+            "user",
+            json!({
+                "text": "ignored body",
+                "files": [attached, attached, {
+                    "data": format!("media:{}", "a4".repeat(32)), "mime": "video/mp4", "name": "clip.mp4",
+                    "source": { "type": "uri", "uri": "file:///work/clip.mp4" }
+                }],
+                "metadata": { "largeIgnoredValue": "ignored metadata" }
+            }),
+        );
         let media = pending_media(&user, Some(&location), false).unwrap();
         assert_eq!(media.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["msg_1:file:0", "msg_1:file:2"]);
         assert_eq!(&*media[0].uri, "data:image/png;base64,QUJD");
@@ -850,17 +900,19 @@ mod pending_tests {
             ("Saved image: /work/a.png (1 KiB).", "failed"),
             ("Saved image: a.png (1 KiB).", "completed"),
         ] {
-            items.push(pending("synthetic", json!({
-                "text": text,
-                "metadata": { "source": "generate_image", "state": state }
-            })));
+            items.push(pending(
+                "synthetic",
+                json!({
+                    "text": text,
+                    "metadata": { "source": "generate_image", "state": state }
+                }),
+            ));
         }
         items.push(pending("unknown-future-item", json!({})));
         for item in &items {
             for location in [None, Some(&location)] {
                 for local in [false, true] {
-                    let prior =
-                        opencode_store::inbox::row(item).map(|row| message_media(&row, location, local));
+                    let prior = opencode_store::inbox::row(item).map(|row| message_media(&row, location, local));
                     assert_eq!(pending_media(item, location, local), prior, "{item:?}");
                 }
             }

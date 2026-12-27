@@ -28,6 +28,7 @@ pub struct User {
     skills: View,
     files: View,
     images: Images,
+    image_options: Cell<Option<(bool, bool)>>,
     color: Cell<Option<Color>>,
     rendered: RefCell<Option<Shown>>,
     find_applied: Cell<bool>,
@@ -101,6 +102,7 @@ impl User {
             skills,
             files,
             images,
+            image_options: Cell::new(None),
             color: Cell::new(None),
             rendered: RefCell::default(),
             find_applied: Cell::new(false),
@@ -140,21 +142,17 @@ impl User {
             Some(shown) => shown.refresh(message),
             None => Some(Shown::of(message)),
         };
+        let files = message.files.as_deref().unwrap_or_default();
+        self.update_images(cx, message, files, shown.is_some());
         let Some(shown) = shown else {
             self.update_find(cx, message);
             return;
         };
-        let files = message.files.as_deref().unwrap_or_default();
-        if cx.rich_media {
-            self.images.update_media(cx, crate::media::model::user_media(message));
-        } else {
-            self.images.update(cx, images::user_images(files));
-        }
         let skills = message.skills.as_deref().unwrap_or_default();
         self.root.visible(!message.text.trim().is_empty() || !files.is_empty() || !skills.is_empty());
         self.find_state.take();
         if cx.find.is_some() {
-            self.paint_find(cx, message);
+            self.paint_find(cx, message, Some(&shown.text));
         } else {
             self.find_applied.set(false);
             self.text.set_text(linked(&message.text, cx.theme.markdown.link));
@@ -179,14 +177,32 @@ impl User {
         *self.rendered.borrow_mut() = Some(shown);
     }
 
+    fn update_images(
+        &self,
+        cx: &Context<'_>,
+        message: &SessionMessageUser,
+        files: &[PromptFileAttachment],
+        changed: bool,
+    ) {
+        let options = Some((cx.rich_media, cx.image_preview));
+        if self.image_options.replace(options) == options && !changed {
+            return;
+        }
+        if cx.rich_media {
+            self.images.update_media(cx, || crate::media::model::user_media(message));
+        } else {
+            self.images.update(cx, || images::user_images(files));
+        }
+    }
+
     pub fn update_find(&self, cx: &Context<'_>, message: &SessionMessageUser) {
         if cx.find.is_none() && !self.find_applied.get() {
             return;
         }
-        self.paint_find(cx, message);
+        self.paint_find(cx, message, None);
     }
 
-    fn paint_find(&self, cx: &Context<'_>, message: &SessionMessageUser) {
+    fn paint_find(&self, cx: &Context<'_>, message: &SessionMessageUser, mounted_text: Option<&Rc<String>>) {
         let Some(active) = cx.find else {
             if self.find_applied.replace(false) {
                 self.find_state.take();
@@ -211,14 +227,27 @@ impl User {
         {
             let widget = self.text.downgrade();
             let offset = range.start;
-            // The row calculation may rewrap the whole matching line, but
-            // never needs the lines after it, even after a terminal resize.
+            // Rewrapping needs the complete matching line, not any later lines.
             let end = message.text[offset..].find('\n').map_or(message.text.len(), |next| offset + next);
-            let text = message.text[..end].to_owned();
+            let needed = &message.text[..end];
+            // The painted row already keeps these bytes. The delayed locator
+            // borrows that snapshot, without pinning the prompt after unmount.
+            let mounted = mounted_text.map(Rc::downgrade).or_else(|| {
+                self.rendered
+                    .borrow()
+                    .as_ref()
+                    .filter(|shown| shown.id == message.id && shown.text.get(..end) == Some(needed))
+                    .map(|shown| Rc::downgrade(&shown.text))
+            });
+            // A Find-only update can see a new message before normal row
+            // projection catches up. Keep the exact old prefix path for it.
+            let prefix = mounted.is_none().then(|| needed.to_owned());
             active.located(FindMatch { key, occurrence }, move || {
                 let widget = widget.upgrade()?;
                 let rect = widget.rect();
-                (rect.height > 0.0).then(|| rect.screen_y + f64::from(wrapped_row(&text, offset, rect.width as u16)))
+                let shared = mounted.as_ref().and_then(Weak::upgrade);
+                let text = shared.as_deref().and_then(|text| text.get(..end)).or(prefix.as_deref())?;
+                (rect.height > 0.0).then(|| rect.screen_y + f64::from(wrapped_row(text, offset, rect.width as u16)))
             });
         }
     }
@@ -228,7 +257,7 @@ impl User {
 /// represented by their existing fingerprints.
 struct Shown {
     id: SessionMessageID,
-    text: String,
+    text: Rc<String>,
     files: Option<Vec<PromptFileAttachment>>,
     skills: Vec<SkillName>,
     hashes: Vec<u64>,
@@ -237,20 +266,23 @@ struct Shown {
 impl Shown {
     fn refresh(&self, message: &SessionMessageUser) -> Option<Self> {
         if !self.same_descriptors(message) {
-            return Some(Self::of(message));
+            return Some(Self::with_hashes(message, Self::hashes(message).collect(), Some(&self.text)));
         }
         let mut fresh = Self::hashes(message);
         for (index, (&saved, next)) in self.hashes.iter().zip(fresh.by_ref()).enumerate() {
             if saved != next {
                 let hashes = self.hashes[..index].iter().copied().chain(std::iter::once(next)).chain(fresh).collect();
-                return Some(Self::with_hashes(message, hashes));
+                return Some(Self::with_hashes(message, hashes, Some(&self.text)));
             }
         }
         None
     }
 
     fn same_descriptors(&self, message: &SessionMessageUser) -> bool {
-        if self.id != message.id || self.text != message.text || !self.skills.iter().eq(Self::skill_names(message)) {
+        if self.id != message.id
+            || self.text.as_str() != message.text
+            || !self.skills.iter().eq(Self::skill_names(message))
+        {
             return false;
         }
         match (&self.files, &message.files) {
@@ -276,10 +308,10 @@ impl Shown {
     }
 
     fn of(message: &SessionMessageUser) -> Self {
-        Self::with_hashes(message, Self::hashes(message).collect())
+        Self::with_hashes(message, Self::hashes(message).collect(), None)
     }
 
-    fn with_hashes(message: &SessionMessageUser, hashes: Vec<u64>) -> Self {
+    fn with_hashes(message: &SessionMessageUser, hashes: Vec<u64>, previous: Option<&Rc<String>>) -> Self {
         let files = message.files.as_ref().map(|files| {
             files
                 .iter()
@@ -297,7 +329,10 @@ impl Shown {
         });
         Self {
             id: message.id.clone(),
-            text: message.text.clone(),
+            text: previous
+                .filter(|text| text.as_str() == message.text)
+                .map(Rc::clone)
+                .unwrap_or_else(|| Rc::new(message.text.clone())),
             files,
             skills: Self::skill_names(message).cloned().collect(),
             hashes,

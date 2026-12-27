@@ -1,16 +1,17 @@
 //! The store's requests: how each is fetched, what each effect starts, and the public methods that begin them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, try_join_all};
+use futures_util::stream::{self, StreamExt};
 use opencode_api::client::Client;
 use opencode_api::generated::*;
 use tokio_util::sync::CancellationToken;
 
-use super::{Data, Remote, Task, Tasks};
+use super::{Data, FILE_RESTORE_PARALLELISM, Remote, Task, Tasks};
 use crate::core::{
     Asks, CatalogRead, Completion, Effect, Head, Info, Jobs, List, LocationRead, MessageRead, Projects, Restore, Shells,
 };
@@ -26,6 +27,9 @@ use crate::state::{Error, MESSAGE_PAGE, SessionStatus, State, is_tag};
 
 /// Children per page of a family read (`CHILD_PAGE`).
 const CHILD_PAGE: i64 = 200;
+
+/// Bound requests and partial response bodies when a reconnect finds many unfinished rows in one transcript.
+const HEAD_REFRESH_PARALLELISM: usize = 8;
 
 impl Data {
     /// Runs what an event or a completion asks for. Every read goes through `refresh`, which checks the connection
@@ -98,6 +102,8 @@ impl Fetch for Head {
 }
 
 async fn fetch_head(head: &Head, remote: &Remote) -> Result<HeadPages, Error> {
+    use futures_util::stream::{StreamExt as _, iter};
+
     let input = MessageListInput {
         session_id: head.session.clone(),
         limit: Some(remote.head()),
@@ -138,25 +144,29 @@ async fn fetch_head(head: &Head, remote: &Remote) -> Result<HeadPages, Error> {
         }
         None => Vec::new(),
     };
-    let refreshed: HashMap<String, SessionMessageInfo> = try_join_all(unsettled.into_iter().map(|message_id| {
+    let mut replies = Vec::new();
+    replies.resize_with(unsettled.len(), || None);
+    let reads = unsettled.into_iter().enumerate().map(|(position, message_id)| {
         let client = remote.media().clone();
         let session_id = head.session.clone();
         async move {
             let input = SessionMessageGetInput { session_id, message_id };
-            match client.session_message_get(&input).await {
-                Ok(item) => Ok(Some(item)),
-                Err(error) if error.declared().is_some_and(|declared| declared.is::<MessageNotFoundError>()) => {
-                    Ok(None)
-                }
-                Err(error) => Err(Error::new(error)),
-            }
+            let item = match client.session_message_get(&input).await {
+                Ok(item) => Some(item),
+                Err(error) if error.declared().is_some_and(|declared| declared.is::<MessageNotFoundError>()) => None,
+                Err(error) => return Err(Error::new(error)),
+            };
+            Ok((position, item))
         }
-    }))
-    .await?
-    .into_iter()
-    .flatten()
-    .map(|item| (item.id().to_owned(), item))
-    .collect();
+    });
+    // A slow row need not block the other slots, but a reply for a duplicate ID must replace the same row as before.
+    let mut reads = iter(reads).buffer_unordered(HEAD_REFRESH_PARALLELISM);
+    while let Some(reply) = reads.next().await {
+        let (position, item) = reply?;
+        replies[position] = item;
+    }
+    // Publish only after the whole set has succeeded, in the original input order.
+    let refreshed = replies.into_iter().flatten().map(|item| (item.id().to_owned(), item)).collect();
     Ok(HeadPages { data, next, previous, refreshed })
 }
 
@@ -432,28 +442,56 @@ impl Data {
     /// and events stored from now on. Turning it off does not bring back dropped payloads; see [`Data::restore_files`].
     pub fn set_omit_tool_file_data(&self, omit: bool) {
         self.lock().omit_file_data = omit;
+        if omit {
+            self.cancel_file_restore();
+        }
     }
 
-    /// Re-reads every loaded message whose tool file data was dropped, for a client that starts showing tool files
-    /// (`message.restoreFiles`). Each session's messages are re-read one at a time, so many screenshots don't fan out
-    /// at once.
+    /// Re-reads loaded messages whose tool files were dropped. Keep each session in order and bound the number of
+    /// large responses across sessions until the owner consumes them. Hiding previews supersedes these reads.
     pub fn restore_files(&self) {
-        for (session, ids) in self.read(State::dropped_files) {
-            let remote = self.remote();
-            self.runtime().spawn(async move {
-                for message in ids {
-                    let completion = Restore { session: session.clone(), message }.fetch(&remote).await;
-                    let finished = remote.call(move |data| {
-                        if let Err(error) = data.finish(completion, |_| {}) {
-                            data.refresh_failed(&error);
+        self.cancel_file_restore();
+        if self.inner.disposed.get() {
+            return;
+        }
+        let messages = self.read(|state| if state.omit_file_data { Vec::new() } else { state.dropped_files() });
+        if messages.is_empty() {
+            return;
+        }
+        let restore = CancellationToken::new();
+        self.inner.file_restore.replace(Some(restore.clone()));
+        let slots = self.inner.file_restore_slots.clone();
+        let remote = self.remote();
+        self.runtime().spawn(async move {
+            let reads = stream::iter(messages).for_each_concurrent(FILE_RESTORE_PARALLELISM, |(session, ids)| {
+                let (remote, slots, restore) = (remote.clone(), slots.clone(), restore.clone());
+                async move {
+                    for message in ids {
+                        let Ok(slot) = slots.clone().acquire_owned().await else { return };
+                        let completion = Restore { session: session.clone(), message }.fetch(&remote).await;
+                        let current = restore.clone();
+                        let finished = remote.call(move |data| {
+                            // The completion may already be queued when a new restore starts. Its slot still
+                            // accounts for those bytes until the owner drops or applies the response.
+                            let _slot = slot;
+                            if !current.is_cancelled()
+                                && let Err(error) = data.finish(completion, |_| {})
+                            {
+                                data.refresh_failed(&error);
+                            }
+                        });
+                        if finished.await.is_err() {
+                            return;
                         }
-                    });
-                    if finished.await.is_err() {
-                        return;
                     }
                 }
             });
-        }
+            tokio::select! {
+                biased;
+                _ = restore.cancelled() => {},
+                _ = reads => {},
+            }
+        });
     }
 
     /// Refetches one projected message and upserts it (the `session.model.selected` read). A response that

@@ -273,9 +273,11 @@ impl Drop for FormPrompt {
             return;
         }
         // Resolve the active field before moving the draft: its cursor and answers control visibility.
-        let typed = inner.editor.borrow().as_ref().and_then(|(_, textarea)| {
-            inner.answer_field().map(|field| (key(field).to_owned(), textarea.text()))
-        });
+        let typed = inner
+            .editor
+            .borrow()
+            .as_ref()
+            .and_then(|(_, textarea)| inner.answer_field().map(|field| (key(field).to_owned(), textarea.text())));
         // The last owner can hand the draft directly to the stash. Leave it intact if an
         // already-running callback still holds the old prompt.
         let mut draft = if Rc::strong_count(inner) == 1 { inner.draft.take() } else { inner.draft.borrow().clone() };
@@ -346,7 +348,9 @@ impl Inner {
                 .iter()
                 .filter(|item| {
                     Some(*item) != custom
-                        && !configured.iter().any(|row| matches!(&row.value, FormValue::String(value) if value == *item))
+                        && !configured
+                            .iter()
+                            .any(|row| matches!(&row.value, FormValue::String(value) if value == *item))
                 })
                 .collect();
             configured.extend(extra.into_iter().map(|item| Row {
@@ -1048,8 +1052,17 @@ impl Inner {
         self.root.clear();
         self.review.take();
         let editor = self.wanted_editor();
-        let keep = self.editor.borrow().as_ref().is_some_and(|(current, _)| Some(current) == editor.as_ref());
-        if !keep {
+        let kept = self
+            .editor
+            .borrow()
+            .as_ref()
+            .filter(|(current, _)| Some(current) == editor.as_ref())
+            .map(|(_, textarea)| textarea.clone());
+        if let Some(textarea) = kept {
+            // Detaching can notify the editor, so do it before borrowing the
+            // draft to build the new, detached view.
+            textarea.detach();
+        } else {
             self.editor.take();
         }
         let view = self.view(&tui, &theme);
@@ -1120,7 +1133,9 @@ impl Inner {
 
     fn view(self: &Rc<Self>, tui: &Tui, theme: &Theme) -> View {
         let app = &tui.app;
-        let draft = self.draft.borrow().clone();
+        // The view only reads the draft, and its handlers run after it is
+        // mounted by render. Avoid copying answers from every other field.
+        let draft = self.draft.borrow();
         let fields = visible_field_refs(&self.form.info.fields, &draft.answers);
         let single = single_choice(&fields);
         let confirm = !single && draft.tab >= fields.len();
@@ -1245,7 +1260,6 @@ impl Inner {
         view.add(&View::new(app).child(&Text::new(app, question).fg(theme.text.base)));
         if self.is_textual() {
             let textarea = self.textarea(tui, theme, Editor::Answer(key(field).to_owned()));
-            textarea.detach();
             view.add(&pad(app, 1).child(&textarea));
             return view;
         }
@@ -1294,7 +1308,6 @@ impl Inner {
             }
             if draft.editing {
                 let textarea = self.textarea(tui, theme, Editor::Custom(key(field).to_owned()));
-                textarea.detach();
                 choice.add(&textarea.grow(1.0));
             } else {
                 let input = self.input();

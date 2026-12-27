@@ -1,10 +1,13 @@
 //! Expandable assistant reasoning.
 
-use std::borrow::Cow;
+mod text;
+use text::{Shown, summary};
+pub(in crate::routes::session) use text::{header_summary, shown, visible};
 
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
 };
+use opencode_ui::markdown::{CodeBlockRenderers, may_hold_math};
 use opencode_ui::motion::Spinner;
 use opentui::widget::Markdown;
 
@@ -133,13 +136,13 @@ impl Reasoning {
         place: usize,
     ) {
         self.0.expanded.key(format!("reasoning {} {}", message.id, place));
-        let content = shown(part);
+        let content = shown(&part.text);
         let time = part.time.as_ref();
         let done = time.and_then(|time| time.completed).is_some() || message.time.completed.is_some();
         let end = time.and_then(|time| time.completed).or(message.time.completed);
         let start = time.map_or(message.time.created, |time| time.created);
         let markdown = &self.0.markdown;
-        if !self.0.hooked.get() && opencode_ui::markdown::may_hold_math(&content, cx.renderers) {
+        if !self.0.hooked.get() && shown_may_hold_math(content, cx.renderers) {
             opencode_ui::markdown::inline_hook(markdown, cx.renderers, |spans, _| spans);
             self.0.hooked.set(true);
         }
@@ -242,46 +245,22 @@ fn colors(theme: &Theme) -> opentui::widget::MarkdownColors {
     opentui::widget::MarkdownColors { text: theme.text.muted, ..opencode_ui::markdown::colors(theme) }
 }
 
-/// Removes the first OpenRouter placeholder and trims the remaining text. A placeholder at either edge
-/// still leaves a single slice of the original.
-pub(in crate::routes::session) fn shown(part: &SessionMessageAssistantReasoning) -> Cow<'_, str> {
-    let Some((before, after)) = part.text.split_once("[REDACTED]") else { return part.text.trim().into() };
-    let (before, after) = (before.trim_start(), after.trim_end());
-    if before.is_empty() {
-        return after.trim_start().into();
-    }
-    if after.is_empty() {
-        return before.trim_end().into();
-    }
-    let mut content = String::with_capacity(before.len() + after.len());
-    content.push_str(before);
-    content.push_str(after);
-    content.into()
+// Only the two-byte `\(` delimiter can straddle the removed marker.
+fn shown_may_hold_math(content: Shown<'_>, renderers: &CodeBlockRenderers) -> bool {
+    may_hold_math(content.before, renderers)
+        || (!content.after.is_empty()
+            && (may_hold_math(content.after, renderers)
+                || (content.before.ends_with('\\')
+                    && content.after.starts_with('(')
+                    && may_hold_math(r"\(", renderers))))
 }
 
-/// Lets both reasoning views use the Markdown document itself as their current text. Passing a suffix directly
-/// avoids the full string copy that `set_markdown` otherwise makes before finding the same suffix.
-pub(in crate::routes::session) fn paint_content(markdown: &Markdown, content: Cow<'_, str>, streaming: bool) {
-    let change =
-        markdown.with_markdown(|shown| (shown != content).then(|| content.starts_with(shown).then_some(shown.len())));
-    match change {
-        Some(Some(before)) if streaming => drop(markdown.append(&content[before..])),
-        Some(_) => drop(markdown.set_markdown(content.into_owned())),
-        None => {}
+/// Use the Markdown document as the current text. Stable and extending thoughts need only compare the
+/// borrowed slices: removing a placeholder need not rebuild the full text for each streamed update.
+pub(in crate::routes::session) fn paint_content(markdown: &Markdown, content: Shown<'_>, streaming: bool) {
+    match markdown.with_markdown(|current| content.tail_after(current)) {
+        Some("") => {}
+        Some(tail) if streaming => drop(markdown.append(tail)),
+        _ => drop(markdown.set_markdown(content.into_cow().into_owned())),
     }
-}
-
-pub(crate) fn summary(content: &str) -> Option<String> {
-    let rest = content.trim().strip_prefix("**")?;
-    let end = rest.find(['*', '\n'])?;
-    let after = rest[end..].strip_prefix("**")?;
-    if end == 0 {
-        return None;
-    }
-    let closed = after.is_empty()
-        || after.starts_with("\n\n")
-        || after.starts_with("\r\n\r\n")
-        || after.starts_with("\n\r\n")
-        || after.starts_with("\r\n\n");
-    closed.then(|| rest[..end].trim().to_owned())
 }

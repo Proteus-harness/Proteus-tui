@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 
 use opencode_local::cli_config::PromptPaste;
 use opencode_ui::prompt_input;
-use opencode_ui::prompt_input::paste::{Content, content};
+use opencode_ui::prompt_input::paste::{RawContent, raw_content};
+use opentui::input::decode_paste_bytes;
 use opentui::native::ClipboardOutcome;
 use serde_json::Map;
 
@@ -151,20 +152,27 @@ fn next(prompt: &Rc<Inner>) {
                         finish(&prompt);
                         return;
                     }
-                    match content(outcome) {
+                    // Keep read errors visible, but a successful read may already belong to an old cursor,
+                    // selection, or text. Do not encode or decode its payload until that check passes.
+                    match raw_content(outcome) {
                         Err(message) => {
                             error(&prompt, &message);
                             finish(&prompt);
                         }
                         Ok(_) if before.input_changed(&prompt) => finish(&prompt),
-                        Ok(Some(Content::Image { mime, data })) => {
-                            let uri = format!("data:{mime};base64,{data}");
+                        Ok(Some(RawContent::Image { mime, data })) => {
+                            let uri = attach::inline_data_uri(&mime, &data);
+                            drop(data);
                             if let Err(message) = attachment(&prompt, uri, Some("clipboard"), None) {
                                 error(&prompt, &message);
                             }
                             finish(&prompt);
                         }
-                        Ok(Some(Content::Text(text))) => paste_input_text(&prompt, text, Some(before)),
+                        Ok(Some(RawContent::Text(data))) => {
+                            let text = decode_paste_bytes(&data);
+                            drop(data);
+                            paste_input_text(&prompt, text, Some(before));
+                        }
                         Ok(None) => finish(&prompt),
                     }
                 }),
@@ -200,7 +208,7 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Option<Before>) {
     let windows = cfg!(windows);
     let video = prompt.tui.upgrade().is_some_and(|tui| tui.rich_media());
     if !attach::may_attach(pasted, windows, video) {
-        insert(prompt, &normalized, pasted);
+        insert(prompt, normalized);
         finish(prompt);
         return;
     }
@@ -237,7 +245,7 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Option<Before>) {
                         let result = match file {
                             Resolved::Text { content, filename } => {
                                 let name = if filename.is_empty() { "image" } else { &filename };
-                                paste_text(&prompt, &content, &format!("[SVG: {name}]"));
+                                paste_text(&prompt, content, &format!("[SVG: {name}]"));
                                 Ok(())
                             }
                             Resolved::File { uri, filename, path } => {
@@ -249,14 +257,15 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Option<Before>) {
                         }
                     }
                 }
-                None => insert(&prompt, &normalized, normalized.trim()),
+                None => insert(&prompt, normalized),
             }
             finish(&prompt);
         }),
     );
 }
 
-fn insert(prompt: &Inner, normalized: &str, pasted: &str) {
+fn insert(prompt: &Inner, mut normalized: String) {
+    let pasted = normalized.trim();
     let lines = pasted.matches('\n').count() + 1;
     let compact = prompt
         .tui
@@ -277,13 +286,17 @@ fn insert(prompt: &Inner, normalized: &str, pasted: &str) {
         {
             return;
         }
-        paste_text(prompt, pasted, &format!("[Pasted ~{lines} lines]"));
+        let len = pasted.len();
+        let start = normalized.len() - normalized.trim_start().len();
+        normalized.truncate(start + len);
+        drop(normalized.drain(..start));
+        paste_text(prompt, normalized, &format!("[Pasted ~{lines} lines]"));
         return;
     }
     prompt.textarea.insert(normalized);
 }
 
-fn paste_text(prompt: &Inner, text: &str, label: &str) {
+fn paste_text(prompt: &Inner, text: String, label: &str) {
     let textarea = &prompt.textarea;
     clear_selection(textarea);
     let start = textarea.cursor_offset();
@@ -291,12 +304,14 @@ fn paste_text(prompt: &Inner, text: &str, label: &str) {
     let end = prompt_input::after(textarea, start, label);
     let mark = textarea.add_extmark(start..end, parts::styled(prompt, "extmark.paste"));
     let mut info = prompt.prompt.borrow_mut();
-    info["text"] = Value::String(textarea.text());
     if !info["pasted"].is_array() {
         info["pasted"] = json!([]);
     }
     let Some(pasted) = info["pasted"].as_array_mut() else { return };
-    pasted.push(json!({ "text": text, "source": { "start": start, "end": end, "text": label } }));
+    let mut part = json!({ "text": null, "source": { "start": start, "end": end, "text": label } });
+    // Pass through the owned paste, without retaining spare capacity from trimming or line normalization.
+    part["text"] = Value::String(text.into_boxed_str().into());
+    pasted.push(part);
     prompt.parts.track(mark, Kind::Pasted, pasted.len() - 1);
 }
 
@@ -323,7 +338,6 @@ fn attachment(prompt: &Inner, uri: String, filename: Option<&str>, path: Option<
     part.insert("mention".into(), json!({ "start": start, "end": end, "text": label }));
     {
         let mut info = prompt.prompt.borrow_mut();
-        info["text"] = Value::String(textarea.text());
         if !info["files"].is_array() {
             info["files"] = json!([]);
         }
@@ -452,7 +466,8 @@ impl<'a> PasteShifts<'a> {
 pub fn expand_prompt(app: &App, mut next: Value, index: impl Fn(u32) -> usize) -> Value {
     // Borrow paste content separately while editing the rest of the owned snapshot in place.
     let pasted = next.get_mut("pasted").map(Value::take);
-    let ranges: Vec<(u32, u32, &str)> = pasted.as_ref()
+    let ranges: Vec<(u32, u32, &str)> = pasted
+        .as_ref()
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()

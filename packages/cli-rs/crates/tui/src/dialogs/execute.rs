@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use opencode_api::generated::{SessionMessageAssistantTool, SessionMessageAssistantToolState};
 use opencode_ui::dialog::{DIALOG_INSET, DialogCx, FooterAction, FooterProps, footer};
-use opencode_ui::tool_info::{ToolInput, tool_metadata};
+use opencode_ui::tool_info::ToolInput;
 use opentui::syntax::SyntaxTheme;
 
 use opencode_ui::locale::duration;
@@ -15,13 +15,13 @@ use crate::prelude::*;
 use crate::routes::session::tools::text::{self, Files};
 
 pub struct Live {
-    part: RefCell<Option<SessionMessageAssistantTool>>,
+    snapshot: RefCell<Option<Snapshot>>,
     /// A body and output given whole, such as an automation's, shown in place of the tool call's.
     given: Option<Shown>,
     /// What escape and the close label run in place of closing, to go back to the dialog this one opened from.
     back: Option<Rc<dyn Fn()>>,
     copied: Cell<Option<Copied>>,
-    draw: RefCell<Option<Rc<dyn Fn()>>>,
+    draw: RefCell<Option<Rc<dyn Fn(Draw)>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,46 +30,63 @@ enum Copied {
     Output,
 }
 
+#[derive(Clone, Copy)]
+enum Draw {
+    All,
+    Footer,
+}
+
 impl Live {
-    pub fn set(&self, part: SessionMessageAssistantTool) {
-        self.set_part(Cow::Owned(part));
-    }
-
     pub(crate) fn set_borrowed(&self, part: &SessionMessageAssistantTool) {
-        self.set_part(Cow::Borrowed(part));
-    }
-
-    fn set_part(&self, part: Cow<'_, SessionMessageAssistantTool>) {
-        if self.part.borrow().as_ref() == Some(part.as_ref()) {
+        let phase = Phase::of(part);
+        if self.snapshot.borrow().as_ref().is_some_and(|snapshot| snapshot.matches(&part.state, phase)) {
             return;
         }
-        *self.part.borrow_mut() = Some(part.into_owned());
-        self.redraw();
+        *self.snapshot.borrow_mut() = Some(Snapshot::project(&part.state, phase));
+        self.redraw(Draw::All);
     }
 
     fn shown(&self) -> Cow<'_, Shown> {
         if let Some(given) = &self.given {
             return Cow::Borrowed(given);
         }
-        let part = self.part.borrow();
-        let part = part.as_ref().expect("a dialog holds a tool call or a given body");
-        Cow::Owned(Shown::new(part))
+        let snapshot = self.snapshot.borrow();
+        let snapshot = snapshot.as_ref().expect("a dialog holds tool details or a given body");
+        Cow::Owned(Shown::new(snapshot))
     }
 
-    fn redraw(&self) {
+    fn redraw(&self, region: Draw) {
         let draw = self.draw.borrow().clone();
         if let Some(draw) = draw {
-            draw();
+            draw(region);
         }
+    }
+
+    fn copy_text(&self, kind: Copied) -> Option<Cow<'_, str>> {
+        if let Some(given) = &self.given {
+            return match kind {
+                Copied::Code => given.code.as_deref(),
+                Copied::Output => given.text.as_deref(),
+            }
+            .map(Cow::Borrowed);
+        }
+        let snapshot = self.snapshot.borrow();
+        let snapshot = snapshot.as_ref()?;
+        // Copy needs only one source field, not the displayed code, pretty JSON and its layout.
+        match kind {
+            Copied::Code => snapshot.code.clone(),
+            Copied::Output => snapshot.cleaned_output(),
+        }
+        .map(Cow::Owned)
     }
 }
 
-/// Opens the dialog for `part` in place of any open dialog. The handle lives while the dialog is open.
-pub fn show(tui: &Tui, part: SessionMessageAssistantTool) -> Weak<Live> {
+/// Opens the prepared display snapshot; the store borrow must already have ended.
+pub(crate) fn show(tui: &Tui, snapshot: Snapshot) -> Weak<Live> {
     open(
         tui,
         Live {
-            part: RefCell::new(Some(part)),
+            snapshot: RefCell::new(Some(snapshot)),
             given: None,
             back: None,
             copied: Cell::new(None),
@@ -107,7 +124,7 @@ pub fn show_given(tui: &Tui, given: Given, back: Rc<dyn Fn()>) {
         filetype: given.filetype,
     };
     let live = Live {
-        part: RefCell::new(None),
+        snapshot: RefCell::new(None),
         given: Some(shown),
         back: Some(back),
         copied: Cell::new(None),
@@ -139,28 +156,19 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
         let (tui, live) = (tui.clone(), Rc::downgrade(live));
         Rc::new(move |kind| {
             let (Some(tui), Some(live)) = (tui.upgrade(), live.upgrade()) else { return };
-            let shown = live.shown();
-            let Some(text) = (match kind {
-                Copied::Code => shown.code.as_deref(),
-                Copied::Output => shown.text.as_deref(),
-            }) else {
-                return;
-            };
-            if !crate::features::selection::put(&tui.app, text) {
+            let Some(text) = live.copy_text(kind) else { return };
+            if !crate::features::selection::put(&tui.app, &text) {
                 tui.toasts.error("Failed to copy to clipboard");
                 return;
             }
             live.copied.set(Some(kind));
             // A footer action runs inside the footer it replaces, so the redraw waits.
             let live = Rc::downgrade(&live);
-            tui.app.defer(bind!(live, |live, _| live.redraw()));
+            tui.app.defer(bind!(live, |live, _| live.redraw(Draw::Footer)));
         })
     };
 
-    let (label, title) = {
-        let shown = live.shown();
-        (shown.label, shown.title.clone())
-    };
+    let (label, title) = live.given.as_ref().map_or(("Code", "execute"), |shown| (shown.label, shown.title.as_str()));
     let title =
         Text::new(app, title).fg(cx.theme.text.base).bold().grow(1.0).min_width(0).wrap(WrapMode::None).truncate(true);
     let status = Text::new(app, "").shrink(0.0);
@@ -181,24 +189,26 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
         .child(&scroll);
     let foot = View::new(app);
 
-    let draw: Rc<dyn Fn()> = {
+    let draw: Rc<dyn Fn(Draw)> = {
         let (cx, live) = (Rc::downgrade(cx), Rc::downgrade(live));
-        let (status, scroll, foot, copy) = (status.clone(), scroll.clone(), foot.clone(), copy.clone());
-        Rc::new(move || {
+        let (scroll, foot, copy) = (scroll.clone(), foot.clone(), copy.clone());
+        Rc::new(move |region| {
             let (Some(cx), Some(live)) = (cx.upgrade(), live.upgrade()) else { return };
-            let shown = live.shown();
-            status.set_text(shown.status.clone());
-            status.fg(if shown.failed { cx.theme.text.feedback.error.base } else { cx.theme.text.muted });
-            let width = cx
-                .dialogs
-                .size()
-                .width()
-                .min(u32::from(cx.width()).saturating_sub(2))
-                .saturating_sub(2 * DIALOG_INSET)
-                .max(20) as usize;
-            scroll.height(shown.height(width).min(max_height as usize) as u32);
-            scroll.content_view().clear();
-            scroll.content_view().add(&content(&cx.app, &page, &syntax, &shown, width));
+            if matches!(region, Draw::All) {
+                let shown = live.shown();
+                status.set_text(shown.status.clone());
+                status.fg(if shown.failed { cx.theme.text.feedback.error.base } else { cx.theme.text.muted });
+                let width = cx
+                    .dialogs
+                    .size()
+                    .width()
+                    .min(u32::from(cx.width()).saturating_sub(2))
+                    .saturating_sub(2 * DIALOG_INSET)
+                    .max(20) as usize;
+                scroll.height(shown.height(width).min(max_height as usize) as u32);
+                scroll.content_view().clear();
+                scroll.content_view().add(&content(&cx.app, &page, &syntax, &shown, width));
+            }
             foot.clear();
             foot.add(&footer(
                 &cx,
@@ -227,7 +237,7 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
         })
     };
     *live.draw.borrow_mut() = Some(draw.clone());
-    draw();
+    draw(Draw::All);
     cx.keep_scroll(&scroll);
 
     let copy_command = |kind: Copied| {
@@ -274,45 +284,18 @@ struct Shown {
 }
 
 impl Shown {
-    fn new(part: &SessionMessageAssistantTool) -> Self {
-        let state = &part.state;
-        let code = ToolInput::of(state).get("code").non_empty().map(str::to_owned);
-        let text = match state {
-            SessionMessageAssistantToolState::Error(state) => {
-                Some(strip_ansi_sequences(&state.error.message)).filter(|text| !text.is_empty())
-            }
-            SessionMessageAssistantToolState::Completed(state) => {
-                Some(strip_ansi_sequences(text::joined(&state.content, Files::Omit).trim()))
-                    .filter(|text| !text.is_empty())
-            }
-            _ => None,
-        };
-        let failed = match state {
-            SessionMessageAssistantToolState::Error(_) => true,
-            SessionMessageAssistantToolState::Streaming(_) => false,
-            state => tool_metadata(state).get("error") == Some(&Value::Bool(true)),
-        };
-        let took = part
-            .time
-            .completed
-            .filter(|completed| *completed != 0.0)
-            .map(|completed| format!(" · {}", duration(completed - part.time.ran.unwrap_or(part.time.created))))
-            .unwrap_or_default();
-        let status = match state {
-            SessionMessageAssistantToolState::Streaming(_) => "Receiving code…".to_owned(),
-            SessionMessageAssistantToolState::Running(_) => "Running".to_owned(),
-            _ if failed => format!("Failed{took}"),
-            _ => format!("Completed{took}"),
-        };
+    fn new(snapshot: &Snapshot) -> Self {
+        let text = snapshot.cleaned_output();
+        let (status, failed, completed) = snapshot.phase.caption();
         Self {
             title: "execute".to_owned(),
             label: "Code",
             filetype: Some("typescript"),
             highlighted: text.as_deref().and_then(highlighted),
-            code,
+            code: snapshot.code.clone(),
             text,
             failed,
-            completed: matches!(state, SessionMessageAssistantToolState::Completed(_)),
+            completed,
             status,
         }
     }
@@ -340,6 +323,100 @@ impl Shown {
             None => wrapped_rows(self.text.as_deref(), width).max(1),
         };
         wrapped_rows(self.code.as_deref(), code_width).max(1) + output + 5
+    }
+}
+
+fn tool_code(state: &SessionMessageAssistantToolState) -> Option<&str> {
+    ToolInput::of(state).get("code").non_empty()
+}
+
+/// Exactly the data the Execute dialog uses. Nested calls, inputs other than code, file
+/// attachments and change metadata stay in the transcript instead of being cloned into the dialog.
+pub(crate) struct Snapshot {
+    code: Option<String>,
+    output: Option<String>,
+    phase: Phase,
+}
+
+impl Snapshot {
+    pub(crate) fn capture(part: &SessionMessageAssistantTool) -> Self {
+        Self::project(&part.state, Phase::of(part))
+    }
+
+    fn project(state: &SessionMessageAssistantToolState, phase: Phase) -> Self {
+        let output = match state {
+            SessionMessageAssistantToolState::Error(state) => Some(state.error.message.clone()),
+            SessionMessageAssistantToolState::Completed(state) => {
+                Some(text::joined(&state.content, Files::Omit).into_owned())
+            }
+            _ => None,
+        };
+        Self { code: tool_code(state).map(str::to_owned), output, phase }
+    }
+
+    fn matches(&self, state: &SessionMessageAssistantToolState, phase: Phase) -> bool {
+        self.phase == phase
+            && self.code.as_deref() == tool_code(state)
+            && match state {
+                SessionMessageAssistantToolState::Error(state) => {
+                    self.output.as_deref() == Some(state.error.message.as_str())
+                }
+                SessionMessageAssistantToolState::Completed(state) => {
+                    self.output.as_deref().is_some_and(|shown| text::matches_join(&state.content, Files::Omit, shown))
+                }
+                _ => self.output.is_none(),
+            }
+    }
+
+    fn cleaned_output(&self) -> Option<String> {
+        let raw = self.output.as_deref()?;
+        let raw = if matches!(self.phase, Phase::Finished { completed: true, .. }) { raw.trim() } else { raw };
+        Some(strip_ansi_sequences(raw)).filter(|text| !text.is_empty())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Receiving,
+    Running { failed: bool },
+    Finished { failed: bool, completed: bool, took_ms: Option<f64> },
+}
+
+impl Phase {
+    fn of(part: &SessionMessageAssistantTool) -> Self {
+        use SessionMessageAssistantToolState::*;
+        let (failed, completed) = match &part.state {
+            Streaming(_) => return Self::Receiving,
+            Running(state) => return Self::Running { failed: state.metadata.get("error") == Some(&Value::Bool(true)) },
+            Error(_) => (true, false),
+            Completed(state) => {
+                (state.metadata.as_ref().and_then(|data| data.get("error")) == Some(&Value::Bool(true)), true)
+            }
+            Unknown(state) => {
+                let failed = state
+                    .get("status")
+                    .and(state.get("metadata"))
+                    .and_then(Value::as_object)
+                    .and_then(|data| data.get("error"))
+                    == Some(&Value::Bool(true));
+                (failed, false)
+            }
+        };
+        let took_ms =
+            part.time.completed.filter(|&end| end != 0.0).map(|end| end - part.time.ran.unwrap_or(part.time.created));
+        Self::Finished { failed, completed, took_ms }
+    }
+
+    fn caption(self) -> (String, bool, bool) {
+        match self {
+            Self::Receiving => ("Receiving code…".to_owned(), false, false),
+            Self::Running { failed } => ("Running".to_owned(), failed, false),
+            Self::Finished { failed, completed, took_ms } => {
+                let prefix = if failed { "Failed" } else { "Completed" };
+                let status = took_ms.map_or_else(|| prefix.to_owned(), |ms| format!("{prefix} · {}", duration(ms)));
+                (status, failed, completed)
+            }
+        }
     }
 }
 

@@ -126,14 +126,14 @@ fn lowercase_prefix(text: &str, prefix: &str) -> bool {
     text.as_bytes().get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-fn squash(text: &str) -> String {
-    text.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+fn squash(text: &str) -> impl Iterator<Item = char> {
+    text.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase())
 }
 
 /// The tier of a search match, best first: the lowercase `search` names the
 /// row's provider (its name or ID starts with it); the title starts with it, or each of its words starts a title word;
 /// the title contains it once punctuation and spaces are dropped; any other match.
-fn tier(row: &Row, search: &str, compact_search: &std::cell::OnceCell<String>) -> u8 {
+fn tier(row: &Row, search: &str, compact_search: &OnceCell<String>, compact_title: &mut String) -> u8 {
     if [row.provider_name(), row.provider_id()].iter().any(|name| {
         if name.is_ascii() { lowercase_prefix(name, search) } else { name.to_lowercase().starts_with(search) }
     }) {
@@ -149,7 +149,9 @@ fn tier(row: &Row, search: &str, compact_search: &std::cell::OnceCell<String>) -
     {
         return 1;
     }
-    if squash(title).contains(compact_search.get_or_init(|| squash(search)).as_str()) {
+    compact_title.clear();
+    compact_title.extend(squash(title));
+    if compact_title.contains(compact_search.get_or_init(|| squash(search).collect()).as_str()) {
         return 2;
     }
     3
@@ -230,17 +232,15 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
         let favorite = option.is_some_and(|option| local.is_favorite(&option.value));
         String::from(if favorite { "unfavorite" } else { "favorite" })
     }, else String::from("favorite"));
-    props.actions = vec![
-        SelectAction {
-            title: Rc::new(favorite_title),
-            ..SelectAction::new("model.dialog.favorite", "Favorite", {
-                // A `+N more` row is no model.
-                bind!(local, |local, option: &SelectOption<Model>| if !option.value.model_id.is_empty() {
-                    local.toggle_favorite(&option.value)
-                })
+    props.actions = vec![SelectAction {
+        title: Rc::new(favorite_title),
+        ..SelectAction::new("model.dialog.favorite", "Favorite", {
+            // A `+N more` row is no model.
+            bind!(local, |local, option: &SelectOption<Model>| if !option.value.model_id.is_empty() {
+                local.toggle_favorite(&option.value)
             })
-        },
-    ];
+        })
+    }];
     let (view, handle) = select::select(cx, props);
     select.replace(Some(handle.clone()));
     // `on_select` holds `select`; closing takes the select out, which ends the cycle.
@@ -389,34 +389,27 @@ impl Catalog {
         }
     }
 
-    /// The indexes of the rows matching `needle`, best first; equal scores keep list order, which is newest first per
-    /// provider. A search with `/` matches a model in either reading: the whole
+    /// The indexes of the rows matching `needle`. `options` ranks them once after variant filtering.
+    /// A search with `/` matches a model in either reading: the whole
     /// search against its ID, which may hold a slash itself (`x-ai/grok-4.7` on OpenRouter), or the provider's name or
     /// ID before the first `/` and the model's title or ID after it, where an empty side matches every row.
     fn search(&self, needle: &str) -> Vec<usize> {
-        let scores = vec![std::cell::Cell::new(0.0_f64); self.rows.len()];
-        let keep = |index: usize, score: f64| {
-            scores[index].set(scores[index].get().max(score));
-            score
-        };
         let go = |search: &str, score: &dyn Fn(&[f64; 4], f64, usize) -> f64| {
-            fuzzy::go_prepared(search, &self.targets, |keys, total, index| score(keys, total, index), 0.0, usize::MAX)
+            fuzzy::matching_prepared(search, &self.targets, score)
         };
-        let mut matches = match needle.split_once('/') {
-            None => go(needle, &|_, total, index| keep(index, total)),
+        match needle.split_once('/') {
+            None => go(needle, &|_, total, _| total),
             Some((provider, model)) => {
-                let mut found = go(needle, &|keys, _, index| keep(index, keys[2]));
-                let providers = |name| {
-                    fuzzy::go_prepared(name, &self.providers, |_, score, _| score, 0.0, usize::MAX)
-                };
+                let mut found = go(needle, &|keys, _, _| keys[2]);
+                let providers = |name| fuzzy::matching_prepared(name, &self.providers, |_, score, _| score);
                 match (provider.trim(), model.trim()) {
                     ("", "") => found.extend(0..self.rows.len()),
                     (provider, "") => found.extend(providers(provider)),
-                    ("", model) => found.extend(go(model, &|keys, _, index| keep(index, keys[0].max(keys[2])))),
+                    ("", model) => found.extend(go(model, &|keys, _, _| keys[0].max(keys[2]))),
                     (provider, model) => {
                         let of_provider: HashSet<_> = providers(provider).into_iter().collect();
                         found.extend(go(model, &|keys, _, index| {
-                            keep(index, if of_provider.contains(&index) { keys[0].max(keys[2]) } else { 0.0 })
+                            if of_provider.contains(&index) { keys[0].max(keys[2]) } else { 0.0 }
                         }));
                     }
                 }
@@ -424,10 +417,7 @@ impl Catalog {
                 found.dedup();
                 found
             }
-        };
-        // fuzzysort returns equal scores in heap order.
-        matches.sort_by(|&a, &b| scores[b].get().total_cmp(&scores[a].get()).then(a.cmp(&b)));
-        matches
+        }
     }
 
     /// A search of several words where one names a variant of the models the others find: those
@@ -489,10 +479,11 @@ impl Catalog {
             };
             let needle = needle.as_str();
             let search = needle.split_once('/').map_or(needle, |(_, model)| model.trim()).to_lowercase();
-            let compact_search = std::cell::OnceCell::new();
+            let compact_search = OnceCell::new();
+            let mut compact_title = String::new();
             matches.sort_by_cached_key(|&index| {
                 let row = &self.rows[index];
-                (tier(row, &search, &compact_search), !row.priority, row.recent, index)
+                (tier(row, &search, &compact_search, &mut compact_title), !row.priority, row.recent, index)
             });
             let options = matches
                 .iter()
@@ -527,7 +518,9 @@ impl Catalog {
         if !self.connected {
             let mut options = Vec::with_capacity(self.rows.len());
             options.extend(
-                self.rows.iter().filter(|row| row.priority)
+                self.rows
+                    .iter()
+                    .filter(|row| row.priority)
                     .chain(self.rows.iter().filter(|row| !row.priority))
                     .map(option),
             );
@@ -640,8 +633,7 @@ fn unversioned(title: &str) -> String {
         }
         let mut end = start + 1;
         while let Some(&(at, next)) = chars.peek() {
-            if !next.is_ascii_digit()
-                && !(next == '.' && lower.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit))
+            if !next.is_ascii_digit() && !(next == '.' && lower.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit))
             {
                 break;
             }

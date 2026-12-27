@@ -1,7 +1,7 @@
 //! Atomic prompt extmarks for file, agent, and skill mentions.
 
 use opencode_api::generated::{PromptAgentAttachment, PromptInputSkillAttachment};
-use opentui::widget::{ExtmarkId, ExtmarkOptions};
+use opentui::widget::{Extmark, ExtmarkId, ExtmarkOptions};
 
 use opencode_ui::prompt_input;
 
@@ -45,9 +45,11 @@ impl Kind {
     }
 }
 
+type Binding = (ExtmarkId, Kind, usize);
+
 #[derive(Default)]
 pub struct Parts {
-    marks: RefCell<Vec<(ExtmarkId, Kind, usize)>>,
+    marks: RefCell<Vec<Binding>>,
     /// The parts of removed chips by mark ID, so undo and redo can restore them (TS keeps a chip's part as its
     /// extmark data, `ChipData`).
     dropped: RefCell<Vec<Dropped>>,
@@ -120,7 +122,6 @@ pub fn insert_skill(prompt: &Inner, id: &str) {
     let end = prompt_input::after(&prompt.textarea, start, &mention);
     let mark = prompt.textarea.add_extmark(start..end, options(prompt, Kind::Skill));
     let mut info = prompt.prompt.borrow_mut();
-    info["text"] = Value::String(prompt.textarea.text());
     if !info["skills"].is_array() {
         info["skills"] = json!([]);
     }
@@ -190,10 +191,19 @@ pub fn sync(prompt: &Inner) {
     {
         return;
     }
-    marks.sort_by_key(|mark| mark.id);
-    let mut mapped = prompt.parts.marks.borrow().clone();
+    marks.sort_unstable_by_key(|mark| mark.id);
     let mut info = prompt.prompt.borrow_mut();
     let mut dropped = prompt.parts.dropped.borrow_mut();
+    let mut mapped = {
+        let tracked = prompt.parts.marks.borrow();
+        if marks.len() == tracked.len()
+            && !dropped.iter().any(|chip| marks.binary_search_by_key(&chip.id, |mark| mark.id).is_ok())
+            && sync_ranges(&mut info, &marks, &tracked)
+        {
+            return;
+        }
+        tracked.clone()
+    };
     let gone = mapped.iter().filter(|(id, _, _)| !marks.iter().any(|mark| mark.id == *id));
     dropped.extend(gone.filter_map(|&(id, kind, index)| {
         let part = info[kind.key()].get(index)?.clone();
@@ -269,6 +279,76 @@ pub fn sync(prompt: &Inner) {
     *prompt.parts.marks.borrow_mut() = next;
 }
 
+/// Plain editing shifts live ranges but leaves the list and its chip order alone.
+fn sync_ranges(info: &mut Value, marks: &[Extmark], tracked: &[Binding]) -> bool {
+    // The full sync normalizes each list to mark-ID order, preserving holes occupied by
+    // mentionless files. Verify that order and shape before mutating any part.
+    let mut rest = tracked;
+    let mut bindings = [&[][..]; Kind::ALL.len()];
+    for kind in Kind::ALL {
+        let list = match info.get(kind.key()) {
+            None => continue,
+            Some(Value::Array(list)) => list,
+            Some(_) => return false,
+        };
+        let start = rest;
+        let mut previous = None;
+        for (index, part) in list.iter().enumerate() {
+            let unmarked = kind == Kind::File && mentionless_file(part);
+            match rest.split_first() {
+                Some((&(id, bound, slot), remaining)) if (bound, slot) == (kind, index) => {
+                    if unmarked || previous.is_some_and(|last| last >= id) || !part[kind.range()].is_object() {
+                        return false;
+                    }
+                    previous = Some(id);
+                    rest = remaining;
+                }
+                _ if unmarked => {}
+                _ => return false,
+            }
+        }
+        bindings[kind as usize] = &start[..start.len() - rest.len()];
+    }
+    if !rest.is_empty() {
+        return false;
+    }
+    // Each group is in ID order, so at most four front entries need checking per mark.
+    let mut checked = bindings;
+    for mark in marks {
+        if take_binding(&mut checked, mark.id).is_none() {
+            return false;
+        }
+    }
+    for mark in marks {
+        let (kind, index) = take_binding(&mut bindings, mark.id).expect("checked mark binding");
+        let part = info.get_mut(kind.key()).and_then(|list| list.get_mut(index)).expect("checked prompt part");
+        set_range(part, kind, mark);
+    }
+    true
+}
+
+fn take_binding(bindings: &mut [&[Binding]; Kind::ALL.len()], id: ExtmarkId) -> Option<(Kind, usize)> {
+    bindings.iter_mut().find_map(|front| match front.split_first() {
+        Some((&(bound, kind, index), rest)) if bound == id => {
+            *front = rest;
+            Some((kind, index))
+        }
+        _ => None,
+    })
+}
+
+fn set_range(part: &mut Value, kind: Kind, mark: &Extmark) {
+    let range = part.get_mut(kind.range()).and_then(Value::as_object_mut).expect("checked prompt range");
+    for (key, at) in [("start", mark.start), ("end", mark.end)] {
+        match range.get_mut(key) {
+            Some(current) => *current = at.into(),
+            None => {
+                range.insert(key.to_owned(), at.into());
+            }
+        }
+    }
+}
+
 fn unmarked_parts_already_normalized(info: &Value) -> bool {
     Kind::ALL.into_iter().all(|kind| match info.get(kind.key()) {
         None => true,
@@ -308,5 +388,40 @@ pub(crate) fn styled(prompt: &Inner, scope: &str) -> ExtmarkOptions {
     match opencode_ui::code::syntax_theme(&tui.page()).get(scope) {
         Some(style) => options.style(style),
         None => options,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_ranges_leave_part_vectors_and_untagged_files_in_place() {
+        let app = opentui::testing::TestApp::new(30, 6);
+        let textarea = Textarea::new(app.app());
+        app.root().add(&textarea);
+        textarea.set_text("界 @a");
+        let id = textarea.add_extmark(3..5, ExtmarkOptions::default());
+        let mut info = json!({
+            "files": [
+                {"uri": "file:///without-mention"},
+                {"uri": "file:///a", "mention": {"start": 0, "end": 2, "text": "@a"}}
+            ],
+            "skills": []
+        });
+        let files = info["files"].as_array_mut().unwrap();
+        files.reserve_exact(16);
+        let pointer = files.as_ptr();
+        let marks = textarea.extmarks();
+        let tracked = [(id, Kind::File, 1)];
+        assert!(sync_ranges(&mut info, &marks, &tracked));
+        assert_eq!(info["files"].as_array().unwrap().as_ptr(), pointer);
+        assert_eq!(info["files"][0], json!({"uri": "file:///without-mention"}));
+        assert_eq!(info["files"][1]["mention"], json!({"start": 3, "end": 5, "text": "@a"}));
+
+        let before = info.clone();
+        let unknown = textarea.add_extmark(0..2, ExtmarkOptions::default());
+        assert!(!sync_ranges(&mut info, &marks, &[(unknown, Kind::File, 1)]));
+        assert_eq!(info, before);
     }
 }

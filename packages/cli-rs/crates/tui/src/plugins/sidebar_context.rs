@@ -135,9 +135,7 @@ impl Last {
                     let mut found = (None, 0);
                     read.messages(&self.session, &mut |messages| {
                         found = usage(messages, self.models.as_deref(), self.boundary.as_deref());
-                        let after = messages.get(found.1..).unwrap_or_default();
-                        self.after = after.iter().map(|message| (message.id().to_owned(), mark(message))).collect();
-                        self.after.sort_by(|(a, _), (b, _)| a.cmp(b));
+                        refresh_marks(&mut self.after, &messages[found.1..]);
                     });
                     found
                 }
@@ -189,15 +187,24 @@ pub fn usage(
         },
         None => messages.len(),
     };
-    let start = messages[..end]
-        .iter()
-        .rposition(|message| matches!(message, SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(_))))
-        .map_or(0, |index| index + 1);
-    let found = messages[start..end].iter().enumerate().rev().find_map(|(index, message)| match message {
-        SessionMessageInfo::Assistant(message) => Some((start + index, &message.model, message.tokens.as_ref()?)),
-        _ => None,
-    });
-    let Some((index, model, tokens)) = found else { return (None, start) };
+    let (index, step, tokens) = {
+        let mut tail = messages[..end].iter().enumerate().rev();
+        loop {
+            match tail.next() {
+                Some((index, SessionMessageInfo::Assistant(step))) => {
+                    if let Some(tokens) = &step.tokens {
+                        break (index, step, tokens);
+                    }
+                }
+                Some((index, SessionMessageInfo::Compaction(SessionMessageCompaction::Completed(_)))) => {
+                    return (None, index + 1);
+                }
+                Some(_) => {}
+                None => return (None, 0),
+            }
+        }
+    };
+    let model = &step.model;
     let total = tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
     if total <= 0.0 {
         return (None, index);
@@ -210,6 +217,30 @@ pub fn usage(
         .filter(|context| *context > 0);
     let percent = context.map(|context| (total / context as f64 * 100.0).round() as i64);
     (Some(Usage { tokens: total, percent, window: context }), index)
+}
+
+/// Transcripts shift by a few rows at a time, so most slots can keep their string backing.
+fn refresh_marks(marks: &mut Vec<(String, u64)>, messages: &[SessionMessageInfo]) {
+    marks.truncate(messages.len());
+    for ((id, previous), message) in marks.iter_mut().zip(messages) {
+        let next = message.id();
+        if id.as_str() != next {
+            if id.capacity() > next.len().saturating_mul(4).max(128) {
+                *id = next.to_owned();
+            } else {
+                next.clone_into(id);
+            }
+        }
+        *previous = mark(message);
+    }
+    marks.extend(messages[marks.len()..].iter().map(|message| (message.id().to_owned(), mark(message))));
+    if marks.capacity() > messages.len().saturating_mul(4).max(16) {
+        marks.shrink_to_fit();
+    }
+    // This is intentionally stable: the first transcript occurrence of a duplicate still wins.
+    if !marks.is_sorted_by(|(a, _), (b, _)| a <= b) {
+        marks.sort_by(|(a, _), (b, _)| a.cmp(b));
+    }
 }
 
 fn mark(message: &SessionMessageInfo) -> u64 {

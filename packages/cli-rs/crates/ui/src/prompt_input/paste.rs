@@ -13,17 +13,32 @@ pub enum Content {
     Text(String),
 }
 
+/// A classified read that has not paid for Base64 encoding or UTF-8 conversion yet.
+pub enum RawContent {
+    Image { mime: String, data: Vec<u8> },
+    Text(Vec<u8>),
+}
+
 /// `clipboard.read`: PNG as base64, text decoded (nothing for empty text); failed, timed-out, unsupported, and
 /// oversized reads are errors.
 pub fn content(outcome: ClipboardOutcome) -> Result<Option<Content>, String> {
+    raw_content(outcome).map(|raw| {
+        raw.map(|item| match item {
+            RawContent::Image { mime, data } => {
+                Content::Image { mime, data: base64::engine::general_purpose::STANDARD.encode(&data) }
+            }
+            RawContent::Text(data) => Content::Text(decode_paste_bytes(&data)),
+        })
+    })
+}
+
+/// Validate the kind of clipboard read without copying the payload.
+pub fn raw_content(outcome: ClipboardOutcome) -> Result<Option<RawContent>, String> {
     match outcome {
         ClipboardOutcome::Read { mime_type, data } => match mime_type.as_str() {
-            "image/png" => Ok(Some(Content::Image {
-                data: base64::engine::general_purpose::STANDARD.encode(&data),
-                mime: mime_type,
-            })),
+            "image/png" => Ok(Some(RawContent::Image { mime: mime_type, data })),
             "text/plain" if data.is_empty() => Ok(None),
-            "text/plain" => Ok(Some(Content::Text(decode_paste_bytes(&data)))),
+            "text/plain" => Ok(Some(RawContent::Text(data))),
             other => Err(format!("Unexpected clipboard MIME type: {other}")),
         },
         ClipboardOutcome::Failed { message, .. } => Err(message),

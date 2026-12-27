@@ -2,14 +2,17 @@
 
 use std::sync::Arc;
 
-use opencode_api::generated::{SessionMessageAssistantContentItem, SessionMessageCompaction, SessionMessageInfo};
+use opencode_api::generated::{SessionMessageAssistantContentItem, SessionMessageInfo};
 use opencode_ui::theme::Theme;
 use opentui::style::Span;
 use opentui::widget::InlineSpan;
 use regex::{Regex, RegexBuilder};
 use unicode_width::UnicodeWidthChar;
 
-use super::messages::list::{Messages, Part, Spec};
+use super::messages::{
+    compaction,
+    list::{Messages, Part, Spec},
+};
 
 /// Synthetic fence language tagged onto untagged code blocks (plain fences and indented code)
 /// while Find is open, so `Markdown::code_block_renderer` receives them without changing code text.
@@ -183,7 +186,9 @@ pub fn find_ranges(text: &str, pattern: Option<&FindPattern>) -> Vec<FindRange> 
 /// reasoning or tool output.
 pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
     let mut parts = Vec::new();
-    visit_parts(specs, lookup, |key, text, markdown| parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown }));
+    visit_parts(specs, lookup, |key, text, markdown| {
+        parts.push(FindPart { key: key.into_key(), text: text.to_owned(), markdown })
+    });
     parts
 }
 
@@ -203,13 +208,7 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                         visit(FindPartRef { message_id: &user.id.0, part: FindPartId::Message }, &user.text, false);
                     }
                     SessionMessageInfo::Compaction(compaction) => {
-                        let text = match compaction {
-                            SessionMessageCompaction::Completed(done) => done.summary.trim(),
-                            SessionMessageCompaction::Failed(failed) if failed.error.r#type != "aborted" => {
-                                failed.error.message.trim()
-                            }
-                            _ => "",
-                        };
+                        let text = compaction::summary_text(compaction);
                         if !text.is_empty() {
                             visit(FindPartRef { message_id: message.id(), part: FindPartId::Message }, text, true);
                         }

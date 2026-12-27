@@ -1,5 +1,6 @@
 //! Persistent prompt stash shared across sessions.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -104,10 +105,13 @@ impl Stash {
         // Both this write and a quick pop/delete follow each other on the same worker.
         let server = super::media::prompt_server(tui.data.client().base_url());
         let saved = self.write(move |state| {
-            let mut persisted = entry.value().as_ref().clone();
-            super::media::persistable_in_place(&mut persisted["prompt"], state, &server);
+            let original = entry.value();
+            let persisted = match super::media::persistable_stash(&original, state, &server) {
+                Cow::Borrowed(_) => original,
+                Cow::Owned(persisted) => Arc::new(persisted),
+            };
             let result = jsonl::save_stash(state, &persisted);
-            *opencode_util::lock(&entry.0) = Stored { value: Arc::new(persisted), saved: result.is_ok() };
+            *opencode_util::lock(&entry.0) = Stored { value: persisted, saved: result.is_ok() };
             result
         });
         if let Some(saved) = saved {
@@ -188,19 +192,8 @@ pub fn layer(inner: &Rc<Inner>) -> KeymapLayer<FocusId> {
         TuiCommand::new(id, run(action)).title(title).group("Prompt").bind(Bind::Off).palette()
     };
     KeymapLayer::global(vec![
-        command("prompt.stash", "Stash prompt", |prompt, tui| {
-            if prompt.textarea.text().is_empty() {
-                return;
-            }
-            let mut entry = prompt.prompt.borrow().clone();
-            entry["text"] = Value::String(prompt.textarea.text());
-            entry["mode"] = Value::String(prompt.mode.get().as_str().to_owned());
-            tui.prompt.stash.push(tui, entry);
-            prompt.reset();
-            prompt.set_mode(Mode::Normal);
-            tui.dialogs.clear();
-        })
-        .enabled(when(|prompt, _| !prompt.textarea.text().is_empty())),
+        command("prompt.stash", "Stash prompt", |prompt, tui| stash(prompt, tui))
+            .enabled(when(|prompt, _| has_text(&prompt.textarea))),
         command("prompt.stash.pop", "Stash pop", |prompt, tui| {
             if let Some(mut entry) = tui.prompt.stash.pop(&tui.app) {
                 show(prompt, entry["prompt"].take());
@@ -218,9 +211,46 @@ pub fn layer(inner: &Rc<Inner>) -> KeymapLayer<FocusId> {
     ])
 }
 
+fn has_text(textarea: &Textarea) -> bool {
+    textarea.buffer().info().map_or_else(|_| !textarea.text().is_empty(), |info| info.byte_count != 0)
+}
+
+fn stash(prompt: &Inner, tui: &Tui) {
+    let text = prompt.textarea.text();
+    if text.is_empty() {
+        return;
+    }
+    // The same action resets the composer and retires pending draft work. The
+    // stash can own its full paste and attachment metadata instead of copying it.
+    let mut entry = prompt.prompt.take();
+    entry["text"] = Value::String(text);
+    entry["mode"] = Value::String(prompt.mode.get().as_str().to_owned());
+    tui.prompt.stash.push(tui, entry);
+    prompt.reset();
+    prompt.set_mode(Mode::Normal);
+    tui.dialogs.clear();
+}
+
 /// Puts a stashed prompt in the composer with its parts and mode, cursor at the end (`restoreStash`).
 fn show(prompt: &Inner, entry: Value) {
     prompt.history.reset();
     prompt.restore(entry);
     prompt.textarea.set_cursor_offset(prompt.text_end());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentui::testing::TestApp;
+
+    #[test]
+    fn availability_uses_bytes_not_display_cells() {
+        let app = TestApp::new(50, 10);
+        let textarea = Textarea::new(app.app());
+        app.root().add(&textarea);
+        for text in ["", " ", "\n", "\r\n", "\u{301}", "\u{200b}", "🙂", "\u{0}", "a\nb"] {
+            textarea.set_text(text);
+            assert_eq!(has_text(&textarea), !textarea.text().is_empty(), "{text:?}");
+        }
+    }
 }

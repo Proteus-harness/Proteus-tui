@@ -441,15 +441,36 @@ impl State {
     /// before the first one seen twice.
     pub fn root<'a>(&'a self, id: &'a (impl AsRef<str> + ?Sized)) -> &'a str {
         let parent = |id: &str| self.session(id).and_then(|info| info.parent_id.as_ref()).map(SessionID::as_str);
-        // Quadratic in the family's depth, which is the subagent nesting and shallow.
-        let (start, mut current, mut depth) = (id.as_ref(), id.as_ref(), 0);
-        loop {
-            let Some(next) = parent(current) else { return current };
-            if std::iter::successors(Some(start), |&id| parent(id)).take(depth + 1).any(|seen| seen == next) {
-                return current;
+        let start = id.as_ref();
+        let (mut current, mut checkpoint) = (start, start);
+        let (mut width, mut offset) = (1usize, 0);
+        // Brent's search only reads each parent once on the ordinary path. A checkpoint starts each growing block.
+        while let Some(next) = parent(current) {
+            if next == checkpoint {
+                // There are offset + 1 members in the cycle. Start `last` one short of that lead;
+                // its next parent first meets `first` at the entry, so `last` is the predecessor.
+                let (mut first, mut last) = (start, start);
+                for _ in 0..offset {
+                    last = parent(last).expect("a parent on the path to a cycle");
+                }
+                loop {
+                    let next = parent(last).expect("a parent on the path to a cycle");
+                    if next == first {
+                        return last;
+                    }
+                    first = parent(first).expect("a parent on the path to a cycle");
+                    last = next;
+                }
             }
-            (current, depth) = (next, depth + 1);
+            current = next;
+            offset += 1;
+            if offset == width {
+                checkpoint = current;
+                width = width.saturating_mul(2);
+                offset = 0;
+            }
         }
+        current
     }
 
     /// Every known session of the family of `id`.
@@ -670,13 +691,12 @@ impl State {
 
     /// The key of the family root of the session `key`, its record added when missing.
     fn root_key(&mut self, key: SessionKey) -> SessionKey {
-        match self.sessions.key(self.root(&self.sessions[key].id)) {
-            Some(root) => root,
-            None => {
-                let root = SessionID::from(self.root(&self.sessions[key].id));
-                self.sessions.entry(&root)
-            }
+        let root = self.root(&self.sessions[key].id);
+        if let Some(key) = self.sessions.key(root) {
+            return key;
         }
+        let root = SessionID::from(root);
+        self.sessions.entry(&root)
     }
 
     fn edit_info(&mut self, id: &SessionID, f: impl FnOnce(&mut SessionInfo)) {
@@ -1157,6 +1177,20 @@ mod tests {
         assert_eq!([1, 0, 2].map(|member| state.incarnation(&id(member))), [1, 2, 0]);
         assert!(state.messages(&id(0)).is_empty() && state.messages(&id(1)).is_empty());
         assert_eq!(state.messages(&id(2)).len(), 1);
+    }
+
+    #[test]
+    fn family_root_is_the_predecessor_of_the_entry_in_a_cycle() {
+        let mut state = State::default();
+        // 3 -> 2 -> 1 -> 0 -> 2, and 4 -> 4.
+        for (member, parent) in [(0, 2), (1, 0), (2, 1), (3, 2), (4, 4), (5, 6)] {
+            remember_member(&mut state, member, Some(parent));
+        }
+        for (member, root) in [(0, 1), (1, 2), (2, 0), (3, 0), (4, 4), (5, 6), (6, 6)] {
+            assert_eq!(state.root(&id(member)), id(root).as_str());
+        }
+        remember_member(&mut state, 6, Some(7));
+        assert_eq!(state.root(&id(5)), id(7).as_str());
     }
 
     /// Older finished windows expire in processing order, even across a wide family. Eviction never changes

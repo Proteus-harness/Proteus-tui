@@ -63,19 +63,21 @@ impl Execute {
         inner.inline.on_click(move || {
             let (Some(inner), Some(tui)) = (weak.upgrade(), tui.upgrade()) else { return };
             let Some((session, message, id)) = inner.call.borrow().clone() else { return };
-            let part = tui.data.read(|state| match state.message(&session, &message)? {
+            let snapshot = tui.data.read(|state| match state.message(&session, &message)? {
                 SessionMessageInfo::Assistant(message) => message.content.iter().find_map(|item| match item {
-                    SessionMessageAssistantContentItem::Tool(tool) if tool.id == id => Some(tool.clone()),
+                    SessionMessageAssistantContentItem::Tool(tool) if tool.id == id => {
+                        Some(execute::Snapshot::capture(tool))
+                    }
                     _ => None,
                 }),
                 _ => None,
             });
-            let Some(part) = part else { return };
+            let Some(snapshot) = snapshot else { return };
             let weak = Rc::downgrade(&inner);
             let tui_weak = tui.weak();
             tui.app.defer(move |_| {
                 let (Some(inner), Some(tui)) = (weak.upgrade(), tui_weak.upgrade()) else { return };
-                *inner.dialog.borrow_mut() = execute::show(&tui, part);
+                *inner.dialog.borrow_mut() = execute::show(&tui, snapshot);
             });
         });
         Self(inner)
@@ -147,8 +149,7 @@ impl Execute {
 
         // Keep the code dialog and nested calls. A result is useful independently
         // of the dialog, including successful calls and failed calls with stdout.
-        let result = props.output().unwrap_or_default();
-        inner.output.show(&props.part.id, cx.content_width(), &result, props.error(), failed);
+        inner.output.show_tool(cx.content_width(), props, failed, None);
 
         // One block per change a script made, in order, also while it runs. A change past the size cap or to a binary
         // file has no patch. Its error and permission request stay on its own row, so its changes take no part.
@@ -231,11 +232,7 @@ impl Call {
             expanded,
             hover: Cell::new(false),
         });
-        inner.root.on_hover(bind!(inner, |inner, _, hovered| {
-            inner.root.mouse_pointer(opencode_ui::click_pointer(inner.expandable()));
-            inner.hover.set(hovered && inner.expandable());
-            inner.paint();
-        }));
+        inner.root.on_hover(bind!(inner, |inner, _, hovered| inner.paint_hover(hovered)));
         inner.root.on_click(bind!(inner, |inner, cx, _| {
             if !inner.expandable() || cx.app().selected_text().is_some_and(|text| !text.is_empty()) {
                 return;
@@ -272,21 +269,41 @@ impl CallInner {
         self.call.borrow().input.as_ref().is_some_and(|input| !input.is_empty())
     }
 
-    fn paint(&self) {
-        let call = self.call.borrow();
-        let theme = &self.theme.get();
+    fn paint_hover(&self, hovered: bool) {
+        let expandable = self.expandable();
+        self.root.mouse_pointer(opencode_ui::click_pointer(expandable));
+        let hovered = hovered && expandable;
+        let changed = self.hover.replace(hovered) != hovered;
         let expanded = self.expanded.get();
-        let expanded_color = theme.decrease(&theme.text.muted, 1);
-        let color = if call.status == ExecuteStatus::Error {
+        if self.details.is_visible() != expanded {
+            // A switch restored by another mount still needs the full projection.
+            self.paint();
+        } else if changed {
+            // Moving over an open row only changes the header color. Keep the
+            // mounted details (and any text selection), not a new JSON render.
+            self.paint_color(&self.theme.get(), self.call.borrow().status, expanded);
+        }
+    }
+
+    fn paint_color(&self, theme: &Theme, status: ExecuteStatus, expanded: bool) {
+        let color = if status == ExecuteStatus::Error {
             theme.text.feedback.error.base
         } else if self.hover.get() {
             theme.text.base
-        } else if expanded || call.status == ExecuteStatus::Interrupted {
-            expanded_color
+        } else if expanded || status == ExecuteStatus::Interrupted {
+            theme.decrease(&theme.text.muted, 1)
         } else {
             theme.text.muted
         };
         self.icon.fg(color);
+        self.text.fg(color);
+    }
+
+    fn paint(&self) {
+        let call = self.call.borrow();
+        let theme = &self.theme.get();
+        let expanded = self.expanded.get();
+        self.paint_color(theme, call.status, expanded);
         self.icon.set_text(if call.status == ExecuteStatus::Error {
             "✗"
         } else if self.expandable() {
@@ -294,7 +311,6 @@ impl CallInner {
         } else {
             "·"
         });
-        self.text.fg(color);
         self.text.set_text(if expanded { call.tool.clone() } else { execute_call_summary(&call) });
         self.details.clear();
         self.details.visible(expanded);

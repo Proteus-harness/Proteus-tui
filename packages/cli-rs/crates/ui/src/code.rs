@@ -158,7 +158,8 @@ pub fn view(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, filetype: Optio
         .fg(theme.text.base)
         .syntax_theme(syntax.clone())
         .filetype(filetype)
-        .set_code(content)
+        // This new view is empty. set_code first owns a String, then appends that same text.
+        .append(content)
         .finish()
         .wrap(WrapMode::Word)
         .focusable(false)

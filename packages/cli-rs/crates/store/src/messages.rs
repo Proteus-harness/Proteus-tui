@@ -34,6 +34,39 @@ pub(crate) struct HeadPages {
     pub(crate) refreshed: HashMap<String, SessionMessageInfo>,
 }
 
+/// A row in a head plan. Resident rows keep their source position until the plan is published.
+#[derive(Clone, Copy)]
+enum HeadRow {
+    Fetched(usize),
+    Resident(usize),
+}
+
+impl HeadRow {
+    fn fetched(rows: &mut Vec<SessionMessageInfo>, item: SessionMessageInfo) -> Self {
+        let at = rows.len();
+        rows.push(item);
+        Self::Fetched(at)
+    }
+
+    fn id<'a>(self, fetched: &'a [SessionMessageInfo], resident: &'a [SessionMessageInfo]) -> &'a str {
+        match self {
+            Self::Fetched(at) => fetched[at].id(),
+            Self::Resident(at) => resident[at].id(),
+        }
+    }
+
+    fn take(self, fetched: &mut [SessionMessageInfo], resident: &mut [SessionMessageInfo]) -> SessionMessageInfo {
+        match self {
+            Self::Fetched(at) => take_head_row(fetched, at),
+            Self::Resident(at) => take_head_row(resident, at),
+        }
+    }
+}
+
+fn take_head_row(rows: &mut [SessionMessageInfo], at: usize) -> SessionMessageInfo {
+    std::mem::replace(&mut rows[at], SessionMessageInfo::Unknown(Value::Null))
+}
+
 /// An anchored view of the history while a head read reconciles its pages.
 struct HeadHistory<'a> {
     items: &'a [SessionMessageInfo],
@@ -456,6 +489,40 @@ fn project_tool_content(content: &[ToolContent], omit: bool) -> Vec<ToolContent>
         .collect()
 }
 
+/// Refreshes a borrowed tool progress snapshot in place. An unchanged result of an earlier nested call can be
+/// large, and the same value often arrives in every progress event. On a change of object keys or their wire order,
+/// rebuild that object rather than making its displayed properties appear in the old order.
+fn refresh_progress_value(current: &mut Value, next: &Value) {
+    match (current, next) {
+        (Value::String(current), Value::String(next)) => {
+            if current.capacity() > next.len().saturating_mul(2).max(4096) {
+                *current = next.clone();
+            } else if current != next {
+                current.clone_from(next);
+            }
+        }
+        (Value::Array(current), Value::Array(next)) => {
+            let shared = current.len().min(next.len());
+            current.truncate(shared);
+            for (old, new) in current.iter_mut().zip(next) {
+                refresh_progress_value(old, new);
+            }
+            current.extend_from_slice(&next[shared..]);
+            if current.capacity() > current.len().saturating_mul(2).max(128) {
+                current.shrink_to_fit();
+            }
+        }
+        (Value::Object(current), Value::Object(next))
+            if current.len() == next.len() && current.keys().eq(next.keys()) =>
+        {
+            for (old, new) in current.values_mut().zip(next.values()) {
+                refresh_progress_value(old, new);
+            }
+        }
+        (current, next) => current.clone_from(next),
+    }
+}
+
 /// A tool file whose `data:` payload [`omit_file_data`] emptied (`isDroppedFile`).
 fn is_dropped_file(item: &ToolContent) -> bool {
     let ToolContent::File(file) = item else { return false };
@@ -472,6 +539,85 @@ fn tool_content(tool: &SessionMessageAssistantTool) -> Option<&[ToolContent]> {
 
 fn has_dropped_file(tool: &SessionMessageAssistantTool) -> bool {
     tool_content(tool).is_some_and(|content| content.iter().any(is_dropped_file))
+}
+
+fn tool_content_mut(state: &mut SessionMessageAssistantToolState) -> Option<&mut Vec<ToolContent>> {
+    match state {
+        SessionMessageAssistantToolState::Completed(state) => Some(&mut state.content),
+        SessionMessageAssistantToolState::Error(state) => state.content.as_mut(),
+        _ => None,
+    }
+}
+
+fn restore_tool_files(
+    resident: &mut [SessionMessageAssistantContentItem],
+    fetched: &mut [SessionMessageAssistantContentItem],
+) {
+    let mut targets = resident.iter_mut().filter_map(|part| {
+        let SessionMessageAssistantContentItem::Tool(tool) = part else { return None };
+        let content = tool_content_mut(&mut tool.state)?;
+        content.iter().any(is_dropped_file).then_some((tool.id.as_str(), content))
+    });
+    let Some((id, target)) = targets.next() else { return };
+    let second = targets.next();
+    let Some(third) = targets.next() else {
+        // A short restore needs no index and can stop at the newest matching row.
+        let mut restore = |id: &str, target: &mut Vec<ToolContent>, earlier: Option<&mut Vec<ToolContent>>| {
+            let source = fetched.iter_mut().rev().find_map(|part| match part {
+                SessionMessageAssistantContentItem::Tool(tool) if tool.id == id => Some(tool),
+                _ => None,
+            });
+            if let Some(content) = source.and_then(|tool| tool_content_mut(&mut tool.state)) {
+                if let Some(earlier) = earlier {
+                    *earlier = content.clone();
+                }
+                *target = std::mem::take(content);
+            }
+        };
+        match second {
+            Some((other, last)) if other == id => restore(id, last, Some(target)),
+            other => {
+                restore(id, target, None);
+                if let Some((id, target)) = other {
+                    restore(id, target, None);
+                }
+            }
+        }
+        return;
+    };
+
+    struct Targets<'a> {
+        last: &'a mut Vec<ToolContent>,
+        earlier: Vec<&'a mut Vec<ToolContent>>,
+    }
+    let mut by_id: HashMap<&str, Targets<'_>> = HashMap::new();
+    for (id, last) in std::iter::once((id, target)).chain(second).chain([third]).chain(targets) {
+        use std::collections::hash_map::Entry;
+        match by_id.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Targets { last, earlier: Vec::new() });
+            }
+            Entry::Occupied(mut entry) => {
+                let targets = entry.get_mut();
+                targets.earlier.push(std::mem::replace(&mut targets.last, last));
+            }
+        }
+    }
+
+    for part in fetched.iter_mut().rev() {
+        let SessionMessageAssistantContentItem::Tool(tool) = part else { continue };
+        // The newest row claims the ID even when it is still running or has no file content.
+        let Some(targets) = by_id.remove(tool.id.as_str()) else { continue };
+        if let Some(content) = tool_content_mut(&mut tool.state) {
+            for target in targets.earlier {
+                *target = content.clone();
+            }
+            *targets.last = std::mem::take(content);
+        }
+        if by_id.is_empty() {
+            break;
+        }
+    }
 }
 
 /// `hasDroppedFileData`.
@@ -722,18 +868,29 @@ impl State {
         let cuts = page_cuts(&pages.data, pages.next.clone(), pages.previous.clone(), false);
         let created = read.created_sequences();
         let seq = |id: &str| created.get(id).copied();
+        let transcript = self.transcript(session);
+        let resident = transcript.map(Transcript::items).unwrap_or_default();
+        let position = |id: &str| transcript.and_then(|transcript| transcript.id_position(id));
+        let mut incoming = Vec::new();
         // The stream saw the whole life of a row it created during the read, deltas included.
         let mut ids = HashSet::with_capacity(pages.data.len());
         let mut fetched: Vec<_> = pages
             .data
             .into_iter()
             .filter(|item| ids.insert(item.id().to_owned()))
-            .map(|item| match seq(item.id()).and_then(|_| self.message(session, item.id())) {
-                Some(local) => local.clone(),
-                None => self.stored(item),
+            .map(|item| match seq(item.id()).and_then(|_| position(item.id())) {
+                Some(at) => HeadRow::Resident(at),
+                None => HeadRow::fetched(&mut incoming, self.stored(item)),
             })
             .collect();
         fetched.reverse();
+        // Keep the incoming arena in transcript order, including when nothing comes from the old window.
+        incoming.reverse();
+        for row in &mut fetched {
+            if let HeadRow::Fetched(at) = row {
+                *at = incoming.len() - 1 - *at;
+            }
+        }
         let mut refreshed = pages.refreshed;
         for item in refreshed.values_mut() {
             prepare_stored(item, self.omit_file_data);
@@ -743,7 +900,7 @@ impl State {
         // positions in the transcript, ascending.
         let prefix: Option<Vec<usize>> = fetched.first().and_then(|first| {
             let history = self.history_for_head(session, &read, Some(&created))?;
-            let at = history.position(first.id())?;
+            let at = history.position(first.id(&incoming, resident))?;
             let mut kept = Vec::new();
             for (position, item) in history.items[..at].iter().enumerate() {
                 let id = item.id();
@@ -768,11 +925,7 @@ impl State {
             false => pages.next,
         };
         let prefix = prefix.unwrap_or_default();
-        let transcript = self.transcript(session);
-        let in_prefix = |id: &str| {
-            let position = transcript.and_then(|transcript| transcript.id_position(id));
-            position.is_some_and(|position| prefix.binary_search(&position).is_ok())
-        };
+        let in_prefix = |id: &str| position(id).is_some_and(|at| prefix.binary_search(&at).is_ok());
         // A read racing an admission must not wipe its local transcript row.
         let admitted: HashSet<&str> = self
             .pending(session)
@@ -785,7 +938,7 @@ impl State {
         let delivered: Vec<String> =
             admitted.iter().filter(|id| ids.contains(**id)).map(|id| (*id).to_owned()).collect();
         let mut kept = ids;
-        let anchor = fetched.iter().filter_map(|item| seq(item.id())).min();
+        let anchor = fetched.iter().filter_map(|item| seq(item.id(&incoming, resident))).min();
         let mut streamed: Vec<&(String, i64)> =
             read.created.iter().filter(|(id, _)| !kept.contains(id) && !in_prefix(id)).collect();
         let unknown = read.overflowed || (next.is_some() && anchor.is_none() && !streamed.is_empty());
@@ -795,25 +948,24 @@ impl State {
             .filter(|(id, seq)| {
                 !unknown && (next.is_none() || Some(*seq) > anchor) && !in_prefix(id) && kept.insert(id.clone())
             })
-            .filter_map(|(id, _)| self.message(session, id).cloned())
+            .filter_map(|(id, _)| position(id).map(HeadRow::Resident))
             .collect();
-        let mut local: Vec<_> = self
-            .messages(session)
+        let local = resident
             .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| {
                 (self.outbox.contains(item.id()) || admitted.contains(item.id()))
                     && !in_prefix(item.id())
                     && kept.insert(item.id().to_owned())
             })
-            .cloned()
-            .collect();
-        // A window short of the tail dropped the rows of the inbox: they show again with the tail.
-        let unshown =
-            self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
-        local.extend(unshown.filter_map(crate::inbox::row));
+            .map(|(at, _)| HeadRow::Resident(at));
         let mut rest = fetched;
         rest.extend(streamed);
         rest.extend(local);
+        // A window short of the tail dropped the rows of the inbox: they show again with the tail.
+        let unshown =
+            self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
+        rest.extend(unshown.filter_map(crate::inbox::row).map(|item| HeadRow::fetched(&mut incoming, item)));
         for id in &delivered {
             self.outbox.remove(id);
             self.remove_pending(session, id);
@@ -833,8 +985,17 @@ impl State {
             && transcript.items[prefix.len()..]
                 .iter()
                 .map(SessionMessageInfo::id)
-                .eq(rest.iter().map(SessionMessageInfo::id));
+                .eq(rest.iter().map(|row| row.id(&incoming, &transcript.items)));
         if same {
+            // Usually every resident row already sits at its destination. If duplicate IDs refer to a different
+            // occurrence, snapshot only that occurrence before any earlier replacement changes it.
+            for (offset, row) in rest.iter_mut().enumerate() {
+                if let HeadRow::Resident(at) = *row
+                    && at != prefix.len() + offset
+                {
+                    *row = HeadRow::fetched(&mut incoming, transcript.items[at].clone());
+                }
+            }
             let mut changed = false;
             let keys = &transcript.keys;
             let mut replace = |items: &mut [SessionMessageInfo], position: usize, message| {
@@ -849,21 +1010,28 @@ impl State {
                     replace(&mut transcript.items, position, message);
                 }
             }
-            for (offset, message) in rest.into_iter().enumerate() {
-                replace(&mut transcript.items, prefix.len() + offset, message);
+            for (offset, row) in rest.into_iter().enumerate() {
+                if let HeadRow::Fetched(at) = row {
+                    replace(&mut transcript.items, prefix.len() + offset, take_head_row(&mut incoming, at));
+                }
             }
             if changed {
                 self.touch_key(key, Touched::CONTENT);
             }
+        } else if prefix.is_empty() && incoming.len() == rest.len() {
+            // An all-server window can take the incoming buffer directly, as on the first read of a chat.
+            transcript.replace(incoming);
+            self.touch_key(key, Touched::SHAPE);
         } else {
-            let mut wanted = prefix.iter().copied().peekable();
-            let mut messages: Vec<_> = std::mem::take(&mut transcript.items)
-                .into_iter()
-                .enumerate()
-                .filter(|(position, _)| wanted.next_if_eq(position).is_some())
-                .map(|(_, item)| refreshed.remove(item.id()).unwrap_or(item))
-                .collect();
-            messages.extend(rest);
+            // The kept IDs make resident slots in the plan disjoint from each other and from the prefix.
+            let mut previous = std::mem::take(&mut transcript.items);
+            let mut messages = Vec::with_capacity(prefix.len() + rest.len());
+            messages.extend(prefix.into_iter().map(|at| {
+                let item = take_head_row(&mut previous, at);
+                refreshed.remove(item.id()).unwrap_or(item)
+            }));
+            messages.extend(rest.into_iter().map(|row| row.take(&mut incoming, &mut previous)));
+            drop(previous);
             transcript.replace(messages);
             self.touch_key(key, Touched::SHAPE);
         }
@@ -1128,7 +1296,14 @@ impl State {
     pub(crate) fn on_tool_progress(&mut self, data: &SessionToolProgressData) {
         self.edit_tool(&data.session_id, &data.assistant_message_id, &data.id, |tool| {
             if let SessionMessageAssistantToolState::Running(state) = &mut tool.state {
-                state.metadata.clone_from(&data.metadata);
+                let (current, next) = (&mut state.metadata, &data.metadata);
+                if current.len() == next.len() && current.keys().eq(next.keys()) {
+                    for (old, new) in current.values_mut().zip(next.values()) {
+                        refresh_progress_value(old, new);
+                    }
+                } else {
+                    current.clone_from(next);
+                }
             }
         });
     }
@@ -1689,36 +1864,7 @@ impl State {
             return;
         }
         self.edit_assistant(session, message, |assistant| {
-            for at in 0..assistant.content.len() {
-                let (before, after) = assistant.content.split_at_mut(at + 1);
-                let SessionMessageAssistantContentItem::Tool(tool) = &mut before[at] else { continue };
-                if !has_dropped_file(tool) {
-                    continue;
-                }
-                let other = fetched.content.iter_mut().rev().find_map(|part| match part {
-                    SessionMessageAssistantContentItem::Tool(other) if other.id == tool.id => Some(other),
-                    _ => None,
-                });
-                let content = other.and_then(|other| match &mut other.state {
-                    SessionMessageAssistantToolState::Completed(state) => Some(&mut state.content),
-                    SessionMessageAssistantToolState::Error(state) => state.content.as_mut(),
-                    _ => None,
-                });
-                let Some(content) = content else { continue };
-                // The fetched copy is only needed again for another dropped row of this tool.
-                let content = if after.iter().any(|part| {
-                    matches!(part, SessionMessageAssistantContentItem::Tool(later) if later.id == tool.id && has_dropped_file(later))
-                }) {
-                    content.clone()
-                } else {
-                    std::mem::take(content)
-                };
-                match &mut tool.state {
-                    SessionMessageAssistantToolState::Completed(state) => state.content = content,
-                    SessionMessageAssistantToolState::Error(state) => state.content = Some(content),
-                    _ => {}
-                }
-            }
+            restore_tool_files(&mut assistant.content, &mut fetched.content);
         });
     }
 
@@ -2383,6 +2529,40 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn publishing_a_changed_head_moves_prepared_local_rows_with_their_keys() {
+        let session = SessionID("s".to_owned());
+        let mut state = State::default();
+        let mut input = message("pending");
+        let SessionMessageInfo::User(user) = &mut input else { unreachable!() };
+        user.text = "draft ".repeat(1024);
+        let bytes = user.text.as_ptr();
+        let transcript = state.transcript_mut(&session);
+        transcript.append(message("old"));
+        transcript.append(input);
+        let key = transcript.key("pending").unwrap();
+        state.outbox.insert("pending".to_owned());
+        let reread = state.publish_head(
+            &session,
+            HeadRead::default(),
+            HeadPages {
+                data: vec![message("new"), message("anchor")],
+                next: None,
+                previous: None,
+                refreshed: HashMap::new(),
+            },
+        );
+        assert!(!reread);
+        let transcript = state.transcript(&session).unwrap();
+        assert_eq!(
+            transcript.items().iter().map(SessionMessageInfo::id).collect::<Vec<_>>(),
+            ["anchor", "new", "pending"]
+        );
+        assert_eq!(transcript.key("pending"), Some(key));
+        let Some(SessionMessageInfo::User(user)) = transcript.by_key(key) else { panic!() };
+        assert_eq!(user.text.as_ptr(), bytes);
+    }
+
     /// A message keeps its key while it stays, also through a reload of its page, so its rows stay; a key that left
     /// is never given to another message.
     #[test]
@@ -2456,6 +2636,30 @@ mod tests {
         assert_eq!(transcript.position(tail), Some(2));
     }
 
+    #[test]
+    fn progress_refresh_keeps_payload_allocation_order_and_shrinks_old_slack() {
+        use serde_json::json;
+        let text = "a".repeat(16_384);
+        let mut resident = json!([{"log": text, "status": "running"}, 2.0]);
+        let original = resident[0]["log"].as_str().unwrap().as_ptr();
+        let next = json!([{"log": text, "status": "done"}, [1,2]]);
+        refresh_progress_value(&mut resident, &next);
+        assert_eq!(serde_json::to_vec(&resident).unwrap(), serde_json::to_vec(&next).unwrap());
+        assert_eq!(resident[0]["log"].as_str().unwrap().as_ptr(), original);
+        let reordered = json!([{"status": "done", "log": "new"}, [1,2]]);
+        refresh_progress_value(&mut resident, &reordered);
+        assert_eq!(serde_json::to_vec(&resident).unwrap(), serde_json::to_vec(&reordered).unwrap());
+
+        let mut string = Value::String("x".repeat(80_000));
+        refresh_progress_value(&mut string, &json!("short"));
+        let Value::String(string) = string else { panic!("expected string") };
+        assert!(string.capacity() <= 4096);
+        let mut array = Value::Array(vec![Value::Null; 1000]);
+        refresh_progress_value(&mut array, &json!([0]));
+        let Value::Array(array) = array else { panic!("expected array") };
+        assert!(array.capacity() <= 128);
+    }
+
     fn restore_assistant(parts: &[(&str, &str, &str)]) -> SessionMessageInfo {
         let content = parts
             .iter()
@@ -2500,6 +2704,32 @@ mod tests {
         let SessionMessageAssistantContentItem::Tool(tool) = assistant.content.get(at)? else { return None };
         let ToolContent::File(file) = tool_content(tool)?.first()? else { return None };
         Some(&file.uri)
+    }
+
+    #[test]
+    fn restoring_one_tool_does_not_fall_back_to_older_content() {
+        let (mut state, session, message) =
+            (State::default(), SessionID::from("ses_fixture"), SessionMessageID("msg_fixture".into()));
+        let omitted = "data:image/png;base64,";
+        let image = "data:image/png;base64,new";
+        state.transcript_mut(&session).append(restore_assistant(&[
+            ("one", "error", omitted),
+            ("one", "completed", "data:image/png;base64,kept"),
+        ]));
+        for status in ["running", "no-file-error"] {
+            state.restore_files(
+                &session,
+                &message,
+                restore_assistant(&[("one", "completed", image), ("one", status, "")]),
+            );
+            assert_eq!(restored_uri(state.message(&session, message.as_str()).unwrap(), 0), Some(omitted));
+        }
+        let fetched = restore_assistant(&[("one", "completed", image)]);
+        let image_ptr = restored_uri(&fetched, 0).unwrap().as_ptr();
+        state.restore_files(&session, &message, fetched);
+        let restored = state.message(&session, message.as_str()).unwrap();
+        assert_eq!(restored_uri(restored, 0).unwrap().as_ptr(), image_ptr);
+        assert_eq!(restored_uri(restored, 1), Some("data:image/png;base64,kept"));
     }
 
     #[test]

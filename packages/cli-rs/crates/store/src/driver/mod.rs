@@ -18,6 +18,7 @@ use opencode_util::lock;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore, TryAcquireError, oneshot};
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::changes::Dirty;
 use crate::core::{Completion, Delta, Effect, Ticket};
@@ -38,6 +39,8 @@ pub const MAILBOX: usize = 4096;
 /// The header and capability that opt a read into `media:` refs (`withMediaRefs` in TypeScript).
 const CAPABILITIES: &str = "x-opencode-capabilities";
 const MEDIA_REFS: &str = "experimental-media-uri";
+/// The old-message reads that inline file payloads again, across all open sessions.
+const FILE_RESTORE_PARALLELISM: usize = 2;
 
 /// A spawned request any number of callers can await.
 pub type Task<T> = Shared<BoxFuture<'static, Result<T, Error>>>;
@@ -79,10 +82,15 @@ struct Inner {
     on_error: RefCell<Option<ErrorHandler>>,
     /// The drained mail's buffer, kept between drains.
     drained: Cell<VecDeque<Mail>>,
+    file_restore: RefCell<Option<CancellationToken>>,
+    file_restore_slots: Arc<Semaphore>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(restore) = self.file_restore.get_mut().take() {
+            restore.cancel();
+        }
         self.remote.close();
     }
 }
@@ -121,6 +129,8 @@ impl Data {
                 disposed: Cell::new(false),
                 on_error: RefCell::new(None),
                 drained: Cell::default(),
+                file_restore: RefCell::default(),
+                file_restore_slots: Arc::new(Semaphore::new(FILE_RESTORE_PARALLELISM)),
             }),
         }
     }
@@ -194,6 +204,7 @@ impl Data {
     /// Stops follow-up reads, as disposing the TS owner does.
     pub fn dispose(&self) {
         self.inner.disposed.set(true);
+        self.cancel_file_restore();
         self.write_tasks(|state, tasks| {
             for (_, token) in state.settling.drain() {
                 if let Some(timer) = tasks.timers.remove(&token) {
@@ -206,6 +217,12 @@ impl Data {
     /// Borrows the state. Reads nest; a write while it is borrowed panics.
     pub fn state(&self) -> Ref<'_, State> {
         Ref::map(self.store(), |store| &store.state)
+    }
+
+    fn cancel_file_restore(&self) {
+        if let Some(restore) = self.inner.file_restore.take() {
+            restore.cancel();
+        }
     }
 
     /// Reads the state; see [`Data::state`].
