@@ -696,6 +696,8 @@ fn load_all_projects(tui: &Tui) -> bool {
 }
 
 fn footer(session: &SessionInfo, project: Option<&Project>) -> Option<String> {
+    // Without a project the relative path was computed from the root to itself.
+    let from = project?.canonical.as_str();
     let directory = session.location.directory.as_str();
     let root = match &session.subpath {
         Some(subpath) => {
@@ -704,7 +706,9 @@ fn footer(session: &SessionInfo, project: Option<&Project>) -> Option<String> {
         }
         None => Cow::Borrowed(directory),
     };
-    let from = project.map_or(&*root, |project| project.canonical.as_str());
+    if root == from {
+        return None;
+    }
     let relative = relative(from, &root);
     (relative.starts_with("..") || Flavor::NATIVE.is_absolute(&relative))
         .then(|| select::truncate(basename(&relative), 25))
@@ -904,6 +908,25 @@ mod tests {
         assert!(remote_session_rows(&state).is_none());
         state.all_projects = true;
         assert_eq!(remote_session_rows(&state).map(<[SessionInfo]>::len), Some(1));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn session_footer_only_shows_the_original_noncanonical_paths() {
+        let project = Project { canonical: "/home/dev/code".into(), ..Project::default() };
+        let mut session = SessionInfo::default();
+        session.location.directory = "/home/dev/code/src/edit".into();
+        session.subpath = Some("src/edit".into());
+        assert_eq!(footer(&session, Some(&project)), None);
+        assert_eq!(footer(&session, None), None);
+        session.location.directory = "/home/dev/worktrees/review/src/edit".into();
+        assert_eq!(footer(&session, Some(&project)).as_deref(), Some("review"));
+        session.location.directory = "/home/dev/code/..label/edit".into();
+        session.subpath = Some("edit".into());
+        assert_eq!(footer(&session, Some(&project)).as_deref(), Some("..label"));
+        session.location.directory = "/home/dev/code/src/../..".into();
+        session.subpath = Some("src/../..".into());
+        assert_eq!(footer(&session, Some(&project)).as_deref(), Some(".."));
     }
 
     // Windows roots, which no test on another system reaches.

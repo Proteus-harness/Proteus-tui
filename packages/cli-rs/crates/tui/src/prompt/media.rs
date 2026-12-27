@@ -185,30 +185,32 @@ const PROMPT_MEDIA_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 pub fn prune_prompt_media(state: &Path, now: std::time::SystemTime) {
     let directory = prompt_media_directory(state);
     let Ok(entries) = fs::read_dir(&directory) else { return };
-    let names: Vec<_> = entries.flatten().collect();
-    if names.is_empty() {
-        return;
-    }
-    let read = |name: &str| match fs::read_to_string(state.join(name)) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
-        Err(_) => None,
+    let expired = |entry: &fs::DirEntry| {
+        entry.metadata().is_ok_and(|info| {
+            info.is_file()
+                && info
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= PROMPT_MEDIA_GRACE)
+        })
     };
-    let (Some(history), Some(stash)) = (read("prompt-history.jsonl"), read("prompt-stash.jsonl")) else { return };
-    for entry in names {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if history.contains(&name) || stash.contains(&name) {
-            continue;
+    let mut candidates: Vec<_> = entries.flatten().filter(&expired).collect();
+    // Each journal can be large. Drop its text before opening the other one, and don't open either
+    // unless a file could be removed. A missing journal is empty; any other read failure keeps everything.
+    for journal in ["prompt-history.jsonl", "prompt-stash.jsonl"] {
+        if candidates.is_empty() {
+            return;
         }
-        let Ok(info) = entry.metadata() else { continue };
-        let old = info
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= PROMPT_MEDIA_GRACE);
-        if info.is_file() && old {
-            let _ = fs::remove_file(entry.path());
+        match fs::read_to_string(state.join(journal)) {
+            Ok(text) => candidates.retain(|entry| !text.contains(entry.file_name().to_string_lossy().as_ref())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return,
         }
+    }
+    // A file reused while the journals were being read may have restarted its grace window.
+    for entry in candidates.into_iter().filter(expired) {
+        let _ = fs::remove_file(entry.path());
     }
 }
 
@@ -359,6 +361,36 @@ mod tests {
         std::fs::remove_file(kept["files"][0]["path"].as_str().unwrap()).unwrap();
         assert!(super::read_kept(&kept).is_empty());
         assert_eq!(super::sendable(&kept, true, None).1, ["a.png"]);
+    }
+
+    #[test]
+    fn pruning_checks_both_journals_before_removing_an_expired_file() {
+        use std::fs;
+        use std::time::{Duration, SystemTime};
+
+        let state = opencode_util::temp::tempdir().unwrap();
+        let media = super::prompt_media_directory(state.path());
+        fs::create_dir(&media).unwrap();
+        let now = SystemTime::now();
+        for name in ["from-history.png", "from-stash.png", "unused.png", "fresh.png"] {
+            let file = fs::File::create(media.join(name)).unwrap();
+            if name != "fresh.png" {
+                file.set_modified(now - Duration::from_secs(2 * 86400)).unwrap();
+            }
+        }
+        let history = state.path().join("prompt-history.jsonl");
+        let stash = state.path().join("prompt-stash.jsonl");
+        fs::write(&history, b"{\"text\":\"from-history.png\"}\n").unwrap();
+        fs::write(&stash, [0xFF]).unwrap();
+        super::prune_prompt_media(state.path(), now);
+        assert!(media.join("unused.png").exists());
+
+        fs::write(&stash, b"{\"text\":\"from-stash.png\"}\n").unwrap();
+        super::prune_prompt_media(state.path(), now);
+        for name in ["from-history.png", "from-stash.png", "fresh.png"] {
+            assert!(media.join(name).exists(), "{name}");
+        }
+        assert!(!media.join("unused.png").exists());
     }
 
     /// A read that lands after its prompt left the composer finds no file to put its bytes in.

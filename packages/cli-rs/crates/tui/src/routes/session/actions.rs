@@ -282,7 +282,7 @@ impl Inner {
         let copy = tui.app.spawn(
             async move {
                 let transcript = fetch.await.ok()?;
-                let format = move || written(|out| markdown(&transcript, true, true, out));
+                let format = move || written(|out| markdown(transcript, true, true, out));
                 tokio::task::spawn_blocking(format).await.ok().flatten()
             },
             bind!(tui, |tui, _, result: Option<String>| {
@@ -317,7 +317,7 @@ impl Inner {
                 // the runtime that reads the event stream.
                 let job = async move {
                     let transcript = fetch.await.ok()?;
-                    tokio::task::spawn_blocking(move || save(&transcript, choice)).await.ok().flatten()
+                    tokio::task::spawn_blocking(move || save(transcript, choice)).await.ok().flatten()
                 };
                 tui.app.spawn(
                     job,
@@ -868,11 +868,11 @@ enum Exported {
 }
 
 /// Writes an export of `transcript` as `choice` asks: the text to copy, or the file it saved.
-fn save(transcript: &Value, choice: export::Choice) -> Option<Exported> {
+fn save(transcript: Value, choice: export::Choice) -> Option<Exported> {
     let write = |out: &mut dyn Write| match choice.format {
         export::Format::Markdown => markdown(transcript, choice.thinking, choice.tools, out),
         export::Format::Json => {
-            serde_json::to_writer_pretty(&mut *out, transcript)?;
+            serde_json::to_writer_pretty(&mut *out, &transcript)?;
             out.write_all(b"\n")
         }
     };
@@ -904,8 +904,11 @@ fn written(write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Option<
 }
 
 /// Writes fields directly into the destination, including large tool output.
-fn markdown(transcript: &Value, thinking: bool, tools: bool, out: &mut dyn Write) -> std::io::Result<()> {
-    let info = &transcript["info"];
+fn markdown(mut transcript: Value, thinking: bool, tools: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut take = |key| transcript.get_mut(key).map_or(Value::Null, Value::take);
+    let info = take("info");
+    let messages = take("messages");
+    drop(transcript);
     let title =
         serde_json::from_value(info.clone()).map(|info| crate::dialogs::session_list::title(&info)).unwrap_or_default();
     let time = |key: &str| locale_string(info["time"][key].as_f64().unwrap_or(f64::NAN));
@@ -916,11 +919,34 @@ fn markdown(transcript: &Value, thinking: bool, tools: bool, out: &mut dyn Write
         time("created"),
         time("updated"),
     )?;
-    let mut has_message = false;
-    for message in transcript["messages"].as_array().into_iter().flatten() {
-        write_message_markdown(out, &mut has_message, message, thinking, tools)?;
+    drop(info);
+    if let Value::Array(messages) = messages {
+        let mut has_message = false;
+        // The previous rows need not stay resident as a clipboard buffer grows.
+        for message in messages {
+            write_message_markdown(out, &mut has_message, &message, thinking, tools)?;
+        }
     }
     out.write_all(b"\n")
+}
+
+#[cfg(test)]
+#[test]
+fn markdown_export_skips_unselected_rows_without_extra_headings() {
+    let transcript = serde_json::json!({
+        "info": {"id": "export-me"},
+        "messages": [
+            {"type": "assistant", "content": [{"type": "reasoning", "text": "not exported"}]},
+            {"type": "user", "text": "a \u{1f980}"},
+            {"type": "future_message", "text": "not exported"},
+            {"type": "assistant", "content": [{"type": "text", "text": "b"}]},
+        ]
+    });
+    let text = written(|out| markdown(transcript, false, false, out)).unwrap();
+    assert_eq!(
+        text,
+        "# \n\n**Session ID:** export-me\n**Created:** Invalid Date\n**Updated:** Invalid Date\n\n---\n\n## User\n\na \u{1f980}\n\n---\n\n## Assistant\n\nb\n"
+    );
 }
 
 fn text_value(value: &Value) -> &str {

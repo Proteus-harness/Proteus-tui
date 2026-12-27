@@ -1405,8 +1405,9 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             self.0.window.set(None);
             self.0.rows_stale.set(true);
         }
-        let synced = self.0.rows_stale.replace(false) | !self.covers(&state);
-        if synced {
+        let refreshed = self.0.rows_stale.replace(false);
+        let synced = refreshed | !self.covers(&state);
+        if synced && (!refreshed || !self.keep_mounted_window(&state)) {
             self.sync_rows(&state);
         }
         // A move restyles the row it leaves and the row it reaches; matching the rows may have moved or updated any.
@@ -1462,9 +1463,48 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         self.render_footer();
     }
 
+    // Only an options refresh can take this path. Keep the ordinary
+    // scroll reconciliation separate from the equality check.
+    #[inline(never)]
+    fn keep_mounted_window(&self, state: &State<T>) -> bool {
+        let (top, bottom) = self.in_view(state);
+        let margin = (bottom - top).max(10);
+        let (lo, hi) = Self::span(state, top.saturating_sub(margin), bottom + margin);
+        if self.0.window.get() != Some((lo, hi)) {
+            return false;
+        }
+        let flattened = self.props().search.is_some() || (self.props().flat && !state.filter.is_empty());
+        let first = state.sections.partition_point(|(_, start)| *start < lo);
+        let headers = state.sections[first..]
+            .iter()
+            .take_while(|(_, start)| *start < hi)
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, start)| (name.as_str(), *start == 0));
+        if !self.0.headers.borrow().iter().map(|(name, first, _)| (name.as_str(), *first)).eq(headers) {
+            return false;
+        }
+        let rows = self.0.rows.borrow();
+        // If every pair draws the same, the first unused match for each
+        // old row is its own position, even with duplicate titles.
+        if rows.len() != hi - lo
+            || rows
+                .iter()
+                .zip(&state.flat[lo..hi])
+                .rev()
+                .any(|(row, &index)| !row.draws(look(&state.filtered[index], flattened)))
+        {
+            return false;
+        }
+        // The unmounted ranges can change size even if the window didn't.
+        self.0.above.height(state.starts[lo]);
+        self.0.below.height(state.starts[state.flat.len()] - state.starts[hi]);
+        true
+    }
+
     // Matches the rows to the options near the view: a row whose option draws the same stays untouched; one whose outer
     // view matches (same value, category and details) stays mounted and
     // only rebuilds its line. The list's children are put in order again only when the rows or categories changed.
+    #[inline(never)]
     fn sync_rows(&self, state: &State<T>) {
         let cx = &self.0.cx;
         let (top, bottom) = self.in_view(state);
@@ -1778,6 +1818,51 @@ fn grouped_indices<'a>(categories: impl Iterator<Item = &'a str>) -> Vec<(&'a st
 }
 
 #[cfg(test)]
+mod row_reuse_tests {
+    use super::*;
+    use crate::dialog::{DialogKeymap, DialogOptions, DialogSize};
+    use crate::keymap::{Keybinds, Options};
+    use crate::theme::{Catalog, ThemeMode};
+    use opentui::testing::TestApp;
+
+    #[test]
+    fn unchanged_rows_keep_their_shells_and_only_changed_lines_repaint() {
+        let app = TestApp::new(96, 30);
+        let keymap = Rc::new(DialogKeymap::new(Keybinds::defaults(), Options::default()));
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let dialogs = Dialogs::new(app.app(), keymap, theme);
+        let saved = Rc::new(RefCell::new(None));
+        let grip = saved.clone();
+        let options: Vec<_> =
+            (0..9).map(|index| SelectOption::new("Repeated title", index).category("Group")).collect();
+        let source = options.clone();
+        dialogs.replace(
+            move |cx| {
+                let (view, list) = select(cx, SelectProps::new("Test", source.clone()));
+                *grip.borrow_mut() = Some(list);
+                view
+            },
+            None,
+            DialogOptions::new(DialogSize::Large),
+        );
+        app.render();
+        let list = saved.borrow().as_ref().unwrap().clone();
+        let ids = || list.0.rows.borrow().iter().map(|row| (row.view.id(), row.line.id())).collect::<Vec<_>>();
+        let original = ids();
+        assert_eq!(original.len(), options.len());
+        list.set_options(options.clone());
+        assert_eq!(ids(), original);
+        let mut options = options;
+        options[8].footer = Some("Changed".into());
+        list.set_options(options);
+        let changed = ids();
+        assert_eq!(&changed[..8], &original[..8]);
+        assert_eq!(changed[8].0, original[8].0);
+        assert_ne!(changed[8].1, original[8].1);
+    }
+}
+
+#[cfg(test)]
 mod group_tests {
     use super::grouped_indices;
 
@@ -1956,6 +2041,16 @@ fn title_edge(text: &str, len: usize, keep_end: bool) -> Option<&str> {
     if len == 0 {
         return Some("");
     }
+    // Short edges don't amortize a separate ASCII scan. For a longer ASCII
+    // edge, byte offsets equal character offsets even if the rest is Unicode.
+    if len >= 32 {
+        let start = if keep_end { text.len() - len } else { 0 };
+        let end = start + len;
+        if text.as_bytes()[start..end].is_ascii() {
+            let (start, end) = if keep_end { (start + 1, end) } else { (start, end - 1) };
+            return Some(&text[start..end]);
+        }
+    }
     let mut chars = text.char_indices();
     if keep_end {
         let (at, ch) = chars.nth_back(len - 1)?;
@@ -1989,6 +2084,17 @@ pub fn truncate_left(text: &str, len: usize) -> String {
 #[cfg(test)]
 mod title_edge_tests {
     use super::*;
+
+    #[test]
+    fn ascii_edges_keep_the_same_ellipsis_with_unicode_elsewhere() {
+        let text = format!("{}末🧭{}", "a".repeat(32), "b".repeat(32));
+        assert_eq!(truncate(&text, 32), format!("{}…", "a".repeat(31)));
+        assert_eq!(truncate_left(&text, 32), format!("…{}", "b".repeat(31)));
+        assert_eq!(truncate_left(&text, 33), format!("…{}", "b".repeat(32)));
+        assert_eq!(truncate_left(&text, 34), format!("…🧭{}", "b".repeat(32)));
+        assert_eq!(truncate("abcdef末", 0), "…");
+        assert_eq!(truncate_left("末tail", 1), "…");
+    }
 
     #[test]
     fn truncated_titles_keep_utf8_edges_and_exact_visible_breaks() {

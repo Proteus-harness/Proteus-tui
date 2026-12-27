@@ -88,7 +88,7 @@ pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
 
     let scroll = cx.scroll_box().scrollbars(false).max_height(20);
     scroll.content_view().min_height(0);
-    scroll.add(&Text::new(app, props.error.clone()).fg(theme.text.base).wrap(WrapMode::Word));
+    scroll.add(&Text::new(app, props.error).fg(theme.text.base).wrap(WrapMode::Word));
     cx.keep_scroll(&scroll);
     let body = View::new(app).child(&scroll);
     if let Some(reference) = &props.diagnostic_ref {
@@ -111,7 +111,7 @@ pub fn view(tui: &Tui, cx: &Rc<DialogCx>, props: Props) -> View {
         end,
     ]));
 
-    let title = Text::new(app, props.title.clone())
+    let title = Text::new(app, props.title)
         .fg(theme.text.base)
         .bold()
         .grow(1.0)
@@ -158,21 +158,21 @@ pub fn details(props: &Props) -> Details {
 }
 
 fn detail_text(props: &Props) -> String {
-    let mut lines = vec![props.title.clone()];
-    lines.extend(props.context.clone());
-    lines.push(format!("Error: {}", props.error));
-    lines.extend(props.diagnostic_ref.as_ref().map(|reference| format!("Reference: {reference}")));
-    lines.join("\n")
+    let (context_sep, context) = props.context.as_deref().map_or(("", ""), |context| ("\n", context));
+    let (reference_label, reference) =
+        props.diagnostic_ref.as_deref().map_or(("", ""), |reference| ("\nReference: ", reference));
+    [props.title.as_str(), context_sep, context, "\nError: ", &props.error, reference_label, reference].concat()
 }
 
 fn investigation_prompt(text: &str, diagnostic_ref: Option<&str>) -> String {
-    let mut prompt =
-        vec!["Investigate why this OpenCode component failed in the current project.".to_owned(), text.to_owned()];
-    prompt.extend(diagnostic_ref.map(|reference| {
-        format!(
-            "Find the server log entry matching reference {reference} and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone."
+    const INTRO: &str = "Investigate why this OpenCode component failed in the current project.";
+    const OUTRO: &str = "Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.";
+    let (before, reference, after) = diagnostic_ref.map_or(("", "", ""), |reference| {
+        (
+            "\n\nFind the server log entry matching reference ",
+            reference,
+            " and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone.",
         )
-    }));
-    prompt.push("Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.".to_owned());
-    prompt.join("\n\n")
+    });
+    [INTRO, "\n\n", text, before, reference, after, "\n\n", OUTRO].concat()
 }

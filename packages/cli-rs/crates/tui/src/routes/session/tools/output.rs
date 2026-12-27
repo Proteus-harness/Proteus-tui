@@ -36,20 +36,47 @@ fn more_label(hidden: usize) -> String {
 /// Count wrapped cells too, so one very long line cannot fill many screens.
 fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
     let (lines, bytes) = if full { (FULL_LINES, FULL_BYTES) } else { (PEEK_LINES, PEEK_BYTES) };
-    let mut row = 1;
-    let mut col = 0;
     let mut end = text.floor_char_boundary(bytes);
-    for (at, ch) in text[..end].char_indices() {
-        let cells = if ch == '\t' { 4 } else { ch.width().unwrap_or_default() };
-        if ch == '\n' || col > 0 && col + cells > width {
-            row += 1;
-            col = 0;
-            if row > lines {
-                end = at;
-                break;
+    let mut row = 1;
+    let mut start = 0;
+    'lines: for chunk in text[..end].split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        // An all-bytes test lets the compiler check long ASCII lines in blocks.
+        if line.bytes().fold(true, |plain, byte| plain & (b' '..=b'~').contains(&byte)) {
+            // Each printable ASCII byte takes one cell. A full row is followed
+            // by a wrap only if another byte (or an explicit newline) follows.
+            let cells = width.max(1);
+            if line.len() > cells {
+                let wraps = (line.len() - 1) / cells;
+                if wraps > lines - row {
+                    end = start + (lines - row + 1) * cells;
+                    break;
+                }
+                row += wraps;
+            }
+            if chunk.len() > line.len() {
+                if row == lines {
+                    end = start + line.len();
+                    break;
+                }
+                row += 1;
+            }
+        } else {
+            let mut col = 0;
+            for (at, ch) in chunk.char_indices() {
+                let cells = if ch == '\t' { 4 } else { ch.width().unwrap_or_default() };
+                if ch == '\n' || col > 0 && col + cells > width {
+                    row += 1;
+                    col = 0;
+                    if row > lines {
+                        end = start + at;
+                        break 'lines;
+                    }
+                }
+                col += cells;
             }
         }
-        col += cells;
+        start += chunk.len();
     }
     (text[..end].trim_end(), end < text.len())
 }
@@ -496,5 +523,19 @@ mod tests {
         assert!(peek.len() <= PEEK_BYTES && full.len() <= FULL_BYTES);
         assert_eq!(prefix(&"a".repeat(121), 10, false).0.len(), 120);
         assert_eq!(prefix(&"я".repeat(401), 1, true).0.chars().count(), 400);
+    }
+
+    #[test]
+    fn ascii_wraps_cut_after_the_last_row_and_before_explicit_newlines() {
+        let wrapped = "ab".repeat(31);
+        assert_eq!(prefix(&wrapped, 5, false), (&wrapped[..60], true));
+        let bounded = format!("{}unseen", "12345\n".repeat(12));
+        assert_eq!(prefix(&bounded, 5, false), (&bounded[..71], true));
+        let short = "abcde\n12345";
+        assert_eq!(prefix(short, 5, false), (short, false));
+        let mixed = format!("{}α\t末", "a\n".repeat(11));
+        assert_eq!(prefix(&mixed, 4, false), (&mixed[..24], true));
+        let bytes = format!("{}末", "a".repeat(PEEK_BYTES - 1));
+        assert_eq!(prefix(&bytes, PEEK_BYTES, false), (&bytes[..PEEK_BYTES - 1], true));
     }
 }

@@ -400,7 +400,7 @@ fn reply_media_selected(
 pub fn mentioned_videos(text: &str, directory: &str, home: Option<&str>) -> Vec<(String, &'static str)> {
     let flavor = Flavor::of(directory);
     let mut files = IndexSet::new();
-    for line in text.split('\n').filter(|line| names_video(line)) {
+    let visit_line = |line| {
         visit_mentions(line, |mention| {
             let Some(file) = mention_path(mention, flavor, home) else { return };
             let file = flavor.resolve(&[directory, &file]);
@@ -412,17 +412,48 @@ pub fn mentioned_videos(text: &str, directory: &str, home: Option<&str>) -> Vec<
                 files.insert((file, mime));
             }
         });
+    };
+    // Keep short replies on the simple line iterator; for longer output
+    // bypass line splitting where there are no candidate extensions.
+    if text.len() < 512 {
+        text.split('\n')
+            .filter(|line| line.match_indices('.').any(|(dot, _)| video_extension_at(line.as_bytes(), dot)))
+            .for_each(visit_line);
+    } else {
+        video_lines(text).for_each(visit_line);
     }
     files.into_iter().collect()
 }
 
-/// `PLAYABLE_EXTENSION`: `.mp4`, `.mov` or `.m4v` anywhere in the line, in any case.
-fn names_video(line: &str) -> bool {
-    line.match_indices('.').any(|(dot, _)| {
-        line.as_bytes().get(dot + 1..dot + 4).is_some_and(|extension| {
-            [b"mp4", b"mov", b"m4v"].iter().any(|known| extension.eq_ignore_ascii_case(*known))
-        })
+/// `PLAYABLE_EXTENSION`: `.mp4`, `.mov` or `.m4v` anywhere in a line, in any case.
+fn video_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let bytes = text.as_bytes();
+        // Most lines have no playable suffix. Search the continuous source
+        // for candidate dots, and find line bounds only after a hit.
+        let dot = memchr::memchr_iter(b'.', bytes).find(|&dot| video_extension_at(bytes, dot))?;
+        let start = memchr::memrchr(b'\n', &bytes[..dot]).map_or(0, |n| n + 1);
+        let end = memchr::memchr(b'\n', &bytes[dot + 4..]).map_or(text.len(), |n| dot + 4 + n);
+        let line = &text[start..end];
+        // Advance past this line even if it has more candidate suffixes.
+        text = text.get(end + 1..).unwrap_or_default();
+        Some(line)
     })
+}
+
+fn video_extension_at(bytes: &[u8], dot: usize) -> bool {
+    bytes
+        .get(dot + 1..dot + 4)
+        .is_some_and(|extension| [b"mp4", b"mov", b"m4v"].iter().any(|known| extension.eq_ignore_ascii_case(*known)))
+}
+
+#[cfg(test)]
+#[test]
+fn video_candidates_yield_complete_lines_in_order_once() {
+    let text = "no.\nnot a split.mp\n4\n'日本語 a.Mp4' and b.MoV\r\nclip.m4V\nendswith.mp";
+    assert_eq!(video_lines(text).collect::<Vec<_>>(), ["'日本語 a.Mp4' and b.MoV\r", "clip.m4V"]);
+    assert_eq!(video_lines("last clip.MOV").collect::<Vec<_>>(), ["last clip.MOV"]);
+    assert_eq!(video_lines("split.M\nov\n no extension.").next(), None);
 }
 
 /// JavaScript's `\s` under the `u` flag.

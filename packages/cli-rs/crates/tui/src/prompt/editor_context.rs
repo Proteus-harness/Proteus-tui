@@ -721,6 +721,7 @@ fn server_info(result: &Value) -> bool {
 
 /// Read workspace selections from Zed using dynamically loaded system SQLite. Missing SQLite disables this source.
 pub mod zed {
+    use std::io::{ErrorKind, Read as _};
     use std::path::Path;
 
     use super::sqlite::{Connection, READ_ONLY, READ_WRITE_CREATE, Sqlite, Value as Sql};
@@ -788,25 +789,20 @@ pub mod zed {
             return None;
         }
         let unsaved = contents(&db, editor_id, editor.workspace_id)?;
-        let file = match unsaved {
-            Some(_) => None,
-            None => {
-                let file = std::fs::metadata(&buffer).ok()?;
-                Some(Version::File(file.len(), file.modified().ok()))
-            }
-        };
         let read = |version| Some((editor_id, buffer.clone(), version, ranges.clone()));
-        // Seen is recorded only once the text is read, so a failed read is tried again at the next poll.
-        if let Some(file) = &file
-            && seen.0 == Some(read(file.clone()))
-        {
-            return None;
-        }
-        let text = match unsaved {
-            Some(text) => text,
-            None => std::fs::read_to_string(&buffer).ok()?,
+        let (selected, file) = if let Some(text) = unsaved {
+            (selected_ranges(&text, &ranges), None)
+        } else {
+            let path = Path::new(&buffer);
+            let metadata = std::fs::metadata(path).ok()?;
+            let size = metadata.len();
+            let file = Version::File(size, metadata.modified().ok());
+            // Seen is recorded only once the text is read, so a failed read is tried again at the next poll.
+            if seen.0 == Some(read(file.clone())) {
+                return None;
+            }
+            (saved_ranges(path, size, &ranges)?, Some(file))
         };
-        let selected = selected_ranges(&text, &ranges);
         let selection = Selection { file_path: buffer.clone(), source: Some(SourceKind::Zed), ranges: selected };
         let version = file.unwrap_or_else(|| Version::Selected(selection.key()));
         seen.read(read(version)).then_some(Some(selection))
@@ -941,6 +937,50 @@ pub mod zed {
             .unwrap_or(0)
     }
 
+    const READ_CHUNK: usize = 64 * 1024;
+
+    fn saved_ranges(path: &Path, size: u64, ranges: &[(usize, usize)]) -> Option<Vec<Range>> {
+        let limit = ranges.iter().map(|&(_, end)| end).max().unwrap_or_default();
+        // For short files or later selections the single owned read remains simpler and fast.
+        if size < 8 * READ_CHUNK as u64 || limit as u64 > size / 4 {
+            return Some(selected_ranges(&std::fs::read_to_string(path).ok()?, ranges));
+        }
+
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut bytes = vec![0; READ_CHUNK];
+        let mut prefix = String::new();
+        let mut tail = 0;
+        loop {
+            let read = match file.read(&mut bytes[tail..]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            if read == 0 {
+                // Like read_to_string, an incomplete UTF-8 sequence at EOF makes this buffer unavailable.
+                return (tail == 0).then(|| selected_ranges(&prefix, ranges));
+            }
+            let len = tail + read;
+            let (valid, text) = match std::str::from_utf8(&bytes[..len]) {
+                Ok(text) => (len, Some(text)),
+                Err(error) if error.error_len().is_none() => {
+                    let valid = error.valid_up_to();
+                    let text = (prefix.len() < limit).then(|| std::str::from_utf8(&bytes[..valid]).ok()).flatten();
+                    (valid, text)
+                }
+                Err(_) => return None,
+            };
+            if let Some(text) = text
+                && prefix.len() < limit
+            {
+                prefix.push_str(&text[..char_end(text, limit - prefix.len())]);
+            }
+            // Keep reading after the selection so invalid UTF-8 or an I/O error anywhere still fails the poll.
+            bytes.copy_within(valid..len, 0);
+            tail = len - valid;
+        }
+    }
+
     /// Round an interior byte up to its UTF-8 character's end, leaving a boundary unchanged.
     fn char_end(text: &str, offset: usize) -> usize {
         let mut at = offset.min(text.len());
@@ -975,10 +1015,32 @@ pub mod zed {
             at = end;
             positions[index] = position;
         }
-        boundaries.chunks_exact(2).zip(positions.chunks_exact(2)).map(|(bounds, points)| Range {
-            text: text[bounds[0]..bounds[1]].to_owned(),
-            selection: Span { start: points[0], end: points[1] },
-        }).collect()
+        boundaries
+            .chunks_exact(2)
+            .zip(positions.chunks_exact(2))
+            .map(|(bounds, points)| Range {
+                text: text[bounds[0]..bounds[1]].to_owned(),
+                selection: Span { start: points[0], end: points[1] },
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn saved_prefix_rounds_split_utf8_and_rejects_an_invalid_suffix() {
+        use std::io::Write;
+
+        let directory = opencode_util::temp::tempdir().unwrap();
+        let file = directory.path().join("saved.txt");
+        let start = READ_CHUNK - 2;
+        let mut text = "a".repeat(start);
+        text.push_str("🦀\r\n行");
+        text.push_str(&"z".repeat(9 * READ_CHUNK));
+        std::fs::write(&file, &text).unwrap();
+        let ranges = [(start, start + 1), (start + 2, start + 8), (start + 5, start + 7)];
+        assert_eq!(saved_ranges(&file, text.len() as u64, &ranges), Some(selected_ranges(&text, &ranges)));
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(&[0xF0, 0x9F]).unwrap();
+        assert_eq!(saved_ranges(&file, text.len() as u64 + 2, &ranges), None);
     }
 
     #[cfg(test)]
@@ -986,12 +1048,8 @@ pub mod zed {
     fn multiple_editor_selections_keep_utf16_positions_and_boundary_rounding() {
         let text = "a🦀\n中bé";
         let selected = selected_ranges(text, &[(0, 99), (2, 2), (5, 8), (10, 10)]);
-        let expected = [
-            ("a🦀\n中bé", (1, 1), (2, 4)),
-            ("", (1, 4), (1, 4)),
-            ("\n中", (1, 4), (2, 2)),
-            ("", (2, 3), (2, 3)),
-        ];
+        let expected =
+            [("a🦀\n中bé", (1, 1), (2, 4)), ("", (1, 4), (1, 4)), ("\n中", (1, 4), (2, 2)), ("", (2, 3), (2, 3))];
         for (range, (body, start, end)) in selected.iter().zip(expected) {
             assert_eq!(range.text, body);
             assert_eq!((range.selection.start.line, range.selection.start.character), start);

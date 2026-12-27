@@ -5,6 +5,9 @@ use super::{
     raster::{Cell, Raster},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use miniz_oxide::deflate::core::{
+    CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output, create_comp_flags_from_zip_params,
+};
 use opentui::native::Session;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
@@ -91,6 +94,10 @@ impl Layer {
             })
             .collect();
         let mut dirty = dirty.into_iter().peekable();
+        if dirty.peek().is_none() {
+            return Some(());
+        }
+        let mut encoder = StripEncoder::default();
         let mut allocated: usize = self.images.values().sum();
         let mut rgb = Vec::new();
         let bytes_per_row = self.grid.width() as usize * self.grid.h as usize * 3;
@@ -116,10 +123,7 @@ impl Layer {
                 return None;
             }
             self.images.insert(id, n);
-            upload(&mut self.queue, id, &rgb, self.grid.width(), n as u32 * self.grid.h);
-            if self.queue.len() > MAX_UPLOAD {
-                return None;
-            }
+            encoder.upload(&mut self.queue, id, &rgb, self.grid.width(), n as u32 * self.grid.h)?;
         }
         Some(())
     }
@@ -187,8 +191,49 @@ fn place(at: i32, cell: i32, height: i32) -> Option<(u32, i32, i32, i32)> {
     (size > 0).then(|| ((start / cell) as u32, start % cell, start - at, size))
 }
 
-fn upload(out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) {
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(rgb, 1);
+/// Scratch for one batch; neither the compressor nor its output stays with the overlay.
+#[derive(Default)]
+struct StripEncoder {
+    compressor: Option<CompressorOxide>,
+    compressed: Vec<u8>,
+}
+
+impl StripEncoder {
+    fn upload(&mut self, out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) -> Option<()> {
+        // Even ignoring the first packet's image metadata, each upload needs framing and a nonempty payload.
+        // Abort as soon as the compressed stream cannot fit the remaining Base64 payload budget.
+        const MIN_FRAMING: usize = "\x1b_Gq=2,m=0;\x1b\\".len();
+        let remaining = MAX_UPLOAD.checked_sub(out.len())?.checked_sub(MIN_FRAMING)?;
+        let limit = (remaining / 4) * 3;
+        if limit == 0 {
+            return None;
+        }
+        let compressor = match &mut self.compressor {
+            Some(compressor) => {
+                // Each image still has an independent zlib stream.
+                compressor.reset();
+                compressor
+            }
+            slot => slot.insert(CompressorOxide::new(create_comp_flags_from_zip_params(1, 1, 0))),
+        };
+        let compressed = &mut self.compressed;
+        compressed.clear();
+        let (status, consumed) = compress_to_output(compressor, rgb, TDEFLFlush::Finish, |block| {
+            if block.len() > limit - compressed.len() {
+                return false;
+            }
+            compressed.extend_from_slice(block);
+            true
+        });
+        if status != TDEFLStatus::Done || consumed != rgb.len() {
+            return None;
+        }
+        packet(out, id, compressed, w, h);
+        (out.len() <= MAX_UPLOAD).then_some(())
+    }
+}
+
+fn packet(out: &mut String, id: u32, compressed: &[u8], w: u32, h: u32) {
     // Non-final chunks must end on a Base64 quantum, so only the last chunk can be padded.
     const ENCODED_CHUNK: usize = 4096;
     let mut encoded = [0; ENCODED_CHUNK];
@@ -263,6 +308,25 @@ mod tests {
     }
 
     #[test]
+    fn upload_keeps_the_wire_and_falls_back_before_overfilling_the_queue() {
+        let rgb: Vec<u8> = (0..120_000u32).map(|i| i.wrapping_mul(23).rotate_left(i % 31) as u8).collect();
+        let mut encoder = StripEncoder::default();
+        let mut normal = String::new();
+        encoder.upload(&mut normal, 42, &rgb, 200, 200).unwrap();
+        let mut full = "x".repeat(MAX_UPLOAD - 4);
+        assert!(encoder.upload(&mut full, 42, &rgb, 200, 200).is_none());
+        assert_eq!(full.len(), MAX_UPLOAD - 4);
+        let mut too_large_after_compression = "x".repeat(MAX_UPLOAD - 1024);
+        assert!(encoder.upload(&mut too_large_after_compression, 42, &rgb, 200, 200).is_none());
+        assert_eq!(too_large_after_compression.len(), MAX_UPLOAD - 1024);
+
+        let mut exact = "x".repeat(MAX_UPLOAD - normal.len());
+        encoder.upload(&mut exact, 42, &rgb, 200, 200).unwrap();
+        assert_eq!(exact.len(), MAX_UPLOAD);
+        assert!(exact.ends_with(&normal));
+    }
+
+    #[test]
     fn uploads_are_chunked_lossless_rgb() {
         let mut rng = 5334_u32;
         let rgb = (0..768 * 17 * 3)
@@ -272,7 +336,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut out = String::new();
-        upload(&mut out, 42, &rgb, 768, 17);
+        StripEncoder::default().upload(&mut out, 42, &rgb, 768, 17).unwrap();
         let mut data = String::new();
         let mut commands = out.split_terminator("\x1b\\").peekable();
         while let Some(cmd) = commands.next() {

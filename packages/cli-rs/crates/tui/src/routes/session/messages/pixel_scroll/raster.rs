@@ -171,15 +171,7 @@ impl Raster {
                 alpha[at..at + width].fill(255);
             }
         }
-        let colors = Linear::get();
-        let mut data = Vec::with_capacity(pixels * 3);
-        for amount in alpha {
-            let amount = if style & sys::OT_ATTR_DIM != 0 { (f32::from(amount) * 0.4).round() as u8 } else { amount };
-            for (fg, bg) in cell.fg.into_iter().zip(cell.bg) {
-                data.push(colors.blend(fg, bg, amount));
-            }
-        }
-        Some(data.into_boxed_slice())
+        Some(Linear::get().pixels(&alpha, cell.fg, cell.bg, style & sys::OT_ATTR_DIM != 0))
     }
 
     fn fallbacks(&self) -> &[Face] {
@@ -221,22 +213,27 @@ impl Tile {
         } else {
             slot.bitmap_left().min((self.width - width) as i32)
         };
-        let mut drawn = false;
-        for (row, pixels) in bitmap.buffer().chunks_exact(bitmap.pitch() as usize).enumerate() {
+        // Clip the horizontal bitmap bounds once. Each packed scanline can then blend as two equal slices.
+        let pitch = bitmap.pitch() as usize;
+        let skip = left.saturating_neg().max(0) as usize;
+        let x = left.max(0) as usize;
+        let len = width.min(pitch).saturating_sub(skip).min(self.width.saturating_sub(x));
+        if len == 0 {
+            return false;
+        }
+        let mut ink = 0;
+        for (row, pixels) in bitmap.buffer().chunks_exact(pitch).enumerate() {
             let y = self.baseline - slot.bitmap_top() + row as i32;
             if !(0..self.height as i32).contains(&y) {
                 continue;
             }
-            for (col, &a) in pixels.iter().take(width).enumerate() {
-                let x = left + col as i32;
-                if a != 0 && (0..self.width as i32).contains(&x) {
-                    let target = &mut alpha[y as usize * self.width + x as usize];
-                    *target = (*target).max(a);
-                    drawn = true;
-                }
+            let at = y as usize * self.width + x;
+            for (target, &a) in alpha[at..at + len].iter_mut().zip(&pixels[skip..skip + len]) {
+                *target = (*target).max(a);
+                ink |= a;
             }
         }
-        drawn
+        ink != 0
     }
 }
 
@@ -266,6 +263,21 @@ impl Linear {
             Self { light, encoded }
         })
     }
+    fn pixels(&self, mask: &[u8], fg: [u8; 3], bg: [u8; 3], dim: bool) -> Box<[u8]> {
+        let mut data = Vec::with_capacity(mask.len() * 3);
+        for &amount in mask {
+            let amount = if dim { (f32::from(amount) * 0.4).round() as u8 } else { amount };
+            // Transparent and opaque pixels need no per-channel blend. Write each RGB pixel as one group.
+            let rgb = match amount {
+                0 => bg,
+                255 => fg,
+                _ => std::array::from_fn(|i| self.blend(fg[i], bg[i], amount)),
+            };
+            data.extend_from_slice(&rgb);
+        }
+        data.into_boxed_slice()
+    }
+
     fn blend(&self, fg: u8, bg: u8, a: u8) -> u8 {
         if a == 0 || fg == bg {
             return bg;
@@ -416,6 +428,22 @@ mod tests {
         }
         assert_eq!(palette.blend(238, 8, 126), 174);
         assert_eq!(palette.blend(255, 0, 128), 188);
+    }
+
+    #[test]
+    fn rgb_triplets_match_individual_channels_for_every_alpha() {
+        let colors = Linear::get();
+        let mask: Vec<u8> = (0..=255).collect();
+        for (fg, bg) in [([212, 0, 127], [13, 0, 255]), ([255; 3], [0; 3]), ([30; 3], [30; 3])] {
+            for dim in [false, true] {
+                let pixels = colors.pixels(&mask, fg, bg, dim);
+                for (&amount, rgb) in mask.iter().zip(pixels.chunks_exact(3)) {
+                    let amount = if dim { (f32::from(amount) * 0.4).round() as u8 } else { amount };
+                    let expected: [u8; 3] = std::array::from_fn(|i| colors.blend(fg[i], bg[i], amount));
+                    assert_eq!(rgb, expected);
+                }
+            }
+        }
     }
 
     #[test]

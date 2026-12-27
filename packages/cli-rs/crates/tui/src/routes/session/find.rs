@@ -372,7 +372,9 @@ pub fn wrapped_row(text: &str, byte_offset: usize, width: u16) -> u32 {
 }
 
 fn wrapped_line_count(line: &str, max_width: usize) -> u32 {
-    if line.is_empty() {
+    // ASCII cells take at most one column here, except for tabs. A preceding
+    // line that already fits needs no word layout to count as one row.
+    if line.is_empty() || (line.len() <= max_width && line.is_ascii() && !line.contains('\t')) {
         return 1;
     }
     wrapped_line_row(line, line.len(), max_width) + 1
@@ -448,6 +450,15 @@ mod tests {
 
     fn messages(value: serde_json::Value) -> Vec<SessionMessageInfo> {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn lines_that_fit_keep_one_row_but_tabs_can_still_wrap() {
+        let text = "alpha.\nabc\tZ\nneedle";
+        assert_eq!(wrapped_row(text, text.find('.').unwrap(), 7), 0);
+        assert_eq!(wrapped_row(text, text.find('Z').unwrap(), 7), 2);
+        assert_eq!(wrapped_row(text, text.find("needle").unwrap(), 7), 3);
+        assert_eq!(wrapped_row("zero\x00columns", 5, 12), 0);
     }
 
     #[test]
