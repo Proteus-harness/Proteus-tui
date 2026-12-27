@@ -245,6 +245,12 @@ impl Data {
         self.state().log.revision()
     }
 
+    /// A revision suitable for caching a read of the current state, unavailable inside a write batch.
+    pub fn flushed_revision(&self) -> Option<u64> {
+        let store = self.store();
+        (store.state.batch == 0).then(|| store.state.log.revision())
+    }
+
     /// Sends the events of each type in `kinds` to [`Data::take_signals`] until the returned guard drops.
     pub fn listen(&self, kinds: impl Into<EventKinds>) -> Listening {
         let kinds = kinds.into();

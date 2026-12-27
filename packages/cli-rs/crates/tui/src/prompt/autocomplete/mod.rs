@@ -501,7 +501,8 @@ impl State {
         if offset == 0 {
             return;
         }
-        if parse::slash_trigger(before) == Some(0) {
+        // A command only opens at byte zero. Don't scan all path separators in prose.
+        if before.starts_with('/') && parse::slash_trigger(before) == Some(0) {
             self.show(Mode::Command, 0);
             return;
         }

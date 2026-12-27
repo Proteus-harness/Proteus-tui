@@ -59,13 +59,18 @@ impl Leading {
 }
 
 /// The same title cells in both layouts; the caller supplies the layout-specific glow.
-pub(super) struct Title {
-    parts: Vec<(char, bool)>,
+pub(super) struct Title<'a> {
+    parts: Parts<'a>,
     leading: f64,
     fades: bool,
 }
 
-impl Title {
+enum Parts<'a> {
+    Resting { text: &'a str, chars: usize },
+    Scrolling(Vec<(char, bool)>),
+}
+
+impl Title<'_> {
     pub(super) fn draw(
         &self,
         painter: &mut Painter<'_>,
@@ -74,31 +79,56 @@ impl Title {
         bold: bool,
         foreground: impl Fn(usize) -> Color,
     ) {
-        draw_chars(painter, x, y, self.parts.iter().map(|part| part.0), |index| {
+        let style = |index, length, separator| {
             let mut color = foreground(index);
             if self.fades {
-                color = fade(color, background, index, self.parts.len(), self.leading);
+                color = fade(color, background, index, length, self.leading);
             }
-            if self.parts[index].1 {
+            if separator {
                 color = tint(color, background, 0.55);
             }
             let style = Style::new().fg(color);
             if bold { style.bold() } else { style }
-        });
+        };
+        match &self.parts {
+            Parts::Resting { text, chars } => {
+                draw_chars(painter, x, y, text.chars(), |index| style(index, *chars, false));
+            }
+            Parts::Scrolling(parts) => {
+                draw_chars(painter, x, y, parts.iter().map(|part| part.0), |index| {
+                    style(index, parts.len(), parts[index].1)
+                });
+            }
+        }
     }
 }
 
 impl Marquee {
-    pub(super) fn title(&self, value: &str, width: usize, scrolling: bool, now: Instant) -> Title {
-        Title {
-            parts: if scrolling {
-                text_parts(value, width, self.offset())
-            } else {
-                take_width(value, width).map(|character| (character, false)).collect()
-            },
-            leading: if scrolling { self.leading(now) } else { 0.0 },
-            fades: width > FADE_WIDTH && overflows(value, width),
+    pub(super) fn title<'a>(&self, value: &'a str, width: usize, scrolling: bool, now: Instant) -> Title<'a> {
+        if scrolling {
+            return Title {
+                parts: Parts::Scrolling(text_parts(value, width, self.offset())),
+                leading: self.leading(now),
+                fades: width > FADE_WIDTH && overflows(value, width),
+            };
         }
+
+        let ascii = value.is_ascii();
+        let (end, chars) = if ascii {
+            let shown = value.len().min(width);
+            (shown, shown)
+        } else {
+            // A resting label is a prefix; the explicit separator is only used by a scrolling label.
+            take_width(value, width).fold((0, 0), |(bytes, chars), c| (bytes + c.len_utf8(), chars + 1))
+        };
+        // Each ASCII char consumes one cell in take_width, but the string width treats CRLF as one.
+        let fades = width > FADE_WIDTH
+            && if ascii && memchr::memchr(b'\r', value.as_bytes()).is_none() {
+                value.len() > width
+            } else {
+                overflows(value, width)
+            };
+        Title { parts: Parts::Resting { text: &value[..end], chars }, leading: 0.0, fades }
     }
 
     pub(super) fn hover(
@@ -291,6 +321,26 @@ mod tests {
         for title in ["", "العربية", "a\u{0301}", "🧑🏾‍💻", "x\r\ny", "🇺🇿", "ⵜ\u{2d7f}ⵜ", "界"]
         {
             assert_eq!(cycle_width(title), format!("{title}{GAP}").width(), "{title:?}");
+        }
+    }
+
+    #[test]
+    fn resting_titles_borrow_the_same_prefix_and_keep_string_width_for_fades() {
+        let marquee = Marquee::default();
+        let now = Instant::now();
+        for value in ["", "plain title", "a\r\nb\r\nc", "\0\x7f\t\n", "日本語", "👩🏾‍💻 1️⃣", "e\u{301}f", "a\r\nx"]
+        {
+            for width in 0..20 {
+                let title = marquee.title(value, width, false, now);
+                let Parts::Resting { text, chars } = title.parts else {
+                    panic!("resting title did not borrow its prefix")
+                };
+                let expected: String = take_width(value, width).collect();
+                assert_eq!(text, expected, "{value:?} {width}");
+                assert_eq!(text.as_ptr(), value.as_ptr());
+                assert_eq!(chars, expected.chars().count());
+                assert_eq!(title.fades, width > FADE_WIDTH && overflows(value, width));
+            }
         }
     }
 

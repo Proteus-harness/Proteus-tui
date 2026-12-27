@@ -121,7 +121,13 @@ fn cycle_index(len: usize, index: Option<usize>, direction: i64) -> Option<usize
     }
     let len = len as i64;
     let next = index.map_or_else(|| if direction == 1 { 0 } else { len - 1 }, |index| index as i64 + direction);
-    Some(if next < 0 { len - 1 } else if next >= len { 0 } else { next } as usize)
+    Some(if next < 0 {
+        len - 1
+    } else if next >= len {
+        0
+    } else {
+        next
+    } as usize)
 }
 
 impl Local {
@@ -401,6 +407,21 @@ impl Local {
 
     pub fn model_info(&self, model: &Model) -> Option<ModelInfo> {
         self.with_model_info(model, |info| info.cloned())
+    }
+
+    /// A render may reuse the index only for its exact catalog, without fetching or building one.
+    /// The inner `None` is a cache hit for a model absent from that catalog.
+    pub(crate) fn cached_model_for_catalog<'m>(
+        &self,
+        models: &'m [ModelInfo],
+        provider: &str,
+        model: &str,
+    ) -> Option<Option<&'m ModelInfo>> {
+        // A small catalog is cheaper to scan, even if it is already indexed.
+        if models.len() <= 16 {
+            return None;
+        }
+        self.model_index.borrow().as_deref()?.find_in_catalog(models, provider, model)
     }
 
     /// Model `model` of `provider` in `models`, through the cached index when `models` is the current catalog, as a
@@ -862,9 +883,10 @@ impl Local {
             self.with_model_info(&selection.model, |info| {
                 info.is_some_and(|info| {
                     !info.variants.is_empty()
-                        && !selection.variant.as_ref().is_some_and(|current| {
-                            info.variants.iter().any(|variant| &variant.id == current)
-                        })
+                        && !selection
+                            .variant
+                            .as_ref()
+                            .is_some_and(|current| info.variants.iter().any(|variant| &variant.id == current))
                 })
             })
         })
@@ -934,6 +956,15 @@ impl ModelIndex {
         self.models.get(self.position(provider_id, model_id)?)
     }
 
+    fn find_in_catalog<'m>(
+        &self,
+        models: &'m [ModelInfo],
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<Option<&'m ModelInfo>> {
+        std::ptr::eq(self.models(), models).then(|| self.position(provider_id, model_id).and_then(|at| models.get(at)))
+    }
+
     fn position(&self, provider_id: &str, model_id: &str) -> Option<usize> {
         self.by_provider.get(provider_id)?.get(model_id).copied()
     }
@@ -998,6 +1029,20 @@ mod tests {
             "limit": { "context": 128000, "output": 4096 },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn render_index_matches_the_catalog_and_keeps_the_first_duplicate() {
+        let first = model("provider", "active");
+        let mut duplicate = first.clone();
+        duplicate.name = "Duplicate".to_owned();
+        let snapshot: Arc<[ModelInfo]> = vec![first, duplicate].into();
+        let index = ModelIndex::new(snapshot.clone());
+        let named = index.find_in_catalog(&snapshot, "provider", "m").unwrap().unwrap();
+        assert!(std::ptr::eq(named, &snapshot[0]));
+        assert_eq!(index.find_in_catalog(&snapshot, "provider", "missing"), Some(None));
+        assert_eq!(index.find_in_catalog(&snapshot[1..], "provider", "m"), None);
+        assert_eq!(index.find_in_catalog(&snapshot.to_vec(), "provider", "m"), None);
     }
 
     #[test]

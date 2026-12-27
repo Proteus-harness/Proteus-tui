@@ -9,6 +9,7 @@ use opencode_ui::motion::Spinner;
 use opencode_ui::path::abbreviate_home;
 use opencode_ui::prompt::{Prompt, PromptProps, prompt};
 use opencode_ui::select::{FooterHint, Gutter, Select};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
@@ -873,7 +874,10 @@ pub(crate) fn truncate_file_path(value: &str, max: i64) -> String {
         return String::new();
     }
     let max = max as usize;
-    if value.width() <= max {
+    // These path slices use one column per ASCII byte. Preserve width's CRLF and Unicode handling.
+    let ascii = value.is_ascii() && !value.contains('\r');
+    let width = |text: &str| if ascii { text.len() } else { text.width() };
+    if width(value) <= max {
         return value.to_owned();
     }
     let is_sep = |c: char| c == '/' || c == '\\';
@@ -890,53 +894,64 @@ pub(crate) fn truncate_file_path(value: &str, max: i64) -> String {
         _ => '/',
     };
     let (root, source) = match (drive, unc) {
-        (Some(_), _) => (format!("{}{separator}", &value[..2]), &value[3..]),
+        (Some(_), _) => (Cow::Borrowed(&value[..3]), &value[3..]),
         (None, Some((lead, server, share, end))) => {
-            (format!("{lead}{server}{separator}{share}{separator}"), &value[end..])
+            (Cow::Owned(format!("{lead}{server}{separator}{share}{separator}")), &value[end..])
         }
-        _ if value.starts_with('/') => ("/".to_owned(), &value[1..]),
-        _ => (String::new(), value),
+        _ if value.starts_with('/') => (Cow::Borrowed("/"), &value[1..]),
+        _ => (Cow::Borrowed(""), value),
     };
-    let root = root.as_str();
+    let root_width = width(&root);
     let mut segments = source
         .rsplit(|c: char| if windows { is_sep(c) } else { c == separator })
         .filter(|segment| !segment.is_empty())
         .peekable();
     let base = segments.next().unwrap_or(value);
     if segments.peek().is_none() {
-        if root.width() >= max {
-            return take_start(root, max);
+        if root_width >= max {
+            return take_start(&root, max).to_owned();
         }
-        return format!("{root}{}", truncate_basename(base, max - root.width()));
+        let compact = truncate_basename(base, max - root_width, width);
+        return format!("{root}{compact}");
     }
-    let prefix = format!("{root}…{separator}");
-    let Some(base_width) = max.checked_sub(prefix.width()).filter(|width| *width > 0) else {
-        return take_start(&prefix, max);
+    // The root is empty or ends in an ASCII separator. The two following cells are '…' and the separator.
+    let prefix_width = root_width + 2;
+    let Some(available) = max.checked_sub(prefix_width).filter(|width| *width > 0) else {
+        return take_start(&format!("{root}…{separator}"), max).to_owned();
     };
-    let compact = truncate_basename(base, base_width);
-    if compact != base {
-        return prefix + &compact;
+    let base_width = width(base);
+    if base_width > available {
+        let compact = shorten_basename(base, available, width);
+        return format!("{root}…{separator}{compact}");
     }
     // Walk only the parents that might fit, from the basename outwards.
     // Keep slices in that order rather than copying and shifting at the front.
     let mut selected = Vec::new();
     let mut partial = None;
-    let mut width = prefix.width() + base.width();
+    let mut columns = prefix_width + base_width;
+    let affix_bytes = '…'.len_utf8() + separator.len_utf8();
+    let mut result_bytes = root.len() + affix_bytes + base.len();
     for segment in segments {
-        let next = segment.width() + 1;
-        if width + next > max {
-            let available = max as i64 - width as i64 - 1;
+        let next = width(segment) + 1;
+        if columns + next > max {
+            let available = max as i64 - columns as i64 - 1;
             if available > 1 {
-                partial = Some(take_start(segment, available as usize - 1));
+                let part = take_start(segment, available as usize - 1);
+                result_bytes += part.len() + affix_bytes;
+                partial = Some(part);
             }
             break;
         }
         selected.push(segment);
-        width += next;
+        columns += next;
+        result_bytes += segment.len() + separator.len_utf8();
     }
-    let mut result = prefix;
+    let mut result = String::with_capacity(result_bytes);
+    result.push_str(&root);
+    result.push('…');
+    result.push(separator);
     if let Some(partial) = partial {
-        result.push_str(&partial);
+        result.push_str(partial);
         result.push('…');
         result.push(separator);
     }
@@ -962,31 +977,33 @@ fn unc_root(value: &str) -> Option<(&str, &str, &str, usize)> {
     Some((lead, &rest[..server], &after[..share], end))
 }
 
-fn truncate_basename(value: &str, max: usize) -> String {
-    if value.width() <= max {
-        return value.to_owned();
-    }
+fn truncate_basename(value: &str, max: usize, width: impl Fn(&str) -> usize) -> Cow<'_, str> {
+    if width(value) <= max { Cow::Borrowed(value) } else { shorten_basename(value, max, width) }
+}
+
+fn shorten_basename(value: &str, max: usize, width: impl Fn(&str) -> usize) -> Cow<'_, str> {
     if max <= 1 {
-        return take_start("…", max);
+        return Cow::Borrowed(take_start("…", max));
     }
     let dot = value.rfind('.').filter(|dot| *dot > 0);
     let extension = dot.map_or("", |dot| &value[dot..]);
-    if extension.width() >= max {
-        return format!("…{}", take_end(extension, max - 1));
+    let extension_width = width(extension);
+    if extension_width >= max {
+        return Cow::Owned(format!("…{}", take_end(extension, max - 1)));
     }
     let stem = dot.map_or(value, |dot| &value[..dot]);
-    format!("{}…{extension}", take_start(stem, max - extension.width() - 1))
+    Cow::Owned(format!("{}…{extension}", take_start(stem, max - extension_width - 1)))
 }
 
-fn take_start(value: &str, max: usize) -> String {
+fn take_start(value: &str, max: usize) -> &str {
     let mut width = 0;
+    for (index, ch) in value.char_indices() {
+        width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width > max {
+            return &value[..index];
+        }
+    }
     value
-        .chars()
-        .take_while(|c| {
-            width += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
-            width <= max
-        })
-        .collect()
 }
 
 fn take_end(value: &str, max: usize) -> &str {

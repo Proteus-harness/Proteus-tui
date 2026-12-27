@@ -1,5 +1,6 @@
 //! Transcript Markdown with syntax-theme styles for markup spans.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -415,11 +416,20 @@ impl MarkdownParser {
                         Some(math) => math_spans(math, spans, &cx),
                         None => spans,
                     };
-                    let spans = inline(spans, &cx);
-                    let mut text = String::with_capacity(spans.iter().map(|span| span.span.content.len()).sum());
-                    for span in &spans {
-                        text.push_str(span.span.content.as_ref());
-                    }
+                    let mut spans = inline(spans, &cx);
+                    let text = if let [span] = spans.as_mut_slice() {
+                        match std::mem::take(&mut span.span.content) {
+                            // Native leaf reads already own this text. Do not retain spare capacity from a hook.
+                            Cow::Owned(text) if text.capacity() == text.len() => text,
+                            content => content.as_ref().to_owned(),
+                        }
+                    } else {
+                        let mut text = String::with_capacity(spans.iter().map(|span| span.span.content.len()).sum());
+                        for span in &spans {
+                            text.push_str(span.span.content.as_ref());
+                        }
+                        text
+                    };
                     if table_cell {
                         let row_block = block.parent_index as usize;
                         let row = positions.get(row_block).map_or(0, |position| position.row as usize);
@@ -755,7 +765,7 @@ mod native {
                 sys::ot_markdown_read_source(ctx, &self.handle, index, buf.as_mut_ptr(), len, &mut len)
             })?;
             buf.truncate(len as usize);
-            Ok(String::from_utf8_lossy(&buf).into_owned())
+            Ok(source_text(buf))
         }
 
         fn read_leaf(&mut self, index: u32) -> opentui::Result<()> {
@@ -808,6 +818,31 @@ mod native {
                 self.urls.truncate(urls as usize);
             }
             Ok(())
+        }
+    }
+
+    // The native source is normally valid UTF-8 and already fills this buffer exactly.
+    fn source_text(bytes: Vec<u8>) -> String {
+        match String::from_utf8(bytes) {
+            Ok(text) if text.capacity() == text.len() => text,
+            Ok(text) => text.as_str().to_owned(),
+            Err(invalid) => String::from_utf8_lossy(invalid.as_bytes()).into_owned(),
+        }
+    }
+
+    #[test]
+    fn source_text_keeps_lossy_and_spare_capacity_behavior() {
+        for source in [&b""[..], &b"plain"[..], "ไทย🧭".as_bytes(), &b"bad\xFF\xFE"[..], &b"\xE2\x82"[..]] {
+            let expected = String::from_utf8_lossy(source).into_owned();
+            for bytes in [source.to_vec(), {
+                let mut bytes = Vec::with_capacity(source.len() + 100);
+                bytes.extend_from_slice(source);
+                bytes
+            }] {
+                let text = source_text(bytes);
+                assert_eq!(text, expected);
+                assert_eq!(text.capacity(), expected.capacity());
+            }
         }
     }
 

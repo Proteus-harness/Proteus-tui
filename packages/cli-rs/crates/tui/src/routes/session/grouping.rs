@@ -16,7 +16,7 @@ use opentui::widget::Markdown;
 
 use opencode_store::MessageKey;
 
-use super::messages::list::{Context, Events, Messages, Part, Row, RowEvent, Spec};
+use super::messages::list::{Context, Events, Messages, NO_MESSAGE, Part, Row, RowEvent, Spec};
 use super::messages::reasoning;
 use opencode_ui::locale::duration;
 
@@ -265,24 +265,41 @@ pub fn rows_after(weights: &[usize], start: usize, budget: usize) -> usize {
     index
 }
 
-pub fn project(rows: Vec<Spec>, index: Messages<'_>, verbosity: Verbosity) -> Vec<Spec> {
-    let mut out = Vec::new();
+pub fn project(mut rows: Vec<Spec>, index: Messages<'_>, verbosity: Verbosity) -> Vec<Spec> {
+    let mut written = 0;
     let mut open: Option<Group> = None;
-    for spec in rows {
-        let (path, closes) = path(&spec, index, verbosity);
+    for read in 0..rows.len() {
+        let (path, closes) = path(&rows[read], index, verbosity);
         if let Some(group) = open.take_if(|group| path.first() != Some(&group.kind)) {
-            // A following group closes the previous one; a plain row may leave it open.
-            out.push(group.finish(closes || !path.is_empty(), index));
+            // This group consumed at least one earlier row, so its output slot precedes the unread row.
+            rows[written] = group.finish(closes || !path.is_empty(), index);
+            written += 1;
         }
         match path.split_first() {
-            Some((&kind, rest)) => open.get_or_insert_with(|| Group::new(kind)).push(spec, rest),
-            None => out.push(spec),
+            Some((&kind, rest)) => {
+                let spec = std::mem::replace(&mut rows[read], Spec::Message(NO_MESSAGE));
+                open.get_or_insert_with(|| Group::new(kind)).push(spec, rest);
+            }
+            None => {
+                if written != read {
+                    rows[written] = std::mem::replace(&mut rows[read], Spec::Message(NO_MESSAGE));
+                }
+                written += 1;
+            }
         }
     }
     if let Some(group) = open {
-        out.push(group.finish(false, index));
+        rows[written] = group.finish(false, index);
+        written += 1;
     }
-    out
+    rows.truncate(written);
+    // A dense group can collapse hundreds of input slots to one. Keep at most the
+    // input-independent capacity of a geometrically grown output of this size.
+    let capacity = if written == 0 { 0 } else { written.max(4).next_power_of_two() };
+    if rows.capacity() > capacity {
+        rows.shrink_to(capacity);
+    }
+    rows
 }
 
 /// `partitionPending`: moves the exploration tools waiting on a permission request (by tool call ID) to the end
@@ -1376,6 +1393,16 @@ mod tests {
             "id": "msg_1", "type": "assistant", "agent": "build",
             "model": { "providerID": "p", "id": "m" }, "time": { "created": 1 }, "content": content,
         }]))
+    }
+
+    #[test]
+    fn non_grouped_projection_keeps_its_rows_buffer() {
+        let mut rows = Vec::with_capacity(8);
+        rows.extend((0..6).map(|index| Spec::Footer(MessageKey(index))));
+        let storage = rows.as_ptr();
+        let result = project(rows, Messages::of(&[]), Verbosity::Low);
+        assert_eq!(storage, result.as_ptr());
+        assert_eq!(result, (0..6).map(|index| Spec::Footer(MessageKey(index))).collect::<Vec<_>>());
     }
 
     #[test]

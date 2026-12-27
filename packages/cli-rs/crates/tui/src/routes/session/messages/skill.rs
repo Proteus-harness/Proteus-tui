@@ -153,15 +153,13 @@ fn line(message: &SessionMessageInfo, models: &[ModelInfo], width: usize) -> Lin
         SessionMessageInfo::Synthetic(synthetic) => {
             let text = synthetic.description.as_deref().unwrap_or_default();
             let meta = |key: &str| {
-                synthetic
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get(key))
-                    .and_then(serde_json::Value::as_str)
+                synthetic.metadata.as_ref().and_then(|metadata| metadata.get(key)).and_then(serde_json::Value::as_str)
             };
             let source = meta("source");
             if !matches!(source, Some("subagent" | "shell" | "codemode")) {
-                return Line::Inline { icon: if source == Some("goal") { "◎" } else { "◈" }, text: text.to_owned() };
+                return Line::Inline {
+                    icon: if source == Some("goal") { "◎" } else { "◈" }, text: text.to_owned()
+                };
             }
             let shell = source == Some("shell");
             let script = source == Some("codemode");
@@ -178,14 +176,8 @@ fn line(message: &SessionMessageInfo, models: &[ModelInfo], width: usize) -> Lin
             };
             let mark = if state == Some("completed") { "↳" } else { "!" };
             let heading = format!("{mark} {actor} {status}");
-            let description = if script {
-                Cow::Borrowed(meta("jobID").unwrap_or_default())
-            } else if shell {
-                Cow::Owned(opencode_ui::locale::single_line(text))
-            } else {
-                Cow::Borrowed(text)
-            };
-            let suffix = truncate_width(&format!(" · {description}"), width.saturating_sub(3 + heading.width()));
+            let description = if script { meta("jobID").unwrap_or_default() } else { text };
+            let suffix = completion_suffix(description, width.saturating_sub(3 + heading.width()), shell);
             let child = if source == Some("subagent") { meta("childID").map(str::to_owned) } else { None };
             Line::Completion { heading, suffix, state: state.map(str::to_owned), child }
         }
@@ -210,6 +202,68 @@ fn switch_label(model: &ModelRef, models: &[ModelInfo], previous: Option<&ModelR
         _ => String::new(),
     };
     format!("Switched model to {}{variant}", display.name)
+}
+
+const COMPLETION_SEPARATOR: &str = " · ";
+const COMPLETION_COLUMNS: usize = 256;
+
+fn completion_suffix(description: &str, width: usize, collapse: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if description.len() >= COMPLETION_COLUMNS
+        && (4..=COMPLETION_COLUMNS).contains(&width)
+        && let Some(suffix) = ascii_completion_suffix(description, width, collapse)
+    {
+        return suffix;
+    }
+    let description =
+        if collapse { Cow::Owned(opencode_ui::locale::single_line(description)) } else { Cow::Borrowed(description) };
+    truncate_width(&format!("{COMPLETION_SEPARATOR}{description}"), width)
+}
+
+fn ascii_completion_suffix(description: &str, width: usize, collapse: bool) -> Option<String> {
+    // Long whitespace-only or non-ASCII openings can go straight to the normalizer.
+    if collapse && !description.as_bytes()[..16].iter().any(u8::is_ascii_graphic) {
+        return None;
+    }
+    let budget = width - 3; // " · " occupies three cells.
+    let until = description.floor_char_boundary(width * 8);
+    let mut prefix = [b' '; COMPLETION_COLUMNS];
+    let (mut len, mut gap, mut overflow) = (0, false, false);
+    for ch in description[..until].chars() {
+        if collapse && ch.is_whitespace() {
+            gap = len != 0;
+            continue;
+        }
+        if ch != ' ' && !ch.is_ascii_graphic() {
+            return None;
+        }
+        len += usize::from(gap);
+        gap = false;
+        if len < budget {
+            prefix[len] = ch as u8;
+        }
+        len += 1;
+        // A trailing plain ASCII letter/space resets Unicode width context. The
+        // preceding printable cells alone already overflow, regardless of the tail.
+        if len > budget + 1 && (ch == ' ' || ch.is_ascii_alphabetic()) {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow && until < description.len() {
+        return None;
+    }
+    let clipped = len > budget;
+    let count = if clipped { budget - 1 } else { len };
+    let text = std::str::from_utf8(&prefix[..count]).ok()?;
+    let ellipsis = if clipped { "…" } else { "" };
+    let mut suffix = String::with_capacity(COMPLETION_SEPARATOR.len() + text.len() + ellipsis.len());
+    suffix.push_str(COMPLETION_SEPARATOR);
+    suffix.push_str(text);
+    suffix.push_str(ellipsis);
+    Some(suffix)
 }
 
 pub fn truncate_width(text: &str, width: usize) -> String {

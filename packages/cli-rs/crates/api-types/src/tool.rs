@@ -18,7 +18,11 @@ macro_rules! tool_kinds {
 
         impl ToolKind {
             pub fn of(name: &str) -> Self {
-                match canonical_tool_name(name) {
+                Self::of_bytes(name.as_bytes())
+            }
+
+            fn of_bytes(name: &[u8]) -> Self {
+                match canonical_alias(name).map_or(name, str::as_bytes) {
                     $($($name)|+ => Self::$kind,)*
                     _ => Self::Other,
                 }
@@ -29,11 +33,11 @@ macro_rules! tool_kinds {
 
 // `Context` is the Context7 tools, which ACP shows as searches.
 tool_kinds! {
-    Invalid: "invalid", Shell: "shell", Read: "read", Write: "write", Edit: "edit", Patch: "patch", Batch: "batch",
-    Glob: "glob", Grep: "grep", List: "list", Lsp: "lsp", Subagent: "subagent", Todo: "todowrite",
-    Question: "question", WebFetch: "webfetch", WebSearch: "websearch", Skill: "skill", Execute: "execute",
-    Context: "context" | "context7_resolve_library_id" | "context7_get_library_docs",
-    ExternalDirectory: "external_directory", DoomLoop: "doom_loop",
+    Invalid: b"invalid", Shell: b"shell", Read: b"read", Write: b"write", Edit: b"edit", Patch: b"patch", Batch: b"batch",
+    Glob: b"glob", Grep: b"grep", List: b"list", Lsp: b"lsp", Subagent: b"subagent", Todo: b"todowrite",
+    Question: b"question", WebFetch: b"webfetch", WebSearch: b"websearch", Skill: b"skill", Execute: b"execute",
+    Context: b"context" | b"context7_resolve_library_id" | b"context7_get_library_docs",
+    ExternalDirectory: b"external_directory", DoomLoop: b"doom_loop",
 }
 
 impl ToolKind {
@@ -43,17 +47,41 @@ impl ToolKind {
         let Some(lower) = lower.get_mut(..name.len()) else { return Self::Other };
         lower.copy_from_slice(name.as_bytes());
         lower.make_ascii_lowercase();
-        std::str::from_utf8(lower).map_or(Self::Other, Self::of)
+        // All recognized names are ASCII; non-ASCII bytes cannot match a kind or alias.
+        Self::of_bytes(lower)
     }
 }
 
 /// The current name of a tool whose persisted name is a legacy alias.
 pub fn canonical_tool_name(name: &str) -> &str {
+    canonical_alias(name.as_bytes()).unwrap_or(name)
+}
+
+fn canonical_alias(name: &[u8]) -> Option<&'static str> {
     match name {
-        "bash" => "shell",
-        "task" => "subagent",
-        "apply_patch" => "patch",
-        _ => name,
+        b"bash" => Some("shell"),
+        b"task" => Some("subagent"),
+        b"apply_patch" => Some("patch"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn tool_kind_folds_only_ascii_and_preserves_legacy_aliases() {
+        assert_eq!(ToolKind::of("BASH"), ToolKind::Other);
+        assert_eq!(ToolKind::of_ignore_ascii_case("BASH"), ToolKind::Shell);
+        assert_eq!(ToolKind::of_ignore_ascii_case("TaSk"), ToolKind::Subagent);
+        assert_eq!(ToolKind::of_ignore_ascii_case("APPLY_Patch"), ToolKind::Patch);
+        assert_eq!(ToolKind::of_ignore_ascii_case("context7_get_library_docS"), ToolKind::Context);
+        assert_eq!(ToolKind::of_ignore_ascii_case("ſhell"), ToolKind::Other);
+        assert_eq!(ToolKind::of_ignore_ascii_case("websearch."), ToolKind::Other);
+        assert_eq!(ToolKind::of_ignore_ascii_case(&"A".repeat(33)), ToolKind::Other);
+        assert_eq!(canonical_tool_name("apply_patch"), "patch");
+        assert_eq!(canonical_tool_name("APPLY_Patch"), "APPLY_Patch");
     }
 }
 

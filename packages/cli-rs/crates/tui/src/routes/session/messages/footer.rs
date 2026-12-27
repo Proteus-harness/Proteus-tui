@@ -273,23 +273,20 @@ impl UsageInner {
             let [mut new, mut cached, mut total] = [[0; TOKEN_NUMBER_BYTES]; 3];
             line.add(&Text::new(
                 &self.app,
-                vec![
-                    Span::styled(format!("{:<width$}", step.finish, width = columns.0 + 2), Style::new().fg(fg)),
-                    Span::styled(
-                        format!("{:>width$}", locale_in(step.new_tokens, &mut new), width = columns.1),
-                        Style::new().fg(fg),
+                Span::styled(
+                    format!(
+                        "{:<step$}{:>new$}  {:>cached$}  {:>total$}",
+                        step.finish,
+                        locale_in(step.new_tokens, &mut new),
+                        locale_in(step.cached, &mut cached),
+                        locale_in(step.total, &mut total),
+                        step = columns.0 + 2,
+                        new = columns.1,
+                        cached = columns.2,
+                        total = columns.3,
                     ),
-                    Span::styled(
-                        format!(
-                            "  {:>cached$}  {:>total$}",
-                            locale_in(step.cached, &mut cached),
-                            locale_in(step.total, &mut total),
-                            cached = columns.2,
-                            total = columns.3,
-                        ),
-                        Style::new().fg(fg),
-                    ),
-                ],
+                    Style::new().fg(fg),
+                ),
             ));
             if !step.tools.is_empty() {
                 let name_width = step.tools.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) + 2;

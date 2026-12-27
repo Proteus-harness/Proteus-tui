@@ -344,6 +344,8 @@ pub fn now() -> f64 {
 /// already present when a message first appears belongs to history.
 #[derive(Default)]
 pub struct LimitWatch {
+    /// Last fully checked visible prefix of this session, once the store has flushed.
+    checked: Cell<Option<(u64, usize)>>,
     /// Assistant IDs first seen without an error, with whether their limit stop has already been handled.
     live: RefCell<HashMap<String, bool>>,
 }
@@ -363,8 +365,24 @@ impl Stop {
 }
 
 impl LimitWatch {
-    /// The new limit stops among the visible messages, after a store flush.
-    pub fn check(&self, messages: &[SessionMessageInfo], pending: &dyn Fn(&str) -> bool) -> Vec<Stop> {
+    pub fn forget_snapshot(&self) {
+        self.checked.set(None);
+    }
+
+    /// New stops in the visible prefix. A repeated layout of a checked, flushed prefix has no new work.
+    pub fn check(
+        &self,
+        messages: &[SessionMessageInfo],
+        revision: Option<u64>,
+        pending: &dyn Fn(&str) -> bool,
+    ) -> Vec<Stop> {
+        let snapshot = revision.map(|revision| (revision, messages.len()));
+        if snapshot.is_some() && self.checked.get() == snapshot {
+            return Vec::new();
+        }
+        self.checked.set(None);
+        let mut learned = false;
+        let mut unseen_failure = false;
         let mut stops = Vec::new();
         let mut searched = 0;
         let mut last_prompt = None;
@@ -374,6 +392,7 @@ impl LimitWatch {
                 let mut live = self.live.borrow_mut();
                 if !live.contains_key(assistant.id.as_str()) {
                     live.insert(assistant.id.0.clone(), false);
+                    learned = true;
                 }
                 continue;
             };
@@ -382,7 +401,10 @@ impl LimitWatch {
             }
             {
                 let mut live = self.live.borrow_mut();
-                let Some(handled) = live.get_mut(assistant.id.as_str()) else { continue };
+                let Some(handled) = live.get_mut(assistant.id.as_str()) else {
+                    unseen_failure = true;
+                    continue;
+                };
                 if std::mem::replace(handled, true) {
                     continue;
                 }
@@ -395,7 +417,9 @@ impl LimitWatch {
                 .rev()
                 .find_map(|item| match item {
                     SessionMessageInfo::Shell(_) | SessionMessageInfo::Idle(_) => Some(None),
-                    SessionMessageInfo::User(user) if !pending(user.id.as_str()) => Some(Some(Rc::<str>::from(user.text.as_str()))),
+                    SessionMessageInfo::User(user) if !pending(user.id.as_str()) => {
+                        Some(Some(Rc::<str>::from(user.text.as_str())))
+                    }
                     _ => None,
                 })
                 .unwrap_or(last_prompt);
@@ -404,6 +428,11 @@ impl LimitWatch {
                 stops.push(Stop { recalled: Rc::clone(recalled) });
             }
         }
+        // A later healthy duplicate can make an earlier, unseen failure eligible on the next check.
+        // Only mark the snapshot checked when this pass cannot have deferred such a recovery.
+        if !unseen_failure || !learned {
+            self.checked.set(snapshot);
+        }
         stops
     }
 }
@@ -411,6 +440,29 @@ impl LimitWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_revision_with_deferred_duplicate_still_restores_once() {
+        use opencode_api::generated::{SessionMessageID, SessionMessageUser};
+
+        let mut healthy = SessionMessageAssistant::default();
+        healthy.id = SessionMessageID("asst_test".to_owned());
+        let mut failed = healthy.clone();
+        failed.error = Some(
+            serde_json::from_value(serde_json::json!({"type": "provider.free-limit", "message": "limit"})).unwrap(),
+        );
+        let messages = [
+            SessionMessageInfo::User(SessionMessageUser { text: "Continue here".to_owned(), ..Default::default() }),
+            SessionMessageInfo::Assistant(failed),
+            SessionMessageInfo::Assistant(healthy),
+        ];
+        let watch = LimitWatch::default();
+        assert!(watch.check(&messages, Some(1), &|_| false).is_empty());
+        let resumed = watch.check(&messages, Some(1), &|_| false);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].recalled.as_ref(), "Continue here");
+        assert!(watch.check(&messages, Some(1), &|_| false).is_empty());
+    }
 
     #[test]
     fn free_limit_reset_drops_bad_delays() {

@@ -32,6 +32,14 @@ fn more_label(hidden: usize) -> String {
     format!("Показать ещё {hidden} {noun}")
 }
 
+/// Both the result and its shown prefix have already had trailing whitespace trimmed.
+fn hidden_lines(text: &str, shown: &str) -> usize {
+    // Each LF in the hidden suffix starts another physical line, including CRLF.
+    // With no shown prefix, count the first nonempty result's line as well.
+    memchr::memchr_iter(b'\n', &text.as_bytes()[shown.len()..]).count()
+        + usize::from(shown.is_empty() && !text.is_empty())
+}
+
 /// Keep the beginning of the result at exactly the same position on expansion.
 /// Count wrapped cells too, so one very long line cannot fill many screens.
 fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
@@ -385,7 +393,7 @@ impl Block {
             } else if text.len() > FULL_BYTES {
                 more_label(0)
             } else {
-                more_label(text.lines().count().saturating_sub(peek.lines().count()))
+                more_label(hidden_lines(text, peek))
             };
             self.more.set_text(format!("{} {label}", if full { "▲" } else { "▼" }));
         }
@@ -512,6 +520,18 @@ mod tests {
             assert_eq!(more_label(n), format!("Показать ещё {n} {noun}"));
         }
         assert_eq!(more_label(0), "Показать больше");
+    }
+
+    #[test]
+    fn hidden_lines_match_line_iterator_even_inside_a_wrapped_line() {
+        for raw in ["", "\n\nlast", " single line ", "a\n\n", "a\r\n界\n\r\nω\r\n", "a\rbc\n  x"] {
+            let text = raw.trim_end();
+            let ends = text.char_indices().map(|(index, _)| index).chain(std::iter::once(text.len()));
+            for end in ends {
+                let shown = text[..end].trim_end();
+                assert_eq!(hidden_lines(text, shown), text.lines().count() - shown.lines().count());
+            }
+        }
     }
 
     #[test]

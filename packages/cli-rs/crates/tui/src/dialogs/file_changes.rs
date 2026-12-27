@@ -116,18 +116,15 @@ pub fn status_label(status: &FileDiffInfoStatus) -> &'static str {
 /// Width of the ASCII `+added -removed` fragments painted by `file_row`.
 fn count_width(file: &VcsFileStatus) -> usize {
     let width = |count: i64, prefix| {
-        if count == 0 {
-            0
-        } else {
-            prefix + count.unsigned_abs().ilog10() as usize + 1 + usize::from(count < 0)
-        }
+        if count == 0 { 0 } else { prefix + count.unsigned_abs().ilog10() as usize + 1 + usize::from(count < 0) }
     };
     width(file.additions, 1) + width(file.deletions, 2)
 }
 
 fn file_row(app: &App, page: &opencode_ui::theme::Theme, file: &VcsFileStatus, name_width: i64) -> View {
     let path = crate::dialogs::open::truncate_file_path(&file.file, name_width);
-    let mut counts = vec![" ".fg(Color::rgb(255, 255, 255))];
+    let mut counts = Vec::with_capacity(1 + usize::from(file.additions != 0) + usize::from(file.deletions != 0));
+    counts.push(" ".fg(Color::rgb(255, 255, 255)));
     if file.additions != 0 {
         counts.push(format!("+{}", file.additions).fg(page.diff.text.added));
     }
@@ -143,12 +140,7 @@ fn file_row(app: &App, page: &opencode_ui::theme::Theme, file: &VcsFileStatus, n
                 .row()
                 .min_width(0)
                 .shrink(1.0)
-                .child(
-                    &View::new(app)
-                        .width(2)
-                        .shrink(0.0)
-                        .child(&Text::new(app, status_label(&file.status)).fg(page.text.muted)),
-                )
+                .child(&Text::new(app, status_label(&file.status)).fg(page.text.muted).width(2).shrink(0.0))
                 .child(&Text::new(app, path).fg(page.text.muted).wrap(WrapMode::None).truncate(true)),
         )
         .child(

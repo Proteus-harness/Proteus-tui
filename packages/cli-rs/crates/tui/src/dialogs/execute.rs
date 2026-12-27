@@ -205,9 +205,10 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
                     .min(u32::from(cx.width()).saturating_sub(2))
                     .saturating_sub(2 * DIALOG_INSET)
                     .max(20) as usize;
-                scroll.height(shown.height(width).min(max_height as usize) as u32);
+                let digits = shown.digits();
+                scroll.height(shown.height(width, digits, max_height as usize) as u32);
                 scroll.content_view().clear();
-                scroll.content_view().add(&content(&cx.app, &page, &syntax, &shown, width));
+                scroll.content_view().add(&content(&cx.app, &page, &syntax, &shown, width, digits));
             }
             foot.clear();
             foot.add(&footer(
@@ -315,14 +316,25 @@ impl Shown {
             .len()
     }
 
-    /// The scroll box's height before the dialog's cap: code and JSON wrap by character, so it is known.
-    fn height(&self, width: usize) -> usize {
-        let code_width = width.saturating_sub(self.digits() + 1).max(1);
-        let output = match self.highlighted_output() {
-            Some((json, rest)) => wrapped_rows(Some(json), code_width) + wrapped_rows(rest, code_width),
-            None => wrapped_rows(self.text.as_deref(), width).max(1),
+    /// The scroll box's capped viewport height, not the entire scrollable content.
+    fn height(&self, width: usize, digits: usize, cap: usize) -> usize {
+        let code_width = width.saturating_sub(digits + 1).max(1);
+        let mut height = 5.min(cap);
+        let mut add = |text, width, min| {
+            let room = cap - height;
+            if room != 0 {
+                height += wrapped_rows(text, width, room).max(min);
+            }
         };
-        wrapped_rows(self.code.as_deref(), code_width).max(1) + output + 5
+        add(self.code.as_deref(), code_width, 1);
+        match self.highlighted_output() {
+            Some((json, rest)) => {
+                add(Some(json), code_width, 0);
+                add(rest, code_width, 0);
+            }
+            None => add(self.text.as_deref(), width, 1),
+        }
+        height
     }
 }
 
@@ -420,8 +432,7 @@ impl Phase {
     }
 }
 
-fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, width: usize) -> View {
-    let digits = shown.digits();
+fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, width: usize, digits: usize) -> View {
     let code_width = width.saturating_sub(digits + 1).max(1);
     let heading = |label: &str| Text::new(app, label).fg(theme.text.muted).bold();
     let code = View::new(app).column().child(&heading(shown.label));
@@ -514,7 +525,16 @@ fn highlighted(text: &str) -> Option<(String, Option<std::ops::Range<usize>>)> {
     Some((opencode_local::jsonc::stringify_pretty(&json), (!rest.is_empty()).then_some(start..start + rest.len())))
 }
 
-fn wrapped_rows(text: Option<&str>, width: usize) -> usize {
+fn wrapped_rows(text: Option<&str>, width: usize, cap: usize) -> usize {
     let Some(text) = text.filter(|text| !text.is_empty()) else { return 0 };
-    text.split('\n').map(|line| line.chars().count().div_ceil(width.max(1)).max(1)).sum()
+    let width = width.max(1);
+    let mut rows = 0;
+    for line in text.split('\n') {
+        let next = line.chars().count().div_ceil(width).max(1);
+        if next >= cap - rows {
+            return cap;
+        }
+        rows += next;
+    }
+    rows
 }

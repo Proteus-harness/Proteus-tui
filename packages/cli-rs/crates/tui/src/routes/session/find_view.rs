@@ -1,5 +1,6 @@
 //! Find-in-session bar, key mode, match navigation, and Markdown highlight attachment.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::sync::Arc;
@@ -1031,7 +1032,7 @@ impl FindMarkdown {
             let parsed = Rc::new(active.parse_markdown(cx.tui, source, cx.conceal));
             let any_match = parsed.blocks.iter().any(|block| {
                 !matches!(block, ShownBlock::Code { kind: CodeBlockKind::Drawn, .. })
-                    && !find_ranges(block.text(), Some(&active.pattern)).is_empty()
+                    && active.pattern.is_match(block.text())
             });
             if !any_match {
                 active.counted(part_key, source, cx.conceal, has_links, false, 0);
@@ -1229,7 +1230,7 @@ impl FindMarkdown {
                     .all(|(idx, code)| match inner.code_slots.get(idx) {
                         Some(slot) if slot.drawn => true,
                         Some(slot) if slot.highlight.as_ref().is_some_and(|(c, _)| c.upgrade().is_some()) => true,
-                        Some(_) => find_ranges(code, Some(&active.pattern)).is_empty(),
+                        Some(_) => !active.pattern.is_match(code),
                         None => false,
                     });
             inner.pattern = Some(active.pattern.clone());
@@ -1263,7 +1264,11 @@ impl FindMarkdown {
                     let Some(pattern) = inner.pattern.as_ref() else {
                         return spans;
                     };
-                    let joined: String = spans.iter().map(|span| span.span.content.as_ref()).collect();
+                    // Most plain paragraphs arrive as one span; only the active prose locator needs owned text.
+                    let joined = match spans.as_slice() {
+                        [span] => Cow::Borrowed(span.span.content.as_ref()),
+                        _ => Cow::Owned(spans.iter().map(|span| span.span.content.as_ref()).collect::<String>()),
+                    };
                     let ranges = find_ranges(&joined, Some(pattern));
                     if !inner.pass_active {
                         return paint_inline_spans(spans, &ranges, 0, None, &inner.theme);
@@ -1279,8 +1284,11 @@ impl FindMarkdown {
                         let (top_index, first) = inner.prose_plan.pop_front().unwrap_or((0, 0));
                         if let Some(occ) = inner.current.filter(|&occ| occ >= first && occ < first + ranges.len()) {
                             let range = ranges[occ - first];
-                            inner.current_loc =
-                                Some(MatchLoc::Prose { top_index, shown: joined, byte_offset: range.start });
+                            inner.current_loc = Some(MatchLoc::Prose {
+                                top_index,
+                                shown: joined.into_owned(),
+                                byte_offset: range.start,
+                            });
                         }
                         paint_inline_spans(spans, &ranges, first, inner.current, &inner.theme)
                     }

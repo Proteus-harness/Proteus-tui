@@ -38,14 +38,26 @@ struct Placement {
 
 fn placements(rows: &BTreeMap<i32, Row>, grid: Grid, top: i32) -> Option<Vec<Placement>> {
     let mut result: Vec<Placement> = vec![];
+    if grid.rows == 0 {
+        return Some(result);
+    }
     let h = grid.h as i32;
     let start = top.div_euclid(h);
-    for i in 0..=grid.rows as i32 {
-        let at = i * h - top.rem_euclid(h);
-        let Some((cell, offset, crop, size)) = place(at, h, grid.height() as i32) else {
-            continue;
+    let phase = top.rem_euclid(h);
+    let extra = u32::from(phase != 0);
+    let following_offset = if extra == 0 { 0 } else { h - phase };
+    let mut visible = rows.range(start..);
+    for i in 0..grid.rows + extra {
+        let (&position, row) = visible.next()?;
+        if position != start + i as i32 {
+            return None;
+        }
+        // A fractional offset clips the first and last rows; the others keep their full height.
+        let (cell, offset, crop, size) = if i == 0 {
+            (0, 0, phase, h - phase)
+        } else {
+            (i - extra, following_offset, 0, if i == grid.rows { phase } else { h })
         };
-        let row = rows.get(&(start + i))?;
         let crop = crop + row.source as i32 * h;
         if let Some(last) = result.last_mut()
             && last.image == row.image
@@ -65,6 +77,8 @@ pub(super) struct Layer {
     rows: BTreeMap<i32, Row>,
     images: BTreeMap<u32, usize>,
     shown: HashSet<(u32, u32)>,
+    // A successful placement reconciles images with the retained rows. Interpolation alone cannot change that set.
+    images_changed: bool,
     queue: String,
 }
 
@@ -76,6 +90,7 @@ impl Layer {
             rows: BTreeMap::new(),
             images: BTreeMap::new(),
             shown: HashSet::new(),
+            images_changed: false,
             queue: String::new(),
         }
     }
@@ -84,7 +99,9 @@ impl Layer {
         // Compare by transcript position, not by screen position. Only newly
         // exposed or edited rows need an upload on subsequent ticks.
         let keep = retained(shown, start, self.grid);
+        let previous_rows = self.rows.len();
         self.rows.retain(|row, _| keep.contains(row));
+        self.images_changed |= self.rows.len() != previous_rows;
         let dirty: Vec<_> = lines
             .into_iter()
             .enumerate()
@@ -97,6 +114,7 @@ impl Layer {
         if dirty.peek().is_none() {
             return Some(());
         }
+        self.images_changed = true;
         let mut encoder = StripEncoder::default();
         let mut allocated: usize = self.images.values().sum();
         let mut rgb = Vec::new();
@@ -132,18 +150,20 @@ impl Layer {
         let grid = self.grid;
         let next = placements(&self.rows, grid, top)?;
         let shown: HashSet<_> = next.iter().map(|p| (p.image, p.id)).collect();
-        let retained: HashSet<_> = self.rows.values().map(|row| row.image).collect();
+        let retained = self.images_changed.then(|| self.rows.values().map(|row| row.image).collect::<HashSet<_>>());
         self.queue.push_str("\x1b[?2026h\x1b7");
         // Kitty replaces placements with the same (image, placement) pair.
         // Only remove rectangles that actually left this frame.
         for (id, p) in self.shown.difference(&shown) {
-            if retained.contains(id) {
+            if retained.as_ref().map_or_else(|| self.images.contains_key(id), |images| images.contains(id)) {
                 write!(self.queue, "\x1b_Ga=d,d=i,i={id},p={p},q=2\x1b\\").ok()?;
             }
         }
-        for id in self.images.keys() {
-            if !retained.contains(id) {
-                write!(self.queue, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\").ok()?;
+        if let Some(retained) = &retained {
+            for id in self.images.keys() {
+                if !retained.contains(id) {
+                    write!(self.queue, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\").ok()?;
+                }
             }
         }
         let x = grid.x + 1;
@@ -159,7 +179,10 @@ impl Layer {
         self.queue.push_str("\x1b8\x1b[?2026l");
         self.session.write(self.queue.as_bytes()).ok()?;
         self.queue.clear();
-        self.images.retain(|id, _| retained.contains(id));
+        if let Some(retained) = retained {
+            self.images.retain(|id, _| retained.contains(id));
+            self.images_changed = false;
+        }
         self.shown = shown;
         Some(())
     }
@@ -185,6 +208,7 @@ fn retained(shown: i32, target: i32, grid: Grid) -> std::ops::RangeInclusive<i32
     first.min(target)..=last.max(target) + grid.rows as i32 - 1
 }
 
+#[cfg(test)]
 fn place(at: i32, cell: i32, height: i32) -> Option<(u32, i32, i32, i32)> {
     let start = at.max(0);
     let size = (at + cell).min(height) - start;

@@ -8,6 +8,7 @@
 //! What the transcript remembers is one [`Model`]. A render plans over the model and the store, applies the plan to
 //! the widgets with the model not borrowed, so a widget callback that re-enters finds no borrow, then commits it.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -250,8 +251,8 @@ struct Plan {
     legacy: bool,
     /// The mounted rows, as a range of `specs`.
     window: Range<usize>,
-    /// The keys of the rows in `window`.
-    wanted: HashSet<RowKey>,
+    /// The keys of a changed window. The same committed projection and interval already have their members.
+    wanted: Option<HashSet<RowKey>>,
     /// Set when rows mount above the first mounted one.
     pin: Option<Pin>,
 }
@@ -500,6 +501,7 @@ impl Transcript {
             model.session = Some(session.clone());
             model.projected_at = None;
             drop(model);
+            self.0.limits.forget_snapshot();
             *self.0.groups.expanded.borrow_mut() = tui.tabs.expanded_groups(&session.0);
             self.0.toggles.0.borrow_mut().clear();
             self.clear_find_pinned(tui);
@@ -1135,6 +1137,14 @@ impl Model {
                 start..window_end(self.end.map(|end| end.index(specs)), start, specs.len())
             }
         };
+        if matches!(&rows, Rows::Current(current) if Rc::ptr_eq(current, &self.specs))
+            && window == self.mounted_window
+            && window.len() == self.mounted.len()
+            && self.mounted.first().copied() == specs[window.clone()].first().map(Spec::key)
+        {
+            // The first row is already mounted here, so the plan cannot need an above-window pin.
+            return Plan { rows, legacy, window, wanted: None, pin: None };
+        }
         let start = window.start;
         let wanted: HashSet<RowKey> = specs[window.clone()].iter().map(Spec::key).collect();
         // Rows mounting above the first mounted one would push the reader's rows down; the next layout scrolls by
@@ -1144,7 +1154,7 @@ impl Model {
         let dropped = self.dropped.filter(|(frame, _)| *frame == layout.1).map_or(0.0, |(_, height)| height);
         let pin = (above && !self.pin.as_ref().is_some_and(|pin| pin.live(layout.1)))
             .then_some(Pin { height: layout.0 - dropped, frame: layout.1 });
-        Plan { rows, legacy, window, wanted, pin }
+        Plan { rows, legacy, window, wanted: Some(wanted), pin }
     }
 
     /// Takes `plan` as the transcript's rows, with `mounted` as the scroll box's children.
@@ -1164,9 +1174,25 @@ impl Model {
             self.legacy = plan.legacy;
             self.projected_at = Some(revision);
         }
+        if plan.wanted.is_some() {
+            self.reindex(plan.window.clone());
+        }
+        if plan.pin.is_some() {
+            self.pin = plan.pin;
+        }
+        // The end follows its last row from now on; a window that reaches the newest row follows new ones.
+        let end = plan.window.end;
+        self.end =
+            self.end.filter(|_| end > 0 && end < self.specs.len()).map(|_| End::After(self.specs[end - 1].key(), end));
+        self.mounted = mounted;
+        self.mounted_window = plan.window;
+        self.revision += 1;
+    }
+
+    fn reindex(&mut self, window: Range<usize>) {
         let refs = &mut self.refs;
         refs.values_mut().for_each(Vec::clear);
-        for index in plan.window.clone() {
+        for index in window {
             let mut previous = None;
             self.specs[index].messages(&mut |message| {
                 // Groups can emit many adjacent parts of the same message for a single row.
@@ -1192,16 +1218,6 @@ impl Model {
         if refs.capacity() > refs.len().saturating_mul(4).max(256) {
             refs.shrink_to_fit();
         }
-        if plan.pin.is_some() {
-            self.pin = plan.pin;
-        }
-        // The end follows its last row from now on; a window that reaches the newest row follows new ones.
-        let end = plan.window.end;
-        self.end =
-            self.end.filter(|_| end > 0 && end < self.specs.len()).map(|_| End::After(self.specs[end - 1].key(), end));
-        self.mounted = mounted;
-        self.mounted_window = plan.window;
-        self.revision += 1;
     }
 }
 
@@ -1744,7 +1760,7 @@ impl Inner {
             self.apply(&cx, &plan, changed, &mut mounted);
             self.model.borrow_mut().commit(plan, mounted, visible.lookup);
             self.trailing(tui, &visible, &keys);
-            self.limits.check(visible.lookup.visible, &|id| state.has_input(&session, id))
+            self.limits.check(visible.lookup.visible, tui.data.flushed_revision(), &|id| state.has_input(&session, id))
         });
         for stop in stops {
             stop.run(tui);
@@ -1757,44 +1773,49 @@ impl Inner {
     fn apply(&self, cx: &Context<'_>, plan: &Plan, changed: impl Fn(MessageKey) -> bool, mounted: &mut Vec<RowKey>) {
         let mut rows = self.rows.borrow_mut();
         let mut pinned = self.find_pinned.borrow_mut();
-        let pinned_keys = self.find_pinned_keys.borrow();
-        let mut dropped_count = 0;
-        for (key, row) in rows.extract_if(|key, _| !plan.wanted.contains(key)) {
-            row.wrapper.detach();
-            if !pinned_keys.is_empty() && pinned_keys.contains(&key) {
-                pinned.insert(key, row);
-            } else {
-                dropped_count += 1;
+        if let Some(wanted) = &plan.wanted {
+            let pinned_keys = self.find_pinned_keys.borrow();
+            let mut dropped_count = 0;
+            for (key, row) in rows.extract_if(|key, _| !wanted.contains(key)) {
+                row.wrapper.detach();
+                if !pinned_keys.is_empty() && pinned_keys.contains(&key) {
+                    pinned.insert(key, row);
+                } else {
+                    dropped_count += 1;
+                }
             }
+            if dropped_count > 0 {
+                crate::features::release::dropped(cx.app, dropped_count);
+            }
+            mounted.retain(|key| wanted.contains(key));
         }
-        if dropped_count > 0 {
-            crate::features::release::dropped(cx.app, dropped_count);
-        }
-        mounted.retain(|key| plan.wanted.contains(key));
         let specs = plan.rows.specs();
         let window = &specs[plan.window.clone()];
         for spec in window {
             let key = spec.key();
-            let fresh = !rows.contains_key(&key);
-            let adopted = fresh && pinned.contains_key(&key);
-            // A newly built row gets a full update regardless of change tracking.
-            let touched = (!fresh || adopted) && spec.any_message(&mut |message| changed(message));
-            let row = rows.entry(key).or_insert_with(|| {
-                if let Some(row) = pinned.remove(&key) {
-                    return row;
+            let touched = || spec.any_message(&mut |message| changed(message));
+            let entry = match rows.entry(key) {
+                std::collections::hash_map::Entry::Occupied(row) => {
+                    if touched() {
+                        row.get().update(cx, spec);
+                    }
+                    continue;
                 }
-                let row = Row::new(cx, spec);
-                self.hold(&row.wrapper, key);
-                row
-            });
-            if adopted {
+                std::collections::hash_map::Entry::Vacant(entry) => entry,
+            };
+            if let Some(row) = pinned.remove(&key) {
+                let touched = touched();
+                let row = entry.insert(row);
                 if touched {
                     row.update(cx, spec);
                 } else {
                     row.update_find(cx, spec);
                 }
-            } else if fresh || touched {
-                row.update(cx, spec);
+            } else {
+                // A newly built row gets a full update regardless of change tracking.
+                let row = Row::new(cx, spec);
+                self.hold(&row.wrapper, key);
+                entry.insert(row).update(cx, spec);
             }
         }
         // Window-only moves reuse the same specs. Every pinned row already belongs to them,
@@ -1921,7 +1942,10 @@ impl Inner {
             let cx = self.context(tui, state, &visible, (&paint, &keys), legacy, find.as_ref());
             self.update(&cx, refresh.iter(), each);
             self.trailing(tui, &visible, &keys);
-            let check = check.then(|| self.limits.check(visible.lookup.visible, &|id| state.has_input(&session, id)));
+            let check = check.then(|| {
+                self.limits
+                    .check(visible.lookup.visible, tui.data.flushed_revision(), &|id| state.has_input(&session, id))
+            });
             check.unwrap_or_default()
         })
     }
@@ -2519,13 +2543,13 @@ fn shape(message: &SessionMessageInfo) -> u64 {
                 match item {
                     SessionMessageAssistantContentItem::Text(text) => {
                         texts += 1;
-                        if !text.text.trim().is_empty() {
+                        if !blank(&text.text) {
                             (0u8, texts).hash(&mut hasher);
                         }
                     }
                     SessionMessageAssistantContentItem::Reasoning(reasoning) => {
                         reasonings += 1;
-                        if !reasoning.text.trim().is_empty() {
+                        if !blank(&reasoning.text) {
                             let done = reasoning.time.as_ref().is_some_and(|time| time.completed.is_some());
                             (1u8, reasonings, done).hash(&mut hasher);
                         }
@@ -2549,7 +2573,7 @@ fn shape(message: &SessionMessageInfo) -> u64 {
             (idle.error.as_ref().map(error), idle.outcome == SessionInfoOutcome::Interrupted).hash(&mut hasher);
         }
         SessionMessageInfo::Synthetic(synthetic) => {
-            synthetic.description.as_deref().is_none_or(|text| text.trim().is_empty()).hash(&mut hasher);
+            synthetic.description.as_deref().is_none_or(blank).hash(&mut hasher);
             let paths = grouping::instruction_path_refs(Some(message));
             // Keep the slice hash without allocating owned path strings.
             paths.clone().count().hash(&mut hasher);
@@ -2566,6 +2590,11 @@ fn shape(message: &SessionMessageInfo) -> u64 {
         _ => {}
     }
     hasher.finish()
+}
+
+/// Only a row's presence is needed. A nonblank part needs no scan of trailing whitespace.
+fn blank(text: &str) -> bool {
+    text.trim_start().is_empty()
 }
 
 fn terminal(assistant: &SessionMessageAssistant) -> bool {
@@ -2666,11 +2695,15 @@ impl Context<'_> {
         own.unwrap_or(palette[index % palette.len()])
     }
 
-    pub fn model_name(&self, model: &ModelRef) -> String {
-        self.models
-            .iter()
-            .find(|item| item.provider_id == model.provider_id && item.id == model.id)
-            .map_or_else(|| format!("{}/{}", model.provider_id.as_str(), model.id), |item| item.name.clone())
+    pub fn model_name(&self, model: &ModelRef) -> Cow<'_, str> {
+        let item =
+            self.tui.local.cached_model_for_catalog(self.models, model.provider_id.as_str(), &model.id).unwrap_or_else(
+                || self.models.iter().find(|item| item.provider_id == model.provider_id && item.id == model.id),
+            );
+        match item {
+            Some(item) => Cow::Borrowed(&item.name),
+            None => Cow::Owned(format!("{}/{}", model.provider_id.as_str(), model.id)),
+        }
     }
 }
 
@@ -2908,9 +2941,7 @@ fn project_window(
                 turn.flush(&mut rows);
                 continue;
             }
-            SessionMessageInfo::Synthetic(synthetic)
-                if synthetic.description.as_deref().is_none_or(|text| text.trim().is_empty()) =>
-            {
+            SessionMessageInfo::Synthetic(synthetic) if synthetic.description.as_deref().is_none_or(blank) => {
                 continue;
             }
             SessionMessageInfo::Compaction(compaction) => {
@@ -2951,14 +2982,14 @@ fn project_window(
             let part = match item {
                 SessionMessageAssistantContentItem::Text(text) => {
                     texts += 1;
-                    if text.text.trim().is_empty() {
+                    if blank(&text.text) {
                         continue;
                     }
                     Part::Text(texts - 1)
                 }
                 SessionMessageAssistantContentItem::Reasoning(reasoning) => {
                     reasonings += 1;
-                    if reasoning.text.trim().is_empty() {
+                    if blank(&reasoning.text) {
                         continue;
                     }
                     Part::Reasoning(reasonings - 1)
@@ -3204,6 +3235,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn blank_row_ignores_unicode_whitespace_without_ignoring_content() {
+        for empty in ["", "\t\r\n\u{b}", "\u{85}\u{a0}\u{2003}\u{202f}\u{3000}"] {
+            assert!(blank(empty));
+        }
+        for text in ["\0", "Hello\t\r\n", "\u{a0}日本語\u{202f}", "\u{feff}", "\u{200b}", "[REDACTED]"] {
+            assert!(!blank(text));
+        }
+    }
 
     fn messages(value: serde_json::Value) -> Vec<SessionMessageInfo> {
         serde_json::from_value(value).unwrap()
@@ -3555,6 +3596,32 @@ mod tests {
         let empty = model.plan(&state, &next, &groups, &toggles, (40., 2), 1);
         assert!(empty.rows.specs().is_empty());
         assert_eq!(empty.window, 0..0);
+    }
+
+    #[test]
+    fn same_committed_window_does_not_rebuild_membership_or_refs() {
+        let mut model = Model { start: Start::Top, end: Some(End::Index(5)), ..Model::default() };
+        let layout = (12., 1);
+        let lookup = Messages::of(&[]);
+        let specs: Vec<_> = (0..12).map(|i| Spec::Message(MessageKey(i))).collect();
+        let first = model.window(Rows::New { specs, weights: vec![1; 12], revision: 1 }, false, layout);
+        assert!(first.wanted.is_some());
+        let mounted: Vec<_> = first.rows.specs()[first.window.clone()].iter().map(Spec::key).collect();
+        model.commit(first, mounted.clone(), lookup);
+        let refs = model.refs.clone();
+
+        let stable = model.window(Rows::Current(model.specs.clone()), false, layout);
+        assert!(stable.wanted.is_none());
+        assert!(stable.pin.is_none());
+        model.commit(stable, mounted, lookup);
+        assert_eq!(model.refs, refs);
+
+        model.end = Some(End::Index(8));
+        let grown = model.window(Rows::Current(model.specs.clone()), false, layout);
+        assert!(grown.wanted.is_some());
+        let mounted = grown.rows.specs()[grown.window.clone()].iter().map(Spec::key).collect();
+        model.commit(grown, mounted, lookup);
+        assert_eq!(model.refs.get(&MessageKey(7)).unwrap(), &[7]);
     }
 
     #[test]

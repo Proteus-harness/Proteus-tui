@@ -1,5 +1,6 @@
 //! Plain case-insensitive text search over loaded session prompts, assistant text, and compaction summaries.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use opencode_api::generated::{SessionMessageAssistantContentItem, SessionMessageInfo};
@@ -145,6 +146,11 @@ impl FindPattern {
         Some(Self { key, regex: Arc::new(regex) })
     }
 
+    /// Test visibility without counting or collecting every match.
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+
     pub(super) fn count(&self, text: &str) -> usize {
         self.regex.find_iter(text).count()
     }
@@ -257,13 +263,13 @@ pub fn find_matches(
 
 /// Splits spans at `ranges` (byte offsets into their joined text) and paints each covered piece
 /// with the find match or current-match colors.
-pub fn paint_spans(
-    spans: Vec<Span<'static>>,
+pub fn paint_spans<'a>(
+    spans: Vec<Span<'a>>,
     ranges: &[FindRange],
     first_occurrence: usize,
     current: Option<usize>,
     theme: &Theme,
-) -> Vec<Span<'static>> {
+) -> Vec<Span<'a>> {
     paint_ranges(spans, ranges, first_occurrence, current, theme, |span| span)
 }
 
@@ -279,13 +285,13 @@ pub fn paint_inline_spans(
     paint_ranges(spans, ranges, first_occurrence, current, theme, |inline| &mut inline.span)
 }
 
-fn paint_ranges<T: Clone>(
+fn paint_ranges<'a, T: Clone>(
     spans: Vec<T>,
     ranges: &[FindRange],
     first_occurrence: usize,
     current: Option<usize>,
     theme: &Theme,
-    text: impl Fn(&mut T) -> &mut Span<'static>,
+    text: impl Fn(&mut T) -> &mut Span<'a>,
 ) -> Vec<T> {
     if ranges.is_empty() {
         return spans;
@@ -327,7 +333,11 @@ fn paint_ranges<T: Clone>(
         let content = std::mem::take(&mut text(&mut span).content);
         let slice = |from: usize, to: usize| {
             let mut piece = span.clone();
-            text(&mut piece).content = content[from - start..to - start].to_owned().into();
+            let range = from - start..to - start;
+            text(&mut piece).content = match &content {
+                Cow::Borrowed(source) => Cow::Borrowed(&source[range]),
+                Cow::Owned(source) => Cow::Owned(source[range].to_owned()),
+            };
             piece
         };
         let mut pos = start;
@@ -450,6 +460,16 @@ mod tests {
 
     fn messages(value: serde_json::Value) -> Vec<SessionMessageInfo> {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn match_presence_agrees_with_highlight_ranges() {
+        for query in ["needle", "k", ".", "ß", "a+b", "☕", "é"] {
+            let pattern = find_pattern(query).unwrap();
+            for text in ["", "Needle and needle", "K k", "a.b", "Straße", "a+b", "café", "☕\r\n"] {
+                assert_eq!(pattern.is_match(text), !find_ranges(text, Some(&pattern)).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -633,5 +653,27 @@ mod tests {
         assert_eq!(wrapped_row(text, text.find("beta").unwrap(), 11), 0);
         assert_eq!(wrapped_row(text, text.find("gamma").unwrap(), 11), 1);
         assert_eq!(wrapped_row(text, text.find("second").unwrap(), 11), 2);
+    }
+
+    #[test]
+    fn borrowed_find_spans_keep_ranges_and_link_metadata_without_copying_the_text() {
+        let theme =
+            opencode_ui::theme::Catalog::default().load("opencode", opencode_ui::theme::ThemeMode::Dark).unwrap().theme;
+        let source = String::from("αβ middle 🧭");
+        let url = "https://example.test/reference";
+        let start = source.find("middle").unwrap();
+        let spans = paint_spans(
+            vec![Span::raw(source.as_str()).link(url)],
+            &[FindRange { start, end: start + "middle".len() }],
+            0,
+            Some(0),
+            &theme,
+        );
+        let [before, found, after] = spans.as_slice() else { panic!("expected a split around the match") };
+        assert_eq!(found.style.bg, Some(theme.find.background.current));
+        for (span, text) in [before, found, after].into_iter().zip(["αβ ", "middle", " 🧭"]) {
+            assert!(matches!(&span.content, Cow::Borrowed(actual) if *actual == text));
+            assert_eq!(span.link.as_deref(), Some(url));
+        }
     }
 }

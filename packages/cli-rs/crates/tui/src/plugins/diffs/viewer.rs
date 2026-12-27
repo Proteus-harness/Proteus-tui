@@ -97,7 +97,7 @@ impl From<FileDiffInfo> for File {
     fn from(info: FileDiffInfo) -> Self {
         Self {
             file: info.file,
-            lines: info.patch.lines().count().min(usize::from(u16::MAX)) as u16,
+            lines: patch_line_count(&info.patch),
             patch: info.patch,
             additions: info.additions,
             deletions: info.deletions,
@@ -109,6 +109,16 @@ impl From<FileDiffInfo> for File {
             },
         }
     }
+}
+
+fn patch_line_count(patch: &str) -> u16 {
+    if patch.is_empty() {
+        return 0;
+    }
+    // A final newline terminates the last row; it doesn't create another row.
+    let body = patch.strip_suffix('\n').unwrap_or(patch);
+    let lines = memchr::memchr_iter(b'\n', body.as_bytes()).count() + 1;
+    lines.min(usize::from(u16::MAX)) as u16
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -709,4 +719,22 @@ fn stored_view(read: &dyn Read) -> Option<DiffView> {
 pub fn is_image(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|extension| lower.ends_with(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::patch_line_count;
+
+    #[test]
+    fn patch_line_count_matches_lines_and_saturates() {
+        for patch in ["", "\n", "\r", "\r\n", "\r\n\n", "+😀", "-旧\r\n+新", "+a\r-b\n"] {
+            assert_eq!(usize::from(patch_line_count(patch)), patch.lines().count(), "{patch:?}");
+        }
+        let cap = usize::from(u16::MAX);
+        for lines in [cap - 1, cap, cap + 1] {
+            let patch = "+row\r\n".repeat(lines);
+            assert_eq!(patch_line_count(&patch), lines.min(cap) as u16);
+            assert_eq!(patch_line_count(patch.strip_suffix("\r\n").unwrap()), lines.min(cap) as u16);
+        }
+    }
 }

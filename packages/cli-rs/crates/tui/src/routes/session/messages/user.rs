@@ -346,7 +346,8 @@ fn attachment_hash(data: &PromptBase64) -> u64 {
 }
 
 /// The prompt as written, with its http(s) URLs as links, split like the web app's linked text.
-fn linked(text: &str, link: Color) -> Vec<Span<'static>> {
+/// Keep slices borrowed through the highlight pass; the text widget takes ownership when installing them.
+fn linked(text: &str, link: Color) -> Vec<Span<'_>> {
     static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'`]+"#).expect("valid regex"));
     let mut spans = Vec::new();
     let mut last = 0;
@@ -357,13 +358,13 @@ fn linked(text: &str, link: Color) -> Vec<Span<'static>> {
             continue;
         }
         if found.start() > last {
-            spans.push(Span::raw(text[last..found.start()].to_owned()));
+            spans.push(Span::raw(&text[last..found.start()]));
         }
-        spans.push(Span::styled(href.to_owned(), Style::new().fg(link).underline()).link(href.to_owned()));
+        spans.push(Span::styled(href, Style::new().fg(link).underline()).link(href));
         last = found.start() + href.len();
     }
     if last < text.len() {
-        spans.push(Span::raw(text[last..].to_owned()));
+        spans.push(Span::raw(&text[last..]));
     }
     spans
 }
