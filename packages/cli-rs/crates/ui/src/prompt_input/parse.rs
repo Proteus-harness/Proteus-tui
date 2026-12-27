@@ -13,10 +13,52 @@ pub fn measure(app: &App, text: &str) -> u32 {
 
 /// `mentionTriggerIndex`: the byte index of the last `@` that starts a word with no whitespace after it.
 pub fn mention_trigger(text: &str) -> Option<usize> {
+    // On long edited drafts, a nearby word break can rule out every older '@'
+    // without searching the rest of the prompt. No assumption about Unicode
+    // whitespace: a non-ASCII suffix at a candidate still uses the same check.
+    if text.len() >= 1_024 {
+        let start = text.len() - 32;
+        let tail = &text.as_bytes()[start..];
+        if let Some(at) = tail.iter().rposition(|&byte| matches!(byte, b'@' | b' ' | b'\t'..=b'\r')) {
+            if tail[at] != b'@' {
+                return None;
+            }
+            let index = start + at;
+            let before = text[..index].chars().next_back();
+            let open = before.is_none_or(char::is_whitespace)
+                && (tail[at + 1..].is_ascii() || !text[index..].contains(char::is_whitespace));
+            return open.then_some(index);
+        }
+    }
+    full_mention_trigger(text)
+}
+
+// Keep the scalar long-token fallback independent of the bounded probe.
+#[inline(never)]
+fn full_mention_trigger(text: &str) -> Option<usize> {
     let index = text.rfind('@')?;
     let before = text[..index].chars().next_back();
     let open = before.is_none_or(char::is_whitespace) && !text[index..].contains(char::is_whitespace);
     open.then_some(index)
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn long_draft_still_honors_latest_mention_and_unicode_word_breaks() {
+        let draft = "repeat words and paths\n".repeat(75);
+        for suffix in ["@📁/new", "prefix\u{2003}@é", "prefix\t@file/path", "prefix\u{85}@first@last"] {
+            let text = format!("{draft}{suffix}");
+            let expected = text.rfind('@').filter(|at| text[..*at].chars().next_back().is_none_or(char::is_whitespace));
+            assert_eq!(mention_trigger(&text), expected, "{suffix:?}");
+        }
+        for suffix in ["@old f", "@old\t", "@old\u{a0}last", "@old\u{2028}", "prefix@path", "@old\x0bnew"] {
+            assert_eq!(mention_trigger(&format!("{draft}{suffix}")), None, "{suffix:?}");
+        }
+        assert_eq!(mention_trigger(&format!("{draft}@{}", "🧭".repeat(150))), Some(draft.len()));
+    }
 }
 
 /// `slashTriggerIndex`: the byte index of a `/` that starts a word, with no whitespace or `/` after it.

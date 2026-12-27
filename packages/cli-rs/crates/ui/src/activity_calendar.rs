@@ -96,7 +96,7 @@ pub fn activity_calendar(
         .map(|week| {
             std::array::from_fn(|day| {
                 let ordinal = start + week * 7 + day as i64;
-                let key = Date::from_days(ordinal).to_string();
+                let key = day_key(Date::from_days(ordinal));
                 let steps = values.get(key.as_str()).copied().unwrap_or(0);
                 let level = if ordinal < first || ordinal > last {
                     -1
@@ -123,6 +123,21 @@ pub fn activity_calendar(
     Calendar { weeks, months, clipped: count < total }
 }
 
+// The regular calendar key is always ten ASCII bytes. Keep the time
+// formatter's signed-year spelling for dates outside that fixed width.
+fn day_key(date: Date) -> String {
+    if !(0..=9999).contains(&date.year) {
+        return date.to_string();
+    }
+    let pair = |number: u32| [b'0' + (number / 10) as u8, b'0' + (number % 10) as u8];
+    let year = date.year as u32;
+    let [a, b] = pair(year / 100);
+    let [c, d] = pair(year % 100);
+    let [m, n] = pair(date.month);
+    let [p, q] = pair(date.day);
+    String::from_utf8(vec![a, b, c, d, b'-', m, n, b'-', p, q]).expect("calendar key has only ASCII digits and dashes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +153,19 @@ mod tests {
             })).collect::<Vec<_>>(),
             "clipped": calendar.clipped,
         })
+    }
+
+    #[test]
+    fn calendar_keys_keep_the_date_formatter_spelling() {
+        for year in [-10_001, -54, -1, 0, 1, 9, 99, 999, 1700, 1900, 2000, 2024, 9999, 10_000, 10_001] {
+            for month in 1..=12 {
+                for day in [1, 9, 10, 19, 20, 27, 28, 29, 30, 31] {
+                    if let Some(date) = Date::new(year, month, day) {
+                        assert_eq!(day_key(date), date.to_string());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

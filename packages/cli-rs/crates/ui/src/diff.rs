@@ -24,28 +24,45 @@ pub struct Hunk {
 
 /// Keep single-hunk patches intact.
 pub fn split_hunks(patch: &str) -> Vec<Hunk> {
+    split::<false>(patch).0
+}
+
+/// Gather hunk boundaries and the gutter extent in one walk when building a view.
+fn split<const GUTTER: bool>(patch: &str) -> (Vec<Hunk>, i64) {
     let mut offset = 0;
-    let starts: Vec<usize> = patch
-        .split_inclusive('\n')
-        .filter_map(|line| {
-            let start = offset;
-            offset += line.len();
-            is_hunk_header(line.trim_end_matches('\n')).then_some(start)
-        })
-        .collect();
+    let mut starts = Vec::new();
+    let mut last = 1;
+    for line in patch.split_inclusive('\n') {
+        if let Some(ranges) = line.strip_prefix("@@ -") {
+            if is_hunk_header(line) {
+                starts.push(offset);
+            }
+            if GUTTER {
+                // Legacy gutter ranges are intentionally looser than the split grammar.
+                last = last.max(hunk_last_line(ranges).unwrap_or(1));
+            }
+        }
+        offset += line.len();
+    }
     if starts.len() <= 1 {
-        return vec![Hunk { header: None, patch: patch.to_owned() }];
+        return (vec![Hunk { header: None, patch: patch.to_owned() }], last);
     }
     let prefix = &patch[..starts[0]];
-    starts
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = starts.get(index + 1).copied().unwrap_or(patch.len());
-            let line_end = patch[start..end].find('\n').map_or(end, |at| start + at);
-            Hunk { header: Some(patch[start..line_end].to_owned()), patch: format!("{prefix}{}", &patch[start..end]) }
-        })
-        .collect()
+    (
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, &start)| {
+                let end = starts.get(index + 1).copied().unwrap_or(patch.len());
+                let line_end = patch[start..end].find('\n').map_or(end, |at| start + at);
+                Hunk {
+                    header: Some(patch[start..line_end].to_owned()),
+                    patch: format!("{prefix}{}", &patch[start..end]),
+                }
+            })
+            .collect(),
+        last,
+    )
 }
 
 /// The hunks [`split_hunks`] finds in `patch`, counted without splitting it: at least one.
@@ -576,9 +593,9 @@ fn fill(
 ) -> Vec<Part> {
     crate::grammars::register();
     let mut parts = Vec::new();
-    let gutter =
-        DiffGutter { padding_left: 1 + gutter_padding, min_digits: Some(last_line(patch).to_string().len() as u32) };
-    for (index, hunk) in split_hunks(patch).into_iter().enumerate() {
+    let (hunks, last) = split::<true>(patch);
+    let gutter = DiffGutter { padding_left: 1 + gutter_padding, min_digits: Some(last.to_string().len() as u32) };
+    for (index, hunk) in hunks.into_iter().enumerate() {
         if index > 0 {
             let header = format!(" {}", hunk.header.unwrap_or_default());
             let header = Text::new(app, header).fg(look.hunk_header).bg(look.hunk_header_bg);
@@ -604,21 +621,15 @@ fn finish(diff: &Diff) -> Diff {
     diff.clone()
 }
 
-/// The largest line number the patch's `@@` lines reach on either side, at least 1.
-fn last_line(patch: &str) -> i64 {
+/// The largest line number this header reaches on either side.
+fn hunk_last_line(ranges: &str) -> Option<i64> {
     let end = |range: &str| {
         let (start, count) = range.split_once(',').unwrap_or((range, "1"));
         Some(start.parse::<i64>().ok()? + count.parse::<i64>().ok()? - 1)
     };
-    patch
-        .lines()
-        .filter_map(|line| {
-            let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
-            let (new, _) = rest.split_once(" @@")?;
-            Some([end(old)?, end(new)?])
-        })
-        .flatten()
-        .fold(1, i64::max)
+    let (old, rest) = ranges.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    Some(end(old)?.max(end(new)?))
 }
 
 #[cfg(test)]
@@ -632,6 +643,26 @@ mod tests {
         for line in ["@@ -1, +1 @@", "@@ -a +1 @@", "@@ -1 +1@@", " @@ -1 +1 @@"] {
             assert!(!is_hunk_header(line), "{line}");
         }
+    }
+
+    #[test]
+    fn hunks_use_line_boundaries_but_keep_legacy_gutter_ranges() {
+        let prefix = "--- a/é\r\n+++ b/é\r\n";
+        let first = "@@ -1 +1 @@ first\r\n+quoted @@ -8 +9 @@\r\n";
+        let loose = "@@ -2,+5 +3,+21 @@ only for the gutter\r\n";
+        let second = "@@ -7 +12,2 @@ end\r\n+末\r\n+🧲";
+        let patch = format!("{prefix}{first}{loose}{second}");
+        assert_eq!(split::<true>(&patch).1, 23);
+        assert_eq!(
+            split_hunks(&patch),
+            vec![
+                Hunk { header: Some("@@ -1 +1 @@ first\r".into()), patch: format!("{prefix}{first}{loose}") },
+                Hunk { header: Some("@@ -7 +12,2 @@ end\r".into()), patch: format!("{prefix}{second}") },
+            ]
+        );
+        assert_eq!(split::<true>("@@ -7 +12,2 @@").1, 13);
+        assert_eq!(split::<true>("@@ -9\n +900 @@").1, 1);
+        assert_eq!(split_hunks("@@ -99 +0 @@\n+@@ -44 +3 @@").len(), 1);
     }
 
     #[test]

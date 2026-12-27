@@ -121,21 +121,24 @@ fn math_spans(math: &InlineMathRenderer, spans: Vec<InlineSpan>, cx: &InlineCont
     let mut from = 0;
     let mut shown = Vec::with_capacity(spans.len());
     for mut span in spans {
-        let Some(tex) = span.math.clone() else {
+        let Some(tex) = span.math.as_deref() else {
             shown.push(span);
             continue;
         };
-        let typed = typed_math(cx.source, &tex, from);
+        let typed = typed_math(cx.source, tex, from);
         from = typed.as_ref().map_or(from, |typed| typed.1);
-        let rendered = math(&tex).filter(|pieces| pieces.iter().any(|piece| !piece.content.is_empty()));
+        let rendered = math(tex).filter(|pieces| pieces.iter().any(|piece| !piece.content.is_empty()));
         let Some(rendered) = rendered else {
             if let Some((text, _)) = typed {
-                span.span.content = text.into();
+                span.span.content = text.to_owned().into();
             }
             shown.push(span);
             continue;
         };
         let base = span.span.style;
+        // Each emitted piece replaces this field. Keep only the inline metadata
+        // when it clones the math span.
+        span.span = Span::raw("");
         shown.extend(rendered.into_iter().map(|piece| {
             let style = Style {
                 fg: piece.style.fg.or(base.fg),
@@ -152,16 +155,45 @@ fn math_spans(math: &InlineMathRenderer, spans: Vec<InlineSpan>, cx: &InlineCont
 
 /// OpenTUI's math spans hold the TeX without its delimiters, so TeX that does not render takes them back from the
 /// block's source: the first `$…$` or `\(…\)` around it at or after byte `from`, and the byte after it.
-fn typed_math(source: &str, tex: &str, from: usize) -> Option<(String, usize)> {
+fn typed_math<'a>(source: &'a str, tex: &str, from: usize) -> Option<(&'a str, usize)> {
     let rest = source.get(from..)?;
-    [format!("${tex}$"), format!("\\({tex}\\)")]
-        .into_iter()
-        .filter_map(|text| rest.find(&text).map(|at| (from + at, text)))
-        .min_by_key(|(at, _)| *at)
-        .map(|(at, text)| {
-            let end = at + text.len();
-            (text, end)
-        })
+    // A nearby complete marker settles the earliest occurrence. In a paragraph
+    // using one notation, this avoids searching to the end for the other one
+    // on every span. Bound both the prefix and the number/size of comparisons.
+    let probe = if tex.len() <= 256 { rest.floor_char_boundary(192) } else { 0 };
+    let mut markers = rest[..probe].match_indices(['$', '\\']);
+    for (at, marker) in markers.by_ref().take(8) {
+        let (open, close) = if marker == "$" { ("$", "$") } else { ("\\(", "\\)") };
+        if exact_math(&rest[at..], tex, open, close) {
+            let end = at + open.len() + tex.len() + close.len();
+            return Some((&rest[at..end], from + end));
+        }
+    }
+
+    let fallback = markers.next().map_or(probe, |(at, _)| at);
+    let tail = &rest[fallback..];
+    let find = |marker, open: &str, close: &str, before| {
+        let start = tail[..before].find(marker)?;
+        let len = open.len() + tex.len() + close.len();
+        if exact_math(&tail[start..], tex, open, close) {
+            return Some((start, len));
+        }
+        // A nonmatching candidate can be skipped; use the original substring
+        // search for later candidates, not repeated partial TeX comparisons.
+        let pattern = format!("{open}{tex}{close}");
+        tail[start + 1..].find(&pattern).map(|at| (start + 1 + at, len))
+    };
+    let dollar = find('$', "$", "$", tail.len());
+    // The other form matters only if its opener precedes the first dollar match.
+    let alternate = find('\\', "\\(", "\\)", dollar.map_or(tail.len(), |(at, _)| at));
+    dollar.into_iter().chain(alternate).min_by_key(|(at, _)| *at).map(|(at, len)| {
+        let start = fallback + at;
+        (&rest[start..start + len], from + start + len)
+    })
+}
+
+fn exact_math(text: &str, tex: &str, open: &str, close: &str) -> bool {
+    text.strip_prefix(open).and_then(|tail| tail.strip_prefix(tex)).is_some_and(|tail| tail.starts_with(close))
 }
 
 /// The widget's colors from the TUI theme's `markdown` tokens, for the parts the syntax theme leaves unstyled. The
@@ -890,9 +922,22 @@ mod tests {
             source.push_str(fillers[rng.below(fillers.len() as u64) as usize]);
             let mut from = 0;
             for (tex, text, end) in typed {
-                assert_eq!(typed_math(&source, tex, from), Some((text, end)), "{source:?}");
+                assert_eq!(typed_math(&source, tex, from), Some((text.as_str(), end)), "{source:?}");
                 from = end;
             }
         }
+    }
+    #[test]
+    fn typed_math_preserves_the_earliest_match_across_probe_limits() {
+        let at_boundary = format!("{}\\(🙂z\\) and $🙂z$", "é".repeat(96));
+        assert_eq!(typed_math(&at_boundary, "🙂z", 0), Some(("\\(🙂z\\)", 201)));
+        let dense = format!("{}$x$ then \\(x\\)", "bad$ \\ref ".repeat(12));
+        let at = dense.find("$x$").unwrap();
+        assert_eq!(typed_math(&dense, "x", 0), Some(("$x$", at + 3)));
+        assert_eq!(typed_math(&dense, "x", at + 3), Some(("\\(x\\)", dense.len())));
+
+        let straddling = format!("{}\\(x\\)", "a".repeat(191));
+        assert_eq!(typed_math(&straddling, "x", 0), Some(("\\(x\\)", straddling.len())));
+        assert_eq!(typed_math("é$x$", "x", 1), None);
     }
 }

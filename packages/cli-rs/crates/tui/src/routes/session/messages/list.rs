@@ -1865,7 +1865,7 @@ impl Inner {
                 let pinned = self.find_pinned.borrow();
                 pinned_messages_changed(
                     changes.message_keys(state, session),
-                    pinned.keys().copied().filter_map(RowKey::message),
+                    pinned.keys().copied().map(RowKey::message),
                 )
             })
         {
@@ -2382,15 +2382,53 @@ impl Inner {
     }
 }
 
-/// A single streaming update avoids an index, but a batch must not rescan every pinned row per message.
+/// Match a changed message against the off-window rows Find has mounted.
 fn pinned_messages_changed(
     mut changed: impl Iterator<Item = MessageKey>,
-    mut pinned: impl Iterator<Item = MessageKey>,
+    pinned: impl ExactSizeIterator<Item = Option<MessageKey>>,
 ) -> bool {
     let Some(first) = changed.next() else { return false };
-    let Some(second) = changed.next() else { return pinned.any(|key| key == first) };
-    let changed: HashSet<_> = [first, second].into_iter().chain(changed).collect();
-    pinned.any(|key| changed.contains(&key))
+    let Some(second) = changed.next() else { return pinned.flatten().any(|key| key == first) };
+    if pinned.len() <= 4 {
+        // When only a few rows are pinned, a large batch need not allocate an
+        // index of all its changes just to test these few keys.
+        let mut keys = [first; 4];
+        let mut count = 0;
+        for key in pinned.flatten() {
+            if key == first || key == second {
+                return true;
+            }
+            keys[count] = key;
+            count += 1;
+        }
+        return count != 0 && changed.any(|key| keys[..count].contains(&key));
+    }
+    let Some(third) = changed.next() else {
+        return pinned.flatten().any(|key| key == first || key == second);
+    };
+    let changed: HashSet<_> = [first, second, third].into_iter().chain(changed).collect();
+    pinned.flatten().any(|key| changed.contains(&key))
+}
+
+#[cfg(test)]
+mod pinned_delta_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_updates_keep_the_same_intersection_on_both_sides_of_the_bounds() {
+        let keys = [MessageKey(24), MessageKey(6), MessageKey(13), MessageKey(42)];
+        for count in 0..=keys.len() {
+            for pins in [
+                vec![None],
+                vec![Some(keys[2]), None, Some(keys[2]), Some(keys[3])],
+                vec![None, Some(keys[1]), Some(keys[1]), None, Some(keys[2])],
+                vec![Some(MessageKey(100)); 24],
+            ] {
+                let expected = pins.iter().flatten().any(|key| keys[..count].contains(key));
+                assert_eq!(pinned_messages_changed(keys[..count].iter().copied(), pins.into_iter()), expected);
+            }
+        }
+    }
 }
 
 fn window_index<K: Copy + PartialEq>(cache: &Cell<Option<(K, usize)>>, key: K, find: impl FnOnce() -> usize) -> usize {

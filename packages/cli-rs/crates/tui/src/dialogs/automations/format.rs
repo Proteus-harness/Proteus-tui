@@ -292,8 +292,12 @@ fn interval(every: &str) -> String {
 /// narrow column can take a shorter one. A month other than every month, and hours or minutes past a short list or a
 /// range, have none.
 fn cron_words(cron: &str) -> Option<Vec<String>> {
-    let fields: Vec<&str> = cron.split_whitespace().collect();
-    let [minute, hour, day, month, weekday] = fields[..] else { return None };
+    let mut fields = cron.split_whitespace();
+    let [minute, hour, day, month, weekday] =
+        [fields.next()?, fields.next()?, fields.next()?, fields.next()?, fields.next()?];
+    if fields.next().is_some() {
+        return None;
+    }
     // Every month, or every few from January: `*/3` runs in January, April, July and October.
     let months = match month {
         "*" => None,
@@ -311,8 +315,10 @@ fn cron_words(cron: &str) -> Option<Vec<String>> {
     let time = |hour: u32, minute: u32| DateTime { hour, minute, ..DateTime::default() }.short_time();
     // "5 AM" for "5:00 AM", where room is short.
     let clock = |hour: u32, minute: u32| time(hour, minute).replace(":00", "");
-    if let ([minute], [hour]) = (&minutes[..], &hours[..]) {
-        let (at, short) = (time(*hour, *minute), clock(*hour, *minute));
+    let minute = minutes.single();
+    if let (Some(minute), Some(hour)) = (minute, hours.single()) {
+        let at = time(hour, minute);
+        let short = at.replace(":00", "");
         return match (day, days, months) {
             (Some(_), Some(_), _) => None,
             (Some(day), None, Some(every)) => Some(vec![
@@ -336,33 +342,34 @@ fn cron_words(cron: &str) -> Option<Vec<String>> {
     if day.is_some() || months.is_some() {
         return None;
     }
-    let (first, last) = (hours[0], hours[hours.len() - 1]);
-    let range = hours.len() > 1 && hours.len() < 24 && last - first + 1 == hours.len() as u32;
-    let mut phrases = match (&minutes[..], step(&minutes, 59), step(&hours, 23)) {
+    let (first, last) = (hours.first(), hours.last());
+    let length = hours.len();
+    let range = length > 1 && length < 24 && last - first + 1 == length;
+    let mut phrases = match (minute, minutes.step(59), hours.step(23)) {
         (_, Some(1), Some(1)) => vec!["Every minute".to_owned()],
         (_, Some(every), Some(1)) => vec![format!("Every {every} minutes"), format!("Every {every} min")],
-        ([minute], _, Some(1)) => vec![format!("Every hour at :{minute:02}"), "Hourly".to_owned()],
-        ([minute], _, Some(every)) => {
+        (Some(minute), _, Some(1)) => vec![format!("Every hour at :{minute:02}"), "Hourly".to_owned()],
+        (Some(minute), _, Some(every)) => {
             vec![format!("Every {every} hours at :{minute:02}"), format!("Every {every} hours")]
         }
-        ([minute], _, _) if range => vec![
-            format!("Every hour at :{minute:02} from {} to {}", time(first, *minute), time(last, *minute)),
-            format!("Hourly, {}–{}", clock(first, *minute), clock(last, *minute)),
+        (Some(minute), _, _) if range => vec![
+            format!("Every hour at :{minute:02} from {} to {}", time(first, minute), time(last, minute)),
+            format!("Hourly, {}–{}", clock(first, minute), clock(last, minute)),
             "Hourly".to_owned(),
         ],
-        ([minute], _, _) if hours.len() <= 6 => {
-            let times: Vec<String> = hours.iter().map(|hour| time(*hour, *minute)).collect();
+        (Some(minute), _, _) if length <= 6 => {
+            let times: Vec<String> = hours.iter().map(|hour| time(hour, minute)).collect();
             let (head, tail) = times.split_at(times.len() - 1);
-            let gaps: Vec<u32> = hours.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            let gap = hours.iter().nth(1).expect("more than one hour") - first;
             let mut phrases = vec![format!("Every day at {} and {}", head.join(", "), tail[0])];
-            if gaps.windows(2).all(|pair| pair[0] == pair[1]) {
-                phrases.push(format!("Every {} hours from {}", gaps[0], clock(first, *minute)));
+            if hours.iter().eq((first..=last).step_by(gap as usize)) {
+                phrases.push(format!("Every {gap} hours from {}", clock(first, minute)));
             }
-            phrases.push(format!("{} times a day", hours.len()));
+            phrases.push(format!("{length} times a day"));
             phrases
         }
         (_, Some(every), _) if range => {
-            let end = minutes[minutes.len() - 1];
+            let end = minutes.last();
             vec![
                 format!("Every {every} minutes from {} to {}", time(first, 0), time(last, end)),
                 format!("Every {every} min, {}–{}", clock(first, 0), clock(last, end)),
@@ -384,9 +391,63 @@ fn cron_words(cron: &str) -> Option<Vec<String>> {
     Some(phrases)
 }
 
-/// The values a cron field takes from 0 to `max`: `*`, `n`, `a-b`, `*/s`, `a-b/s` and lists of them.
-fn values(field: &str, max: u32) -> Option<Vec<u32>> {
-    let mut set = vec![false; max as usize + 1];
+/// Nonempty hour or minute field values, all below 60.
+#[derive(Clone, Copy)]
+struct ClockValues(u64);
+
+impl ClockValues {
+    fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    fn first(self) -> u32 {
+        self.0.trailing_zeros()
+    }
+
+    fn last(self) -> u32 {
+        u64::BITS - 1 - self.0.leading_zeros()
+    }
+
+    fn single(self) -> Option<u32> {
+        self.0.is_power_of_two().then(|| self.first())
+    }
+
+    fn iter(self) -> impl Iterator<Item = u32> {
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let first = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some(first)
+        })
+    }
+
+    /// The step when this field runs evenly from zero to max, as `*/s` does.
+    fn step(self, max: u32) -> Option<u32> {
+        if self.0 & 1 == 0 {
+            return None;
+        }
+        if self.0 == 1 {
+            return (max == 0).then_some(1);
+        }
+        let every = (self.0 & !1).trailing_zeros();
+        if every == 1 {
+            return (self.0 == clock_range(0, max)).then_some(1);
+        }
+        self.iter().eq((0..=max).step_by(every as usize)).then_some(every)
+    }
+}
+
+fn clock_range(from: u32, to: u32) -> u64 {
+    ((1u64 << (to - from + 1)) - 1) << from
+}
+
+/// Parse the printable hour/minute field forms without allocating intermediate value lists.
+fn values(field: &str, max: u32) -> Option<ClockValues> {
+    debug_assert!(max < 60);
+    let mut set = 0u64;
     for part in field.split(',') {
         let (range, every) = match part.split_once('/') {
             Some((range, every)) => (range, every.parse::<u32>().ok().filter(|every| *every > 0)?),
@@ -395,24 +456,21 @@ fn values(field: &str, max: u32) -> Option<Vec<u32>> {
         let (from, to): (u32, u32) = match (range, range.split_once('-')) {
             ("*", _) => (0, max),
             (_, Some((from, to))) => (from.parse().ok()?, to.parse().ok()?),
-            (single, None) => (single.parse().ok()?, single.parse().ok()?),
+            (single, None) => {
+                let single = single.parse().ok()?;
+                (single, single)
+            }
         };
         if from > to || to > max {
             return None;
         }
-        (from..=to).step_by(every as usize).for_each(|value| set[value as usize] = true);
+        if every == 1 {
+            set |= clock_range(from, to);
+        } else {
+            (from..=to).step_by(every as usize).for_each(|value| set |= 1u64 << value);
+        }
     }
-    Some((0..=max).filter(|value| set[*value as usize]).collect())
-}
-
-/// The step of `values` when they run evenly from 0 to `max`, as `*/s` does.
-fn step(values: &[u32], max: u32) -> Option<u32> {
-    let every = match values {
-        [0, next, ..] => *next,
-        [0] if max == 0 => 1,
-        _ => return None,
-    };
-    values.iter().copied().eq((0..=max).step_by(every as usize)).then_some(every)
+    Some(ClockValues(set))
 }
 
 fn ordinal(day: u32) -> String {
@@ -638,6 +696,17 @@ pub(super) mod tests {
                 assert_eq!(named(words.strip_suffix(" at 9:00 AM").unwrap()), fired, "{field} -> {words}");
             }
         }
+    }
+
+    #[test]
+    fn clock_fields_keep_the_order_of_distinct_minutes_and_hours() {
+        let minute = values("9,1-5/2,59,3,0/4", 59).unwrap();
+        assert_eq!(minute.iter().collect::<Vec<_>>(), [0, 1, 3, 5, 9, 59]);
+        assert_eq!(minute.single(), None);
+        assert_eq!(values("*/15", 59).unwrap().step(59), Some(15));
+        assert_eq!(values("*/1", 23).unwrap().step(23), Some(1));
+        assert!(values("0-24", 23).is_none());
+        assert!(cron_words("0 9 * * * x").is_none());
     }
 
     #[test]

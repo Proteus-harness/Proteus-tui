@@ -308,12 +308,10 @@ impl Shown {
     }
 
     fn digits(&self) -> usize {
-        let lines = |text: Option<&str>| text.map_or(0, |text| text.split('\n').count());
-        lines(self.code.as_deref())
-            .max(lines(self.highlighted.as_ref().map(|(json, _)| json.as_str())))
-            .max(1)
-            .to_string()
-            .len()
+        let lines = |text: Option<&str>| text.map_or(0, |text| memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1);
+        let longest =
+            lines(self.code.as_deref()).max(lines(self.highlighted.as_ref().map(|(json, _)| json.as_str()))).max(1);
+        longest.ilog10() as usize + 1
     }
 
     /// The scroll box's capped viewport height, not the entire scrollable content.
@@ -528,6 +526,13 @@ fn highlighted(text: &str) -> Option<(String, Option<std::ops::Range<usize>>)> {
 fn wrapped_rows(text: Option<&str>, width: usize, cap: usize) -> usize {
     let Some(text) = text.filter(|text| !text.is_empty()) else { return 0 };
     let width = width.max(1);
+    // A row fits at most `width` four-byte scalars, plus a newline.
+    // Fewer than `cap` rows cannot hold this many bytes: the last row
+    // has no newline separator.
+    let bytes_per_row = width.saturating_mul(4).saturating_add(1);
+    if text.len() >= bytes_per_row.saturating_mul(cap.saturating_sub(1)) {
+        return cap;
+    }
     let mut rows = 0;
     for line in text.split('\n') {
         let next = line.chars().count().div_ceil(width).max(1);
@@ -537,4 +542,45 @@ fn wrapped_rows(text: Option<&str>, width: usize, cap: usize) -> usize {
         rows += next;
     }
     rows
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+
+    #[test]
+    fn capped_row_bound_preserves_utf8_and_trailing_empty_lines() {
+        let below = format!("{}\n{}", "🙂".repeat(5), "🙂".repeat(5));
+        assert_eq!(wrapped_rows(Some(&below), 5, 3), 2);
+        assert_eq!(wrapped_rows(Some(&format!("{below}\n")), 5, 3), 3);
+        assert_eq!(wrapped_rows(Some(&format!("{below}x")), 5, 3), 3);
+        assert_eq!(wrapped_rows(Some(&"x".repeat(65_000)), 88, 12), 12);
+        assert_eq!(wrapped_rows(Some("not empty"), usize::MAX, 13), 1);
+        assert_eq!(wrapped_rows(Some("hello"), 0, 0), 0);
+        assert_eq!(wrapped_rows(Some(""), 0, 1), 0);
+    }
+
+    #[test]
+    fn gutter_digits_count_empty_lines_and_decimal_boundaries() {
+        let mut shown = Shown {
+            title: String::new(),
+            label: "Code",
+            filetype: None,
+            code: None,
+            text: None,
+            highlighted: None,
+            failed: false,
+            completed: true,
+            status: String::new(),
+        };
+        assert_eq!(shown.digits(), 1);
+        for (lines, digits) in [(1, 1), (9, 1), (10, 2), (99, 2), (100, 3), (1000, 4), (10_000, 5)] {
+            shown.code = Some("\r\n".repeat(lines - 1));
+            shown.highlighted = Some(("{}".into(), None));
+            assert_eq!(shown.digits(), digits);
+            shown.highlighted = Some(("\n".repeat(lines), None));
+            let more = if matches!(lines, 9 | 99) { digits + 1 } else { digits };
+            assert_eq!(shown.digits(), more);
+        }
+    }
 }

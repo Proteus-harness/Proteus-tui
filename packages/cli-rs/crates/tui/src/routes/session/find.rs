@@ -286,7 +286,7 @@ pub fn paint_inline_spans(
 }
 
 fn paint_ranges<'a, T: Clone>(
-    spans: Vec<T>,
+    mut spans: Vec<T>,
     ranges: &[FindRange],
     first_occurrence: usize,
     current: Option<usize>,
@@ -296,11 +296,6 @@ fn paint_ranges<'a, T: Clone>(
     if ranges.is_empty() {
         return spans;
     }
-    // find_ranges produces ordered, non-overlapping matches. Keep the original indices
-    // across span boundaries, and keep accepting hand-built lists in caller order.
-    let ordered = ranges.is_sorted_by_key(|range| range.start);
-    let mut remaining = ranges.iter().enumerate().peekable();
-    let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
     let paint = |piece: &mut T, index| {
         let style = &mut text(piece).style;
         if current == Some(first_occurrence + index) {
@@ -310,6 +305,53 @@ fn paint_ranges<'a, T: Clone>(
             style.bg = Some(theme.find.background.r#match);
         }
     };
+    let slice = |span: &T, content: &Cow<'a, str>, range: std::ops::Range<usize>| {
+        let mut piece = span.clone();
+        text(&mut piece).content = match content {
+            Cow::Borrowed(source) => Cow::Borrowed(&source[range]),
+            Cow::Owned(source) => Cow::Owned(source[range].to_owned()),
+        };
+        piece
+    };
+    if let [span] = spans.as_mut_slice() {
+        if let [range] = ranges
+            && range.start == 0
+        {
+            let len = text(span).content.len();
+            if len != 0 && range.end >= len {
+                paint(span, 0);
+                return spans;
+            }
+        }
+        // Do the exact-sizing pass only when nearby matches share boundaries.
+        // Separated hits already need roughly two pieces per match.
+        if ranges.len() >= 16
+            && ranges[..ranges.len().min(16)].windows(2).any(|pair| pair[0].end == pair[1].start)
+            && let Some(pieces) = single_span_pieces(ranges, text(span).content.len())
+        {
+            let content = std::mem::take(&mut text(span).content);
+            let mut out = Vec::with_capacity(pieces);
+            let mut start = 0;
+            for (index, range) in ranges.iter().enumerate() {
+                if start < range.start {
+                    out.push(slice(span, &content, start..range.start));
+                }
+                let mut found = slice(span, &content, range.start..range.end);
+                paint(&mut found, index);
+                out.push(found);
+                start = range.end;
+            }
+            if start < content.len() {
+                out.push(slice(span, &content, start..content.len()));
+            }
+            return out;
+        }
+    }
+    // find_ranges produces ordered, non-overlapping matches. Keep the original indices
+    // across span boundaries, and keep accepting hand-built lists in caller order.
+    let ordered = ranges.is_sorted_by_key(|range| range.start);
+    let mut remaining = ranges.iter().enumerate().peekable();
+    let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
     let mut offset = 0usize;
     for mut span in spans {
         let start = offset;
@@ -331,34 +373,40 @@ fn paint_ranges<'a, T: Clone>(
         }
         // Clone only the style, link and inline metadata, never the whole source text per piece.
         let content = std::mem::take(&mut text(&mut span).content);
-        let slice = |from: usize, to: usize| {
-            let mut piece = span.clone();
-            let range = from - start..to - start;
-            text(&mut piece).content = match &content {
-                Cow::Borrowed(source) => Cow::Borrowed(&source[range]),
-                Cow::Owned(source) => Cow::Owned(source[range].to_owned()),
-            };
-            piece
-        };
+        let part = |from, to| slice(&span, &content, from - start..to - start);
         let mut pos = start;
         for (index, range) in covering {
             let cut_start = range.start.max(start);
             let cut_end = range.end.min(offset);
             if cut_start > pos {
-                out.push(slice(pos, cut_start));
+                out.push(part(pos, cut_start));
             }
             if cut_end > cut_start {
-                let mut piece = slice(cut_start, cut_end);
+                let mut piece = part(cut_start, cut_end);
                 paint(&mut piece, index);
                 out.push(piece);
             }
             pos = cut_end;
         }
         if pos < offset {
-            out.push(slice(pos, offset));
+            out.push(part(pos, offset));
         }
     }
     out
+}
+
+/// Ordered interior matches in a single span need one piece each plus the actual gaps.
+fn single_span_pieces(ranges: &[FindRange], len: usize) -> Option<usize> {
+    let mut pieces = ranges.len();
+    let mut end = 0;
+    for range in ranges {
+        if range.start < end || range.end <= range.start || range.end > len {
+            return None;
+        }
+        pieces += usize::from(end != range.start);
+        end = range.end;
+    }
+    Some(pieces + usize::from(end < len))
 }
 
 /// Visual row (0-based) from the top of a word-wrapped text widget showing `byte_offset`.
@@ -373,12 +421,31 @@ pub fn wrapped_row(text: &str, byte_offset: usize, width: u16) -> u32 {
     for line in text.split('\n') {
         let line_end = offset + line.len();
         if target <= line_end {
-            return row + wrapped_line_row(line, target - offset, max_width);
+            let target = target - offset;
+            if line.len() >= 512
+                && let Some(local) = wide_first_word_row(line, target, max_width)
+            {
+                return row + local;
+            }
+            return row + wrapped_line_row(line, target, max_width);
         }
         row += wrapped_line_count(line, max_width);
         offset = line_end + 1;
     }
     row
+}
+
+/// Resolve an offset inside the first unbroken printable ASCII word. It starts
+/// at column zero, and later text cannot affect the row of this byte.
+#[inline(never)]
+fn wide_first_word_row(line: &str, target: usize, width: usize) -> Option<u32> {
+    let through = target.min(line.len() - 1);
+    let bytes = &line.as_bytes()[..=through];
+    // Ordinary prose and a mixed-width token near the target can both
+    // decline without checking the full prefix.
+    let (rest, tail) = bytes.split_at(bytes.len().saturating_sub(128));
+    let plain = |chunk: &[u8]| chunk.iter().fold(true, |all, &byte| all & (b'!'..=b'~').contains(&byte));
+    (plain(tail) && rest.chunks(128).all(plain)).then(|| (through / width) as u32)
 }
 
 fn wrapped_line_count(line: &str, max_width: usize) -> u32 {
@@ -648,11 +715,42 @@ mod tests {
     }
 
     #[test]
+    fn locates_matches_in_wide_first_words_without_laying_out_the_suffix() {
+        let word = "a".repeat(4096);
+        let text = format!("before\n{word}終 here");
+        assert_eq!(wrapped_row(&text, 7, 64), 1);
+        assert_eq!(wrapped_row(&text, 7 + 63, 64), 1);
+        assert_eq!(wrapped_row(&text, 7 + 64, 64), 2);
+        assert_eq!(wrapped_row(&text, 7 + 3333, 64), 53);
+        assert_eq!(wrapped_row(&word, word.len(), 64), 63);
+        assert_eq!(wrapped_row(&text, 7 + word.len() + 1, 64), 65);
+
+        let continued = format!("tag {}끝", "a".repeat(4096));
+        assert_eq!(wrapped_row(&continued, 4, 64), 1);
+        assert_eq!(wrapped_row(&continued, 4 + 1024, 64), 17);
+    }
+
+    #[test]
     fn finds_the_wrapped_row_that_shows_an_offset() {
         let text = "alpha beta gamma\nsecond";
         assert_eq!(wrapped_row(text, text.find("beta").unwrap(), 11), 0);
         assert_eq!(wrapped_row(text, text.find("gamma").unwrap(), 11), 1);
         assert_eq!(wrapped_row(text, text.find("second").unwrap(), 11), 2);
+    }
+
+    #[test]
+    fn paint_dense_single_span_preserves_pieces_and_link_styles() {
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let source = format!("{} αα", "α".repeat(20));
+        let url = "https://example.test/";
+        let ranges = find_ranges(&source, find_pattern("α").as_ref());
+        let spans = paint_spans(vec![Span::raw(source.as_str()).link(url)], &ranges, 5, Some(25), &theme);
+        assert_eq!(spans.iter().map(|s| s.content.as_ref()).collect::<String>(), source);
+        assert_eq!(spans.len(), 23);
+        assert_eq!(spans.capacity(), spans.len());
+        assert!(spans.iter().all(|span| span.link.as_deref() == Some(url)));
+        assert_eq!(spans[20].style.bg, None);
+        assert_eq!(spans[21].style.bg, Some(theme.find.background.current));
     }
 
     #[test]

@@ -340,53 +340,54 @@ pub fn pane(input: &Pane<'_>, tree: &Tree, cx: &mut v2::View<'_>) -> v2::Node {
     .gap(1)
     .layout(Layout::default().height(Width::Cells(1)).shrink(false).margin(Edges { bottom: 1, ..Edges::default() }));
 
-    let rows: Vec<v2::ListItem> = flatten(tree, Some(input.expanded))
-        .into_iter()
-        .map(|row| {
-            let selected = row.file.is_some() && row.file == input.selected;
-            let reviewed = row.file.is_some_and(|file| (input.reviewed)(file));
-            let foreground = match () {
-                _ if row.kind == Kind::Directory => "text.muted",
-                _ if selected => "text.action.primary.selected",
-                _ if reviewed => "text.muted",
-                _ => "text.base",
-            };
-            let marker = match row.kind {
-                Kind::File => "≡ ",
-                Kind::Directory if input.expanded.contains(&row.id) => "▼ ",
-                Kind::Directory => "▶ ",
-            };
-            let depth = (row.depth as i64).min(((content_width - 3) / 2).max(0)).max(0);
-            let indent = "│ ".repeat(depth as usize);
-            let name_width = content_width - width(&indent) - width(marker);
-            let name = match row.kind {
-                Kind::Directory => truncate_directory_chain(&row.name, name_width),
-                Kind::File => crate::dialogs::open::truncate_file_path(&row.name, name_width),
-            };
-            let item = row.file.and_then(|file| input.files.get(file));
-            let (status, status_color) = match item.map(|item| item.status) {
-                None => ("", "text.muted"),
-                Some(_) if reviewed => ("✓", "text.muted"),
-                Some(Status::Modified) => ("M", "text.muted"),
-                Some(Status::Added) => ("A", "diff.text.added"),
-                Some(Status::Deleted) => ("D", "diff.text.removed"),
-                Some(Status::Unknown) => ("?", "text.muted"),
-            };
-            let line = Line {
-                indent,
-                marker,
-                name,
-                selected,
-                foreground,
-                status,
-                status_color,
-                faint: input.faint,
-                rail: input.rail,
-            };
-            let id = row_id(&row);
-            v2::ListItem::new(cx.memo(id.clone(), line.clone(), |_| row_node(id, &line, surface)), 1)
-        })
-        .collect();
+    // Count first so the large widget items can be allocated at their final size,
+    // then build them without staging a second list of full names.
+    let (_, count) = follow_mark(tree, input.expanded, None);
+    let mut rows = Vec::with_capacity(count);
+    let indent_width = width("│ ");
+    let [file, open, closed] = ["≡ ", "▼ ", "▶ "].map(|marker| (marker, width(marker)));
+    visit(tree, Some(input.expanded), |id, depth, node, names| {
+        let selected = node.file.is_some() && node.file == input.selected;
+        let reviewed = node.file.is_some_and(|file| (input.reviewed)(file));
+        let foreground = match () {
+            _ if node.kind == Kind::Directory => "text.muted",
+            _ if selected => "text.action.primary.selected",
+            _ if reviewed => "text.muted",
+            _ => "text.base",
+        };
+        let (marker, marker_width) = match node.kind {
+            Kind::File => file,
+            Kind::Directory if input.expanded.contains(&id) => open,
+            Kind::Directory => closed,
+        };
+        let depth = (depth as i64).min(((content_width - 3) / 2).max(0)).max(0);
+        let indent = "│ ".repeat(depth as usize);
+        let name_width = content_width - depth * indent_width - marker_width;
+        let name = row_label(node.kind, names, name_width);
+        let item = node.file.and_then(|file| input.files.get(file));
+        let (status, status_color) = match item.map(|item| item.status) {
+            None => ("", "text.muted"),
+            Some(_) if reviewed => ("✓", "text.muted"),
+            Some(Status::Modified) => ("M", "text.muted"),
+            Some(Status::Added) => ("A", "diff.text.added"),
+            Some(Status::Deleted) => ("D", "diff.text.removed"),
+            Some(Status::Unknown) => ("?", "text.muted"),
+        };
+        let line = Line {
+            indent,
+            marker,
+            name,
+            selected,
+            foreground,
+            status,
+            status_color,
+            faint: input.faint,
+            rail: input.rail,
+        };
+        let id = node_id(id);
+        rows.push(v2::ListItem::new(cx.memo(id.clone(), line.clone(), |_| row_node(id, &line, surface)), 1));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
     // A windowed list, as the cards are: only the rows near the view are built, so 1,000 files stay within what the
     // host builds for one tree at once.
     let scroll = v2::Node::list(rows).with_id(super::TREE).layout(Layout::default().grow().min_height(Width::Cells(0)));
@@ -421,6 +422,21 @@ pub fn pane(input: &Pane<'_>, tree: &Tree, cx: &mut v2::View<'_>) -> v2::Node {
     )
 }
 
+fn row_label(kind: Kind, names: &[&str], width: i64) -> String {
+    let joined;
+    let name = match names {
+        [name] => *name,
+        _ => {
+            joined = names.join("/");
+            &joined
+        }
+    };
+    match kind {
+        Kind::Directory => truncate_directory_chain(name, width),
+        Kind::File => crate::dialogs::open::truncate_file_path(name, width),
+    }
+}
+
 fn row_node(id: String, line: &Line, surface: &'static str) -> v2::Node {
     let name = Span { bold: line.selected, ..Span::new(line.name.clone()) };
     v2::Node::row(vec![
@@ -451,6 +467,29 @@ mod tests {
     fn sibling_subtrees_keep_their_own_files_and_duplicate_file_order() {
         let tree = build(["/z//src/b", "a/src/b", "a/src/a", "a/src/b", "a/src", "///"]);
         assert_eq!(ordered_files(&flatten(&tree, None)), [2, 1, 3, 4, 0]);
+    }
+
+    #[test]
+    fn direct_tree_labels_match_flattened_labels() {
+        let tree = build([
+            "/nested//entirely/compacted/🧭/control.rs",
+            "desktop/one/e\u{301}.rs",
+            "desktop/two/برنامه.rs",
+            "desktop/two/really_long_program_name.rs",
+            "C:\\repo\\a-long-filename.rs",
+        ]);
+        let flat = flatten(&tree, None);
+        for width in [-1, 0, 1, 2, 7, 20, 40, 1_000] {
+            let direct = project(&tree, None, |_, _, node, names| Some(row_label(node.kind, names, width)));
+            let expected: Vec<_> = flat
+                .iter()
+                .map(|row| match row.kind {
+                    Kind::Directory => truncate_directory_chain(&row.name, width),
+                    Kind::File => crate::dialogs::open::truncate_file_path(&row.name, width),
+                })
+                .collect();
+            assert_eq!(direct, expected);
+        }
     }
 
     #[test]

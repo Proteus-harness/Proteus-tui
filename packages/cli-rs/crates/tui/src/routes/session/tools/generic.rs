@@ -7,6 +7,7 @@ use crate::prelude::*;
 use crate::routes::session::messages::list::{Context, RowEvent};
 use opencode_ui::tool_info::{ToolInput, ToolKind};
 use serde_json::Value;
+use std::borrow::Cow;
 
 const COMPACT_BYTES: usize = 768;
 
@@ -39,18 +40,31 @@ fn fits_compact(value: &Value, left: &mut usize) -> bool {
 }
 
 /// Avoid formatting huge arrays or nested JSON in a collapsed transcript.
-fn compact(value: &Value) -> String {
+fn compact<'a>(value: &Value, bytes: &'a mut [u8; COMPACT_BYTES]) -> Cow<'a, str> {
     let mut left = COMPACT_BYTES;
     if !fits_compact(value, &mut left) {
-        return "…".to_owned();
+        return Cow::Borrowed("…");
     }
-    let mut bytes = [0; COMPACT_BYTES];
     let mut out = std::io::Cursor::new(bytes.as_mut_slice());
     if serde_json::to_writer(&mut out, value).is_err() {
-        return "…".to_string();
+        return Cow::Borrowed("…");
     }
     let len = out.position() as usize;
-    String::from_utf8_lossy(&bytes[..len]).into_owned()
+    String::from_utf8_lossy(&bytes[..len])
+}
+
+fn printable_prefix(text: &str, bytes: usize) -> bool {
+    text.as_bytes()[..text.len().min(bytes)].iter().all(|byte| (b' '..=b'~').contains(byte))
+}
+
+/// Only call after proving that the bytes through the first overflow are printable ASCII.
+fn push_ascii_preview(out: &mut String, text: &str, width: usize) {
+    if text.len() <= width {
+        out.push_str(text);
+    } else {
+        out.push_str(&text[..width - 1]);
+        out.push('…');
+    }
 }
 
 /// Session IDs come first so the user can tell otherwise identical polls
@@ -62,22 +76,45 @@ fn summary(name: &str, input: ToolInput<'_>, hide_code: bool) -> String {
         .iter()
         .map(|(key, value)| (key.as_str(), value))
         .filter(|(key, _)| *key != "session_id" && (!hide_code || *key != "code"));
-    let mut args = Vec::new();
-    for (key, value) in session.into_iter().chain(fields) {
-        if value.is_null() || value.as_str() == Some("") {
-            continue;
+    let mut out = String::new();
+    for (index, (key, value)) in session
+        .into_iter()
+        .chain(fields)
+        .filter(|(_, value)| !value.is_null() && value.as_str() != Some(""))
+        .take(17)
+        .enumerate()
+    {
+        if index == 0 {
+            let estimated = key.len().min(80) + value.as_str().map_or(8, |text| text.len().min(180));
+            out.reserve(name.len() + estimated + 4);
+            out.push_str(name);
+            out.push_str(" [");
+        } else {
+            out.push_str(", ");
         }
-        if args.len() >= 16 {
-            args.push("…".to_owned());
+        if index == 16 {
+            out.push('…');
             break;
         }
-        let value = match value {
-            Value::String(text) if !text.chars().take(192).any(char::is_control) => one_line(text, 180),
-            _ => compact(value),
+        if printable_prefix(key, 81) {
+            push_ascii_preview(&mut out, key, 80);
+        } else {
+            out.push_str(&one_line(key, 80));
+        }
+        out.push('=');
+        match value {
+            // The first 192 printable bytes are also the first 192 characters.
+            Value::String(text) if printable_prefix(text, 192) => push_ascii_preview(&mut out, text, 180),
+            Value::String(text) if !text.chars().take(192).any(char::is_control) => out.push_str(&one_line(text, 180)),
+            _ => out.push_str(&compact(value, &mut [0; COMPACT_BYTES])),
         };
-        args.push(format!("{}={}", one_line(key, 80), value));
     }
-    if args.is_empty() { name.into() } else { format!("{name} [{}]", args.join(", ")) }
+    if out.is_empty() {
+        name.to_owned()
+    } else {
+        out.push(']');
+        out
+    }
 }
 
 fn fallback(props: &Props<'_>) -> Inline {
@@ -221,8 +258,29 @@ mod tests {
         ];
         for value in cases {
             let full = serde_json::to_string(&value).unwrap();
-            assert_eq!(compact(&value), if full.len() <= 768 { full.as_str() } else { "…" });
+            assert_eq!(compact(&value, &mut [0; COMPACT_BYTES]), if full.len() <= 768 { full.as_str() } else { "…" });
         }
+    }
+
+    #[test]
+    fn clipped_ascii_captions_preserve_controls_unicode_and_the_budget() {
+        let ascii = "A".repeat(192);
+        let fields = IndexMap::from([
+            ("k".repeat(90), json!(format!("{ascii}\nnot inspected"))),
+            ("unicode".into(), json!(format!("{}🙂", "Ж".repeat(181)))),
+            ("control".into(), json!(format!("{}\n", &ascii[..191]))),
+        ]);
+        let rendered = summary("x", ToolInput::map(&fields), false);
+        assert_eq!(
+            rendered,
+            format!(
+                "x [{}…={}…, unicode={}…, control=\"{}\\n\"]",
+                "k".repeat(79),
+                "A".repeat(179),
+                "Ж".repeat(179),
+                &ascii[..191]
+            )
+        );
     }
 
     #[test]

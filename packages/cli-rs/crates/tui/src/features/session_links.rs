@@ -164,9 +164,12 @@ fn link_spans(
     }
     let may_link = |span: &InlineSpan| {
         let text = span.span.content.as_ref();
+        if span.span.link.is_some() {
+            return false;
+        }
         // Like the web app, a code span links only when it is exactly a session ID, so a command such as
         // `opencode --session ses_…` stays copyable.
-        span.span.link.is_none() && text.contains("ses_") && (!span.code || parse(strip_ticks(text)).is_some())
+        if span.code { code_session_reference(text) } else { text.contains("ses_") }
     };
     let Some(first) = spans.iter().position(&may_link) else { return spans };
     let url = cx.syntax.merge(["markup.link.url"]);
@@ -322,6 +325,17 @@ pub fn parse_id(text: &str) -> Option<&str> {
         .then_some(trimmed)
 }
 
+/// Code spans cannot include another word beside the session reference. Reject the wrong length
+/// before searching, including long commands with a session ID near their end.
+fn code_session_reference(text: &str) -> bool {
+    if text.len() < ID_LEN {
+        return false;
+    }
+    let text = strip_ticks(text);
+    const PREFIXED_ID_LEN: usize = PREFIX.len() + ID_LEN;
+    matches!(text.len(), ID_LEN | PREFIXED_ID_LEN) && parse(text).is_some()
+}
+
 /// A code span's text without its backticks and the space beside them (`/^`+\s?|\s?`+$/g`).
 fn strip_ticks(text: &str) -> &str {
     let text = match text.trim_start_matches('`') {
@@ -389,6 +403,28 @@ mod tests {
             ("hello", None),
         ] {
             assert_eq!(parse_id(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn only_standalone_code_references_are_linkable() {
+        for source in [
+            KNOWN.to_owned(),
+            format!("@session:{KNOWN}"),
+            format!("` {KNOWN} `"),
+            format!("``\u{2003}@session:{KNOWN}\u{2003}``"),
+        ] {
+            assert!(code_session_reference(&source), "{source:?}");
+        }
+        for source in [
+            format!("cmd {KNOWN}"),
+            format!("{} {KNOWN}", "arg ".repeat(20_000)),
+            format!("`{KNOWN} tail{}`", "arg ".repeat(20_000)),
+            format!("@session:{KNOWN}/"),
+            format!("`  {KNOWN}  `"),
+            format!("{}文", &KNOWN[..KNOWN.len() - 3]),
+        ] {
+            assert!(!code_session_reference(&source), "{source:?}");
         }
     }
 

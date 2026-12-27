@@ -42,17 +42,15 @@ impl<'a> Visible<'a> {
         };
         let mut errors = items.iter().filter_map(|item| {
             let item = item.as_object()?;
-            let start = item
-                .get("range")
-                .and_then(Value::as_object)
-                .and_then(|range| range.get("start"))
-                .and_then(Value::as_object)?;
-            let finite = |key: &str| start.get(key).and_then(opencode_ui::tool_info::finite_number);
-            let message = item.get("message").and_then(Value::as_str)?;
-            let error = item.get("severity").and_then(Value::as_f64) == Some(1.0);
-            if !error || message.is_empty() {
+            let range = item.get("range").and_then(Value::as_object)?;
+            // Warnings and hints do not contribute rows. Once a range is present,
+            // classify severity before walking its start or looking up a message.
+            if item.get("severity").and_then(Value::as_f64) != Some(1.0) {
                 return None;
             }
+            let start = range.get("start").and_then(Value::as_object)?;
+            let finite = |key: &str| start.get(key).and_then(opencode_ui::tool_info::finite_number);
+            let message = item.get("message").and_then(Value::as_str).filter(|message| !message.is_empty())?;
             Some((finite("line")?, finite("character")?, message))
         });
         Self(std::array::from_fn(|_| errors.next()))
@@ -99,6 +97,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn warning_runs_and_incomplete_rows_do_not_hide_later_errors() {
+        let range = json!({ "start": { "line": 3.25, "character": -0.0 } });
+        let mut rows = vec![json!({ "severity": 2, "message": "ordinary warning", "range": range }); 512];
+        rows.extend([
+            json!({ "severity": 1, "message": "missing range" }),
+            json!({ "severity": "1", "message": "wrong severity type", "range": range }),
+            json!({ "severity": 1.0, "message": "first", "range": range }),
+            json!({ "severity": 1, "message": "", "range": range }),
+            json!({ "severity": 1, "message": "missing start", "range": {} }),
+            json!({ "severity": 1, "message": "second", "range": range }),
+        ]);
+        let payload = json!({ "/p/a.rs": rows });
+        let parsed = parse(Some(&payload), "/p/a.rs");
+        assert_eq!(parsed.iter().map(|row| row.message.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!((parsed[0].line, parsed[0].character.to_bits()), (3.25, (-0.0_f64).to_bits()));
+    }
 
     #[test]
     fn only_the_first_three_errors_of_the_file_show() {

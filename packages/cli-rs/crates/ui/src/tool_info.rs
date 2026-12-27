@@ -128,11 +128,70 @@ pub fn execute_call_summary(call: &ExecuteCall) -> String {
 
 /// `tool [key=value …]`: a call by its name and the primitive entries of its input, on one line.
 pub fn call_summary<'a>(tool: &str, input: impl IntoIterator<Item = (&'a String, &'a Value)>) -> String {
-    let args = crate::locale::single_line(&primitive_input_summary(input, &[]));
-    if args.is_empty() {
+    let mut entries =
+        input.into_iter().filter(|(_, value)| matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)));
+    let Some((key, value)) = entries.next() else {
         return tool.to_owned();
+    };
+    // Collapse whitespace while writing the displayed arguments, rather than
+    // owning every field, the joined argument list, and its one-line copy.
+    let mut summary = String::with_capacity(tool.len() + key.len() + 4);
+    summary.push_str(tool);
+    summary.push_str(" [");
+    append_inline_primitive(&mut summary, key, value);
+    for (key, value) in entries {
+        summary.push_str(", ");
+        append_inline_primitive(&mut summary, key, value);
     }
-    format!("{tool} {args}")
+    summary.push(']');
+    summary.into_boxed_str().into_string()
+}
+
+fn append_inline_primitive(summary: &mut String, key: &str, value: &Value) {
+    append_inline_words(summary, key);
+    summary.push('=');
+    match value {
+        Value::String(value) => append_inline_words(summary, value),
+        Value::Bool(value) => summary.push_str(if *value { "true" } else { "false" }),
+        _ => summary.push_str(&js_string(value)),
+    }
+}
+
+fn append_inline_words(summary: &mut String, fragment: &str) {
+    if fragment.starts_with(char::is_whitespace) && !summary.ends_with(' ') {
+        summary.push(' ');
+    }
+    let mut words = fragment.split_whitespace();
+    if let Some(first) = words.next() {
+        summary.push_str(first);
+        for word in words {
+            summary.push(' ');
+            summary.push_str(word);
+        }
+        // The following delimiter still belongs to the same argument line.
+        if fragment.ends_with(char::is_whitespace) {
+            summary.push(' ');
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_summary_tests {
+    use super::*;
+
+    #[test]
+    fn arguments_keep_spaces_before_delimiters_but_not_twice_after_them() {
+        for (input, expect) in [
+            (
+                serde_json::json!({" key\u{2003}": "\t one\r\n two \u{85}", "next": false}),
+                "tool [ key = one two , next=false]",
+            ),
+            (serde_json::json!({" ": "  ", "  next": "\u{2003}"}), "tool [ = , next= ]"),
+            (serde_json::json!({"ignore": {"key": 3}, "list": [1], "null": null}), "tool"),
+        ] {
+            assert_eq!(call_summary("tool", input.as_object().unwrap()), expect);
+        }
+    }
 }
 
 pub fn web_search_provider_name(provider: &Value) -> String {

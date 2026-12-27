@@ -393,23 +393,38 @@ fn append_tail(buffer: &mut String, page: &str, limit: usize) -> bool {
         return false;
     }
     if buffer.is_empty() {
-        let tail = text_boundary::tail(page, limit);
+        let tail = output_tail(page, limit);
         buffer.push_str(tail);
         return tail.len() != page.len();
     }
     let page_units = if page.is_ascii() { page.len() } else { page.encode_utf16().count() };
     let Some(left) = limit.checked_sub(page_units) else {
         buffer.clear();
-        buffer.push_str(text_boundary::tail(page, limit));
+        buffer.push_str(output_tail(page, limit));
         return true;
     };
-    let old = text_boundary::tail(buffer, left);
+    let old = output_tail(buffer, left);
     let drop = buffer.len() - old.len();
     if drop != 0 {
         buffer.drain(..drop);
     }
     buffer.push_str(page);
     drop != 0
+}
+
+/// An ASCII suffix uses one byte per unit. The prefix does not have to be ASCII.
+fn output_tail(text: &str, limit: usize) -> &str {
+    if limit >= 512 && text.len() > limit {
+        let start = text.len() - limit;
+        let suffix = &text.as_bytes()[start..];
+        // Reject multilingual logs ending in non-ASCII without scanning the whole suffix.
+        let (head, tail) = suffix.split_at(suffix.len() - 64);
+        if tail.is_ascii() && head.is_ascii() {
+            // The first ASCII byte cannot be inside a UTF-8 scalar.
+            return &text[start..];
+        }
+    }
+    text_boundary::tail(text, limit)
 }
 
 async fn load(
@@ -444,4 +459,32 @@ async fn load(
         .await?
         .data;
     Ok(Loaded { info, start, page })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_suffix_can_start_just_after_a_multibyte_prefix_or_cross_a_page() {
+        let tail = "x".repeat(512);
+        let page = format!("🦀{tail}");
+        assert_eq!(output_tail(&page, 512), tail);
+        let mut buffer = page;
+        assert!(append_tail(&mut buffer, "ok", 514));
+        assert_eq!(buffer, tail + "ok");
+    }
+
+    #[test]
+    fn output_pages_preserve_utf16_cuts_and_raw_escape_fragments() {
+        let before = format!("{}末\x1b[", "é🐱e\u{301}".repeat(650));
+        let page = format!("31m{}🐱", "warning\r\n".repeat(47));
+        for limit in [0, 1, 2, 255, 256, 511, 512, 513, 1024, 4096] {
+            let joined = format!("{before}{page}");
+            let want = text_boundary::tail(&joined, limit);
+            let mut buffer = before.clone();
+            assert_eq!(append_tail(&mut buffer, &page, limit), want.len() != joined.len());
+            assert_eq!(buffer, want);
+        }
+    }
 }

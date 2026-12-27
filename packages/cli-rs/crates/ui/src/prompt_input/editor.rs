@@ -207,52 +207,51 @@ pub fn realign_mentions(
     aligned
 }
 
-/// Pairs mentions with occurrences in order: the most pairs, then the least total distance from the old offsets
-/// (`assignMentions`). Retain the chosen branch for each cell, not its score: only two columns need scores.
+/// Pair in order, maximizing the number of pairs before minimizing offset distance.
 fn assign(mut items: Vec<(usize, &Mention)>, candidates: &[Candidate]) -> Vec<(usize, Candidate)> {
-    #[derive(Clone, Copy)]
-    enum Choice {
-        Pair,
-        SkipItem,
-        SkipCandidate,
+    let shorter = items.len().min(candidates.len());
+    if shorter == 0 {
+        return Vec::new();
+    }
+    items.sort_by(|left, right| left.1.start.cmp(&right.1.start).then(left.0.cmp(&right.0)));
+    let extra = items.len().abs_diff(candidates.len());
+    if extra == 0 {
+        // The only maximum matching pairs the two equal-sized lists in order.
+        return items.into_iter().zip(candidates).map(|((index, _), occurrence)| (index, *occurrence)).collect();
     }
 
-    items.sort_by(|left, right| left.1.start.cmp(&right.1.start).then(left.0.cmp(&right.0)));
-    let height = items.len();
-    let at = |item: usize, candidate: usize| candidate * height + item;
-    let mut choices = vec![Choice::Pair; height * candidates.len()];
-    let mut right = vec![(0usize, 0u64); height + 1];
-    let mut current = right.clone();
-    let better =
-        |next: (usize, u64), best: (usize, u64)| if next.0 != best.0 { next.0 > best.0 } else { next.1 < best.1 };
-    for (candidate, occurrence) in candidates.iter().enumerate().rev() {
-        for item in (0..height).rev() {
-            let (pairs, distance) = right[item + 1];
-            let mut best = (pairs + 1, distance + u64::from(occurrence.offset.abs_diff(items[item].1.start)));
-            let mut choice = Choice::Pair;
-            // TS's tie order: match first, then skip the item, then skip the candidate.
-            for (other, score) in [(Choice::SkipItem, current[item + 1]), (Choice::SkipCandidate, right[item])] {
-                if better(score, best) {
-                    best = score;
-                    choice = other;
-                }
+    // Every maximum matching must pair all of the shorter list. The longer
+    // index is its paired index plus the number of skips, which bounds the DP.
+    let indices = |short, skipped| {
+        let long = short + skipped;
+        if items.len() < candidates.len() { (short, long) } else { (long, short) }
+    };
+    let at = |short, skipped| skipped * shorter + short;
+    let mut paired = vec![true; (extra + 1) * shorter];
+    let mut costs = vec![0u64; shorter + 1];
+    for skipped in (0..=extra).rev() {
+        for short in (0..shorter).rev() {
+            let (item, candidate) = indices(short, skipped);
+            let distance = items[item].1.start.abs_diff(candidates[candidate].offset);
+            let pair = costs[short + 1] + u64::from(distance);
+            // The right column's cost skips the longer item. As before, pairing wins ties.
+            if skipped == extra || pair <= costs[short] {
+                costs[short] = pair;
+            } else {
+                paired[at(short, skipped)] = false;
             }
-            current[item] = best;
-            choices[at(item, candidate)] = choice;
         }
-        std::mem::swap(&mut current, &mut right);
     }
-    let mut pairs = Vec::new();
-    let (mut item, mut candidate) = (0, 0);
-    while item < height && candidate < candidates.len() {
-        match choices[at(item, candidate)] {
-            Choice::Pair => {
-                pairs.push((items[item].0, candidates[candidate]));
-                (item, candidate) = (item + 1, candidate + 1);
-            }
-            Choice::SkipItem => item += 1,
-            Choice::SkipCandidate => candidate += 1,
+    drop(costs);
+
+    let mut pairs = Vec::with_capacity(shorter);
+    let mut skipped = 0;
+    for short in 0..shorter {
+        while !paired[at(short, skipped)] {
+            skipped += 1;
         }
+        let (item, candidate) = indices(short, skipped);
+        pairs.push((items[item].0, candidates[candidate]));
     }
     pairs
 }
@@ -316,6 +315,18 @@ mod tests {
         assert_eq!(lower, [None, None, at(0, 5, "abcde")]);
         // Blocked occurrences reserve their byte ranges without converting offsets.
         assert_eq!(calls.take(), [0, 5]);
+    }
+
+    #[test]
+    fn repeated_mentions_preserve_order_nearest_offsets_and_pair_first_ties() {
+        let mention = |start| Some(Mention { start, end: start + 2, text: "@a".to_owned() });
+        let align = |text, mentions: &[Option<Mention>]| realign_mentions(text, mentions, |at| at as u32);
+        // Equal counts pair in old-offset order, then go back to input order.
+        assert_eq!(align("@a  @a", &[mention(18), mention(0)]), [mention(4), mention(0)]);
+        // With surplus occurrences, keep the earliest equally good one.
+        assert_eq!(align("@a  @a  @a", &[mention(2), mention(6)]), [mention(0), mention(4)]);
+        // With surplus mentions, keep the earlier input on equal old offsets.
+        assert_eq!(align("@a  @a", &[mention(2), mention(2), mention(6)]), [mention(0), mention(4), None]);
     }
 
     #[test]
