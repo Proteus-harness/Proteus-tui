@@ -159,20 +159,44 @@ fn message_prompt(message: &SessionMessageInfo) -> Option<Prompt> {
 
 fn owned_message_prompt(message: SessionMessageInfo) -> Option<Prompt> {
     let SessionMessageInfo::User(user) = message else { return None };
-    let title = if user.text.contains('\n') {
-        // A page is already owned. Change only ASCII bytes so the one-line
-        // title can use the same buffer without copying the prompt text.
-        let mut bytes = user.text.into_bytes();
-        for byte in &mut bytes {
-            if *byte == b'\n' {
-                *byte = b' ';
-            }
+    Some((user.id.0, owned_prompt_title(user.text), user.time.created))
+}
+
+fn owned_prompt_title(mut text: String) -> String {
+    // Small prompts are cheaper to handle on the original path. Only large,
+    // sparsely broken prompts repay checking for the last line break first.
+    if text.len() >= 512 && replace_sparse_line_breaks(&mut text) {
+        return text;
+    }
+    if !text.contains('\n') {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    for byte in &mut bytes {
+        if *byte == b'\n' {
+            *byte = b' ';
         }
-        String::from_utf8(bytes).expect("replacing ASCII preserves UTF-8")
-    } else {
-        user.text
-    };
-    Some((user.id.0, title, user.time.created))
+    }
+    String::from_utf8(bytes).expect("replacing ASCII preserves UTF-8")
+}
+
+#[inline(never)]
+fn replace_sparse_line_breaks(text: &mut String) -> bool {
+    let mut breaks = memchr::memchr_iter(b'\n', text.as_bytes());
+    let Some(first) = breaks.next() else { return true };
+    let second = breaks.next();
+    // If there are more than two breaks, leave the original text untouched
+    // for the dense pass. This probe stops at the third break.
+    if second.is_some() && breaks.next().is_some() {
+        return false;
+    }
+    // These ASCII character boundaries and same-size replacements retain the
+    // original buffer without validating the rest of the prompt again.
+    text.replace_range(first..first + 1, " ");
+    if let Some(second) = second {
+        text.replace_range(second..second + 1, " ");
+    }
+    true
 }
 
 fn pending_prompts(items: &[SessionInboxInfo]) -> Vec<Prompt> {
@@ -194,4 +218,35 @@ fn prompt_title(id: &SessionMessageID, text: &str, created: f64) -> Prompt {
 /// before AM/PM.
 pub(crate) fn time(created: f64) -> String {
     Zone::Local.at(created as i64).map(|date| date.short_time()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod owned_prompt_title_tests {
+    use super::owned_prompt_title;
+
+    #[test]
+    fn sparse_and_dense_line_breaks_keep_the_owned_text_buffer() {
+        for text in [
+            "",
+            "status",
+            "\n",
+            "a\nb",
+            "📦\r\nКэш не готов",
+            "\n東京\n",
+            "a\nβ\n\n\u{2028}d",
+            "long\rwithout the line-feed",
+        ] {
+            for pad in ["".to_owned(), " prefix \u{2028}🧭".repeat(100)] {
+                let mut owned = format!("{pad}{text}{pad}");
+                let expected = owned.replace('\n', " ");
+                owned.reserve(64);
+                let original = owned.as_ptr();
+                let capacity = owned.capacity();
+                let title = owned_prompt_title(owned);
+                assert_eq!(title, expected);
+                assert_eq!(title.as_ptr(), original);
+                assert_eq!(title.capacity(), capacity);
+            }
+        }
+    }
 }

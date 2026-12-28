@@ -516,18 +516,33 @@ fn created(message: &SessionMessageInfo) -> f64 {
 }
 
 fn usage_columns(steps: &[Step]) -> (usize, usize, usize, usize) {
-    let mut buf = [0; TOKEN_NUMBER_BYTES];
-    steps.iter().fold(
-        ("Step".len(), "New".len(), "Cached".len(), "Total".len()),
-        |(step, new, cached, total), entry| {
-            (
-                step.max(entry.finish.chars().count()),
-                new.max(locale_in(entry.new_tokens, &mut buf).len()),
-                cached.max(locale_in(entry.cached, &mut buf).len()),
-                total.max(locale_in(entry.total, &mut buf).len()),
-            )
-        },
-    )
+    let headers = ("Step".len(), "New".len(), "Cached".len(), "Total".len());
+    if steps.is_empty() {
+        return headers;
+    }
+
+    let mut step = headers.0;
+    // Only the most negative and most positive value can set a column width.
+    // Starting at zero also handles NaN (formatted as zero) without a special case.
+    let mut limits = [(0.0f64, 0.0f64); 3];
+    for entry in steps {
+        step = step.max(entry.finish.chars().count());
+        for ((low, high), value) in limits.iter_mut().zip([entry.new_tokens, entry.cached, entry.total]) {
+            *low = low.min(value);
+            *high = high.max(value);
+        }
+    }
+    let [new, cached, total] = limits.map(|(low, high)| {
+        let positive = number_width(high);
+        if low == 0.0 { positive } else { positive.max(number_width(low)) }
+    });
+    (step, new.max(headers.1), cached.max(headers.2), total.max(headers.3))
+}
+
+fn number_width(value: f64) -> usize {
+    let rounded = value.round() as i64;
+    let digits = 1 + rounded.unsigned_abs().checked_ilog10().unwrap_or(0) as usize;
+    digits + (digits - 1) / 3 + usize::from(rounded < 0)
 }
 
 // Nineteen decimal digits, six separators and the sign of i64::MIN.
@@ -561,4 +576,26 @@ fn locale_in(value: f64, buf: &mut [u8; TOKEN_NUMBER_BYTES]) -> &str {
 
 pub fn locale(value: f64) -> String {
     locale_in(value, &mut [0; TOKEN_NUMBER_BYTES]).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_column_widths_include_rounding_grouping_and_signs() {
+        let row = |new_tokens, cached, total| Step {
+            finish: "tool-call".into(),
+            tools: Vec::new(),
+            new_tokens,
+            cached,
+            total,
+            reuse_drop: None,
+        };
+        assert_eq!(usage_columns(&[row(-9_999.5, f64::NAN, f64::NEG_INFINITY)]), (9, 7, 6, 26));
+        assert_eq!(
+            usage_columns(&[row(99_999.0, 999_999.0, f64::INFINITY), row(-9_999.5, -999_999.5, 0.0)]),
+            (9, 7, 10, 25)
+        );
+    }
 }

@@ -11,7 +11,16 @@ pub fn abbreviate_home(input: &str, home: &str) -> String {
         return input.to_owned();
     }
     let flavor = Flavor::of(home);
-    let relative = flavor.relative(home, input);
+    let known = if flavor == Flavor::Posix && input.starts_with('/') {
+        match posix_relation(input, home) {
+            Some(PosixRelation::Child(child)) => Some(child),
+            Some(PosixRelation::Outside) => return input.to_owned(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let relative = known.map_or_else(|| Cow::Owned(flavor.relative(home, input)), Cow::Borrowed);
     if relative.is_empty() {
         return "~".to_owned();
     }
@@ -20,35 +29,52 @@ pub fn abbreviate_home(input: &str, home: &str) -> String {
     }
     let mut out = String::with_capacity(relative.len() + 2);
     out.push_str("~/");
-    for (index, part) in relative.split(flavor.sep()).enumerate() {
-        if index > 0 {
-            out.push('/');
+    if flavor == Flavor::Posix {
+        out.push_str(&relative);
+    } else {
+        for (index, part) in relative.split(flavor.sep()).enumerate() {
+            if index > 0 {
+                out.push('/');
+            }
+            out.push_str(part);
         }
-        out.push_str(part);
     }
     out
 }
 
-/// Common transcript/tool paths need no resolution when they are already relative to an absolute
-/// POSIX directory, or are spelled as a child of it. Leave normalization and other path flavors
-/// to the regular formatter.
-fn posix_child<'a>(input: &'a str, base: &str) -> Option<&'a str> {
+#[derive(Debug, PartialEq, Eq)]
+enum PosixRelation<'a> {
+    Child(&'a str),
+    Outside,
+}
+
+/// Recognize display-only POSIX relations without assembling a relative path.
+/// Unsettled separators and dot segments still use the normal formatter.
+fn posix_relation<'a>(input: &'a str, base: &str) -> Option<PosixRelation<'a>> {
     fn clean(path: &str) -> bool {
-        path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        path.is_empty() || path.split('/').all(|part| !matches!(part, "" | "." | ".."))
     }
 
-    let segments = base.strip_prefix('/')?.trim_end_matches('/');
-    let child = if input.starts_with('/') {
-        let suffix = input.strip_prefix(base.trim_end_matches('/'))?;
-        if suffix.is_empty() { suffix } else { suffix.strip_prefix('/')? }
-    } else {
-        input
-    };
-    if !segments.is_empty() && !clean(segments) {
+    let base = base.strip_prefix('/')?.trim_end_matches('/');
+    if !clean(base) {
         return None;
     }
-    let child = child.trim_end_matches('/');
-    if child.is_empty() { Some(".") } else { clean(child).then_some(child) }
+    let child = if let Some(input) = input.strip_prefix('/') {
+        let input = input.trim_end_matches('/');
+        if base.is_empty() {
+            input
+        } else if let Some(child) = input
+            .strip_prefix(base)
+            .and_then(|suffix| if suffix.is_empty() { Some(suffix) } else { suffix.strip_prefix('/') })
+        {
+            child
+        } else {
+            return clean(input).then_some(PosixRelation::Outside);
+        }
+    } else {
+        input.trim_end_matches('/')
+    };
+    clean(child).then_some(PosixRelation::Child(child))
 }
 
 /// `formatPath`: `input` relative to `base` when inside it (`.` for `base` itself), else abbreviated with `home`
@@ -65,8 +91,18 @@ pub fn format_path(input: &str, base: &str, home: Option<&str>, forward_slashes:
         if Flavor::of(input) == Flavor::Windows {
             return slashes(input.to_owned());
         }
-        if let Some(child) = posix_child(input, base) {
-            return if forward_slashes { child.replace('\\', "/") } else { child.to_owned() };
+        match posix_relation(input, base) {
+            Some(PosixRelation::Child(child)) => {
+                let child = if child.is_empty() { "." } else { child };
+                return if forward_slashes { child.replace('\\', "/") } else { child.to_owned() };
+            }
+            Some(PosixRelation::Outside) => {
+                return slashes(
+                    home.filter(|home| !home.is_empty())
+                        .map_or_else(|| input.to_owned(), |home| abbreviate_home(input, home)),
+                );
+            }
+            None => {}
         }
     }
     let absolute =
@@ -104,6 +140,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outside_posix_labels_keep_home_prefix_and_unsettled_paths() {
+        assert_eq!(posix_relation("/worktree/file", "/work"), Some(PosixRelation::Outside));
+        assert_eq!(posix_relation("/worktree/../work/file", "/work"), None);
+        assert_eq!(format_path("/worktree/../work/file", "/work", None, false), "file");
+        assert_eq!(format_path("/var//data/", "/work", None, false), "/var//data/");
+        assert_eq!(format_path("/home/lena/repos/x.rs", "/work", Some("/home/lena"), false), "~/repos/x.rs");
+        assert_eq!(abbreviate_home("/home/lena/projects/文/", "/home/lena/"), "~/projects/文");
+        assert_eq!(abbreviate_home("relative/path", "/home/lena/"), "~/relative/path");
+    }
+
+    #[test]
     fn canonical_posix_children_are_returned_without_lexical_resolution() {
         for (input, base, expected) in [
             ("src/я.rs", "/work", Some("src/я.rs")),
@@ -121,7 +168,12 @@ mod tests {
             ("out", "/work/../work", None),
             ("out", "relative/base", None),
         ] {
-            assert_eq!(posix_child(input, base), expected, "{input:?} from {base:?}");
+            let short = match posix_relation(input, base) {
+                Some(PosixRelation::Child("")) => Some("."),
+                Some(PosixRelation::Child(child)) => Some(child),
+                _ => None,
+            };
+            assert_eq!(short, expected, "{input:?} from {base:?}");
         }
     }
 }

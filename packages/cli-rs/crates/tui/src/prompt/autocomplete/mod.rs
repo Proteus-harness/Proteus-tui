@@ -1343,16 +1343,39 @@ fn directory_items(
     width: usize,
 ) -> Vec<Item> {
     let exact = parse::directory_exact(query, search).map(|value| (value, search.directory.clone()));
-    let root = output.location.directory.0.clone();
-    let listed = output
-        .data
-        .into_iter()
-        .filter(|entry| entry.r#type == FileSystemEntryType::Directory)
-        .map(|entry| parse::resolve(Flavor::NATIVE, &root, &entry.path.0))
-        .filter(|absolute| parse::directory_matches(parse::basename(Flavor::NATIVE, absolute), &search.query))
-        .map(|absolute| {
-            let value = parse::directory_value(&format!("{}/", parse::basename(Flavor::NATIVE, &absolute)), search);
-            (value, absolute)
+    let root = output.location.directory.0;
+    let posix = Flavor::NATIVE == Flavor::Posix && root.starts_with('/');
+    let normalized_root = OnceCell::new();
+    let value = |name: &str| parse::directory_value(&format!("{name}/"), search);
+    let listed =
+        output.data.into_iter().filter(|entry| entry.r#type == FileSystemEntryType::Directory).filter_map(|entry| {
+            let path = entry.path.0;
+            if posix && let Some(name) = preserved_posix_leaf(&path) {
+                if !parse::directory_matches(name, &search.query) {
+                    return None;
+                }
+                let value = value(name);
+                let relative = path.strip_prefix('/').unwrap_or(&path);
+                if relative.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                    return Some((value, parse::resolve(Flavor::Posix, &root, &path)));
+                }
+                if path.starts_with('/') {
+                    return Some((value, path.into_boxed_str().into_string()));
+                }
+                let parent = normalized_root.get_or_init(|| Flavor::Posix.resolve(&[&root]));
+                let slash = parent != "/";
+                let mut absolute = String::with_capacity(parent.len() + usize::from(slash) + path.len());
+                absolute.push_str(parent);
+                if slash {
+                    absolute.push('/');
+                }
+                absolute.push_str(&path);
+                return Some((value, absolute));
+            }
+            let absolute = parse::resolve(Flavor::NATIVE, &root, &path);
+            let name = parse::basename(Flavor::NATIVE, &absolute);
+            let value = parse::directory_matches(name, &search.query).then(|| value(name))?;
+            Some((value, absolute))
         });
     exact
         .into_iter()
@@ -1365,6 +1388,12 @@ fn directory_items(
             ..Item::new(truncate_middle(&value, width), Action::Directory(value))
         })
         .collect()
+}
+
+/// The last real POSIX segment survives lexical resolution regardless of earlier segments.
+fn preserved_posix_leaf(path: &str) -> Option<&str> {
+    let leaf = path.trim_end_matches('/').rsplit('/').next()?;
+    (!matches!(leaf, "" | "." | "..")).then_some(leaf)
 }
 
 fn recent_items(tui: &Tui, prompt: &Inner, width: usize) -> Vec<Item> {
@@ -1396,6 +1425,34 @@ fn home() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_items_keep_normalized_paths_and_hidden_entries() {
+        let root = "/repo//work/../src/";
+        let search = DirectorySearch { directory: root.into(), prefix: "packages/".into(), query: String::new() };
+        let response = serde_json::from_value(serde_json::json!({
+            "location": { "directory": root },
+            "data": [
+                {"type": "directory", "path": "packages/Tui" },
+                {"type": "directory", "path": "packages/../cli" },
+                {"type": "directory", "path": "/workspace/alpha" },
+                {"type": "directory", "path": "packages/.git" },
+                {"type": "file", "path": "packages/Cargo.toml" }
+            ]
+        }))
+        .unwrap();
+        let items = directory_items("", &search, response, 80);
+        let names: Vec<_> = items.iter().map(|item| (item.display.as_str(), item.absolute.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("packages/Tui/", Some("/repo/src/packages/Tui")),
+                ("packages/cli/", Some("/repo/src/cli")),
+                ("packages/alpha/", Some("/workspace/alpha")),
+            ]
+        );
+    }
 
     #[test]
     fn recents_only_return_the_requested_project_in_stable_time_order() {

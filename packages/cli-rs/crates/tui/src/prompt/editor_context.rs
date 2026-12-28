@@ -991,27 +991,30 @@ pub mod zed {
     }
 
     fn selected_ranges(text: &str, ranges: &[(usize, usize)]) -> Vec<Range> {
+        let beginning = Position { line: 1, character: 1 };
+        if let &[(start, end)] = ranges {
+            let (start, end) = (char_end(text, start), char_end(text, end));
+            let start_position = advance_position::<true>(beginning, &text[..start]);
+            let selected = &text[start..end];
+            let end_position = advance_position::<true>(start_position, selected);
+            return vec![Range {
+                text: selected.to_owned(),
+                selection: Span { start: start_position, end: end_position },
+            }];
+        }
+
         let boundaries: Vec<_> =
             ranges.iter().flat_map(|&(start, end)| [char_end(text, start), char_end(text, end)]).collect();
         // The ranges are ordered by start, but nested ends may be interleaved.
         // Visit endpoints in byte order and then return selections in their original order.
         let mut ordered: Vec<_> = (0..boundaries.len()).collect();
         ordered.sort_unstable_by_key(|&index| boundaries[index]);
-        let beginning = Position { line: 1, character: 1 };
         let mut at = 0;
         let mut position = beginning;
         let mut positions = vec![beginning; boundaries.len()];
         for index in ordered {
             let end = boundaries[index];
-            let between = &text[at..end];
-            let lines = between.matches('\n').count();
-            if lines == 0 {
-                position.character += between.encode_utf16().count() as i64;
-            } else {
-                position.line += lines as i64;
-                let last = between.rsplit('\n').next().unwrap_or_default();
-                position.character = last.encode_utf16().count() as i64 + 1;
-            }
+            position = advance_position::<false>(position, &text[at..end]);
             at = end;
             positions[index] = position;
         }
@@ -1023,6 +1026,32 @@ pub mod zed {
                 selection: Span { start: points[0], end: points[1] },
             })
             .collect()
+    }
+
+    // A single range can cross a large prefix. Count its delimiters in bulk and compute
+    // UTF-16 columns from scalar lengths without producing the intermediate code units.
+    #[inline(always)]
+    fn advance_position<const BULK: bool>(mut position: Position, text: &str) -> Position {
+        let lines = if BULK && text.len() >= 128 {
+            memchr::memchr_iter(b'\n', text.as_bytes()).count()
+        } else {
+            text.matches('\n').count()
+        };
+        let count_columns = |tail: &str| {
+            if BULK && tail.len() >= 128 {
+                if tail.is_ascii() { tail.len() } else { tail.chars().map(char::len_utf16).sum() }
+            } else {
+                tail.encode_utf16().count()
+            }
+        };
+        if lines == 0 {
+            position.character += count_columns(text) as i64;
+        } else {
+            position.line += lines as i64;
+            let last = text.rsplit('\n').next().unwrap_or_default();
+            position.character = count_columns(last) as i64 + 1;
+        }
+        position
     }
 
     #[cfg(test)]
@@ -1041,6 +1070,23 @@ pub mod zed {
         assert_eq!(saved_ranges(&file, text.len() as u64, &ranges), Some(selected_ranges(&text, &ranges)));
         std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(&[0xF0, 0x9F]).unwrap();
         assert_eq!(saved_ranges(&file, text.len() as u64 + 2, &ranges), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_single_editor_range_keeps_rounded_offsets_and_columns() {
+        let text = "a\n".repeat(129) + &"x".repeat(170) + "é🙂\r\n끝";
+        let cut = 129 * 2 + 170;
+        let overs = [(cut + 1, cut + 4)];
+        let single = selected_ranges(&text, &overs);
+        assert_eq!(single, selected_ranges(&text, &[overs[0], overs[0]])[..1]);
+        assert_eq!(single[0].text, "🙂");
+        assert_eq!(single[0].selection.start, Position { line: 130, character: 172 });
+        assert_eq!(single[0].selection.end, Position { line: 130, character: 174 });
+        let cursor = selected_ranges(&text, &[(usize::MAX, usize::MAX)]);
+        assert!(cursor[0].text.is_empty());
+        assert_eq!(cursor[0].selection.start, Position { line: 131, character: 2 });
+        assert_eq!(cursor[0].selection.start, cursor[0].selection.end);
     }
 
     #[cfg(test)]

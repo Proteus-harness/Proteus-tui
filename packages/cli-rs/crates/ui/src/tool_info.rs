@@ -158,6 +158,11 @@ fn append_inline_primitive(summary: &mut String, key: &str, value: &Value) {
 }
 
 fn append_inline_words(summary: &mut String, fragment: &str) {
+    if fragment.len() >= 48 && already_inline_words(fragment) {
+        let fragment = if summary.ends_with(' ') { fragment.strip_prefix(' ').unwrap_or(fragment) } else { fragment };
+        append_inline_chunks(summary, fragment);
+        return;
+    }
     if fragment.starts_with(char::is_whitespace) && !summary.ends_with(' ') {
         summary.push(' ');
     }
@@ -175,9 +180,82 @@ fn append_inline_words(summary: &mut String, fragment: &str) {
     }
 }
 
+/// Copy each fitting prefix together, but grow at the same word/space boundary
+/// as the scalar writer. One oversized append can otherwise double the buffer
+/// when the next field or the closing bracket is added.
+fn append_inline_chunks(summary: &mut String, mut fragment: &str) {
+    loop {
+        let available = summary.capacity() - summary.len();
+        let Some(&next) = fragment.as_bytes().get(available) else { break };
+        let boundary = if next == b' ' { available } else { fragment[..available].rfind(' ').map_or(0, |at| at + 1) };
+        let (fitting, rest) = fragment.split_at(boundary);
+        summary.push_str(fitting);
+        let grow = if rest.starts_with(' ') { 1 } else { rest.find(' ').unwrap_or(rest.len()) };
+        summary.push_str(&rest[..grow]);
+        fragment = &rest[grow..];
+    }
+    summary.push_str(fragment);
+}
+
+/// Printable ASCII has only one whitespace byte. If no two spaces are
+/// adjacent, the fragment is already in the shape of a caption.
+fn already_inline_words(fragment: &str) -> bool {
+    let Some((&first, right)) = fragment.as_bytes().split_first() else { return true };
+    if !(b' '..=b'~').contains(&first) {
+        return false;
+    }
+    let left = &fragment.as_bytes()[..right.len()];
+    let clean = |left: &[u8], right: &[u8]| {
+        left.iter().zip(right).fold(true, |ok, (&a, &b)| ok & (b' '..=b'~').contains(&b) & !((a == b' ') & (b == b' ')))
+    };
+    // A non-ASCII suffix or trailing blanks should decline early too.
+    let tail = left.len().saturating_sub(32);
+    clean(&left[tail..], &right[tail..])
+        && left[..tail].chunks(64).zip(right[..tail].chunks(64)).all(|(a, b)| clean(a, b))
+}
+
 #[cfg(test)]
 mod call_summary_tests {
     use super::*;
+
+    #[test]
+    fn copying_normalized_words_preserves_the_scalar_growth_boundaries() {
+        let words = " a b cc ddddd xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yy z ".repeat(8).replace("  ", " ");
+        let long_word = "long-argument".repeat(70);
+        for prefix in ["=tag", "already separated ", ""] {
+            for capacity in [0, 1, 4, 7, 8, 11, 16, 31, 32, 63, 64, 65, 511] {
+                for fragment in [&words[..], &long_word, " a valid single-spaced caption that already fits the row "] {
+                    let mut expected = String::with_capacity(capacity);
+                    expected.push_str(prefix);
+                    let mut actual = expected.clone();
+                    actual.reserve_exact(expected.capacity() - actual.len());
+                    let mut words = fragment.split_whitespace();
+                    if fragment.starts_with(' ') && !expected.ends_with(' ') {
+                        expected.push(' ');
+                    }
+                    if let Some(first) = words.next() {
+                        expected.push_str(first);
+                        for word in words {
+                            expected.push(' ');
+                            expected.push_str(word);
+                        }
+                        if fragment.ends_with(' ') {
+                            expected.push(' ');
+                        }
+                    }
+                    append_inline_words(&mut actual, fragment);
+                    assert_eq!(actual, expected);
+                    assert_eq!(actual.capacity(), expected.capacity());
+                }
+            }
+        }
+
+        let prefix = "x".repeat(63);
+        let suffix = "y".repeat(96);
+        assert!(!already_inline_words(&format!("{prefix}  {suffix}")));
+        assert!(!already_inline_words(&format!("{prefix}é{suffix}")));
+        assert!(!already_inline_words(&format!("{prefix}\t{suffix}")));
+    }
 
     #[test]
     fn arguments_keep_spaces_before_delimiters_but_not_twice_after_them() {

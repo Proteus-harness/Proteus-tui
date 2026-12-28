@@ -285,11 +285,21 @@ impl Workspaces {
         // Equal lengths previously chose the last matching root. Keep that tie-break and stop at the first match.
         let mut deepest_first: Vec<_> = (0..roots.len()).collect();
         deepest_first.sort_unstable_by_key(|&index| std::cmp::Reverse((roots[index].directory.0.len(), index)));
-        let deepest = |location: &str| {
+        let mut canonical_roots = None;
+        let mut deepest = |location: &str| {
+            // Only the picker's display grouping uses this shortcut. If either side needs path resolution,
+            // keep the existing platform-specific rule (including aliases to the same directory).
+            if Flavor::NATIVE == Flavor::Posix
+                && *canonical_roots.get_or_insert_with(|| roots.iter().all(|root| picker_absolute(&root.directory.0)))
+                && picker_absolute(location)
+            {
+                return deepest_first.iter().copied().find(|&index| picker_prefix(&roots[index].directory.0, location));
+            }
             deepest_first.iter().copied().find(|&index| contains(&roots[index].directory.0, location))
         };
         let project = &self.props.project_id;
-        let mut list: Vec<_> = roots.iter().enumerate().map(|(index, root)| (root.directory.0.clone(), index)).collect();
+        let mut list: Vec<_> =
+            roots.iter().enumerate().map(|(index, root)| (root.directory.0.clone(), index)).collect();
         tui.data.read(|store| {
             let mut seen: HashSet<&str> = roots.iter().map(|root| root.directory.0.as_str()).collect();
             // Only the directory matters, and the final list has its own order.
@@ -725,6 +735,17 @@ fn actions(weak: &Weak<Workspaces>, session: bool) -> Vec<SelectAction<Selection
     actions
 }
 
+/// A POSIX absolute spelling with no aliasing components to resolve.
+fn picker_absolute(path: &str) -> bool {
+    path.strip_prefix('/')
+        .is_some_and(|rest| rest.is_empty() || rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+/// Both paths have passed the canonical test, so containment is a whole-component prefix.
+fn picker_prefix(root: &str, path: &str) -> bool {
+    root == "/" || path.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
 pub(crate) fn contains(root: &str, directory: &str) -> bool {
     contains_in(Flavor::NATIVE, root, directory)
 }
@@ -737,6 +758,22 @@ fn contains_in(flavor: Flavor, root: &str, directory: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Flavor, contains, contains_in};
+
+    #[test]
+    fn canonical_picker_paths_keep_whole_components() {
+        use super::{picker_absolute, picker_prefix};
+
+        let paths = ["/", "/source", "/source2", "/source/src", "/source/.dot", "/source/..name", "/source/文", "/src"];
+        for root in paths {
+            for path in paths {
+                assert!(picker_absolute(root) && picker_absolute(path));
+                assert_eq!(picker_prefix(root, path), contains_in(Flavor::Posix, root, path));
+            }
+        }
+        for alias in ["", "source", "//source", "/source/", "/source//src", "/source/./src", "/source/../src"] {
+            assert!(!picker_absolute(alias), "{alias:?}");
+        }
+    }
 
     #[test]
     fn contains_follows_path_relative() {

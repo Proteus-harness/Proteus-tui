@@ -368,6 +368,8 @@ pub struct MarkdownParser {
     doc: native::Doc,
 }
 
+const INLINE_SOURCE_BYTES: usize = 512;
+
 impl MarkdownParser {
     /// Creates a parser bound to `app`'s native context.
     pub fn new(app: &App) -> opentui::Result<Self> {
@@ -406,31 +408,14 @@ impl MarkdownParser {
         let Ok(blocks) = self.doc.parse(source) else {
             return ParsedMarkdown::default();
         };
-        // The native count and indices are u32. Keep one record per block, in preorder.
-        #[derive(Clone, Copy, Default)]
-        struct Position {
-            top: u32,
-            rows: u32,
-            row: u32, // Next row on a table; assigned ordinal on a row.
-        }
-        let mut positions = vec![Position::default(); blocks.len()];
-        let mut top = 0;
-        for (slot, block) in blocks.iter().enumerate() {
-            if block.parent_index == u32::MAX {
-                positions[slot].top = top;
-                top += 1;
-            } else if let Some(parent) = positions.get_mut(block.parent_index as usize) {
-                if u32::from(block.kind) == sys::OT_MD_TABLE_ROW {
-                    parent.rows += 1;
-                }
-                positions[slot].top = parent.top;
-            }
-        }
+        // Root-only documents have their displayed block positions in the native order already.
+        let mut positions = Vec::new();
         let mut shown = Vec::new();
-        for block in &blocks {
+        let mut inline_source_buffer = [0; INLINE_SOURCE_BYTES];
+        for (slot, block) in blocks.iter().enumerate() {
             let index = block.index as usize;
-            let top_index = positions.get(index).map_or(0, |position| position.top as usize);
             let kind = u32::from(block.kind);
+            let top_index = top_at(&mut positions, &blocks, slot, index, block.parent_index, kind);
             match kind {
                 sys::OT_MD_TABLE_ROW => {
                     if let Some(parent) = positions.get_mut(block.parent_index as usize) {
@@ -442,7 +427,7 @@ impl MarkdownParser {
                 sys::OT_MD_PARAGRAPH | sys::OT_MD_HEADING | sys::OT_MD_TABLE_CELL => {
                     let table_cell = kind == sys::OT_MD_TABLE_CELL;
                     let Some(spans) = self.doc.read_leaf_spans(block.index, conceal) else { continue };
-                    let inline_source = self.doc.read_source(block.index).unwrap_or_default();
+                    let inline_source = self.doc.read_source(block, &mut inline_source_buffer).unwrap_or_default();
                     let cx = InlineContext { source: &inline_source, conceal, syntax, table_cell };
                     let spans = match &renderers.math {
                         Some(math) => math_spans(math, spans, &cx),
@@ -498,6 +483,51 @@ impl MarkdownParser {
         }
         ParsedMarkdown { blocks: shown }
     }
+}
+
+// The native count and indices are u32.
+#[derive(Clone, Copy, Default)]
+struct Position {
+    top: u32,
+    rows: u32,
+    row: u32, // Next row on a table; assigned ordinal on a row.
+}
+
+fn top_at(
+    positions: &mut Vec<Position>,
+    blocks: &[sys::ot_markdown_block],
+    slot: usize,
+    index: usize,
+    parent: u32,
+    kind: u32,
+) -> usize {
+    if positions.is_empty() {
+        if slot == index && parent == u32::MAX && !matches!(kind, sys::OT_MD_TABLE_ROW | sys::OT_MD_TABLE_CELL) {
+            return slot;
+        }
+        // A descendant (or a noncanonical index) needs the full map. The root prefix
+        // has already used the same indices and did not use table row counts.
+        *positions = index_positions(blocks);
+    }
+    positions.get(index).map_or(0, |position| position.top as usize)
+}
+
+#[cold]
+fn index_positions(blocks: &[sys::ot_markdown_block]) -> Vec<Position> {
+    let mut positions = vec![Position::default(); blocks.len()];
+    let mut top = 0;
+    for (slot, block) in blocks.iter().enumerate() {
+        if block.parent_index == u32::MAX {
+            positions[slot].top = top;
+            top += 1;
+        } else if let Some(parent) = positions.get_mut(block.parent_index as usize) {
+            if u32::from(block.kind) == sys::OT_MD_TABLE_ROW {
+                parent.rows += 1;
+            }
+            positions[slot].top = parent.top;
+        }
+    }
+    positions
 }
 
 /// Rewrites untagged code blocks (plain fenced blocks with empty info string and indented code
@@ -581,6 +611,41 @@ fn plain_fence_insert_offset(slice: &str) -> Option<usize> {
     Some(offset + indent + count)
 }
 
+#[cfg(test)]
+mod rewrite_code_tests {
+    use super::*;
+
+    #[test]
+    fn tagged_indented_code_preserves_crlf_and_ticks_crossing_a_group() {
+        let body = format!("{}{} suffix\r\n\n", "x".repeat(127), "\x60".repeat(9));
+        let fence = "\x60".repeat(10);
+        for prefix in ["", "> "] {
+            let indent = format!("{prefix}    ");
+            let source = body.split_inclusive('\n').map(|line| format!("{indent}{line}")).collect::<String>();
+            let parsed = ParsedMarkdown {
+                blocks: vec![ShownBlock::Code {
+                    top_index: 0,
+                    language: None,
+                    has_info: false,
+                    kind: CodeBlockKind::Code,
+                    source_range: indent.len()..source.len(),
+                    text: body.clone(),
+                }],
+            };
+            let displayed_body = body.split_inclusive('\n').map(|line| format!("{prefix}{line}")).collect::<String>();
+            let expected = format!("{prefix}{fence}tag\n{displayed_body}{prefix}{fence}\n");
+            assert_eq!(tag_untagged_code_blocks(&source, &parsed, "tag"), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_final_line_without_newline_stays_before_the_closing_fence() {
+        let mut out = String::new();
+        write_fenced_indented(&mut out, "    alpha", 0, &(4..9), "alpha", "tag");
+        assert_eq!(out, "\x60\x60\x60tag\nalpha\n\x60\x60\x60");
+    }
+}
+
 /// Rewrites an indented code block at `range` (whose line starts at `line_start`) into a tagged
 /// fenced code block carrying the exact same `code` bytes and container prefix.
 fn write_fenced_indented(
@@ -600,12 +665,18 @@ fn write_fenced_indented(
     let container_prefix = strip_code_indent(raw_prefix);
     let mut max_ticks = 0usize;
     let mut run = 0usize;
-    for byte in code.bytes() {
-        if byte == b'`' {
-            run += 1;
-            max_ticks = max_ticks.max(run);
-        } else {
+    for group in code.as_bytes().chunks(128) {
+        if group.len() == 128 && !group.contains(&b'`') {
             run = 0;
+            continue;
+        }
+        for &byte in group {
+            if byte == b'`' {
+                run += 1;
+                max_ticks = max_ticks.max(run);
+            } else {
+                run = 0;
+            }
         }
     }
     let fence: String = std::iter::repeat_n('`', (max_ticks + 1).max(3)).collect();
@@ -614,10 +685,16 @@ fn write_fenced_indented(
     out.push_str(tag);
     out.push('\n');
     let body = code.strip_suffix('\n').unwrap_or(code);
-    for line in body.split('\n') {
-        out.push_str(container_prefix);
-        out.push_str(line);
+    if container_prefix.is_empty() {
+        // A top-level indented block needs no per-line prefix after it becomes fenced.
+        out.push_str(body);
         out.push('\n');
+    } else {
+        for line in body.split('\n') {
+            out.push_str(container_prefix);
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out.push_str(container_prefix);
     out.push_str(&fence);
@@ -643,6 +720,8 @@ fn strip_code_indent(prefix: &str) -> &str {
 
 #[allow(unsafe_code)]
 mod native {
+    use std::borrow::Cow;
+
     use opentui::native::Context;
     use opentui::style::{Attributes, Color, Span, Style};
     use opentui::sys;
@@ -781,23 +860,39 @@ mod native {
             Some(spans)
         }
 
-        pub(super) fn read_source(&self, index: u32) -> opentui::Result<String> {
+        pub(super) fn read_source<'a>(
+            &self,
+            block: &sys::ot_markdown_block,
+            scratch: &'a mut [u8; super::INLINE_SOURCE_BYTES],
+        ) -> opentui::Result<Cow<'a, str>> {
             let ctx = self.context.as_raw();
-            let mut len = 0u32;
-            // SAFETY: null buffer with capacity 0 queries byte count.
-            check("ot_markdown_read_source", unsafe {
-                sys::ot_markdown_read_source(ctx, &self.handle, index, std::ptr::null_mut(), 0, &mut len)
-            })?;
+            let read = |bytes, capacity| {
+                let mut len = 0;
+                // SAFETY: either a writable slice of at least capacity bytes or null for a zero-size query.
+                let status =
+                    unsafe { sys::ot_markdown_read_source(ctx, &self.handle, block.index, bytes, capacity, &mut len) };
+                (status, len)
+            };
+            // A short native destination writes nothing. Use source offsets only to choose
+            // whether to try the bounded buffer, never as the inline hook's source bytes.
+            if block.source_end_byte.saturating_sub(block.source_start_byte) <= scratch.len() as u32 {
+                let (status, len) = read(scratch.as_mut_ptr(), scratch.len() as u32);
+                if status == sys::OT_OK
+                    && let Some(bytes) = scratch.get(..len as usize)
+                {
+                    return Ok(String::from_utf8_lossy(bytes));
+                }
+            }
+            let (status, len) = read(std::ptr::null_mut(), 0);
+            check("ot_markdown_read_source", status)?;
             if len == 0 {
-                return Ok(String::new());
+                return Ok(Cow::Borrowed(""));
             }
             let mut buf = vec![0u8; len as usize];
-            // SAFETY: `buf` has `len` writable bytes.
-            check("ot_markdown_read_source", unsafe {
-                sys::ot_markdown_read_source(ctx, &self.handle, index, buf.as_mut_ptr(), len, &mut len)
-            })?;
+            let (status, len) = read(buf.as_mut_ptr(), len);
+            check("ot_markdown_read_source", status)?;
             buf.truncate(len as usize);
-            Ok(source_text(buf))
+            Ok(Cow::Owned(source_text(buf)))
         }
 
         fn read_leaf(&mut self, index: u32) -> opentui::Result<()> {

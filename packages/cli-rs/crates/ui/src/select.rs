@@ -937,7 +937,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let grouped = if flatten {
             if filtered.is_empty() { Vec::new() } else { vec![("", (0..filtered.len()).collect())] }
         } else {
-            grouped_indices(filtered.iter().map(|option| option.category.as_deref().unwrap_or_default()))
+            grouped_indices(|| filtered.iter().map(|option| option.category.as_deref().unwrap_or_default()))
         };
         let mut flat = Vec::with_capacity(filtered.len());
         let (mut starts, mut tops) = (Vec::with_capacity(filtered.len() + 1), Vec::with_capacity(filtered.len()));
@@ -1790,15 +1790,41 @@ fn look<T>(option: &SelectOption<T>, flattened: bool) -> Look<'_, T> {
 }
 
 /// Groups nonflat result rows in first-category order and preserves each group's row order.
-fn grouped_indices<'a>(categories: impl Iterator<Item = &'a str>) -> Vec<(&'a str, Vec<usize>)> {
+fn grouped_indices<'a, I: Iterator<Item = &'a str>>(categories: impl Fn() -> I) -> Vec<(&'a str, Vec<usize>)> {
+    let rows = categories();
+    // Visible results can also alternate between categories. Give only the
+    // longer, normally clustered lists the extra last-group check.
+    if rows.size_hint().0 >= 40 {
+        let mut prefix = categories().take(12);
+        let mut last = prefix.next().unwrap_or_default();
+        let adjacent = prefix.filter(|&category| std::mem::replace(&mut last, category) == category).count();
+        if adjacent >= 8 {
+            return index_groups::<true, _>(rows);
+        }
+    }
+    index_groups::<false, _>(rows)
+}
+
+fn index_groups<'a, const ADJACENT: bool, I: Iterator<Item = &'a str>>(categories: I) -> Vec<(&'a str, Vec<usize>)> {
     const SCAN_GROUPS: usize = 32;
     let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
     let mut categories = categories.enumerate();
-    // Keep the common few-category dialog free of hash allocation and lookup.
+    let mut last = 0;
+    // Adjacent provider/model rows and dated sessions normally share a category.
+    // Reuse that position before the ordered scan or the hash lookup.
     for (index, category) in categories.by_ref() {
-        if let Some((_, members)) = groups.iter_mut().find(|(name, _)| *name == category) {
+        if ADJACENT
+            && let Some((name, members)) = groups.get_mut(last)
+            && *name == category
+        {
+            members.push(index);
+            continue;
+        }
+        if let Some((group, (_, members))) = groups.iter_mut().enumerate().find(|(_, (name, _))| *name == category) {
+            last = group;
             members.push(index);
         } else {
+            last = groups.len();
             groups.push((category, vec![index]));
             if groups.len() == SCAN_GROUPS {
                 break;
@@ -1808,11 +1834,13 @@ fn grouped_indices<'a>(categories: impl Iterator<Item = &'a str>) -> Vec<(&'a st
     let Some(first) = categories.next() else { return groups };
     let mut positions: HashMap<_, _> = groups.iter().enumerate().map(|(i, (name, _))| (*name, i)).collect();
     for (index, category) in std::iter::once(first).chain(categories) {
-        let group = *positions.entry(category).or_insert_with(|| {
-            groups.push((category, Vec::new()));
-            groups.len() - 1
-        });
-        groups[group].1.push(index);
+        if !ADJACENT || groups[last].0 != category {
+            last = *positions.entry(category).or_insert_with(|| {
+                groups.push((category, Vec::new()));
+                groups.len() - 1
+            });
+        }
+        groups[last].1.push(index);
     }
     groups
 }
@@ -1864,13 +1892,13 @@ mod row_reuse_tests {
 
 #[cfg(test)]
 mod group_tests {
-    use super::grouped_indices;
+    use super::{grouped_indices, index_groups};
 
     #[test]
     fn groups_keep_first_category_position_and_original_row_order() {
         let categories = ["B", "A", "", "A", "C", "D", "E", "F", "G", "H", "B", "", "I", "H"];
         assert_eq!(
-            grouped_indices(categories.into_iter()),
+            grouped_indices(|| categories.into_iter()),
             [
                 ("B", vec![0, 10]),
                 ("A", vec![1, 3]),
@@ -1884,14 +1912,44 @@ mod group_tests {
                 ("I", vec![12]),
             ]
         );
-        assert_eq!(grouped_indices(["A", "A", ""].into_iter()), [("A", vec![0, 1]), ("", vec![2])]);
-        assert!(grouped_indices(std::iter::empty()).is_empty());
+        assert_eq!(grouped_indices(|| ["A", "A", ""].into_iter()), [("A", vec![0, 1]), ("", vec![2])]);
+        assert!(grouped_indices(std::iter::empty).is_empty());
         let labels: Vec<_> = (0..64).map(|n| n.to_string()).collect();
-        let categories = labels.iter().chain(labels.iter().rev()).map(String::as_str);
+        let categories = || labels.iter().chain(labels.iter().rev()).map(String::as_str);
         assert_eq!(
             grouped_indices(categories),
             labels.iter().enumerate().map(|(i, label)| (label.as_str(), vec![i, 127 - i])).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn adjacent_groups_keep_first_heading_and_row_order_past_the_hash_threshold() {
+        let names: Vec<_> = (0..40).map(|i| format!("Provider {i:02}")).collect();
+        let repeated = names[3].clone();
+        let categories = || {
+            names.iter().flat_map(|name| std::iter::repeat_n(name.as_str(), 7)).chain([
+                repeated.as_str(),
+                repeated.as_str(),
+                names[38].as_str(),
+                "",
+                "",
+            ])
+        };
+        let groups = grouped_indices(categories);
+        assert_eq!(groups.len(), 41);
+        for (i, (category, rows)) in groups.iter().take(40).enumerate() {
+            assert!(std::ptr::eq(*category, names[i].as_str()));
+            let mut expected: Vec<_> = (i * 7..(i + 1) * 7).collect();
+            match i {
+                3 => expected.extend([280, 281]),
+                38 => expected.push(282),
+                _ => {}
+            }
+            assert_eq!(rows, &expected);
+        }
+        assert_eq!(groups[40], ("", vec![283, 284]));
+        assert_eq!(index_groups::<true, _>(categories()), groups);
+        assert_eq!(index_groups::<false, _>(categories()), groups);
     }
 }
 

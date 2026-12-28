@@ -169,14 +169,57 @@ fn next(prompt: &Rc<Inner>) {
                             finish(&prompt);
                         }
                         Ok(Some(RawContent::Text(data))) => {
-                            let text = decode_paste_bytes(&data);
-                            drop(data);
-                            paste_input_text(&prompt, text, Some(before));
+                            paste_input_text(&prompt, decode_clipboard_text(data), Some(before));
                         }
                         Ok(None) => finish(&prompt),
                     }
                 }),
             );
+        }
+    }
+}
+
+fn decode_clipboard_text(data: Vec<u8>) -> String {
+    // OpenTUI returns a right-sized clipboard buffer. Keep that storage for
+    // ordinary UTF-8, but leave BOM stripping and spare capacity on the old path.
+    if data.len() == data.capacity() && !data.starts_with("\u{feff}".as_bytes()) {
+        String::from_utf8_lossy_owned(data)
+    } else {
+        decode_paste_bytes(&data)
+    }
+}
+
+#[cfg(test)]
+mod clipboard_decode_tests {
+    use super::*;
+
+    #[test]
+    fn a_right_sized_clipboard_vector_becomes_the_paste_string() {
+        let text = "ordinary clipboard text with UTF-8: α, 🧭 and 文字".repeat(73);
+        let data = text.as_bytes().to_vec();
+        let original = data.as_ptr();
+        let decoded = decode_clipboard_text(data);
+        assert_eq!(decoded, text);
+        assert_eq!(decoded.as_ptr(), original);
+    }
+
+    #[test]
+    fn spare_capacity_bom_and_malformed_sequences_match_the_existing_decoder() {
+        for raw in [
+            b"".as_slice(),
+            b"small clipboard",
+            b"\xef\xbb\xbfleading BOM",
+            b"\xef\xbb\xbf\xef\xbb\xbftwo BOMs",
+            b"\xef\xbb\xbfa\xffb\xe6\x97\xef\xbb\xbf",
+            b"\x1b[31mone\r\ntwo\x1b[0m\n",
+        ] {
+            let expected = decode_paste_bytes(raw);
+            assert_eq!(decode_clipboard_text(raw.to_vec()), expected);
+            let mut spare = Vec::with_capacity(raw.len() + 1024);
+            spare.extend_from_slice(raw);
+            let decoded = decode_clipboard_text(spare);
+            assert_eq!(decoded, expected);
+            assert_eq!(decoded.capacity(), expected.capacity());
         }
     }
 }

@@ -30,6 +30,36 @@ use crate::prelude::*;
 const INTERRUPT_WINDOW: Duration = Duration::from_secs(5);
 const CLEAR_RETENTION_CHARS: usize = 20;
 
+fn keep_cleared_text(text: &str) -> bool {
+    let text = text.trim();
+    // Fewer scalars cannot occupy more than four bytes each.
+    text.len() > (CLEAR_RETENTION_CHARS - 1) * 4 || text.chars().count() >= CLEAR_RETENTION_CHARS
+}
+
+#[cfg(test)]
+mod clear_retention_tests {
+    use super::*;
+
+    #[test]
+    fn clear_retention_counts_trimmed_scalars_not_bytes_or_clusters() {
+        let short = "🧪".repeat(19);
+        assert_eq!(short.len(), 76);
+        assert!(!keep_cleared_text(&format!("\u{2003}\n{short}\u{85}\t")));
+        assert!(keep_cleared_text(&format!("{short}a")));
+        assert!(keep_cleared_text(&"🧪".repeat(20)));
+        assert!(!keep_cleared_text(&"é".repeat(19)));
+        assert!(keep_cleared_text(&"e\u{301}".repeat(10)));
+        assert!(!keep_cleared_text(" \u{2003}\n"));
+    }
+
+    #[test]
+    fn wide_clear_retention_still_trims_outer_but_not_internal_whitespace() {
+        let spaces = "\u{2003}\r ".repeat(1500);
+        assert!(!keep_cleared_text(&format!("{spaces}short{spaces}")));
+        assert!(keep_cleared_text(&format!("{spaces}a{spaces}b{spaces}")));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -745,7 +775,7 @@ impl Inner {
             .iter()
             .any(|key| prompt.get(*key).and_then(Value::as_array).is_some_and(|items| !items.is_empty()));
         let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
-        if text.trim().chars().count() >= CLEAR_RETENTION_CHARS || rich {
+        if rich || keep_cleared_text(text) {
             let server = super::media::prompt_server(tui.data.client().base_url());
             tui.prompt.history.append(&tui.app, prompt, server);
         }

@@ -46,12 +46,29 @@ pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
     // Intern directory segments while building. A sorted insertion still shifts a whole sibling suffix
     // when a wide tree's directories arrive in reverse order.
     let mut directories = HashMap::new();
+    let mut previous_directory: Option<(&str, usize, usize)> = None;
     for (file, path) in files.into_iter().enumerate() {
+        // Adjacent changed files often share the same directory. Reuse its
+        // already-interned node only if the rest is a single nonempty leaf.
+        if let Some((prefix, parent, depth)) = previous_directory
+            && let Some(rest) = path.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('/'))
+        {
+            let leaf = rest.trim_end_matches('/');
+            if !leaf.is_empty() && !leaf.contains('/') {
+                add(&mut tree, leaf, Some(parent), depth, Some(file));
+                continue;
+            }
+        }
         let mut parts = path.split('/').filter(|segment| !segment.is_empty()).enumerate().peekable();
         let mut parent = None;
         while let Some((depth, name)) = parts.next() {
             let leaf = parts.peek().is_none().then_some(file);
             let id = if leaf.is_some() {
+                if let Some(parent) = parent {
+                    // This nonempty final segment is preceded by an ASCII slash.
+                    let end = path.trim_end_matches('/').len() - name.len() - 1;
+                    previous_directory = Some((&path[..end], parent, depth));
+                }
                 add(&mut tree, name, parent, depth, leaf)
             } else {
                 *directories.entry((parent, name)).or_insert_with(|| add(&mut tree, name, parent, depth, None))
@@ -60,11 +77,22 @@ pub fn build<'a>(files: impl IntoIterator<Item = &'a str>) -> Tree {
         }
     }
     drop(directories);
-    let order = |tree: &Tree, ids: &mut Vec<usize>| ids.sort_by(|left, right| compare(tree, *left, *right));
-    let mut roots = std::mem::take(&mut tree.roots);
-    order(&tree, &mut roots);
-    tree.roots = roots;
+    let order = |tree: &Tree, ids: &mut Vec<usize>| {
+        if ids.len() >= 64 && ids.iter().take(8).any(|&id| tree.nodes[id].name.len() >= 32) {
+            order_wide_labels(tree, ids);
+        } else {
+            ids.sort_by(|left, right| compare(tree, *left, *right));
+        }
+    };
+    if tree.roots.len() > 1 {
+        let mut roots = std::mem::take(&mut tree.roots);
+        order(&tree, &mut roots);
+        tree.roots = roots;
+    }
     for index in 0..tree.nodes.len() {
+        if tree.nodes[index].children.len() < 2 {
+            continue;
+        }
         let mut children = std::mem::take(&mut tree.nodes[index].children);
         order(&tree, &mut children);
         tree.nodes[index].children = children;
@@ -88,8 +116,99 @@ fn compare(tree: &Tree, left: usize, right: usize) -> std::cmp::Ordering {
     let (a, b) = (&tree.nodes[left], &tree.nodes[right]);
     (a.kind != Kind::Directory)
         .cmp(&(b.kind != Kind::Directory))
-        .then_with(|| a.name.encode_utf16().cmp(b.name.encode_utf16()))
+        .then_with(|| compare_utf16_names(&a.name, &b.name))
         .then(left.cmp(&right))
+}
+
+// Keep the baseline comparator and sort on the ordinary path.
+#[cold]
+#[inline(never)]
+fn order_wide_labels(tree: &Tree, ids: &mut [usize]) {
+    // The insertion ID breaks ties, so an unstable sort preserves exactly
+    // the same order while not allocating scratch for a large sibling set.
+    ids.sort_unstable_by(|&left, &right| {
+        let (a, b) = (&tree.nodes[left], &tree.nodes[right]);
+        if a.kind != b.kind {
+            return compare(tree, left, right);
+        }
+        compare_utf16_names(&a.name, &b.name).then(left.cmp(&right))
+    });
+}
+
+fn compare_utf16_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (Some((&first_a, a)), Some((&first_b, b))) = (a.split_first(), b.split_first()) else {
+        return a.len().cmp(&b.len());
+    };
+    if first_a != first_b {
+        return order_unequal_bytes(first_a, first_b);
+    }
+    let (a_groups, _) = a.as_chunks::<16>();
+    let (b_groups, _) = b.as_chunks::<16>();
+    let equal_groups = a_groups
+        .iter()
+        .zip(b_groups)
+        .position(|(left, right)| left != right)
+        .unwrap_or_else(|| a_groups.len().min(b_groups.len()));
+    let start = equal_groups * 16;
+    let Some((&left, &right)) = a[start..].iter().zip(&b[start..]).find(|(left, right)| left != right) else {
+        return a.len().cmp(&b.len());
+    };
+    order_unequal_bytes(left, right)
+}
+
+fn order_unequal_bytes(left: u8, right: u8) -> std::cmp::Ordering {
+    // UTF-8 and UTF-16 sort scalar prefixes alike except above the surrogate
+    // gap: a supplementary scalar's high surrogate precedes U+E000..U+FFFF.
+    // Those different ranges are recognizable from their first unequal byte.
+    match (left, right) {
+        (0xee..=0xef, 0xf0..=0xf4) | (0xf0..=0xf4, 0xee..=0xef) => right.cmp(&left),
+        _ => left.cmp(&right),
+    }
+}
+
+#[cfg(test)]
+mod utf16_name_order_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_matches_utf16_across_equal_groups_and_the_surrogate_gap() {
+        let samples = [
+            "",
+            "x",
+            "é",
+            "e\u{301}",
+            "\u{d7ff}",
+            "\u{e000}",
+            "\u{f123}",
+            "\u{ffff}",
+            "🧭",
+            "🧪",
+            "\u{10000}",
+            "\u{10ffff}",
+        ];
+        for count in [0, 1, 14, 15, 16, 17, 31, 32, 33, 62, 63, 64, 65, 127] {
+            let prefix = "x".repeat(count);
+            for a in samples {
+                for b in samples {
+                    let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));
+                    assert_eq!(compare_utf16_names(&a, &b), a.encode_utf16().cmp(b.encode_utf16()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_directory_reuse_preserves_repeated_slashes_and_duplicate_files() {
+        let tree = build(["a///b/f", "a///b/g///", "a//b/f", "flat", "/a///b/g", "///"]);
+        assert_eq!(ordered_files(&flatten(&tree, None)), [0, 2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn paths_keep_folder_precedence_duplicates_and_utf16_order() {
+        let tree = build(["𐀀.rs", "\u{e000}.rs", "nested/abc.rs", "𐀀.rs", "\u{d7ff}.rs", "\u{d7ff}/sub.rs"]);
+        assert_eq!(ordered_files(&flatten(&tree, None)), [2, 5, 4, 0, 3, 1]);
+    }
 }
 
 /// Navigation consumes the same visible rows without materializing their labels.

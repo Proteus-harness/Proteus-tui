@@ -275,14 +275,40 @@ fn family<'a>(store: &'a Store, id: &SessionID) -> Vec<(&'a SessionInfo, String)
     family_rows(&root.id, store.loaded_sessions())
 }
 
+// Keep the first child in the map itself. A single-child group never allocates a separate list.
+enum Children<'a> {
+    One(&'a SessionInfo),
+    Many(Vec<&'a SessionInfo>),
+}
+
+impl<'a> Children<'a> {
+    fn push(&mut self, session: &'a SessionInfo) {
+        match self {
+            Self::One(first) => {
+                let mut group = Vec::with_capacity(4);
+                group.extend([*first, session]);
+                *self = Self::Many(group);
+            }
+            Self::Many(group) => group.push(session),
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a SessionInfo] {
+        match self {
+            Self::One(session) => std::slice::from_ref(session),
+            Self::Many(group) => group,
+        }
+    }
+}
+
 fn family_rows<'a>(
     root: &SessionID,
     sessions: impl Iterator<Item = &'a SessionInfo>,
 ) -> Vec<(&'a SessionInfo, String)> {
-    let mut children: HashMap<&SessionID, Vec<&'a SessionInfo>> = HashMap::new();
+    let mut children: HashMap<&SessionID, Children<'a>> = HashMap::new();
     for session in sessions {
         if let Some(parent) = &session.parent_id {
-            children.entry(parent).or_default().push(session);
+            children.entry(parent).and_modify(|group| group.push(session)).or_insert(Children::One(session));
         }
     }
     // Take groups on first descent, so families elsewhere in the store are
@@ -290,20 +316,24 @@ fn family_rows<'a>(
     // Stable ties keep their original store order.
     let mut take = |id: &SessionID| {
         let mut group = children.remove(id)?;
-        group.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
-        Some(group.into_iter())
+        if let Children::Many(sessions) = &mut group {
+            sessions.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
+        }
+        Some((group, 0))
     };
     let Some(first) = take(root) else { return Vec::new() };
     let mut out = Vec::new();
     let mut ancestors = Vec::new();
     let mut stack = vec![first];
-    while let Some(siblings) = stack.last_mut() {
-        let Some(session) = siblings.next() else {
+    while let Some((siblings, index)) = stack.last_mut() {
+        let siblings = siblings.as_slice();
+        let Some(&session) = siblings.get(*index) else {
             stack.pop();
             ancestors.pop();
             continue;
         };
-        let last = siblings.len() == 0;
+        *index += 1;
+        let last = *index == siblings.len();
         let mut prefix = String::new();
         if let Some((_, guides)) = ancestors.split_first() {
             for &end in guides {
@@ -351,11 +381,24 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_cannot_expand_the_root_group_twice() {
+    fn a_single_child_promotes_without_moving_equal_siblings() {
         let sessions = [
-            session("root", Some("child"), 1.0),
-            session("child", Some("root"), 1.0),
+            session("first", Some("root"), 2.0),
+            session("child", Some("first"), 10.0),
+            session("unrelated", Some("other-root"), 99.0),
+            session("second", Some("root"), 2.0),
+            session("fast", Some("root"), 3.0),
         ];
+        let rows = family_rows(&SessionID("root".into()), sessions.iter());
+        assert_eq!(
+            rows.iter().map(|(row, guide)| (row.id.as_str(), guide.as_str())).collect::<Vec<_>>(),
+            [("fast", ""), ("first", ""), ("child", "└─ "), ("second", "")],
+        );
+    }
+
+    #[test]
+    fn a_cycle_cannot_expand_the_root_group_twice() {
+        let sessions = [session("root", Some("child"), 1.0), session("child", Some("root"), 1.0)];
         let rows = family_rows(&SessionID("root".into()), sessions.iter());
         assert_eq!(rows.iter().map(|(row, _)| row.id.as_str()).collect::<Vec<_>>(), ["child", "root"]);
     }

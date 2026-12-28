@@ -27,23 +27,45 @@ pub fn split_hunks(patch: &str) -> Vec<Hunk> {
     split::<false>(patch).0
 }
 
-/// Gather hunk boundaries and the gutter extent in one walk when building a view.
+const HEADER_SEARCH_BYTES: usize = 1_024;
+
+/// Candidate headers only occur at the beginning of the patch or after an LF.
+fn visit_hunk_lines(patch: &str, mut visit: impl FnMut(usize, &str)) {
+    if patch.len() < HEADER_SEARCH_BYTES {
+        let mut offset = 0;
+        for line in patch.split_inclusive('\n') {
+            if line.starts_with("@@ -") {
+                visit(offset, line);
+            }
+            offset += line.len();
+        }
+        return;
+    }
+    static HEADER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\n@@ -"));
+    let starts = patch
+        .starts_with("@@ -")
+        .then_some(0)
+        .into_iter()
+        .chain(HEADER.find_iter(patch.as_bytes()).map(|offset| offset + 1));
+    for start in starts {
+        visit(start, patch[start..].split_inclusive('\n').next().unwrap_or_default());
+    }
+}
+
+/// Gather hunk boundaries and the gutter extent without visiting ordinary lines.
 fn split<const GUTTER: bool>(patch: &str) -> (Vec<Hunk>, i64) {
-    let mut offset = 0;
     let mut starts = Vec::new();
     let mut last = 1;
-    for line in patch.split_inclusive('\n') {
-        if let Some(ranges) = line.strip_prefix("@@ -") {
-            if is_hunk_header(line) {
-                starts.push(offset);
-            }
-            if GUTTER {
-                // Legacy gutter ranges are intentionally looser than the split grammar.
-                last = last.max(hunk_last_line(ranges).unwrap_or(1));
-            }
+    visit_hunk_lines(patch, |offset, line| {
+        if is_hunk_header(line) {
+            starts.push(offset);
         }
-        offset += line.len();
-    }
+        if GUTTER {
+            // Legacy gutter ranges are intentionally looser than the split grammar.
+            last = last.max(hunk_last_line(&line["@@ -".len()..]).unwrap_or(1));
+        }
+    });
     if starts.len() <= 1 {
         return (vec![Hunk { header: None, patch: patch.to_owned() }], last);
     }
@@ -67,7 +89,12 @@ fn split<const GUTTER: bool>(patch: &str) -> (Vec<Hunk>, i64) {
 
 /// The hunks [`split_hunks`] finds in `patch`, counted without splitting it: at least one.
 pub fn hunk_count(patch: &str) -> usize {
-    patch.lines().filter(|line| is_hunk_header(line)).count().max(1)
+    if patch.len() < HEADER_SEARCH_BYTES {
+        return patch.lines().filter(|line| is_hunk_header(line)).count().max(1);
+    }
+    let mut count = 0;
+    visit_hunk_lines(patch, |_, line| count += usize::from(is_hunk_header(line)));
+    count.max(1)
 }
 
 /// `@@ -a[,b] +c[,d] @@` followed by anything.
@@ -663,6 +690,21 @@ mod tests {
         assert_eq!(split::<true>("@@ -7 +12,2 @@").1, 13);
         assert_eq!(split::<true>("@@ -9\n +900 @@").1, 1);
         assert_eq!(split_hunks("@@ -99 +0 @@\n+@@ -44 +3 @@").len(), 1);
+    }
+
+    #[test]
+    fn hunk_probe_only_accepts_literal_header_starts() {
+        let prefix = "file header\r\n";
+        let first = "@@ -1 +3 @@\r\n";
+        let second = "@@ -18 +20,2 @@ final";
+        let body = "+decorator @@ -987 +321 @@\r\n @@ -8 +42 @@\n".repeat(180);
+        let patch = format!("{prefix}{first}{body}{second}");
+        assert_eq!(hunk_count(&patch), 2);
+        assert_eq!(split::<true>(&patch).1, 21);
+        let split = split_hunks(&patch);
+        assert_eq!(split[0].patch, format!("{prefix}{first}{body}"));
+        assert_eq!(split[1].patch, format!("{prefix}{second}"));
+        assert_eq!(split_hunks(first)[0].patch, first);
     }
 
     #[test]

@@ -177,8 +177,16 @@ pub fn directory_exact(value: &str, search: &DirectorySearch) -> Option<String> 
 /// `directoryAutocompleteMatches`: a case-insensitive prefix; hidden directories need a query.
 pub fn directory_matches(directory: &str, query: &str) -> bool {
     let value = directory.trim_start_matches(['/', '\\']);
-    if query.is_empty() && value.starts_with('.') {
-        return false;
+    if query.is_empty() {
+        return !value.starts_with('.');
+    }
+    if query.is_ascii() {
+        let prefix = &value.as_bytes()[..value.len().min(query.len())];
+        // Later Unicode cannot change the lowercase spelling of an ASCII prefix.
+        // Keep full Unicode lowercasing when either compared side can expand or fold differently.
+        if prefix.is_ascii() {
+            return prefix.eq_ignore_ascii_case(query.as_bytes());
+        }
     }
     value.to_lowercase().starts_with(&query.to_lowercase())
 }
@@ -276,6 +284,29 @@ mod tests {
             assert_eq!(file_line_range(&span), ("src/a.ts", Some(range)));
             assert_eq!(file_line_range(&format!("src/a.ts{}", range.suffix())), ("src/a.ts", Some(range)));
             assert_eq!(range.suffix() == format!("#{start}"), end == start);
+        }
+    }
+
+    #[test]
+    fn directory_match_preserves_hidden_names_and_unicode_lowercasing() {
+        for (directory, query, expected) in [
+            ("/", "", true),
+            (r"/\.Git", "", false),
+            (r"/\.Git", ".g", true),
+            ("Packé", "pAcK", true),
+            ("Pack", "packages", false),
+            ("Éditor", "é", true),
+            ("İstanbul", "i", true),
+            ("İstanbul", "is", false),
+            ("İstanbul", "i\u{307}s", true),
+            ("Kelvin", "k", true),
+            ("Kelvin", "K", true),
+            ("AΣ", "aς", true),
+            ("AΣA", "aς", false),
+            ("AΣ", "A", true),
+            ("aÉ", "aE", false),
+        ] {
+            assert_eq!(directory_matches(directory, query), expected, "{directory:?}: {query:?}");
         }
     }
 

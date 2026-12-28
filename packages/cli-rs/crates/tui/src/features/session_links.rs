@@ -172,6 +172,27 @@ fn link_spans(
         if span.code { code_session_reference(text) } else { text.contains("ses_") }
     };
     let Some(first) = spans.iter().position(&may_link) else { return spans };
+    let resolve = |text: &str, mention: Mention| {
+        let id = SessionID(mention.id(text).to_owned());
+        let label = label_of(tui, &id, used.is_some());
+        // A label that differs from the one recorded stays recorded, so the next sync draws the other blocks
+        // that show it again.
+        if let Some(used) = used {
+            used.borrow_mut().entry(id.clone()).or_insert_with(|| label.clone());
+        }
+        label.map(|label| (mention, id, label))
+    };
+    // Cold or unknown session IDs still trigger lookup, but no spans need to be moved until a label can be drawn.
+    let Some((first, leading)) = spans.iter().enumerate().skip(first).find_map(|(index, span)| {
+        if index != first && !may_link(span) {
+            return None;
+        }
+        let text = span.span.content.as_ref();
+        mentions(text).find_map(|mention| resolve(text, mention)).map(|found| (index, found))
+    }) else {
+        return spans;
+    };
+    let mut leading = Some(leading);
     let url = cx.syntax.merge(["markup.link.url"]);
     let mut out = Vec::with_capacity(spans.len());
     for (index, mut span) in spans.into_iter().enumerate() {
@@ -183,15 +204,10 @@ fn link_spans(
         let content = std::mem::take(&mut span.span.content);
         let text = content.as_ref();
         let mut last = 0;
-        for mention in mentions(text) {
-            let id = SessionID(mention.id(text).to_owned());
-            let label = label_of(tui, &id, used.is_some());
-            // A label that differs from the one recorded stays recorded, so the next sync draws the other blocks
-            // that show it again.
-            if let Some(used) = used {
-                used.borrow_mut().entry(id.clone()).or_insert_with(|| label.clone());
-            }
-            let Some(label) = label else { continue };
+        let initial = leading.take();
+        let from = initial.as_ref().map_or(0, |(mention, _, _)| mention.end);
+        let rest = mentions_from(text, from).filter_map(|mention| resolve(text, mention));
+        for (mention, id, label) in initial.into_iter().chain(rest) {
             if last < mention.start {
                 out.push(piece(&span, text[last..mention.start].to_owned()));
             }
@@ -275,12 +291,15 @@ const ID_LEN: usize = 30;
 /// `sessionMentions` (`@opencode/util/session-mention`): complete generated IDs, optionally after `@session:`, not
 /// inside a word, path or URL: `(?<![\w/:@-])(?:@session:)?(ses_[A-Za-z0-9]{26})(?![\w/-])`.
 pub fn mentions(text: &str) -> impl Iterator<Item = Mention> + '_ {
+    mentions_from(text, 0)
+}
+
+fn mentions_from(text: &str, mut from: usize) -> impl Iterator<Item = Mention> + '_ {
     let bytes = text.as_bytes();
     // `\w` without the `u` flag is ASCII only.
     let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     let before =
         move |at: usize| at == 0 || !(word(&bytes[at - 1]) || matches!(bytes[at - 1], b'/' | b':' | b'@' | b'-'));
-    let mut from = 0;
     std::iter::from_fn(move || {
         while let Some(found) = text[from..].find("ses_") {
             let at = from + found;

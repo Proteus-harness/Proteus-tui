@@ -625,6 +625,18 @@ fn local_session_matches(
 
 // Reuse one buffer across ASCII titles and IDs; preserve full Unicode lowercasing for other titles.
 fn contains_lowercase(text: &str, query: &str, scratch: &mut String) -> bool {
+    if let [byte] = query.as_bytes()
+        && text.is_ascii()
+    {
+        // A one-byte query need not copy and lowercase each title or id.
+        return !byte.is_ascii_uppercase()
+            && memchr::memchr2(*byte, byte.to_ascii_uppercase(), text.as_bytes()).is_some();
+    }
+    contains_lowercase_full(text, query, scratch)
+}
+
+#[inline(never)]
+fn contains_lowercase_full(text: &str, query: &str, scratch: &mut String) -> bool {
     if text.is_ascii() {
         scratch.clear();
         scratch.push_str(text);
@@ -632,6 +644,45 @@ fn contains_lowercase(text: &str, query: &str, scratch: &mut String) -> bool {
         scratch.contains(query)
     } else {
         text.to_lowercase().contains(query)
+    }
+}
+
+#[cfg(test)]
+mod ascii_session_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn single_byte_search_matches_the_multibyte_and_unicode_fallbacks() {
+        let mut scratch = String::new();
+        for text in [
+            "OpenCode settings for the active Rust workspace".to_owned(),
+            format!("{}xABCDE", "aABC ".repeat(40)),
+            "Σ ΔΕ OpenCode İSTANBUL кириллица 🧪 temporary heading".to_owned(),
+            "rare title suffix without a match".repeat(5),
+        ] {
+            for query in [
+                "",
+                "x",
+                "A",
+                "0",
+                " ",
+                "cOde",
+                "open",
+                "workspace",
+                "abcde",
+                "é",
+                "ı",
+                "ος",
+                "i\u{307}st",
+                "aabcaaaxxx",
+            ] {
+                assert_eq!(
+                    contains_lowercase(&text, query, &mut scratch),
+                    text.to_lowercase().contains(query),
+                    "{text:?} {query:?}",
+                );
+            }
+        }
     }
 }
 

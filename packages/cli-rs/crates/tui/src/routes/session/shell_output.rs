@@ -190,12 +190,35 @@ pub(crate) fn collapse_tool_output(output: &str, max_lines: usize, max_chars: us
 }
 
 pub(crate) fn collapse_command(input: &str, max_lines: usize, line_width: usize) -> (String, bool, usize) {
-    let (cut, lines) = command_fit(input.char_indices(), max_lines, line_width);
+    let (cut, lines) = printable_command_fit(input, max_lines, line_width)
+        .unwrap_or_else(|| command_fit(input.char_indices(), max_lines, line_width));
     let Some(cut) = cut else { return (input.to_owned(), false, lines) };
     let mut text = String::with_capacity(cut + '…'.len_utf8());
     text.push_str(&input[..cut]);
     text.push('…');
     (text, true, lines)
+}
+
+/// One cell per byte for printable ASCII. Examine only the bytes the
+/// character fitter could reach, including the first byte beyond the budget.
+fn printable_command_fit(input: &str, max_lines: usize, line_width: usize) -> Option<(Option<usize>, usize)> {
+    const BLOCK: usize = 32;
+    if input.len() < BLOCK {
+        return None;
+    }
+    let cells = max_lines.saturating_mul(line_width);
+    let probe = &input.as_bytes()[..input.len().min(cells.saturating_add(1))];
+    if probe.len() < BLOCK
+        || !probe.chunks(BLOCK).all(|chunk| chunk.iter().fold(true, |plain, &b| plain & (b' '..=b'~').contains(&b)))
+    {
+        return None;
+    }
+    if input.len() > cells {
+        // Like command_fit on a full last row, replace its last cell with the ellipsis.
+        Some((Some(cells - 1), max_lines))
+    } else {
+        Some((None, 1 + (input.len() - 1) / line_width))
+    }
 }
 
 /// Preview only the visible nonblank prompt paragraphs, without joining the whole source first.
@@ -335,6 +358,15 @@ mod tests {
         assert_eq!(out.display(Some("old"), true, || false), "live");
         assert_eq!(out.display(Some("old"), false, || unreachable!()), "old");
         assert_eq!(out.display(None, false, || unreachable!()), "");
+    }
+
+    #[test]
+    fn command_preview_preserves_the_exact_last_visible_cell() {
+        let full = "x".repeat(128);
+        assert_eq!(collapse_command(&full, 2, 64), (full.clone(), false, 2));
+        assert_eq!(collapse_command(&format!("{full}x🦀"), 2, 64), (format!("{}…", &full[..127]), true, 2));
+        // A zero-width scalar just after the last cell is still read by the character fitter.
+        assert_eq!(collapse_command(&format!("{full}\u{0301}x"), 2, 64), (format!("{full}…"), true, 2));
     }
 
     #[test]

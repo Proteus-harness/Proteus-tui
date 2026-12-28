@@ -33,7 +33,7 @@ impl Tail {
 
     /// Append a stripped page and say whether doing so dropped any visible text.
     pub(super) fn push(&mut self, chunk: String) -> bool {
-        let units = chunk.encode_utf16().take(LIMIT + 1).count();
+        let units = page_units(&chunk);
         if units >= LIMIT {
             let clipped = units > LIMIT || !self.as_str().is_empty();
             self.first = 0;
@@ -87,9 +87,55 @@ impl Tail {
     }
 }
 
+/// Each UTF-8 leading byte contributes a UTF-16 unit, and a four-byte
+/// lead contributes one more. Count large pages in byte groups without
+/// decoding scalars. Stop oversized pages at the first group over budget.
+fn page_units(text: &str) -> usize {
+    const GROUP: usize = 64;
+    if text.len() < 2 * GROUP {
+        return text.encode_utf16().take(LIMIT + 1).count();
+    }
+    let (groups, rest) = text.as_bytes().as_chunks::<GROUP>();
+    let count = |bytes: &[u8]| {
+        // A single byte contributes at most two; a group always fits in u8.
+        usize::from(
+            bytes.iter().fold(0u8, |units, &byte| units + u8::from(byte & 0xc0 != 0x80) + u8::from(byte >= 0xf0)),
+        )
+    };
+    // Within the byte budget, the UTF-16 count cannot exceed the byte count.
+    if text.len() <= LIMIT {
+        return groups.iter().map(|group| count(group)).sum::<usize>() + count(rest);
+    }
+    let mut units = 0;
+    for group in groups {
+        units += count(group);
+        if units > LIMIT {
+            return LIMIT + 1;
+        }
+    }
+    (units + count(rest)).min(LIMIT + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_groups_keep_the_exact_utf16_page_count() {
+        for padding in [0, 1, 62, 63, 64, 65, 126, 127, 128, 129, 511, 512, 513] {
+            for fragment in ["a", "é", "文", "🧪", "e\u{0301}", "🧪\u{200d}🧑", "é\n"] {
+                let page = format!("{}{fragment}{}", "x".repeat(padding), fragment.repeat(37));
+                assert_eq!(page_units(&page), page.encode_utf16().count());
+            }
+        }
+        assert_eq!(page_units(&"x".repeat(LIMIT)), LIMIT);
+        assert_eq!(page_units(&"🧪".repeat(LIMIT)), LIMIT + 1);
+        let within_budget = "文".repeat(LIMIT / 2);
+        assert!(within_budget.len() > LIMIT);
+        assert_eq!(page_units(&within_budget), LIMIT / 2);
+        let just_over = format!("{}a", "x".repeat(LIMIT));
+        assert_eq!(page_units(&just_over), LIMIT + 1);
+    }
 
     #[test]
     fn small_polls_do_not_shift_the_retained_log_every_time() {

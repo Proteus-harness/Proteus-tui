@@ -248,19 +248,41 @@ impl Transcript {
             self.positions.set(key, u32::MAX);
         }
         let mut keys = Vec::with_capacity(items.len());
+        let mut first_fresh = None;
+        let mut reused = 0;
         for (position, item) in items.iter().enumerate() {
             let kept = self.key(item.id());
             let key = match kept.filter(|key| self.positions.get(*key).is_none()) {
-                Some(key) => key,
-                None => self.positions.mint(),
+                Some(key) => {
+                    reused += 1;
+                    key
+                }
+                None => {
+                    let key = self.positions.mint();
+                    first_fresh.get_or_insert(key);
+                    key
+                }
             };
             self.positions.set(key, position as u32);
             keys.push(key);
         }
         (self.items, self.keys) = (items, keys);
         self.positions.compact(self.keys.len());
-        self.index.clear();
-        self.reindex(0);
+        // Readmitted keys already have their new positions. Preserve their bindings
+        // when all indexed keys survived and the table has room for the additions.
+        if reused != 0 && reused == self.index.len() && self.keys.len() <= self.index.capacity() {
+            if let Some(first_fresh) = first_fresh {
+                for (item, &key) in self.items.iter().zip(&self.keys) {
+                    if key >= first_fresh {
+                        // Later duplicates take precedence, just as when rebuilding the index.
+                        bind_id(&mut self.index, item.id(), key);
+                    }
+                }
+            }
+        } else {
+            self.index.clear();
+            self.reindex(0);
+        }
     }
 
     /// Puts older messages not already indexed before the items, each under a new key.
@@ -392,12 +414,7 @@ impl Transcript {
         for (position, item) in self.items.iter().enumerate().skip(start) {
             let key = self.keys[position];
             if position < ids_end {
-                match self.index.get_mut(item.id()) {
-                    Some(indexed) => *indexed = key,
-                    None => {
-                        self.index.insert(item.id().to_owned(), key);
-                    }
-                }
+                bind_id(&mut self.index, item.id(), key);
             }
             self.positions.set(key, position as u32);
         }
@@ -409,6 +426,15 @@ impl Transcript {
             SessionMessageInfo::Assistant(assistant) if assistant.time.completed.is_none() => Some(assistant),
             _ => None,
         })
+    }
+}
+
+fn bind_id(index: &mut HashMap<String, MessageKey>, id: &str, key: MessageKey) {
+    match index.get_mut(id) {
+        Some(indexed) => *indexed = key,
+        None => {
+            index.insert(id.to_owned(), key);
+        }
     }
 }
 
@@ -2583,6 +2609,40 @@ mod tests {
         for (position, key) in transcript.keys().iter().enumerate() {
             assert_eq!(transcript.position(*key), Some(position));
         }
+    }
+
+    #[test]
+    fn readmitted_ids_keep_their_bindings_across_reorder_and_append() {
+        let mut transcript = Transcript::default();
+        let ids = ["row-a", "row-b", "row-c", "row-d", "row-e", "row-f"];
+        transcript.replace(ids.map(message).to_vec());
+        transcript.index.reserve(1);
+        let keys = ids.map(|id| transcript.key(id).unwrap());
+        let bindings = ids.map(|id| transcript.index.get_key_value(id).unwrap().0.as_ptr());
+        transcript.replace(ids.into_iter().rev().map(message).collect());
+        for (at, id) in ids.iter().enumerate() {
+            assert_eq!(transcript.position(keys[at]), Some(ids.len() - at - 1));
+            assert_eq!(transcript.key(id), Some(keys[at]));
+            assert_eq!(transcript.index.get_key_value(*id).unwrap().0.as_ptr(), bindings[at]);
+        }
+        transcript.replace(ids.into_iter().chain(["row-new"]).map(message).collect());
+        for (at, id) in ids.iter().enumerate() {
+            assert_eq!(transcript.position(keys[at]), Some(at));
+            assert_eq!(transcript.key(id), Some(keys[at]));
+            assert_eq!(transcript.index.get_key_value(*id).unwrap().0.as_ptr(), bindings[at]);
+        }
+        assert_eq!(transcript.first_id_position("row-new"), Some(ids.len()));
+        transcript.index.reserve(1);
+        transcript.replace(ids.into_iter().chain(["row-new", "row-a"]).map(message).collect());
+        assert_eq!(transcript.first_id_position("row-a"), Some(0));
+        assert_eq!(transcript.key("row-a"), transcript.keys().last().copied());
+        assert_eq!(transcript.position(keys[0]), Some(0));
+        let duplicate = ids.into_iter().chain(["row-a"]).map(message).collect();
+        transcript.replace(duplicate);
+        assert_eq!(transcript.key("row-new"), None);
+        assert_eq!(transcript.first_id_position("row-a"), Some(0));
+        assert_eq!(transcript.key("row-a"), transcript.keys().last().copied());
+        assert_eq!(transcript.position(keys[0]), None);
     }
 
     #[test]

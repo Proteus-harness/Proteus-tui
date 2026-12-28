@@ -59,12 +59,7 @@ impl Date {
 
     /// Days since 1970-01-01.
     pub fn days(self) -> i64 {
-        let month = i64::from(self.month);
-        let year = i64::from(self.year) - i64::from(month <= 2);
-        let era = year.div_euclid(400);
-        let year_of_era = year - era * 400;
-        let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(self.day) - 1;
-        era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+        days_from_date(self)
     }
 
     /// 0 for Monday through 6 for Sunday.
@@ -77,6 +72,16 @@ impl Date {
         let fields = fields(text, "%Y-%m-%d")?;
         Self::new(fields.year?, fields.month?, fields.day?)
     }
+}
+
+/// Days since the Unix epoch, also used to compute the accepted instant bounds.
+const fn days_from_date(date: Date) -> i64 {
+    let month = date.month as i64;
+    let year = date.year as i64 - (month <= 2) as i64;
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + date.day as i64 - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
 }
 
 /// `%Y-%m-%d`.
@@ -199,8 +204,11 @@ impl Zone {
 
     /// The wall clock at `ms`, or `None` outside the years `chrono` represents.
     pub fn at(self, ms: i64) -> Option<DateTime> {
-        let year = Date::from_days(ms.div_euclid(DAY_MS)).year;
-        (MIN_YEAR..=MAX_YEAR).contains(&year).then(|| DateTime::from_millis(ms + i64::from(self.offset(ms)) * 1000))
+        // Validate the UTC instant before applying the offset, even if the
+        // local date falls outside the accepted range (or would shift inside it).
+        const START: i64 = days_from_date(Date { year: MIN_YEAR, month: 1, day: 1 }) * DAY_MS;
+        const END: i64 = days_from_date(Date { year: MAX_YEAR + 1, month: 1, day: 1 }) * DAY_MS;
+        (START..END).contains(&ms).then(|| DateTime::from_millis(ms + i64::from(self.offset(ms)) * 1000))
     }
 
     /// The instant whose wall clock reads `date` and `seconds` past its midnight, as ECMAScript's `UTC(t)` (and so
@@ -616,6 +624,20 @@ mod tests {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success() && stdout.contains("1 passed"), "{zone}:\n{stdout}\n{stderr}");
         }
+    }
+
+    #[test]
+    fn instant_bounds_are_checked_before_the_offset() {
+        let start = Date::new(MIN_YEAR, 1, 1).unwrap().days() * DAY_MS;
+        let end = (Date::new(MAX_YEAR, 12, 31).unwrap().days() + 1) * DAY_MS;
+        assert_eq!(UTC.at(start - 1), None);
+        assert_eq!(UTC.at(start).unwrap().date.year, MIN_YEAR);
+        assert_eq!(UTC.at(end - 1).unwrap().date.year, MAX_YEAR);
+        assert_eq!(UTC.at(end), None);
+        assert_eq!(Zone::Fixed(-1).at(start).unwrap().date.year, MIN_YEAR - 1);
+        assert_eq!(Zone::Fixed(1).at(end - 1).unwrap().date.year, MAX_YEAR + 1);
+        assert_eq!(Zone::Fixed(1).at(start - 1), None);
+        assert_eq!(Zone::Fixed(-1).at(end), None);
     }
 
     #[test]

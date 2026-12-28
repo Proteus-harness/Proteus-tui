@@ -217,8 +217,27 @@ fn completion_suffix(description: &str, width: usize, collapse: bool) -> String 
     {
         return suffix;
     }
+    // Both the probe and the normalizer can start at the same first non-space word.
+    let description = if collapse && description.len() >= 1024 { description.trim_start() } else { description };
+    // The localized proof has no fixed-size ASCII output array and can cover wider terminals.
+    if description.len() >= 1024
+        && (4..=2 * COMPLETION_COLUMNS).contains(&width)
+        && let Some(suffix) = bounded_completion_suffix(description, width, collapse)
+    {
+        return suffix;
+    }
     let description =
         if collapse { Cow::Owned(opencode_ui::locale::single_line(description)) } else { Cow::Borrowed(description) };
+    if description.len() >= 1024 && width >= 4 {
+        // The final ASCII space in the separator isolates the description's width
+        // context. Format only the start that survives the same scalar clipping.
+        let budget = width - 3;
+        if description.width() <= budget {
+            return format_completion_suffix(&description, false);
+        }
+        let end = completion_scalar_cut(&description, budget).unwrap_or(description.len());
+        return format_completion_suffix(&description[..end], true);
+    }
     truncate_width(&format!("{COMPLETION_SEPARATOR}{description}"), width)
 }
 
@@ -266,6 +285,62 @@ fn ascii_completion_suffix(description: &str, width: usize, collapse: bool) -> O
     Some(suffix)
 }
 
+// Keep this less common proof out of the usual short/ASCII path and the original fallback.
+#[inline(never)]
+fn bounded_completion_suffix(description: &str, width: usize, collapse: bool) -> Option<String> {
+    let bytes = width * 4;
+    if let Some(suffix) = completion_sample(description, width, collapse, bytes) {
+        return Some(suffix);
+    }
+    // A normalizer can consume many bytes before reaching a visible column.
+    // Try a single wider window only for collapsed captions.
+    if collapse && description.len() > bytes {
+        completion_sample(description, width, collapse, width * 16)
+    } else {
+        None
+    }
+}
+
+fn completion_sample(description: &str, width: usize, collapse: bool, bytes: usize) -> Option<String> {
+    let sample = &description[..description.floor_char_boundary(bytes)];
+    // Either include a literal ASCII space, or normalize only whole words. In the latter
+    // case any continuation starts with the ASCII space inserted by single_line().
+    // The space separates Unicode width context, so the tail cannot shrink this prefix.
+    let prefix = if collapse {
+        let end = sample.rfind(char::is_whitespace)?;
+        Cow::Owned(opencode_ui::locale::single_line(&sample[..end]))
+    } else {
+        let end = sample.rfind(' ')? + 1;
+        Cow::Borrowed(&sample[..end])
+    };
+    let budget = width - 3; // " · " occupies three cells.
+    if prefix.width() <= budget {
+        return None;
+    }
+
+    // The existing truncator checks string width, but clips by scalar widths.
+    // Require that scalar clipping also finishes inside this prefix.
+    let end = completion_scalar_cut(&prefix, budget)?;
+    Some(format_completion_suffix(&prefix[..end], true))
+}
+
+fn completion_scalar_cut(text: &str, budget: usize) -> Option<usize> {
+    let mut used = 0;
+    text.char_indices().find_map(|(at, ch)| {
+        used += ch.width().unwrap_or(0);
+        (used >= budget).then_some(at)
+    })
+}
+
+fn format_completion_suffix(text: &str, clipped: bool) -> String {
+    let ellipsis = if clipped { "…" } else { "" };
+    let mut suffix = String::with_capacity(COMPLETION_SEPARATOR.len() + text.len() + ellipsis.len());
+    suffix.push_str(COMPLETION_SEPARATOR);
+    suffix.push_str(text);
+    suffix.push_str(ellipsis);
+    suffix
+}
+
 pub fn truncate_width(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -288,4 +363,46 @@ pub fn truncate_width(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod bounded_completion_tests {
+    use super::*;
+
+    fn unbounded(description: &str, width: usize, collapse: bool) -> String {
+        let description = if collapse {
+            Cow::Owned(opencode_ui::locale::single_line(description))
+        } else {
+            Cow::Borrowed(description)
+        };
+        truncate_width(&format!("{COMPLETION_SEPARATOR}{description}"), width)
+    }
+
+    #[test]
+    fn bounded_completion_preserves_unicode_and_word_spacing() {
+        for (text, collapse) in [
+            ("Проверка \u{2003} прошла \u{85} данные готовы \r\n", true),
+            ("Проверка 👩🏽‍🔧 ᨕᨗ‍ᨐ ⵏ⵿ⴾ “\u{fe01} 🇦🇷 运行\n", false),
+        ] {
+            let text = text.repeat(160);
+            for width in [22, 57, 92, 256] {
+                let old = unbounded(&text, width, collapse);
+                assert_eq!(bounded_completion_suffix(&text, width, collapse), Some(old.clone()));
+                assert_eq!(completion_suffix(&text, width, collapse), old);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_completion_falls_back_when_context_or_scalar_fit_is_uncertain() {
+        let no_anchor = "👩🏽‍🔧".repeat(2000);
+        assert!(bounded_completion_suffix(&no_anchor, 80, false).is_none());
+        // The width table counts NUL inside strings, but not as an individual character.
+        // Even if the sample is contextually wide, do not cut before later scalar overflow.
+        let controls = format!("{} {}", "\0".repeat(450), "界".repeat(540));
+        assert!(bounded_completion_suffix(&controls, 70, false).is_none());
+        for text in [&no_anchor, &controls] {
+            assert_eq!(completion_suffix(text, 80, false), unbounded(text, 80, false));
+        }
+    }
 }

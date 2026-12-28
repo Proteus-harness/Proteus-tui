@@ -858,6 +858,7 @@ dependencies = [
  "base64",
  "indexmap",
  "log",
+ "memchr",
  "opencode-api-types",
  "opencode-parity",
  "opencode-util",

@@ -47,13 +47,23 @@ fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
     let mut end = text.floor_char_boundary(bytes);
     let mut row = 1;
     let mut start = 0;
+    let cells = width.max(1);
     'lines: for chunk in text[..end].split_inclusive('\n') {
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        // An all-bytes test lets the compiler check long ASCII lines in blocks.
-        if line.bytes().fold(true, |plain, byte| plain & (b' '..=b'~').contains(&byte)) {
+        // Check through the first cell that would wrap out of view. A printable
+        // prefix already proves the cut; code points later in the line cannot move it.
+        let checked = if line.len() >= 2_048 && width != 0 && line.len() > cells {
+            (lines - row + 1).saturating_mul(cells).saturating_add(1).min(line.len())
+        } else {
+            line.len()
+        };
+        if line.as_bytes()[..checked].iter().fold(true, |plain, &byte| plain & (b' '..=b'~').contains(&byte)) {
+            if checked < line.len() {
+                end = start + checked - 1;
+                break;
+            }
             // Each printable ASCII byte takes one cell. A full row is followed
             // by a wrap only if another byte (or an explicit newline) follows.
-            let cells = width.max(1);
             if line.len() > cells {
                 let wraps = (line.len() - 1) / cells;
                 if wraps > lines - row {
@@ -87,6 +97,27 @@ fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
         start += chunk.len();
     }
     (text[..end].trim_end(), end < text.len())
+}
+
+#[cfg(test)]
+mod preview_width_tests {
+    use super::*;
+
+    #[test]
+    fn an_unseen_non_ascii_suffix_does_not_change_the_printable_cut() {
+        // Only the expanded preview can reach the 2,048-byte proof. A zero-width
+        // mark after the last visible cell must still be part of the prefix.
+        for (full, lines) in [(false, PEEK_LINES), (true, FULL_LINES)] {
+            let head = "a".repeat(lines * 10);
+            let tail = "🧭 tail".repeat(400);
+            let plain_first = format!("{head}x{tail}");
+            assert_eq!(prefix(&plain_first, 10, full), (head.as_str(), true));
+
+            let combining_first = format!("{head}\u{301}x{tail}");
+            let expected = format!("{head}\u{301}");
+            assert_eq!(prefix(&combining_first, 10, full), (expected.as_str(), true));
+        }
+    }
 }
 
 fn fade_tail_start(text: &str, width: usize) -> usize {

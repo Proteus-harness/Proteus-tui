@@ -348,20 +348,33 @@ fn attachment_hash(data: &PromptBase64) -> u64 {
 /// The prompt as written, with its http(s) URLs as links, split like the web app's linked text.
 /// Keep slices borrowed through the highlight pass; the text widget takes ownership when installing them.
 fn linked(text: &str, link: Color) -> Vec<Span<'_>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    // Start at the first possible scheme, without compiling the regex for
+    // plain text. Bound the work when a prompt repeatedly mentions "http".
+    static HTTP: LazyLock<memchr::memmem::Finder<'static>> = LazyLock::new(|| memchr::memmem::Finder::new(b"http"));
+    let bytes = text.as_bytes();
+    let possible = HTTP.find_iter(bytes).enumerate().find_map(|(checked, start)| {
+        let suffix = &bytes[start + 4..];
+        (checked == 4 || suffix.starts_with(b"://") || suffix.starts_with(b"s://")).then_some(start)
+    });
+    let Some(search_from) = possible else { return vec![Span::raw(text)] };
     static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'`]+"#).expect("valid regex"));
     let mut spans = Vec::new();
     let mut last = 0;
-    for found in URL.find_iter(text) {
+    for found in URL.find_iter(&text[search_from..]) {
         // Sentence punctuation and closing brackets after a URL are almost never part of it.
         let href = found.as_str().trim_end_matches([')', ',', '.', ';', ':', '!', '?', ']']);
         if opencode_api::js::parse_url(href).is_err() {
             continue;
         }
-        if found.start() > last {
-            spans.push(Span::raw(&text[last..found.start()]));
+        let start = search_from + found.start();
+        if start > last {
+            spans.push(Span::raw(&text[last..start]));
         }
         spans.push(Span::styled(href, Style::new().fg(link).underline()).link(href));
-        last = found.start() + href.len();
+        last = start + href.len();
     }
     if last < text.len() {
         spans.push(Span::raw(&text[last..]));
@@ -388,4 +401,33 @@ fn chip(cx: &Context<'_>, label: &str, name: &str) -> Text {
         ],
     )
     .fg(theme.text.base)
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+
+    #[test]
+    fn plain_prompts_and_prefixed_http_links_keep_borrowed_exact_spans() {
+        let color = Color::rgb(10, 100, 220);
+        assert!(linked("", color).is_empty());
+        for text in
+            ["normal prompt without links", "🧭 file://local/report", "HTTPS://example.com", "check http then continue"]
+        {
+            assert_eq!(linked(text, color), [Span::raw(text)]);
+        }
+        for prefix in [
+            "🧭 Note (",
+            "中 file://local then (",
+            "🧭httpx:// text (",
+            "Быстрая проверка (",
+            "an http word first (",
+            "http http http http http http (",
+        ] {
+            let url = "https://example.com/path?q=1";
+            let text = format!("{prefix}{url}), summary");
+            let styled = Span::styled(url, Style::new().fg(color).underline()).link(url);
+            assert_eq!(linked(&text, color), [Span::raw(prefix), styled, Span::raw("), summary")]);
+        }
+    }
 }

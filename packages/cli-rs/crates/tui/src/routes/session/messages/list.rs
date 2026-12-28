@@ -170,7 +170,7 @@ struct Model {
     /// Their range in the committed specs, independent of a requested window not yet rendered.
     mounted_window: Range<usize>,
     /// The rows of each message, by index in the specs.
-    refs: HashMap<MessageKey, Vec<usize>>,
+    refs: HashMap<MessageKey, RowRefs>,
     start: Start,
     /// Resolved starts and named ends of the current projection. A scroll step often reads both several times.
     start_index: Cell<Option<(Start, usize)>>,
@@ -1191,7 +1191,7 @@ impl Model {
 
     fn reindex(&mut self, window: Range<usize>) {
         let refs = &mut self.refs;
-        refs.values_mut().for_each(Vec::clear);
+        refs.values_mut().for_each(RowRefs::clear);
         for index in window {
             let mut previous = None;
             self.specs[index].messages(&mut |message| {
@@ -1199,25 +1199,94 @@ impl Model {
                 if previous.replace(message) == Some(message) {
                     return;
                 }
-                let indices = refs.entry(message).or_default();
-                if indices.last() != Some(&index) {
-                    indices.push(index);
-                }
+                refs.entry(message).and_modify(|rows| rows.push(index)).or_insert(RowRefs::One(index));
             });
         }
         // Reuse buffers for ordinary window changes, but give back outlier capacity after a large group closes.
-        refs.retain(|_, indices| {
-            if indices.is_empty() {
-                return false;
-            }
-            if indices.capacity() > indices.len().saturating_mul(4).max(64) {
-                indices.shrink_to_fit();
-            }
-            true
-        });
+        refs.retain(|_, rows| rows.keep());
         if refs.capacity() > refs.len().saturating_mul(4).max(256) {
             refs.shrink_to_fit();
         }
+    }
+}
+
+// Most distinct messages map to a single row. A message and its footer can both fit inline, too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowRefs {
+    Empty,
+    One(usize),
+    Two([usize; 2]),
+    Many(Vec<usize>),
+}
+
+impl RowRefs {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Two(indices) => indices,
+            Self::Many(indices) => indices,
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Self::Many(indices) = self {
+            indices.clear();
+        } else {
+            *self = Self::Empty;
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Empty => *self = Self::One(index),
+            Self::One(first) if *first != index => *self = Self::Two([*first, index]),
+            Self::Two(indices) if indices[1] != index => {
+                let mut rows = Vec::with_capacity(4);
+                rows.extend([indices[0], indices[1], index]);
+                *self = Self::Many(rows);
+            }
+            Self::Many(indices) if indices.last() != Some(&index) => indices.push(index),
+            _ => {}
+        }
+    }
+
+    fn keep(&mut self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Many(indices) => {
+                if indices.is_empty() {
+                    return false;
+                }
+                if indices.capacity() > indices.len().saturating_mul(4).max(64) {
+                    indices.shrink_to_fit();
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_refs_tests {
+    use super::RowRefs;
+
+    #[test]
+    fn stored_row_indices_keep_order_through_promotion_and_reuse() {
+        let mut refs = RowRefs::Empty;
+        for index in [2, 2, 5, 5] {
+            refs.push(index);
+        }
+        assert!(matches!(refs, RowRefs::Two([2, 5])));
+        refs.push(11);
+        assert_eq!(refs.as_slice(), [2, 5, 11]);
+        assert!(refs.keep());
+        refs.clear();
+        assert!(!refs.keep());
+        refs.push(41);
+        assert_eq!(refs.as_slice(), [41]);
+        assert!(matches!(refs, RowRefs::Many(_)));
     }
 }
 
@@ -1887,7 +1956,8 @@ impl Inner {
                     return false;
                 }
                 let mut stale = std::mem::take(&mut model.stale);
-                let rows = changes.message_keys(state, session).filter_map(|key| model.refs.get(&key));
+                let rows =
+                    changes.message_keys(state, session).filter_map(|key| model.refs.get(&key).map(RowRefs::as_slice));
                 stale.extend(rows.flatten());
                 (model.specs.clone(), model.legacy, stale)
             };
@@ -3627,7 +3697,7 @@ mod tests {
         assert!(matches!(&moved.rows, Rows::Current(rows) if Rc::ptr_eq(rows, &model.specs)));
         let head = keys(&moved);
         model.commit(moved, head, lookup);
-        assert_eq!(model.refs.get(&MessageKey(0)).unwrap(), &[0]);
+        assert_eq!(model.refs.get(&MessageKey(0)).unwrap().as_slice(), &[0]);
         assert!(!model.refs.contains_key(&MessageKey(159)));
         assert_eq!(model.window_end(), BACKFILL_CHUNK);
         let next = Visible::of(&state, &session);
@@ -3659,7 +3729,7 @@ mod tests {
         assert!(grown.wanted.is_some());
         let mounted = grown.rows.specs()[grown.window.clone()].iter().map(Spec::key).collect();
         model.commit(grown, mounted, lookup);
-        assert_eq!(model.refs.get(&MessageKey(7)).unwrap(), &[7]);
+        assert_eq!(model.refs.get(&MessageKey(7)).unwrap().as_slice(), &[7]);
     }
 
     #[test]

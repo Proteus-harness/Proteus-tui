@@ -459,6 +459,29 @@ fn wrapped_line_count(line: &str, max_width: usize) -> u32 {
 
 /// Word-wrapped row offset of `target` (byte offset within one logical line without `\n`).
 fn wrapped_line_row(line: &str, target: usize, max_width: usize) -> u32 {
+    if target >= 128
+        && let Some(prefix) = printable_wrap_prefix(line, target)
+    {
+        return wrapped_line_row_impl::<true>(prefix, target, max_width);
+    }
+    wrapped_line_row_impl::<false>(line, target, max_width)
+}
+
+/// Include the end of the target's word: its width determines the pre-wrap.
+fn printable_wrap_prefix(line: &str, target: usize) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let printable = |chunk: &[u8]| chunk.iter().fold(true, |all, &b| all & (b' '..=b'~').contains(&b));
+    if !printable(&bytes[..32]) || !printable(&bytes[target - 32..target]) {
+        return None;
+    }
+    let end = memchr::memchr2(b' ', b'\t', &bytes[target..]).map_or(line.len(), |at| target + at + 1);
+    if end > u32::MAX as usize || !bytes[32..end].chunks(128).all(printable) {
+        return None;
+    }
+    Some(&line[..end])
+}
+
+fn wrapped_line_row_impl<const PRINTABLE: bool>(line: &str, target: usize, max_width: usize) -> u32 {
     let mut row = 0u32;
     let mut col = 0usize;
     let mut index = 0usize;
@@ -477,9 +500,26 @@ fn wrapped_line_row(line: &str, target: usize, max_width: usize) -> u32 {
             }
         }
         let token = &line[token_start..index];
-        if !is_space && col > 0 && !token_fits(token, col, max_width) {
+        if !is_space
+            && col > 0
+            && if PRINTABLE { token.len() > max_width - col } else { !token_fits(token, col, max_width) }
+        {
             row += 1;
             col = 0;
+        }
+        if PRINTABLE {
+            // A full final row still belongs to this token. A wrap at its end is decided by the next cell.
+            if target < index {
+                return row + ((col + target - token_start) / max_width) as u32;
+            }
+            let total = col + token.len();
+            if total <= max_width {
+                col = total;
+            } else {
+                row += ((total - 1) / max_width) as u32;
+                col = (total - 1) % max_width + 1;
+            }
+            continue;
         }
         for (rel, ch) in token.char_indices() {
             let at = token_start + rel;
@@ -728,6 +768,23 @@ mod tests {
         let continued = format!("tag {}끝", "a".repeat(4096));
         assert_eq!(wrapped_row(&continued, 4, 64), 1);
         assert_eq!(wrapped_row(&continued, 4 + 1024, 64), 17);
+    }
+
+    #[test]
+    fn long_printable_wrap_keeps_word_and_exact_width_boundaries() {
+        let body = "alpha beta  gamma; ".repeat(13) + &"x".repeat(173);
+        let mixed = [body.clone(), body.clone() + "終", body.clone() + " tabs\tand 🧪", body + "  "];
+        for line in &mixed {
+            for target in 120..=line.len() {
+                for width in [1, 2, 7, 19, 31, 80, 233, 512] {
+                    assert_eq!(
+                        wrapped_line_row(line, target, width),
+                        wrapped_line_row_impl::<false>(line, target, width),
+                        "target={target}, width={width}, line={line:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
