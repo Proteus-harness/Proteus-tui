@@ -281,9 +281,11 @@ fn layout(width: usize, terminal_width: u16, display: &Display) -> Display {
     if flat(&row).width() <= width {
         return row;
     }
-    row.auto = false;
-    if flat(&row).width() <= width {
-        return row;
+    if row.auto {
+        row.auto = false;
+        if flat(&row).width() <= width {
+            return row;
+        }
     }
     row.provider.clear();
     // Leave the model and effort reachable even in a narrow split pane.
@@ -352,14 +354,17 @@ fn truncate(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
-    let mut out = String::new();
-    for character in text.chars() {
-        if format!("{out}{character}").width() + 1 > width {
-            break;
-        }
-        out.push(character);
-    }
-    format!("{}…", out.trim_end())
+    // A printable ASCII prefix reaches the first overflow at exactly `width` bytes.
+    let end = if text.as_bytes().get(..width).is_some_and(|bytes| bytes.iter().all(|byte| (b' '..=b'~').contains(byte)))
+    {
+        width - 1
+    } else {
+        // Measure the original prefixes: a combining mark or CRLF can change the width of an earlier scalar.
+        text.char_indices()
+            .find_map(|(at, ch)| (text[..at + ch.len_utf8()].width() + 1 > width).then_some(at))
+            .unwrap_or(text.len())
+    };
+    format!("{}…", text[..end].trim_end())
 }
 
 #[cfg(test)]
@@ -410,6 +415,16 @@ mod tests {
         let narrow = layout(30, 100, &full);
         assert_eq!(flat(&narrow), "Claude Sonnet · high  $5 left");
         assert_eq!(narrow.limit, full.limit);
+    }
+
+    #[test]
+    fn exact_contextual_prefix_with_whitespace_and_selectors() {
+        assert_eq!(truncate("model  end", 7), "model…");
+        assert_eq!(truncate("a bΔ", 3), "a…");
+        assert_eq!(truncate("♥️y", 2), "♥…");
+        assert_eq!(truncate("a\r\nz", 2), "a…");
+        assert_eq!(truncate("東京", 2), "…");
+        assert_eq!(truncate("x…", 2), "x…");
     }
 
     #[test]

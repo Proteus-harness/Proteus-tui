@@ -568,6 +568,47 @@ pub fn poster_time(duration: f64) -> f64 {
 /// `formatDuration`: `m:ss`, or `h:mm:ss` from an hour.
 pub fn format_duration(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
-    let clock = format!("{}:{:02}", (total / 60) % 60, total % 60);
-    if total >= 3600 { format!("{}:{clock:0>5}", total / 3600) } else { clock }
+    let hours = total / 3600;
+    let minutes = ((total / 60) % 60) as u8;
+    let seconds = (total % 60) as u8;
+    let digit = |n| char::from(b'0' + n);
+    let width = if hours == 0 { 4 + usize::from(minutes >= 10) } else { hours.ilog10() as usize + 7 };
+    let mut clock = String::with_capacity(width);
+    if hours != 0 {
+        use std::fmt::Write as _;
+        write!(&mut clock, "{hours}:").expect("writing to a String cannot fail");
+    }
+    if hours != 0 || minutes >= 10 {
+        clock.push(digit(minutes / 10));
+    }
+    clock.push(digit(minutes % 10));
+    clock.push(':');
+    clock.push(digit(seconds / 10));
+    clock.push(digit(seconds % 10));
+    clock
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::format_duration;
+
+    #[test]
+    fn duration_matches_clip_clock_boundaries() {
+        for (source, expected) in [
+            (-0.5, "0:00"),
+            (f64::NAN, "0:00"),
+            (5.49, "0:05"),
+            (9.5, "0:10"),
+            (59.5, "1:00"),
+            (599.5, "10:00"),
+            (3599.49, "59:59"),
+            (3599.5, "1:00:00"),
+            (3661.1, "1:01:01"),
+            (360_001.0, "100:00:01"),
+        ] {
+            let value = format_duration(source);
+            assert_eq!(value, expected);
+            assert_eq!(value.len(), value.capacity());
+        }
+    }
 }

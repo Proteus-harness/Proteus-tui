@@ -92,9 +92,10 @@ impl Raster {
         if let Some(index) = self.rows.iter().rposition(|(row, _)| row.as_ref() == cells) {
             return Some(Cow::Borrowed(&self.rows[index].1));
         }
+        let padding = trailing_padding_start(cells);
         let mut rgb = vec![0; len];
         let mut i = 0;
-        while i < cells.len() {
+        while i < padding {
             let mut cell = cells[i];
             cell.wide &= i + 1 < cells.len();
             let span = if cell.wide { 2 } else { 1 };
@@ -104,22 +105,20 @@ impl Raster {
             } else {
                 cell
             };
-            let tile = if let Some(tile) = self.tiles.get(&key) {
-                tile
-            } else {
-                let data = self.tile(key)?;
-                while self.tiles.len() >= 512 || self.tile_bytes + data.len() > TILE_BUDGET {
-                    self.tile_bytes -= self.tiles.remove(&self.fifo.pop_front()?)?.len();
-                }
-                self.tile_bytes += data.len();
-                self.fifo.push_back(key);
-                self.tiles.entry(key).or_insert(data)
-            };
             let bytes = span * line;
-            for (source, target) in tile.chunks_exact(bytes).zip(rgb[i * line..].chunks_mut(stride)) {
-                target[..bytes].copy_from_slice(source);
-            }
+            self.with_tile(key, |tile| {
+                for (source, target) in tile.chunks_exact(bytes).zip(rgb[i * line..].chunks_mut(stride)) {
+                    target[..bytes].copy_from_slice(source);
+                }
+            })?;
             i += span;
+        }
+        if i < cells.len() {
+            let bg = cells[i].bg;
+            let key = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: bg, bg };
+            self.with_tile(key, |tile| {
+                fill_trailing_padding(&mut rgb[i * line..], tile, stride, line, (cells.len() - i) * line);
+            })?;
         }
         let cost = rgb.len() + std::mem::size_of_val(cells);
         if cost <= ROW_BUDGET {
@@ -132,6 +131,24 @@ impl Raster {
             return Some(Cow::Borrowed(&self.rows.back()?.1));
         }
         Some(Cow::Owned(rgb))
+    }
+
+
+    #[inline(always)]
+    fn with_tile(&mut self, key: Cell, blit: impl FnOnce(&[u8])) -> Option<()> {
+        let tile = if let Some(tile) = self.tiles.get(&key) {
+            tile
+        } else {
+            let data = self.tile(key)?;
+            while self.tiles.len() >= 512 || self.tile_bytes + data.len() > TILE_BUDGET {
+                self.tile_bytes -= self.tiles.remove(&self.fifo.pop_front()?)?.len();
+            }
+            self.tile_bytes += data.len();
+            self.fifo.push_back(key);
+            self.tiles.entry(key).or_insert(data)
+        };
+        blit(tile);
+        Some(())
     }
 
     fn tile(&self, cell: Cell) -> Option<Box<[u8]>> {
@@ -187,6 +204,31 @@ impl Raster {
                 })
                 .collect()
         })
+    }
+}
+
+/// Find the common padding run without changing which wide or decorated cells own pixels.
+fn trailing_padding_start(cells: &[Cell]) -> usize {
+    let Some(last) = cells.last() else { return 0 };
+    let trailing = cells
+        .iter()
+        .rev()
+        .take_while(|cell| cell.ch == ' ' && !cell.wide && cell.style == 0 && cell.bg == last.bg)
+        .count();
+    if trailing >= 8 { cells.len() - trailing } else { cells.len() }
+}
+
+#[inline(never)]
+fn fill_trailing_padding(rgb: &mut [u8], tile: &[u8], stride: usize, line: usize, width: usize) {
+    for (source, target) in tile.chunks_exact(line).zip(rgb.chunks_mut(stride)) {
+        let target = &mut target[..width];
+        target[..line].copy_from_slice(source);
+        let mut filled = line;
+        while filled < width {
+            let next = filled.min(width - filled);
+            target.copy_within(..next, filled);
+            filled += next;
+        }
     }
 }
 
@@ -390,6 +432,34 @@ mod tests {
             assert_eq!(raster.row(&[wide]).unwrap().len(), row_bytes * 21);
             assert!(raster.tile_bytes <= TILE_BUDGET);
         }
+    }
+
+    #[test]
+    fn trailing_padding_starts_after_the_consumed_wide_slot() {
+        let mut raster = Raster {
+            fonts: [None, None, None, None],
+            fallback: OnceCell::new(),
+            size: 0,
+            baseline: 0,
+            width: 8,
+            height: 16,
+            tiles: HashMap::new(),
+            fifo: VecDeque::new(),
+            tile_bytes: 0,
+            rows: VecDeque::new(),
+            row_bytes: 0,
+        };
+        let blank = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: [7, 8, 9], bg: [4, 8, 12] };
+        let wide = Cell { wide: true, bg: [23, 42, 97], ..blank };
+        for pad in [1, 3, 7, 8, 9, 17, 64] {
+            let cells = vec![wide].into_iter().chain(std::iter::repeat_n(blank, pad)).collect::<Vec<_>>();
+            let bytes = raster.row(&cells).unwrap();
+            for line in bytes.chunks_exact(cells.len() * 8 * 3) {
+                assert!(line[..16 * 3].chunks_exact(3).all(|pixel| pixel == wide.bg));
+                assert!(line[16 * 3..].chunks_exact(3).all(|pixel| pixel == blank.bg));
+            }
+        }
+        assert_eq!(raster.tiles.len(), 2);
     }
 
     #[test]

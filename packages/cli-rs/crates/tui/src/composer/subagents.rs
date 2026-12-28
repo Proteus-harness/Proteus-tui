@@ -88,23 +88,21 @@ pub(super) fn update(inner: &Rc<Inner>, tui: &Tui) {
         return;
     }
     let filter = tui.composer.active.get();
-    let entries = tui
-        .data
-        .read(|state| {
-            let owned = state.owned_jobs_for(&SessionID::from(state.root(&inner.session)));
-            let family = family(state, &inner.session);
-            // Keep the old single reservation when most rows match the filter.
-            let mut entries = Vec::with_capacity(family.len());
-            entries.extend(family.into_iter().filter_map(|(session, prefix)| {
-                let jobs = owned.get(session.id.as_str()).map(Vec::as_slice).unwrap_or_default();
-                let running = state.status(&session.id) == SessionStatus::Running;
-                (active(running, !jobs.is_empty()) == filter).then(|| Entry {
-                    jobs: jobs.iter().map(|job| job.id().to_owned()).collect(),
-                    ..entry(session, prefix, &inner.session, running)
-                })
-            }));
-            entries
-        });
+    let entries = tui.data.read(|state| {
+        let owned = state.owned_jobs_for(&SessionID::from(state.root(&inner.session)));
+        let family = family(state, &inner.session);
+        // Keep the old single reservation when most rows match the filter.
+        let mut entries = Vec::with_capacity(family.len());
+        entries.extend(family.into_iter().filter_map(|(session, prefix)| {
+            let jobs = owned.get(session.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let running = state.status(&session.id) == SessionStatus::Running;
+            (active(running, !jobs.is_empty()) == filter).then(|| Entry {
+                jobs: jobs.iter().map(|job| job.id().to_owned()).collect(),
+                ..entry(session, prefix, &inner.session, running)
+            })
+        }));
+        entries
+    });
     let mut state = inner.subagents.borrow_mut();
     state.entries = entries;
     if state.centered.as_ref() != Some(&inner.session) && !state.entries.is_empty() {
@@ -322,32 +320,42 @@ fn family_rows<'a>(
         Some((group, 0))
     };
     let Some(first) = take(root) else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut ancestors = Vec::new();
-    let mut stack = vec![first];
-    while let Some((siblings, index)) = stack.last_mut() {
+    let mut out: Vec<(&SessionInfo, String)> = Vec::new();
+    // Store the parent's one-based row position; zero means a root-level row.
+    let mut stack = vec![(first, 0usize)];
+    while let Some(((siblings, index), parent)) = stack.last_mut() {
         let siblings = siblings.as_slice();
         let Some(&session) = siblings.get(*index) else {
             stack.pop();
-            ancestors.pop();
             continue;
         };
         *index += 1;
         let last = *index == siblings.len();
-        let mut prefix = String::new();
-        if let Some((_, guides)) = ancestors.split_first() {
-            for &end in guides {
-                prefix.push_str(if end { "   " } else { "│  " });
-            }
-            prefix.push_str(if last { "└─ " } else { "├─ " });
-        }
+        let prefix = parent.checked_sub(1).map_or_else(String::new, |index| child_guide(&out[index].1, last));
         out.push((session, prefix));
         if let Some(next) = take(&session.id) {
-            ancestors.push(last);
-            stack.push(next);
+            stack.push((next, out.len()));
         }
     }
     out
+}
+
+/// A child inherits its parent's guide, replacing the parent's branch with its continuation.
+fn child_guide(parent: &str, last: bool) -> String {
+    let branch = if last { "└─ " } else { "├─ " };
+    if parent.is_empty() {
+        // The first generation has no branch and contributes no continuation.
+        return branch.to_owned();
+    }
+    let (stem, continuation) = match parent.strip_suffix("└─ ") {
+        Some(stem) => (stem, "   "),
+        None => (parent.strip_suffix("├─ ").expect("a nonempty tree guide ends in a branch"), "│  "),
+    };
+    let mut guide = String::with_capacity(stem.len() + continuation.len() + branch.len());
+    guide.push_str(stem);
+    guide.push_str(continuation);
+    guide.push_str(branch);
+    guide
 }
 
 #[cfg(test)]
@@ -393,6 +401,30 @@ mod tests {
         assert_eq!(
             rows.iter().map(|(row, guide)| (row.id.as_str(), guide.as_str())).collect::<Vec<_>>(),
             [("fast", ""), ("first", ""), ("child", "└─ "), ("second", "")],
+        );
+    }
+
+    #[test]
+    fn nested_guide_keeps_each_parents_continuation() {
+        let sessions = [
+            session("root-first", Some("root"), 5.0),
+            session("branch", Some("root-first"), 4.0),
+            session("vertical", Some("branch"), 3.0),
+            session("last-child", Some("root-first"), 2.0),
+            session("space", Some("last-child"), 1.0),
+            session("root-last", Some("root"), 0.0),
+        ];
+        let rows = family_rows(&SessionID("root".into()), sessions.iter());
+        assert_eq!(
+            rows.iter().map(|(row, guide)| (row.id.as_str(), guide.as_str())).collect::<Vec<_>>(),
+            [
+                ("root-first", ""),
+                ("branch", "├─ "),
+                ("vertical", "│  └─ "),
+                ("last-child", "└─ "),
+                ("space", "   └─ "),
+                ("root-last", ""),
+            ],
         );
     }
 

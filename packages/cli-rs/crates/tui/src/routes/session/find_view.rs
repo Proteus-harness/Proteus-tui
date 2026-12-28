@@ -705,12 +705,14 @@ impl FindInner {
 
                 finish_window(&mut self.parsed_cache.borrow_mut(), &mut self.shown.borrow_mut());
                 let mut pinned = Vec::new();
+                let mut resolved_empty = 0;
                 for (key, count) in &mut plan {
                     let PartCount::Pending { text, source } = count else { continue };
                     if let Some(source) = source.take()
                         && let (false, n) = self.inspect_unmounted(tui, key, &source, *text, pattern, conceal, links)
                     {
                         *count = PartCount::Known(n);
+                        resolved_empty += usize::from(n == 0);
                         continue;
                     }
                     pinned.push(key.clone());
@@ -718,17 +720,24 @@ impl FindInner {
                 self.pinning.set(true);
                 self.transcript.pin_find_rows(tui, &pinned);
                 self.pinning.set(false);
+                // All remaining entries except resolved zeros and unresolved mounted rows are definite hits.
+                let minimum_hits = plan.len() - resolved_empty - pinned.len();
                 let shown = self.shown.borrow();
-                FindList::from_counts(plan.into_iter().map(|(key, count)| {
-                    let n = match count {
-                        PartCount::Known(n) => n,
-                        PartCount::Pending { text, .. } => shown
-                            .get(&key)
-                            .filter(|entry| entry.matches(pattern, text, conceal, links))
-                            .map_or(0, |entry| entry.count),
-                    };
-                    (key, n)
-                }))
+                let mut list = std::mem::take(&mut *self.list.borrow_mut());
+                list.replace_counts(
+                    minimum_hits,
+                    plan.into_iter().map(|(key, count)| {
+                        let n = match count {
+                            PartCount::Known(n) => n,
+                            PartCount::Pending { text, .. } => shown
+                                .get(&key)
+                                .filter(|entry| entry.matches(pattern, text, conceal, links))
+                                .map_or(0, |entry| entry.count),
+                        };
+                        (key, n)
+                    }),
+                );
+                list
             }
             None => {
                 self.parsed_cache.borrow_mut().clear();

@@ -307,7 +307,7 @@ impl<'a> PreviewLines<'a> {
 }
 
 fn tail_preview(output: &str, lines: usize, max_lines: usize, max_chars: usize) -> (String, bool) {
-    if lines <= max_lines && output.chars().nth(max_chars).is_none() {
+    if lines <= max_lines && (output.len() <= max_chars || output.chars().nth(max_chars).is_none()) {
         return (output.to_owned(), false);
     }
     let start = if max_lines >= 2 && lines >= max_lines {
@@ -326,16 +326,16 @@ fn tail_preview(output: &str, lines: usize, max_lines: usize, max_chars: usize) 
     if max_lines <= 1 {
         return (label, true);
     }
-    let fits = |label: &str| {
-        max_chars
-            .checked_sub(label.chars().count() + 1)
-            .is_some_and(|remaining| preview.chars().nth(remaining).is_none())
-    };
+    let room = max_chars
+        .checked_sub(label.chars().count() + 1)
+        .filter(|&remaining| preview.len() <= remaining || preview.chars().nth(remaining).is_none());
+    if let Some(room) = room {
+        // The entire suffix fits; there is no prefix to cut.
+        return if room == 0 { (label, true) } else { (format!("{label}\n{preview}"), true) };
+    }
     // The character budget can remove additional lines or part of a line.
     // Use a non-numeric label when the line count is no longer exact.
-    if !fits(&label) {
-        label = EARLIER_OUTPUT.to_owned();
-    }
+    label = EARLIER_OUTPUT.to_owned();
     let available = max_chars.saturating_sub(label.chars().count() + 1);
     if available == 0 {
         return (label, true);
@@ -377,6 +377,19 @@ mod tests {
         assert_eq!(output.tail(3, 100), ("(2 earlier lines)\nc\n".into(), true));
         assert_eq!(output.tail(4, 100), ("a\r\nb\nc\n".into(), false));
         assert_eq!(PreviewLines::new("").count(), 0);
+    }
+
+    #[test]
+    fn tail_preview_preserves_labels_at_exact_unicode_budget() {
+        let log = "one\r\ntwo\r\né 🧪\r\n";
+        let preview = PreviewLines::new(log);
+        let suffix = "é 🧪\r\n";
+        let label = "(2 earlier lines)";
+        let fit = label.len() + 1 + suffix.chars().count();
+        assert_eq!(preview.tail(3, fit), (format!("{label}\n{suffix}"), true));
+        assert_eq!(preview.tail(3, fit - 1), (format!("(earlier output)\n{suffix}"), true));
+        assert_eq!(preview.tail(3, fit - 2), ("(earlier output)\n 🧪\r\n".into(), true));
+        assert_eq!(preview.tail(4, log.chars().count()), (log.into(), false));
     }
 
     #[tokio::test]

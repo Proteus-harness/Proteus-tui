@@ -717,13 +717,33 @@ fn stored_view(read: &dyn Read) -> Option<DiffView> {
 }
 
 pub fn is_image(file: &str) -> bool {
-    let lower = file.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|extension| lower.ends_with(extension))
+    // The supported suffixes are ASCII. Match only those bytes, without lowercasing or allocating the path.
+    match file.as_bytes() {
+        [.., b'.', a, b, c] => {
+            let extension = [*a, *b, *c];
+            [b"png", b"jpg", b"gif"].into_iter().any(|suffix| extension.eq_ignore_ascii_case(suffix))
+        }
+        [.., b'.', a, b, c, d] => {
+            let extension = [*a, *b, *c, *d];
+            [b"jpeg", b"webp"].into_iter().any(|suffix| extension.eq_ignore_ascii_case(suffix))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::patch_line_count;
+
+    #[test]
+    fn image_label_classification_depends_only_on_ascii_suffix() {
+        for path in [".PNG", "images/緑.JPG", "shot.JpEg", "C:\\Drawings\\alpha.WebP", "𝄞.GIF"] {
+            assert!(super::is_image(path), "{path}");
+        }
+        for path in ["", "png", "a.PNG/", "a.WebP.bak", "α.ＰＮＧ", "a.gif\n", "pic.jpeg "] {
+            assert!(!super::is_image(path), "{path}");
+        }
+    }
 
     #[test]
     fn patch_line_count_matches_lines_and_saturates() {

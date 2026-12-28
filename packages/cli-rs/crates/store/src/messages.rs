@@ -67,6 +67,57 @@ fn take_head_row(rows: &mut [SessionMessageInfo], at: usize) -> SessionMessageIn
     std::mem::replace(&mut rows[at], SessionMessageInfo::Unknown(Value::Null))
 }
 
+/// Prepare server rows in newest-first admission order, then store them oldest first.
+fn stage_fetched_head(
+    mut data: Vec<SessionMessageInfo>,
+    no_resident: bool,
+    omit_files: bool,
+    resident_position: impl Fn(&str) -> Option<usize>,
+) -> (Vec<SessionMessageInfo>, Vec<HeadRow>, HashSet<String>) {
+    let mut ids = HashSet::with_capacity(data.len());
+    if no_resident {
+        // No fetched ID can name a resident row. On the first page, keep the decoded
+        // row buffer instead of moving every message into a second growable arena.
+        data.retain_mut(|item| {
+            if !ids.insert(item.id().to_owned()) {
+                return false;
+            }
+            prepare_stored(item, omit_files);
+            true
+        });
+        data.reverse();
+        let capacity = if data.is_empty() { 0 } else { data.len().max(4).next_power_of_two() };
+        if data.capacity() > capacity {
+            data.shrink_to(capacity);
+        }
+        let fetched = (0..data.len()).map(HeadRow::Fetched).collect();
+        return (data, fetched, ids);
+    }
+
+    let mut incoming = Vec::new();
+    // The stream saw the whole life of a row it created during the read, deltas included.
+    let mut fetched: Vec<_> = data
+        .into_iter()
+        .filter(|item| ids.insert(item.id().to_owned()))
+        .map(|mut item| match resident_position(item.id()) {
+            Some(at) => HeadRow::Resident(at),
+            None => {
+                prepare_stored(&mut item, omit_files);
+                HeadRow::fetched(&mut incoming, item)
+            }
+        })
+        .collect();
+    fetched.reverse();
+    // Keep the incoming arena in transcript order, including when nothing comes from the old window.
+    incoming.reverse();
+    for row in &mut fetched {
+        if let HeadRow::Fetched(at) = row {
+            *at = incoming.len() - 1 - *at;
+        }
+    }
+    (incoming, fetched, ids)
+}
+
 /// An anchored view of the history while a head read reconciles its pages.
 struct HeadHistory<'a> {
     items: &'a [SessionMessageInfo],
@@ -244,13 +295,33 @@ impl Transcript {
 
     /// Replaces every item. One that was here by ID keeps its key, so its rows stay.
     pub(crate) fn replace(&mut self, items: Vec<SessionMessageInfo>) {
-        for &key in &self.keys {
+        // A uniquely indexed prefix that stays in order already has the right
+        // keys and positions. Keep those positions occupied: a duplicate in
+        // the incoming suffix must still get a new key.
+        let shared = if self.index.len() == self.items.len() {
+            self.items.iter().zip(&items).take_while(|(before, after)| before.id() == after.id()).count()
+        } else {
+            0
+        };
+        if shared == 0 {
+            self.replace_after_prefix::<false>(items, 0);
+        } else {
+            self.replace_after_prefix::<true>(items, shared);
+        }
+    }
+
+    // In the unrelated-window case, keep the original zero-prefix indexing loop.
+    #[inline(never)]
+    fn replace_after_prefix<const KEEP: bool>(&mut self, items: Vec<SessionMessageInfo>, shared: usize) {
+        let shared = if KEEP { shared } else { 0 };
+        for &key in &self.keys[shared..] {
             self.positions.set(key, u32::MAX);
         }
         let mut keys = Vec::with_capacity(items.len());
+        keys.extend_from_slice(&self.keys[..shared]);
         let mut first_fresh = None;
-        let mut reused = 0;
-        for (position, item) in items.iter().enumerate() {
+        let mut reused = shared;
+        for (position, item) in items.iter().enumerate().skip(shared) {
             let kept = self.key(item.id());
             let key = match kept.filter(|key| self.positions.get(*key).is_none()) {
                 Some(key) => {
@@ -375,11 +446,17 @@ impl Transcript {
     /// Moves the item to the end and returns its former position, if present.
     pub(crate) fn move_last(&mut self, id: &str) -> Option<usize> {
         let position = self.id_position(id)?;
+        let complete = self.index.len() == self.items.len();
+        if complete && position + 1 == self.items.len() {
+            return Some(position);
+        }
         let item = self.items.remove(position);
         self.items.push(item);
         let key = self.keys.remove(position);
         self.keys.push(key);
-        self.reindex(position);
+        // With unique indexed rows their IDs and keys still match. A surviving
+        // duplicate can instead need its binding rebuilt after the move.
+        self.reindex_with_ids(position, if complete { position } else { self.items.len() });
         Some(position)
     }
 
@@ -897,26 +974,10 @@ impl State {
         let transcript = self.transcript(session);
         let resident = transcript.map(Transcript::items).unwrap_or_default();
         let position = |id: &str| transcript.and_then(|transcript| transcript.id_position(id));
-        let mut incoming = Vec::new();
-        // The stream saw the whole life of a row it created during the read, deltas included.
-        let mut ids = HashSet::with_capacity(pages.data.len());
-        let mut fetched: Vec<_> = pages
-            .data
-            .into_iter()
-            .filter(|item| ids.insert(item.id().to_owned()))
-            .map(|item| match seq(item.id()).and_then(|_| position(item.id())) {
-                Some(at) => HeadRow::Resident(at),
-                None => HeadRow::fetched(&mut incoming, self.stored(item)),
-            })
-            .collect();
-        fetched.reverse();
-        // Keep the incoming arena in transcript order, including when nothing comes from the old window.
-        incoming.reverse();
-        for row in &mut fetched {
-            if let HeadRow::Fetched(at) = row {
-                *at = incoming.len() - 1 - *at;
-            }
-        }
+        let (mut incoming, fetched, ids) =
+            stage_fetched_head(pages.data, resident.is_empty(), self.omit_file_data, |id| {
+                seq(id).and_then(|_| position(id))
+            });
         let mut refreshed = pages.refreshed;
         for item in refreshed.values_mut() {
             prepare_stored(item, self.omit_file_data);
@@ -2556,6 +2617,31 @@ mod tests {
     }
 
     #[test]
+    fn publishing_a_cold_head_reuses_decoded_rows_and_keeps_the_first_duplicate() {
+        let session = SessionID("s".to_owned());
+        let mut state = State::default();
+        let mut data = Vec::with_capacity(64);
+        data.extend((0..60).rev().map(|index| message(&format!("item-{index}"))));
+        let SessionMessageInfo::User(last) = &mut data[0] else { unreachable!() };
+        last.text = "newest copy".to_owned();
+        data.push(message("item-59"));
+        let storage = data.as_ptr();
+        let reread = state.publish_head(
+            &session,
+            HeadRead::default(),
+            HeadPages { data, next: Some("older".to_owned()), previous: None, refreshed: HashMap::new() },
+        );
+        assert!(!reread);
+        let transcript = state.transcript(&session).unwrap();
+        assert_eq!(transcript.items().as_ptr(), storage);
+        assert_eq!(transcript.items().len(), 60);
+        assert_eq!(transcript.items()[0].id(), "item-0");
+        let Some(SessionMessageInfo::User(last)) = transcript.get("item-59") else { panic!() };
+        assert_eq!(last.text, "newest copy");
+        assert!(state.has_more_messages(&session));
+    }
+
+    #[test]
     fn publishing_a_changed_head_moves_prepared_local_rows_with_their_keys() {
         let session = SessionID("s".to_owned());
         let mut state = State::default();
@@ -2646,6 +2732,20 @@ mod tests {
     }
 
     #[test]
+    fn readmitted_prefix_keeps_keys_when_the_tail_reorders_and_duplicates() {
+        let mut transcript = Transcript::default();
+        transcript.replace(["a", "b", "c", "d", "e"].map(message).to_vec());
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|id| transcript.key(id).unwrap());
+        transcript.replace(["a", "b", "new", "c", "a"].map(message).to_vec());
+        assert_eq!(&transcript.keys()[..2], &[a, b]);
+        assert_eq!(transcript.position(c), Some(3));
+        assert_eq!((transcript.position(d), transcript.position(e)), (None, None));
+        assert_eq!(transcript.first_id_position("a"), Some(0));
+        assert_eq!(transcript.key("a"), transcript.keys().last().copied());
+        assert_ne!(transcript.key("a"), Some(a));
+    }
+
+    #[test]
     fn paging_bounds_positions_even_with_a_long_lived_message() {
         let mut transcript = Transcript::default();
         transcript.append(message("anchor"));
@@ -2683,6 +2783,28 @@ mod tests {
         assert_eq!(transcript.key("duplicate"), None);
         assert_eq!(transcript.prepend_missing(vec![], |_| {}), 0);
         assert_eq!(transcript.key("duplicate"), Some(first));
+    }
+
+    #[test]
+    fn delivered_messages_keep_keys_and_restore_incomplete_bindings() {
+        let mut transcript = Transcript::default();
+        transcript.replace(["queued", "assistant", "tool"].map(message).to_vec());
+        let [queued, assistant, tool] = <[MessageKey; 3]>::try_from(transcript.keys()).unwrap();
+        assert_eq!(transcript.move_last("queued"), Some(0));
+        assert_eq!(transcript.move_last("queued"), Some(2));
+        assert_eq!(transcript.keys(), [assistant, tool, queued]);
+        for (position, id) in ["assistant", "tool", "queued"].into_iter().enumerate() {
+            assert_eq!(transcript.position(transcript.key(id).unwrap()), Some(position));
+        }
+
+        transcript.replace(["other", "duplicate", "duplicate", "later"].map(message).to_vec());
+        let survivor = transcript.keys()[1];
+        transcript.truncate(2);
+        assert_eq!(transcript.key("duplicate"), None);
+        assert_eq!(transcript.move_last("other"), Some(0));
+        assert_eq!(transcript.key("duplicate"), Some(survivor));
+        assert_eq!(transcript.position(survivor), Some(0));
+        assert_eq!(transcript.move_last("missing"), None);
     }
 
     #[test]

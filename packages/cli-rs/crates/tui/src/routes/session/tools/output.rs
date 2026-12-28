@@ -14,6 +14,40 @@ const PEEK_BYTES: usize = 2_000;
 const FULL_LINES: usize = 400;
 const FULL_BYTES: usize = 40_000;
 
+fn command_width(width: usize, background: bool) -> usize {
+    width.saturating_sub(8 + if background { 7 } else { 0 })
+}
+
+/// Keep enough raw command text for both title previews. This is only used for the title,
+/// not command execution or the separate result copied from the panel.
+pub(super) fn visible_command_suffix<'a>(prefix: &str, command: &'a str, width: usize, background: bool) -> &'a str {
+    if command.len() < 8 * 1024 {
+        return command;
+    }
+    long_command_suffix(prefix, command, width, background)
+}
+
+#[inline(never)]
+fn long_command_suffix<'a>(prefix: &str, command: &'a str, width: usize, background: bool) -> &'a str {
+    let width = command_width(width, background).max(1);
+    let limit = PEEK_LINES.saturating_mul(width).saturating_add(1);
+    // The extra printable cell proves the ellipsis is unchanged. An escape, newline or
+    // non-ASCII cell before this boundary takes the original formatting path.
+    let printable = |bytes: &[u8]| {
+        bytes.chunks(64).all(|chunk| chunk.iter().fold(true, |plain, byte| plain & (b' '..=b'~').contains(byte)))
+    };
+    if command.len() >= limit.saturating_mul(4)
+        && let Some(keep) = limit.checked_sub(prefix.len())
+        && keep < command.len()
+        && printable(prefix.as_bytes())
+        && printable(&command.as_bytes()[..keep])
+    {
+        &command[..keep]
+    } else {
+        command
+    }
+}
+
 pub(crate) fn one_line(text: &str, width: usize) -> String {
     let (line, _, _) = super::super::shell_output::collapse_command(text, 1, width.max(1));
     line
@@ -49,7 +83,11 @@ fn prefix(text: &str, width: usize, full: bool) -> (&str, bool) {
     let mut start = 0;
     let cells = width.max(1);
     'lines: for chunk in text[..end].split_inclusive('\n') {
-        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = chunk.strip_suffix('\n').map_or(chunk, |line| {
+            // The CR in CRLF is zero-width. Keep the scalar width-zero
+            // behavior and leave a lone CR in the original proof.
+            if width == 0 { line } else { line.strip_suffix('\r').unwrap_or(line) }
+        });
         // Check through the first cell that would wrap out of view. A printable
         // prefix already proves the cut; code points later in the line cannot move it.
         let checked = if line.len() >= 2_048 && width != 0 && line.len() > cells {
@@ -104,6 +142,21 @@ mod preview_width_tests {
     use super::*;
 
     #[test]
+    fn crlf_tool_preview_matches_printable_lf_wrapping() {
+        for (full, lines) in [(false, PEEK_LINES), (true, FULL_LINES)] {
+            let raw = "example\r\n".repeat(lines + 5);
+            let expected = "example\r\n".repeat(lines).trim_end().to_owned();
+            assert_eq!(prefix(&raw, 7, full), (expected.as_str(), true));
+        }
+        // Width zero historically wraps at the CR after a printed cell.
+        let raw = "x\r\n".repeat(20);
+        let expected = "x\r\n".repeat(6).trim_end().to_owned();
+        assert_eq!(prefix(&raw, 0, false), (expected.as_str(), true));
+        // A lone CR inside the line is still handled by the scalar path.
+        assert_eq!(prefix("x\ry", 3, false), ("x\ry", false));
+    }
+
+    #[test]
     fn an_unseen_non_ascii_suffix_does_not_change_the_printable_cut() {
         // Only the expanded preview can reach the 2,048-byte proof. A zero-width
         // mark after the last visible cell must still be part of the prefix.
@@ -121,11 +174,35 @@ mod preview_width_tests {
 }
 
 fn fade_tail_start(text: &str, width: usize) -> usize {
-    for (offset, (at, ch)) in text.char_indices().rev().enumerate() {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut remaining = width;
+    let mut end = text.len();
+    while remaining >= 8 {
+        let Some(group) = text.as_bytes()[..end].last_chunk::<8>() else { break };
+        let word = u64::from_le_bytes(*group);
+        if word & HIGH_BITS != 0 {
+            break;
+        }
+        // XOR maps only LF to zero. The bytes are ASCII, so adding 0x7f
+        // cannot carry into the next byte and sets the high bit of each
+        // nonzero byte. In little-endian order the closest LF is highest.
+        let non_lf = word ^ u64::from_le_bytes([b'\n'; 8]);
+        let newlines = !non_lf.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) & HIGH_BITS;
+        if newlines != 0 {
+            return end - (newlines.leading_zeros() as usize / 8);
+        }
+        end -= 8;
+        remaining -= 8;
+        if remaining == 0 {
+            return end;
+        }
+    }
+    // All skipped bytes were ASCII, so end is still a UTF-8 boundary.
+    for (offset, (at, ch)) in text[..end].char_indices().rev().enumerate() {
         if ch == '\n' {
             return at + 1;
         }
-        if offset == width.saturating_sub(1) {
+        if offset == remaining.saturating_sub(1) {
             return at;
         }
     }
@@ -494,7 +571,7 @@ impl CommandRow {
 
     pub(crate) fn paint(&self, cmd: Command<'_>) {
         let clean = strip_ansi(cmd.text);
-        let width = cmd.width.saturating_sub(8 + if cmd.background { 7 } else { 0 });
+        let width = command_width(cmd.width, cmd.background);
         let short = one_line(&clean, width);
         let long = short.as_str() != clean.as_ref();
         let failed = cmd.error.is_some();
@@ -537,6 +614,42 @@ impl CommandRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_command_labels_have_the_same_visible_title_and_disclosure() {
+        let header = |text: &str, width: usize| {
+            let clean = strip_ansi(text);
+            let short = one_line(&clean, width);
+            let clipped = short.as_str() != clean.as_ref();
+            let expanded = super::super::super::shell_output::collapse_command(&clean, PEEK_LINES, width.max(1)).0;
+            (short, expanded, clipped)
+        };
+        let command = "x".repeat(24_000);
+        for background in [false, true] {
+            for width in [0, 16, 30, 42, 90, 143, 2_000] {
+                for prefix in ["", "exec_command ", "$ cd 文 && ", "$ cd folder && "] {
+                    let title_width = command_width(width, background);
+                    let limit = PEEK_LINES.saturating_mul(title_width.max(1)).saturating_add(1);
+                    let boundary = limit.saturating_sub(prefix.len());
+                    for at in [0, boundary.saturating_sub(1), boundary, boundary + 1] {
+                        for token in ["", "\x1b[31m", "\u{9b}2m", "🧭", "\n", "\t", "\r"] {
+                            let mut input = command.clone();
+                            input.insert_str(at.min(command.len()), token);
+                            let full = format!("{prefix}{input}");
+                            assert_eq!(
+                                header(
+                                    &format!("{prefix}{}", visible_command_suffix(prefix, &input, width, background)),
+                                    title_width
+                                ),
+                                header(&full, title_width)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(visible_command_suffix("exec_command ", &command, 88, false).len() < 960);
+    }
 
     #[test]
     fn footer_counts_only_missing_lines_and_keeps_the_same_prefix() {

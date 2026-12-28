@@ -314,7 +314,7 @@ pub struct AddedChunk {
 /// `splitAddedPatch`: a patch that only adds one whole file, in chunks of `size` lines, each with the file headers
 /// and its own `@@` line. `None` for any other patch.
 pub fn split_added(patch: &str, size: usize) -> Option<Vec<AddedChunk>> {
-    let file = added_file(patch)?;
+    let file = added_file(patch, 0)?;
     let prefix_end = file.prefix_end;
     Some(
         file.ranges(size)
@@ -329,13 +329,13 @@ pub fn chunks(patch: &str) -> bool {
 }
 
 fn chunked_file(patch: &str) -> Option<AddedFile<'_>> {
-    added_file(patch).filter(|file| file.lines > CHUNKED_MIN_LINES)
+    added_file(patch, CHUNKED_MIN_LINES + 1)
 }
 
 /// The lines of the file `patch` adds, when [`split_added`] takes it, counted without splitting it; `None` for any
 /// other patch.
 pub fn added_lines(patch: &str) -> Option<usize> {
-    Some(added_file(patch)?.lines)
+    Some(added_file(patch, 0)?.lines)
 }
 
 struct AddedFile<'a> {
@@ -346,10 +346,14 @@ struct AddedFile<'a> {
 }
 
 /// Validate the whole addition before allocating chunks or replacing a visible diff.
-fn added_file(patch: &str) -> Option<AddedFile<'_>> {
+fn added_file(patch: &str, minimum_lines: usize) -> Option<AddedFile<'_>> {
     let (start, tag) = patch.match_indices("@@ -0,0 +1,").find(|&(i, _)| i == 0 || patch.as_bytes()[i - 1] == b'\n')?;
     let (header, body) = patch[start + tag.len()..].split_once('\n')?;
     let lines = header.split_once(" @@")?.0.parse().ok()?;
+    if lines < minimum_lines {
+        // A short addition will use a regular diff regardless of its body.
+        return None;
+    }
     let body = body.strip_suffix('\n').unwrap_or(body);
     let mut rows = body.split('\n');
     for _ in 0..lines {
@@ -705,6 +709,21 @@ mod tests {
         assert_eq!(split[0].patch, format!("{prefix}{first}{body}"));
         assert_eq!(split[1].patch, format!("{prefix}{second}"));
         assert_eq!(split_hunks(first)[0].patch, first);
+    }
+
+    #[test]
+    fn chunked_admission_keeps_the_line_threshold_and_validates_large_bodies() {
+        let small = format!("@@ -0,0 +1,3000 @@\n{}", "+界\n".repeat(3000));
+        let large = format!("@@ -0,0 +1,3001 @@\n{}", "+界\r\n".repeat(3001));
+        assert!(!chunks(&small));
+        assert_eq!(added_lines(&small), Some(3000));
+        assert!(chunks(&large));
+        assert_eq!(added_lines(&large), Some(3001));
+
+        let truncated = format!("@@ -0,0 +1,3001 @@\n{}", "+界\n".repeat(3000));
+        assert!(!chunks(&truncated));
+        assert!(added_lines(&truncated).is_none());
+        assert!(split_added(&truncated, 128).is_none());
     }
 
     #[test]

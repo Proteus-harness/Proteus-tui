@@ -45,7 +45,8 @@ impl<T: Clone> Keybinds<T> {
         let config = DEFINITIONS
             .iter()
             .map(|definition| {
-                let value = overrides.get(definition.name).cloned().unwrap_or_else(|| default_value(definition.name));
+                let value =
+                    overrides.get(definition.name).cloned().unwrap_or_else(|| decode_default(definition.default));
                 binding_value(&value)
                     .map(|value| (definition.name.to_owned(), value))
                     .map_err(|reason| format!("Invalid keybind \"{}\": {reason}", definition.name))
@@ -73,7 +74,11 @@ impl<T: Clone> Keybinds<T> {
 /// The default value of a keybind name, as JSON.
 pub fn default_value(name: &str) -> Value {
     let definition = DEFINITIONS.iter().find(|definition| definition.name == name).expect("a defined keybind name");
-    serde_json::from_str(definition.default).expect("generated defaults are JSON")
+    decode_default(definition.default)
+}
+
+fn decode_default(json: &str) -> Value {
+    serde_json::from_str(json).expect("generated defaults are JSON")
 }
 
 /// The description of a keybind name.
@@ -155,4 +160,17 @@ fn binding_object<T>(object: &Map<String, Value>) -> Result<Binding<T>, String> 
     binding.desc = object.get("desc").and_then(Value::as_str).map(str::to_owned);
     binding.group = object.get("group").and_then(Value::as_str).map(str::to_owned);
     Ok(binding)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFINITIONS;
+
+    #[test]
+    fn generated_defaults_have_one_definition_per_name() {
+        let mut names = std::collections::HashSet::with_capacity(DEFINITIONS.len());
+        for definition in DEFINITIONS {
+            assert!(names.insert(definition.name), "duplicate keybind definition: {}", definition.name);
+        }
+    }
 }

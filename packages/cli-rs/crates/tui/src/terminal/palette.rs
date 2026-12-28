@@ -10,12 +10,13 @@ pub fn osc(theme: &Theme, mode: ThemeMode, background: Color) -> Vec<u8> {
     let white = &neutral.0[if dark { 1 } else { 7 }];
     let bright_white = &neutral.0[if dark { 0 } else { 8 }];
     let feedback = &theme.text.feedback;
+    let [blue, magenta] = terminal_hues(theme, [hue(0.0, 0.0, 1.0), hue(1.0, 0.0, 1.0)]);
     let normal = [
         &feedback.error.base,
         &feedback.success.base,
         &feedback.warning.base,
-        terminal_hue(theme, hue(0.0, 0.0, 1.0)),
-        terminal_hue(theme, hue(1.0, 0.0, 1.0)),
+        blue,
+        magenta,
         &feedback.info.base,
         white,
     ];
@@ -32,23 +33,31 @@ pub fn osc(theme: &Theme, mode: ThemeMode, background: Color) -> Vec<u8> {
     text.into_bytes()
 }
 
-fn terminal_hue(theme: &Theme, target: f64) -> &Color {
-    let nearest = theme
-        .hues()
-        .iter()
-        .map(|(_, scale)| {
-            let color = &scale.0[3];
-            let unit = |channel: u8| f64::from(channel) / 255.0;
-            let (chroma, angle) = oklch_of(unit(color.r), unit(color.g), unit(color.b));
-            (color, chroma, distance(angle, target))
-        })
-        .filter(|(color, chroma, _)| color.a > 0 && *chroma >= 0.03)
-        // `Array.sort` is stable; so is `min_by` on the first of equal elements.
-        .min_by(|first, second| first.2.total_cmp(&second.2));
-    match nearest {
-        Some((color, _, distance)) if distance <= 30.0 => color,
-        _ => &theme.accent().0[3],
+fn terminal_hues(theme: &Theme, targets: [f64; 2]) -> [&Color; 2] {
+    nearest_hues(theme.hues().iter().map(|(_, scale)| &scale.0[3]), targets)
+        .map(|color| color.unwrap_or_else(|| &theme.accent().0[3]))
+}
+
+/// Select both ANSI hues while converting each admitted color to OKLCH once.
+fn nearest_hues<'a>(colors: impl Iterator<Item = &'a Color>, targets: [f64; 2]) -> [Option<&'a Color>; 2] {
+    let mut nearest: [Option<(&Color, f64)>; 2] = [None; 2];
+    for color in colors {
+        if color.a == 0 {
+            continue;
+        }
+        let unit = |channel: u8| f64::from(channel) / 255.0;
+        let (chroma, angle) = oklch_of(unit(color.r), unit(color.g), unit(color.b));
+        if chroma >= 0.03 {
+            for (best, target) in nearest.iter_mut().zip(targets) {
+                let distance = distance(angle, target);
+                // Preserve the first equal distance and the original theme reference.
+                if best.is_none_or(|(_, previous)| distance.total_cmp(&previous).is_lt()) {
+                    *best = Some((color, distance));
+                }
+            }
+        }
     }
+    nearest.map(|best| best.and_then(|(color, distance)| (distance <= 30.0).then_some(color)))
 }
 
 fn distance(first: f64, second: f64) -> f64 {
@@ -76,4 +85,28 @@ fn oklch_of(red: f64, green: f64, blue: f64) -> (f64, f64) {
     let b = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
     let angle = b.atan2(a).to_degrees();
     ((a * a + b * b).sqrt(), if angle < 0.0 { angle + 360.0 } else { angle })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_hues_keep_first_theme_references_and_independent_fallbacks() {
+        let targets = [hue(0.0, 0.0, 1.0), hue(1.0, 0.0, 1.0)];
+        let colors = [
+            Color::rgba(0, 0, 255, 0),
+            Color::rgb(0, 0, 255),
+            Color::rgb(255, 0, 255),
+            Color::rgb(0, 0, 255),
+            Color::rgb(127, 127, 127),
+        ];
+        let [blue, magenta] = nearest_hues(colors.iter(), targets);
+        assert!(std::ptr::eq(blue.unwrap(), &colors[1]));
+        assert!(std::ptr::eq(magenta.unwrap(), &colors[2]));
+        let [blue, magenta] = nearest_hues(colors[2..3].iter(), targets);
+        assert!(blue.is_none());
+        assert!(std::ptr::eq(magenta.unwrap(), &colors[2]));
+        assert_eq!(nearest_hues(colors[4..].iter(), targets), [None, None]);
+    }
 }

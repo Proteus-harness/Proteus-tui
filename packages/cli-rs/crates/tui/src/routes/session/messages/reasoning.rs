@@ -2,7 +2,7 @@
 
 mod text;
 use text::{Shown, summary};
-pub(in crate::routes::session) use text::{header_summary, shown, visible};
+pub(in crate::routes::session) use text::{ShownStream, header_summary, shown, visible};
 
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
@@ -258,7 +258,17 @@ fn shown_may_hold_math(content: Shown<'_>, renderers: &CodeBlockRenderers) -> bo
 /// Use the Markdown document as the current text. Stable and extending thoughts need only compare the
 /// borrowed slices: removing a placeholder need not rebuild the full text for each streamed update.
 pub(in crate::routes::session) fn paint_content(markdown: &Markdown, content: Shown<'_>, streaming: bool) {
-    match markdown.with_markdown(|current| content.tail_after(current)) {
+    let tail = markdown.with_markdown(|current| content.tail_after(current));
+    paint_prepared(markdown, content, tail, streaming);
+}
+
+pub(in crate::routes::session) fn paint_prepared(
+    markdown: &Markdown,
+    content: Shown<'_>,
+    tail: Option<&str>,
+    streaming: bool,
+) {
+    match tail {
         Some("") => {}
         Some(tail) if streaming => drop(markdown.append(tail)),
         _ => drop(markdown.set_markdown(content.into_cow().into_owned())),

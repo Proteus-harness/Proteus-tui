@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::marquee::Marquee;
 use super::model::{self, NEW_SESSION_TAB_TITLE, Tab};
 use super::motion::Motion;
-use super::paint::{FADE_WIDTH, TabIndicator, draw_chars, fade, feedback, indicator, paint_pulse, take_width};
+use super::paint::{TabIndicator, feedback, indicator, paint_pulse, take_width};
 use super::pulse::{self, Pulse};
 use super::{Status, Unread};
 use crate::frame::layout::SESSION_TABS_COMPACT_BREAKPOINT;
@@ -724,12 +724,8 @@ impl Component for Rail {
             );
             paint_cells(painter, y + 1, || pulse::paint(&detail_pulse, &detail_colors, None, width as usize));
             let detail_color = tint(theme.text.muted, pulse_bg, 0.35);
-            let visible: Vec<char> = take_width(&item.detail, title_width).collect();
-            let fades = item.detail.width() > title_width && title_width > FADE_WIDTH;
-            let length = visible.len();
-            draw_chars(painter, prefix as i32, y + 1, visible, |character| {
-                Style::new().fg(if fades { fade(detail_color, pulse_bg, character, length, 0.0) } else { detail_color })
-            });
+            let detail = self.marquee.title(&item.detail, title_width, false, now);
+            detail.draw(painter, (prefix as i32, y + 1), pulse_bg, false, |_| detail_color);
         }
         // A tab's pulses, labels and markers leave with the tab; compact mode has no pulses.
         retain_rail(&items, compact, &mut pulses, &mut markers, &mut titles);

@@ -106,10 +106,13 @@ impl Title<'_> {
 impl Marquee {
     pub(super) fn title<'a>(&self, value: &'a str, width: usize, scrolling: bool, now: Instant) -> Title<'a> {
         if scrolling {
+            let offset = self.offset();
+            // The window and its trailing fade both need the same overflow decision.
+            let overflowing = width != 0 && (offset != 0 || width > FADE_WIDTH) && overflows(value, width);
             return Title {
-                parts: Parts::Scrolling(text_parts(value, width, self.offset())),
+                parts: Parts::Scrolling(scrolling_parts(value, width, offset, overflowing)),
                 leading: self.leading(now),
-                fades: width > FADE_WIDTH && overflows(value, width),
+                fades: width > FADE_WIDTH && overflowing,
             };
         }
 
@@ -283,11 +286,16 @@ pub fn overflows(value: &str, width: usize) -> bool {
 
 /// `marqueeTextParts`: the characters of `value` that show in `width` cells `offset` cells into its cycle, each with
 /// whether it is the separator dot.
-pub fn text_parts(value: &str, width: usize, offset: usize) -> Vec<(char, bool)> {
+#[cfg(test)]
+fn text_parts(value: &str, width: usize, offset: usize) -> Vec<(char, bool)> {
+    scrolling_parts(value, width, offset, width != 0 && offset != 0 && overflows(value, width))
+}
+
+fn scrolling_parts(value: &str, width: usize, offset: usize, overflowing: bool) -> Vec<(char, bool)> {
     if width == 0 {
         return Vec::new();
     }
-    if offset == 0 || value.width() <= width {
+    if offset == 0 || !overflowing {
         return take_width(value, width).map(|character| (character, false)).collect();
     }
     // At most two laps, without materialising either copy of a long title.
@@ -340,6 +348,28 @@ mod tests {
                 assert_eq!(text.as_ptr(), value.as_ptr());
                 assert_eq!(chars, expected.chars().count());
                 assert_eq!(title.fades, width > FADE_WIDTH && overflows(value, width));
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_scrolling_title_preserves_window_and_separator_at_every_offset() {
+        let marquee = Marquee::default();
+        let now = Instant::now();
+        for value in [
+            "Investigate transcript paging and terminal startup",
+            "some tabs\tinclude newlines\n, DEL \x7f and ctrl \x1a",
+            "CRLF\r\nis still a fallback",
+            "actual title dot · versus the separator dot",
+        ] {
+            for width in 0..=value.len() + 1 {
+                for offset in (0..=value.len() + 3).chain([usize::MAX]) {
+                    marquee.0.borrow_mut().offset = offset;
+                    let title = marquee.title(value, width, true, now);
+                    let Parts::Scrolling(parts) = title.parts else { panic!("expected scrolling parts") };
+                    assert_eq!(parts, text_parts(value, width, offset), "{value:?}, {width}, {offset}");
+                    assert_eq!(title.fades, width > FADE_WIDTH && overflows(value, width));
+                }
             }
         }
     }

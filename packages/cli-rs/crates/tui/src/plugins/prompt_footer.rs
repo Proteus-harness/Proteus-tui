@@ -406,16 +406,6 @@ fn view(model: &Model, session: &str) -> Node {
     root(busy && shrink, children)
 }
 
-/// How much the indicator shows: each level adds to the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Detail {
-    Ring,
-    /// The percent, once the context nears full.
-    Percent,
-    Tokens,
-    Cost,
-}
-
 /// The indicator in `room` cells: the cost goes first (and below [`NARROW`] columns), then the tokens, then the ring
 /// and the percent, leaving nothing.
 fn fitted_in(
@@ -427,43 +417,56 @@ fn fitted_in(
     show_cost: bool,
     glyphs: Glyphs,
 ) -> Vec<Span> {
-    let fits = |spans: &Vec<Span>| spans.iter().map(|span| span.text.width()).sum::<usize>() <= room;
-    let first = if sidebar {
-        Detail::Ring
-    } else if show_cost && width >= NARROW {
-        Detail::Cost
-    } else {
-        Detail::Tokens
+    let percent = usage.and_then(|usage| usage.percent);
+    let ring = percent.map(|percent| glyphs.ring(percent));
+    let Some(room) = room.checked_sub(ring.as_ref().map_or(0, |span| span.text.width())) else {
+        return Vec::new();
     };
-    [Detail::Cost, Detail::Tokens, Detail::Percent, Detail::Ring]
-        .into_iter()
-        .filter(|detail| *detail <= first && (!sidebar || *detail == Detail::Ring))
-        .map(|detail| indicator(usage, cost, detail, glyphs))
-        .find(fits)
-        .unwrap_or_default()
+    let lead = (!sidebar)
+        .then_some(percent)
+        .flatten()
+        .and_then(|percent| role(percent).map(|role| Span::new(format!("{percent}%")).fg(role)));
+    // A percentage always follows a ring. Numeric labels are ASCII and the intervening gap is one cell.
+    let lead_width = lead.as_ref().map_or(0, |span| 1 + span.text.len());
+    let lead_fits = lead_width <= room;
+    let figures = if !sidebar && lead_fits {
+        room.checked_sub(lead_width + usize::from(ring.is_some()))
+            .and_then(|room| fit_figures(usage, cost, room, show_cost && width >= NARROW))
+    } else {
+        None
+    };
+
+    let lead = lead.filter(|_| lead_fits);
+    let count = usize::from(ring.is_some()) + usize::from(lead.is_some()) + usize::from(figures.is_some());
+    let mut spans = Vec::with_capacity((2 * count).saturating_sub(1));
+    for span in [ring, lead, figures].into_iter().flatten() {
+        if !spans.is_empty() {
+            spans.push(Span::new(" "));
+        }
+        spans.push(span);
+    }
+    spans
+}
+
+fn fit_figures(usage: Option<Usage>, cost: f64, room: usize, show_cost: bool) -> Option<Span> {
+    let tokens = usage.map(|usage| compact(usage.tokens));
+    let tokens_width = tokens.as_ref().map_or(0, String::len);
+    let room = room.checked_sub(tokens_width)?;
+    // The cost is only eligible after the tokens fit, or on its own before any usage has arrived.
+    let cost = (show_cost && cost > 0.0 && room > usize::from(tokens.is_some()))
+        .then(|| short_money(cost))
+        .filter(|cost| cost.len() + usize::from(tokens.is_some()) <= room);
+    let figures = match (tokens, cost) {
+        (Some(tokens), Some(cost)) => Some([tokens.as_str(), " ", cost.as_str()].concat()),
+        (tokens, cost) => tokens.or(cost),
+    };
+    figures.map(Span::new)
 }
 
 /// The cells the footer leaves the usage in a terminal `width` columns wide.
 fn room(width: u16) -> usize {
     let width = (i64::from(width) - 8).max(0);
     (width - (width / 2).min(28)) as usize
-}
-
-/// The usage up to `detail`: the ring, then `429k $3.1k`, with the percent before them once the context
-/// nears full: `◕ 86% 172k $3.1k`. The spans without a role take the indicator's colour.
-fn indicator(usage: Option<Usage>, cost: f64, detail: Detail, glyphs: Glyphs) -> Vec<Span> {
-    let percent = usage.and_then(|usage| usage.percent);
-    let ring = percent.map(|percent| glyphs.ring(percent));
-    let lead = percent
-        .filter(|_| detail >= Detail::Percent)
-        .and_then(|percent| Some(Span::new(format!("{percent}%")).fg(role(percent)?)));
-    let tokens = usage.filter(|_| detail >= Detail::Tokens).map(|usage| compact(usage.tokens));
-    let figures: Vec<String> =
-        [tokens, (detail >= Detail::Cost && cost > 0.0).then(|| short_money(cost))].into_iter().flatten().collect();
-    let figures = (!figures.is_empty()).then(|| Span::new(figures.join(" ")));
-    let parts: Vec<Span> = [ring, lead, figures].into_iter().flatten().collect();
-    let gaps = (0..parts.len()).map(|index| (index > 0).then(|| Span::new(" ")));
-    gaps.zip(parts).flat_map(|(gap, part)| gap.into_iter().chain([part])).collect()
 }
 
 /// A cost in at most six characters, rounded to the unit it shows: `$4.31`, `$312`, `$3.1k`, `$120k`.
@@ -686,7 +689,7 @@ mod tests {
     fn the_percent_shows_iff_the_context_nears_full() {
         for percent in 0..=150 {
             let usage = Some(Usage { tokens: 1000.0, percent: Some(percent), window: None });
-            let spans = indicator(usage, 1.0, Detail::Cost, Glyphs::Quarters);
+            let spans = fitted_in(usage, 1.0, 200, 80, false, true, Glyphs::Quarters);
             let lead = spans.iter().find(|span| span.text == format!("{percent}%"));
             let error = lead.is_some_and(|span| span.fg == Some("text.feedback.error.base".into()));
             assert_eq!(lead.is_some(), percent >= NEAR, "{percent}");
@@ -723,6 +726,20 @@ mod tests {
                 assert!(!narrow.contains('$'), "{narrow}");
             }
         }
+    }
+
+    #[test]
+    fn the_indicator_keeps_its_prefix_and_can_show_cost_without_usage() {
+        let glyphs = Glyphs::Placeholder(0xabcdef);
+        let usage = Some(Usage { tokens: 2.0, percent: Some(95), window: None });
+        assert_eq!(fitted_in(usage, 1.0, 80, 4, false, true, glyphs), [glyphs.ring(95)]);
+        let mut fits = vec![glyphs.ring(95), Span::new(" "), Span::new("95%").fg("text.feedback.error.base")];
+        assert_eq!(fitted_in(usage, 1.0, 80, 5, false, true, glyphs), fits);
+        fits.extend([Span::new(" "), Span::new("2")]);
+        assert_eq!(fitted_in(usage, 1.0, 80, 7, false, true, glyphs), fits);
+        assert_eq!(fitted_in(None, 1.0, 80, 5, false, true, glyphs), [Span::new("$1.00")]);
+        assert!(fitted_in(None, 1.0, 80, 4, false, true, glyphs).is_empty());
+        assert!(fitted_in(None, 1.0, NARROW - 1, 80, false, true, glyphs).is_empty());
     }
 
     #[test]

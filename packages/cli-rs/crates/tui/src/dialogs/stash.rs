@@ -78,9 +78,8 @@ impl List {
                     let confirming = deleting.as_ref().is_some_and(|marked| marked.same(entry));
                     let value = entry.value();
                     let text = value["prompt"]["text"].as_str().unwrap_or_default();
-                    let lines = text.matches('\n').count() + 1;
-                    let title =
-                        if confirming { format!("Press {key} again to confirm") } else { preview(text) };
+                    let lines = line_count(text);
+                    let title = if confirming { format!("Press {key} again to confirm") } else { preview(text, lines) };
                     let mut option = SelectOption::new(title, entry.clone())
                         .description(relative_time(value["timestamp"].as_f64().unwrap_or(0.0), now));
                     if lines > 1 {
@@ -120,8 +119,14 @@ impl List {
 }
 
 /// `getStashPreview`: the first line, trimmed, at most 50 characters.
-fn preview(text: &str) -> String {
-    select::truncate(text.split('\n').next().unwrap_or_default().trim(), 50)
+fn preview(text: &str, lines: usize) -> String {
+    let first = if lines == 1 { text } else { text.split('\n').next().unwrap_or_default() };
+    select::truncate(first.trim(), 50)
+}
+
+fn line_count(text: &str) -> usize {
+    // The picker needs a count, not the individual match positions.
+    memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1
 }
 
 fn relative_time(timestamp: f64, now: f64) -> String {
@@ -147,4 +152,29 @@ fn relative_time(timestamp: f64, now: f64) -> String {
 fn datetime(timestamp: f64) -> String {
     let date = Zone::Local.at(timestamp as i64).map(|date| date.numeric_date()).unwrap_or_default();
     format!("{} · {date}", crate::dialogs::timeline::time(timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{line_count, preview};
+
+    #[test]
+    fn stash_count_counts_only_lf_and_keeps_the_final_empty_line() {
+        for (text, lines, title) in [
+            ("", 1, ""),
+            ("  a\rb  ", 1, "a\rb"),
+            ("\n", 2, ""),
+            ("   末 🧭 \r\n next\n", 3, "末 🧭"),
+            ("a\u{2028}b", 1, "a\u{2028}b"),
+        ] {
+            assert_eq!(line_count(text), lines);
+            assert_eq!(preview(text, lines), title);
+        }
+        let wide = format!("  {}\r\n{}", "漢".repeat(60), "x\n\n".repeat(8192));
+        assert_eq!(line_count(&wide), 16386);
+        assert_eq!(preview(&wide, line_count(&wide)), format!("{}…", "漢".repeat(49)));
+        let single = format!("  {}  ", "x".repeat(8192));
+        assert_eq!(line_count(&single), 1);
+        assert_eq!(preview(&single, line_count(&single)), format!("{}…", "x".repeat(49)));
+    }
 }

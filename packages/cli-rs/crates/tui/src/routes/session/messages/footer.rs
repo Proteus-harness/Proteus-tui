@@ -255,17 +255,7 @@ impl UsageInner {
         }
         let columns = usage_columns(&steps);
         let row = |app: &App| View::new(app).column().padding_edge(Edge::Left, 2);
-        let header = format!(
-            "{:<step$}{:>new$}  {:>cached$}  {:>total$}",
-            "Step",
-            "New",
-            "Cached",
-            "Total",
-            step = columns.0 + 2,
-            new = columns.1,
-            cached = columns.2,
-            total = columns.3,
-        );
+        let header = usage_row("Step", ["New", "Cached", "Total"], columns);
         self.table.add(&row(&self.app).child(&Text::new(&self.app, header).fg(theme.text.muted).italic()));
         for step in steps.iter() {
             let line = row(&self.app);
@@ -274,16 +264,14 @@ impl UsageInner {
             line.add(&Text::new(
                 &self.app,
                 Span::styled(
-                    format!(
-                        "{:<step$}{:>new$}  {:>cached$}  {:>total$}",
-                        step.finish,
-                        locale_in(step.new_tokens, &mut new),
-                        locale_in(step.cached, &mut cached),
-                        locale_in(step.total, &mut total),
-                        step = columns.0 + 2,
-                        new = columns.1,
-                        cached = columns.2,
-                        total = columns.3,
+                    usage_row(
+                        &step.finish,
+                        [
+                            locale_in(step.new_tokens, &mut new),
+                            locale_in(step.cached, &mut cached),
+                            locale_in(step.total, &mut total),
+                        ],
+                        columns,
                     ),
                     Style::new().fg(fg),
                 ),
@@ -539,6 +527,39 @@ fn usage_columns(steps: &[Step]) -> (usize, usize, usize, usize) {
     (step, new.max(headers.1), cached.max(headers.2), total.max(headers.3))
 }
 
+/// Finish labels use scalar widths like str's formatter; all numeric fields and
+/// headings are ASCII. Reserve the exact output before adding any padding.
+fn usage_row(label: &str, values: [&str; 3], columns: (usize, usize, usize, usize)) -> String {
+    let label_pad = (columns.0 + 2).saturating_sub(label.chars().count());
+    let widths = [columns.1, columns.2, columns.3];
+    let pads: [usize; 3] = std::array::from_fn(|index| widths[index].saturating_sub(values[index].len()));
+    let bytes = label.len()
+        + label_pad
+        + 4
+        + values.iter().map(|value| value.len()).sum::<usize>()
+        + pads.iter().sum::<usize>();
+    let mut row = String::with_capacity(bytes);
+    row.push_str(label);
+    push_usage_padding(&mut row, label_pad);
+    for (index, (value, pad)) in values.into_iter().zip(pads).enumerate() {
+        if index != 0 {
+            row.push_str("  ");
+        }
+        push_usage_padding(&mut row, pad);
+        row.push_str(value);
+    }
+    row
+}
+
+fn push_usage_padding(row: &mut String, mut width: usize) {
+    const SPACES: &str = "                                ";
+    while width >= SPACES.len() {
+        row.push_str(SPACES);
+        width -= SPACES.len();
+    }
+    row.push_str(&SPACES[..width]);
+}
+
 fn number_width(value: f64) -> usize {
     let rounded = value.round() as i64;
     let digits = 1 + rounded.unsigned_abs().checked_ilog10().unwrap_or(0) as usize;
@@ -581,6 +602,26 @@ pub fn locale(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_rows_preserve_scalar_alignment_and_spacing() {
+        for label in ["", "tool-call", "生成完了", "e\u{301}", "🧭!"] {
+            for (step, new, cached, total) in [(3, 4, 5, 6), (15, 17, 20, 27), (100, 64, 75, 41)] {
+                let values = ["-3,200", "2", "1,024"];
+                assert_eq!(
+                    usage_row(label, values, (step, new, cached, total)),
+                    format!(
+                        "{:<step$}{:>new$}  {:>cached$}  {:>total$}",
+                        label,
+                        values[0],
+                        values[1],
+                        values[2],
+                        step = step + 2,
+                    ),
+                );
+            }
+        }
+    }
 
     #[test]
     fn token_column_widths_include_rounding_grouping_and_signs() {

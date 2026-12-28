@@ -498,7 +498,14 @@ fn gutter_text(content: &str, digits: usize, width: usize) -> String {
         if index != 0 {
             gutter.push('\n');
         }
-        let _ = write!(gutter, "{:<digits$}", index + 1);
+        let number = index + 1;
+        // Keep incremental padding for wide columns, so a large single push
+        // does not change how the gutter buffer grows.
+        if digits > 8 {
+            let _ = write!(gutter, "{number:<digits$}");
+        } else {
+            append_gutter_number(&mut gutter, number, &blank);
+        }
         let continuation = line.chars().count().div_ceil(width).max(1) - 1;
         for _ in 0..continuation {
             gutter.push('\n');
@@ -506,6 +513,23 @@ fn gutter_text(content: &str, digits: usize, width: usize) -> String {
         }
     }
     gutter
+}
+
+/// Write a decimal line number, then pad from the existing blank continuation row.
+fn append_gutter_number(gutter: &mut String, mut number: usize, blank: &str) {
+    let mut digits = [0; usize::MAX.ilog10() as usize + 1];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    let number = std::str::from_utf8(&digits[start..]).expect("decimal digits are ASCII");
+    gutter.push_str(number);
+    gutter.push_str(&blank[..blank.len().saturating_sub(number.len())]);
 }
 
 /// `highlightedOutput` (`formatExecuteOutput`): a JSON result, indented because code mode returns it compact,
@@ -558,6 +582,21 @@ mod sizing_tests {
         assert_eq!(wrapped_rows(Some("not empty"), usize::MAX, 13), 1);
         assert_eq!(wrapped_rows(Some("hello"), 0, 0), 0);
         assert_eq!(wrapped_rows(Some(""), 0, 1), 0);
+    }
+
+    #[test]
+    fn gutter_numbers_and_continuation_rows_keep_original_padding() {
+        assert_eq!(gutter_text("x\nÉ🧪\n\nz", 3, 1), "1  \n2  \n   \n3  \n4  ");
+        let text = "\n".repeat(101);
+        for digits in [0, 1, 2, 3, 8, 9, 32] {
+            let expected = (1..=102).map(|number| format!("{number:<digits$}")).collect::<Vec<_>>().join("\n");
+            assert_eq!(gutter_text(&text, digits, 60), expected);
+        }
+        for number in [1, 9, 10, 99, 100, 999, 1000, usize::MAX] {
+            let mut actual = String::new();
+            append_gutter_number(&mut actual, number, "     ");
+            assert_eq!(actual, format!("{number:<5}"));
+        }
     }
 
     #[test]

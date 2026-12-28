@@ -238,12 +238,19 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 move |_, result| failure.check("Failed to run command", result),
             );
         }
-        Submission::Text(text) => {
+        Submission::Text(submitted) => {
+            // Move the unchanged expanded input without keeping spare capacity in the request.
+            // The escaped-slash view and any other slice retain the exact copy path.
+            let body = if std::ptr::eq(submitted, text.as_str()) && text.capacity() == text.len() {
+                text
+            } else {
+                submitted.to_owned()
+            };
             // The store admits the prompt at once and rolls it back if the server rejects it; it
             // waits for a session being created.
             let input = SessionPromptInput {
                 session_id: target.clone(),
-                text: text.to_owned(),
+                text: body,
                 files,
                 agents,
                 skills,

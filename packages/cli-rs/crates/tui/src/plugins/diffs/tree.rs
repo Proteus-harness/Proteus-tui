@@ -205,6 +205,21 @@ mod utf16_name_order_tests {
     }
 
     #[test]
+    fn file_tree_mark_counts_a_closed_compressed_chain_once() {
+        let tree = build(["src/deep/nested/a.txt", "src/deep/nested/b.txt", "README.md"]);
+        let root = tree.roots[0];
+        let folder = &tree.nodes[root];
+        assert_eq!(folder.kind, Kind::Directory);
+        assert_eq!(follow_mark(&tree, &Expanded::new(), Some(0)), (None, 2));
+        assert_eq!(follow_mark(&tree, &Expanded::new(), None), (None, 2));
+        let open = Expanded::from([root]);
+        let rows = flatten(&tree, Some(&open));
+        assert_eq!(rows[0].name, "src/deep/nested");
+        assert_eq!(follow_mark(&tree, &open, Some(1)), (Some((2, rows[2].id)), 4));
+        assert_eq!(first_file(&tree), Some(0));
+    }
+
+    #[test]
     fn paths_keep_folder_precedence_duplicates_and_utf16_order() {
         let tree = build(["𐀀.rs", "\u{e000}.rs", "nested/abc.rs", "𐀀.rs", "\u{d7ff}.rs", "\u{d7ff}/sub.rs"]);
         assert_eq!(ordered_files(&flatten(&tree, None)), [2, 5, 4, 0, 3, 1]);
@@ -212,7 +227,7 @@ mod utf16_name_order_tests {
 }
 
 /// Navigation consumes the same visible rows without materializing their labels.
-fn visit<T>(
+fn visit<T, const LABELS: bool>(
     tree: &Tree,
     expanded: Option<&Expanded>,
     mut row: impl FnMut(usize, usize, &Node, &[&str]) -> std::ops::ControlFlow<T>,
@@ -234,24 +249,35 @@ fn visit<T>(
             }
             continue;
         }
-        names.clear();
-        names.push(node.name.as_str());
         let mut last = node;
-        while let [only] = last.children.as_slice()
-            && tree.nodes[*only].kind == Kind::Directory
-        {
-            last = &tree.nodes[*only];
-            names.push(last.name.as_str());
+        if LABELS {
+            names.clear();
+            names.push(node.name.as_str());
+            last = compact_chain(tree, node, |child| names.push(child.name.as_str()));
         }
         if let std::ops::ControlFlow::Break(found) = row(id, depth, node, &names) {
             return Some(found);
         }
         if expanded.is_none_or(|expanded| expanded.contains(&id)) {
+            // The count/mark pass only needs the compact chain's end when descending.
+            if !LABELS {
+                last = compact_chain(tree, node, |_| ());
+            }
             parents.push(branch);
             branch = last.children.iter();
         }
     }
     None
+}
+
+fn compact_chain<'a>(tree: &'a Tree, mut node: &'a Node, mut segment: impl FnMut(&'a Node)) -> &'a Node {
+    while let [only] = node.children.as_slice()
+        && tree.nodes[*only].kind == Kind::Directory
+    {
+        node = &tree.nodes[*only];
+        segment(node);
+    }
+    node
 }
 
 pub(super) fn project<T>(
@@ -260,7 +286,7 @@ pub(super) fn project<T>(
     mut row: impl FnMut(usize, usize, &Node, &[&str]) -> Option<T>,
 ) -> Vec<T> {
     let mut rows = Vec::new();
-    visit(tree, expanded, |id, depth, node, names| {
+    visit::<_, true>(tree, expanded, |id, depth, node, names| {
         rows.extend(row(id, depth, node, names));
         std::ops::ControlFlow::<()>::Continue(())
     });
@@ -275,7 +301,7 @@ pub(super) fn follow_mark(
 ) -> (Option<(usize, usize)>, usize) {
     let mut hit = None;
     let mut count = 0;
-    visit(tree, Some(expanded), |id, _, node, _| {
+    visit::<_, false>(tree, Some(expanded), |id, _, node, _| {
         if hit.is_none() && selected.is_some() && node.file == selected {
             hit = Some((count, id));
         }
@@ -287,7 +313,7 @@ pub(super) fn follow_mark(
 
 /// First file in the same compact tree order as the cards.
 pub(super) fn first_file(tree: &Tree) -> Option<usize> {
-    visit(tree, None, |_, _, node, _| match node.file {
+    visit::<_, false>(tree, None, |_, _, node, _| match node.file {
         Some(file) => std::ops::ControlFlow::Break(file),
         None => std::ops::ControlFlow::Continue(()),
     })
@@ -361,20 +387,26 @@ pub fn truncate_directory_chain(name: &str, max: i64) -> String {
     if width(name) <= max {
         return name.to_owned();
     }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut used = width("…/");
+    const PREFIX: &str = "…/";
+    let mut kept = None;
+    let mut used = width(PREFIX);
     for segment in name.rsplit('/') {
-        let next = width(segment) + i64::from(!kept.is_empty());
+        let separator = usize::from(kept.is_some());
+        let next = width(segment) + separator as i64;
         if used + next > max {
             break;
         }
-        kept.insert(0, segment);
+        // The accepted segments form one original suffix, including any empty ones.
+        let end = kept.unwrap_or(name.len());
+        kept = Some(end - segment.len() - separator);
         used += next;
     }
-    if kept.is_empty() {
-        return crate::dialogs::open::truncate_file_path(name, max);
-    }
-    format!("…/{}", kept.join("/"))
+    let Some(start) = kept else { return crate::dialogs::open::truncate_file_path(name, max) };
+    let suffix = &name[start..];
+    let mut label = String::with_capacity(PREFIX.len() + suffix.len());
+    label.push_str(PREFIX);
+    label.push_str(suffix);
+    label
 }
 
 pub(crate) fn width(text: &str) -> i64 {
@@ -465,7 +497,7 @@ pub fn pane(input: &Pane<'_>, tree: &Tree, cx: &mut v2::View<'_>) -> v2::Node {
     let mut rows = Vec::with_capacity(count);
     let indent_width = width("│ ");
     let [file, open, closed] = ["≡ ", "▼ ", "▶ "].map(|marker| (marker, width(marker)));
-    visit(tree, Some(input.expanded), |id, depth, node, names| {
+    visit::<_, true>(tree, Some(input.expanded), |id, depth, node, names| {
         let selected = node.file.is_some() && node.file == input.selected;
         let reviewed = node.file.is_some_and(|file| (input.reviewed)(file));
         let foreground = match () {
@@ -609,6 +641,16 @@ mod tests {
                 .collect();
             assert_eq!(direct, expected);
         }
+    }
+
+    #[test]
+    fn narrow_directory_chains_preserve_empty_segments_and_wide_suffixes() {
+        assert_eq!(truncate_directory_chain("workspace//a//b/", 7), "…/a//b/");
+        assert_eq!(truncate_directory_chain("workspace/東京/é", 8), "…/東京/é");
+        assert_eq!(
+            truncate_directory_chain("workspace/long-final-segment", 5),
+            crate::dialogs::open::truncate_file_path("workspace/long-final-segment", 5)
+        );
     }
 
     #[test]

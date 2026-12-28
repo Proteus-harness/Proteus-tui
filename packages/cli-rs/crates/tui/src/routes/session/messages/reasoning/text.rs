@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::Cell};
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -49,6 +49,10 @@ pub(in crate::routes::session) fn shown(text: &str) -> Shown<'_> {
     let Some(marker) = memchr::memmem::find(text.as_bytes(), REDACTED.as_bytes()) else {
         return Shown { before: text.trim(), after: "" };
     };
+    remove_redaction(text, marker)
+}
+
+fn remove_redaction(text: &str, marker: usize) -> Shown<'_> {
     // The matched marker is ASCII, so both offsets are UTF-8 boundaries.
     let before = text[..marker].trim_start();
     let after = text[marker + REDACTED.len()..].trim_end();
@@ -60,6 +64,46 @@ pub(in crate::routes::session) fn shown(text: &str) -> Shown<'_> {
         (before, after)
     };
     Shown { before, after }
+}
+
+/// The last displayed source was certified as a prefix of text with no hidden marker.
+#[derive(Default)]
+pub(in crate::routes::session) struct ShownStream(Cell<bool>);
+
+impl ShownStream {
+    /// Returns the current display and its append suffix, without rescanning a known clean prefix.
+    pub(in crate::routes::session) fn project<'a>(
+        &self,
+        text: &'a str,
+        current: &str,
+    ) -> (Shown<'a>, Option<&'a str>) {
+        let text = text.trim();
+        let check_append = self.0.get() && current.len() >= 128;
+        if check_append && let Some(tail) = text.strip_prefix(current) {
+            let display = Shown { before: text, after: "" };
+            if tail.is_empty() {
+                return (display, Some(tail));
+            }
+            // An incomplete marker at the end of the checked prefix can complete in the new chunk.
+            let start = text.floor_char_boundary(current.len().saturating_sub(REDACTED.len() - 1));
+            if let Some(marker) = memchr::memmem::find(&text.as_bytes()[start..], REDACTED.as_bytes()) {
+                self.0.set(false);
+                let display = remove_redaction(text, start + marker);
+                return (display, display.tail_after(current));
+            }
+            return (display, Some(tail));
+        }
+
+        let display = shown(text);
+        // Removing a marker always shortens the trimmed input.
+        let clean = display.before.len() == text.len();
+        let suffix = if check_append && clean { None } else { display.tail_after(current) };
+        // An attempted replacement of other text is not itself a proof. In particular, a write
+        // that leaves the old Markdown intact must not let us skip scanning a different prefix.
+        // An unavailable source read is represented by an empty string by the widget.
+        self.0.set(!current.is_empty() && clean && suffix.is_some());
+        (display, suffix)
+    }
 }
 
 /// A folded group needs only the title of its newest shown thought, never a copy of every thought body.
@@ -137,6 +181,31 @@ mod tests {
         assert_eq!(body.tail_after("aπβγ!"), None);
         assert_eq!(shown("[REDACTED]  γδ ").tail_after("γ"), Some("δ"));
         assert_eq!(shown(" aπ [REDACTED] ").tail_after("a"), Some("π"));
+    }
+
+
+    #[test]
+    fn stream_detects_a_redaction_split_across_utf8_chunks() {
+        let stream = ShownStream::default();
+        let previous = format!(" {}[REDAC", "λφ".repeat(100));
+        let (first, first_tail) = stream.project(&previous, "");
+        assert_eq!(first_tail, Some(previous.trim()));
+        let shown = first.into_cow();
+        assert_eq!(stream.project(&previous, &shown).1, Some(""));
+        let next = format!("{previous}TED]но [REDACTED]!");
+        let (second, _) = stream.project(&next, &shown);
+        assert_eq!(second.into_cow(), format!("{}но [REDACTED]!", "λφ".repeat(100)));
+    }
+
+    #[test]
+    fn a_failed_replacement_cannot_certify_the_old_marked_source() {
+        let stream = ShownStream::default();
+        let old = format!("{}[REDACTED] suffix", "x".repeat(700));
+        let replacement = "a".repeat(700);
+        assert_eq!(stream.project(&replacement, &old).1, None);
+        let extended = format!("{old}, next update");
+        let (shown, _) = stream.project(&extended, &old);
+        assert_eq!(shown.into_cow(), extended.replacen("[REDACTED]", "", 1));
     }
 
     #[test]

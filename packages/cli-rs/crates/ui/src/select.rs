@@ -934,18 +934,19 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             }
         };
         let flatten = props.search.is_some() || (props.flat && !filter.is_empty());
+        let direct = (flatten && !filtered.is_empty()).then(|| ("", (0..filtered.len()).collect()));
         let grouped = if flatten {
-            if filtered.is_empty() { Vec::new() } else { vec![("", (0..filtered.len()).collect())] }
+            Vec::new()
         } else {
             grouped_indices(|| filtered.iter().map(|option| option.category.as_deref().unwrap_or_default()))
         };
-        let mut flat = Vec::with_capacity(filtered.len());
+        let mut flat = Vec::with_capacity(if flatten { 0 } else { filtered.len() });
         let (mut starts, mut tops) = (Vec::with_capacity(filtered.len() + 1), Vec::with_capacity(filtered.len()));
         let (mut y, mut rows) = (0, 0);
-        let mut sections = Vec::with_capacity(grouped.len());
-        for (i, (category, members)) in grouped.into_iter().enumerate() {
+        let mut sections = Vec::with_capacity(grouped.len() + usize::from(direct.is_some()));
+        for (i, (category, members)) in direct.into_iter().chain(grouped).enumerate() {
             let first = flat.len();
-            for (k, index) in members.into_iter().enumerate() {
+            for (k, &index) in members.iter().enumerate() {
                 starts.push(y);
                 if k == 0 && !category.is_empty() {
                     let header = if i > 0 { 2 } else { 1 };
@@ -955,8 +956,8 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 // TS scrolls by the laid-out row: a title's line breaks add rows, as the queued prompts' do.
                 y += option_rows(look(&filtered[index], flatten));
                 rows += 1 + filtered[index].details.len() as u32;
-                flat.push(index);
             }
+            append_layout_members(&mut flat, members, flatten);
             sections.push((category.to_owned(), first));
         }
         starts.push(y);
@@ -1789,6 +1790,16 @@ fn look<T>(option: &SelectOption<T>, flattened: bool) -> Look<'_, T> {
     (option, description, footer)
 }
 
+fn append_layout_members(flat: &mut Vec<usize>, members: Vec<usize>, flattened: bool) {
+    if flattened {
+        // Exactly one unlabelled group already owns the final flat row order.
+        debug_assert!(flat.is_empty());
+        *flat = members;
+    } else {
+        flat.extend(members);
+    }
+}
+
 /// Groups nonflat result rows in first-category order and preserves each group's row order.
 fn grouped_indices<'a, I: Iterator<Item = &'a str>>(categories: impl Fn() -> I) -> Vec<(&'a str, Vec<usize>)> {
     let rows = categories();
@@ -1892,7 +1903,22 @@ mod row_reuse_tests {
 
 #[cfg(test)]
 mod group_tests {
-    use super::{grouped_indices, index_groups};
+    use super::{append_layout_members, grouped_indices, index_groups};
+
+    #[test]
+    fn the_flat_layout_keeps_the_original_order_buffer() {
+        let members: Vec<_> = (0..800).collect();
+        let pointer = members.as_ptr();
+        let mut flat = Vec::new();
+        append_layout_members(&mut flat, members, true);
+        assert_eq!(flat.as_ptr(), pointer);
+        assert!(flat.iter().copied().eq(0..800));
+
+        let mut grouped = Vec::with_capacity(4);
+        append_layout_members(&mut grouped, vec![2, 0], false);
+        append_layout_members(&mut grouped, vec![1, 3], false);
+        assert_eq!(grouped, [2, 0, 1, 3]);
+    }
 
     #[test]
     fn groups_keep_first_category_position_and_original_row_order() {
@@ -2155,6 +2181,18 @@ mod title_edge_tests {
     }
 
     #[test]
+    fn middle_titles_require_two_hidden_characters_after_retaining_edges() {
+        let text = "aé🧪中字b";
+        assert_eq!(truncate_middle(text, 0), "");
+        assert_eq!(truncate_middle(text, 1), "…");
+        assert_eq!(truncate_middle(text, 4), "aé…b");
+        assert_eq!(truncate_middle(text, 5), "aé…字b");
+        assert_eq!(truncate_middle(text, 6), text);
+        assert_eq!(truncate_middle("aé🧪中b", 5), "aé🧪中b");
+        assert_eq!(truncate_middle("nested/dir/code.rs", 10), "neste…e.rs");
+    }
+
+    #[test]
     fn truncated_titles_keep_utf8_edges_and_exact_visible_breaks() {
         let options = ["", "a\n", "行📎\nè\u{301}", "\n\n\n📎\n\n", "short", "данные\n日本語"];
         for text in options {
@@ -2187,20 +2225,26 @@ pub fn truncate_middle(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
+    if text.len() <= max {
+        return text.to_owned();
+    }
     let keep_start = (max - 1).div_ceil(2);
     let keep_end = (max - 1) / 2;
     let mut indices = text.char_indices();
     let Some((head_end, _)) = indices.nth(keep_start) else { return text.to_owned() };
-    if indices.nth(keep_end).is_none() {
+    // Consume the retained suffix from the same iterator. Including the first
+    // hidden character above, two middle characters must be present to clip.
+    let tail_start = if keep_end == 0 {
+        text.len()
+    } else {
+        let Some((start, _)) = indices.nth_back(keep_end - 1) else { return text.to_owned() };
+        start
+    };
+    if indices.next().is_none() {
         return text.to_owned();
     }
     let head = &text[..head_end];
-    let tail = if keep_end == 0 {
-        ""
-    } else {
-        let (start, _) = text.char_indices().nth_back(keep_end - 1).expect("the text exceeds max characters");
-        &text[start..]
-    };
+    let tail = &text[tail_start..];
     let mut out = String::with_capacity(head.len() + '…'.len_utf8() + tail.len());
     out.push_str(head);
     out.push('…');

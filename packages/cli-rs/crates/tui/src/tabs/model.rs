@@ -275,9 +275,16 @@ impl History {
 
     fn step_target(&self, tabs: &[Tab], active: &str, indices: impl Iterator<Item = usize>) -> Option<usize> {
         let mut candidates = indices.filter(|&index| self.entries[index] != active);
+        let is_open = |index: usize| tabs.iter().any(|tab| tab.session_id == self.entries[index]);
         let first = candidates.next()?;
-        if tabs.iter().any(|tab| tab.session_id == self.entries[first]) {
+        if is_open(first) {
             return Some(first);
+        }
+        // After closing a tab, a short strip can follow the bounded history directly.
+        match tabs.len() {
+            0 => return None,
+            1..=4 => return candidates.find(|&index| is_open(index)),
+            _ => {}
         }
         // A series of closed history entries should not rescan the entire tab strip for each entry.
         // Index only the bounded history and preserve the earliest candidate for duplicate visits.
@@ -383,6 +390,21 @@ pub fn layout(tabs: &[&str], active: Option<&str>, available: i64, previous_star
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_with_only_a_few_tabs_preserves_nearest_visit() {
+        let tabs = ["a", "b"].map(|name| Tab { session_id: name.to_owned(), title: None });
+        let entries = ["a", "closed", "b", "b", "latest closed", "active"].map(str::to_owned).to_vec();
+        let mut history = History { entries, index: 5 };
+        assert_eq!(history.step(&tabs, Some("active"), false).as_deref(), Some("b"));
+        assert_eq!(history.index, 3);
+        assert_eq!(history.step(&tabs, Some("b"), false).as_deref(), Some("a"));
+        assert_eq!(history.index, 0);
+        assert_eq!(history.step(&tabs, Some("a"), true).as_deref(), Some("b"));
+        assert_eq!(history.index, 2);
+        assert_eq!(history.step(&[], Some("b"), true), None);
+        assert_eq!(history.index, 2);
+    }
 
     #[test]
     fn normalization_keeps_first_root_position_and_latest_nonempty_title() {

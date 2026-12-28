@@ -52,6 +52,10 @@ fn join_words(text: &str) -> String {
 /// `Locale.duration`: `850ms`, `12.4s`, `3m 5s`, `2h 10m`, `1d 4h`.
 pub fn duration(input: f64) -> String {
     if input < 1000.0 {
+        let millis = input as u16;
+        if f64::from(millis) == input {
+            return whole_milliseconds(millis);
+        }
         return format!("{}ms", opencode_api_types::js::number_to_string(input));
     }
     if input < 60_000.0 {
@@ -73,6 +77,22 @@ pub fn duration(input: f64) -> String {
         return format!("{}h {}m", input / 3_600_000, input % 3_600_000 / 60_000);
     }
     format!("{}d {}h", input / 86_400_000, input % 86_400_000 / 3_600_000)
+}
+
+/// Whole, nonnegative milliseconds below one second need just decimal digits.
+fn whole_milliseconds(millis: u16) -> String {
+    let mut text = *b"000ms";
+    text[0] += (millis / 100) as u8;
+    text[1] += (millis / 10 % 10) as u8;
+    text[2] += (millis % 10) as u8;
+    let start = if millis >= 100 {
+        0
+    } else if millis >= 10 {
+        1
+    } else {
+        2
+    };
+    std::str::from_utf8(&text[start..]).expect("duration digits are ASCII").to_owned()
 }
 
 #[cfg(test)]
@@ -106,5 +126,17 @@ mod tests {
         }
         assert_eq!(duration(59_999.9), "60.0s");
         assert_eq!(duration(60_000.0), "1m 0s");
+    }
+
+    #[test]
+    fn whole_millisecond_labels_preserve_the_number_format() {
+        for millis in 0..1000 {
+            assert_eq!(duration(f64::from(millis)), format!("{millis}ms"));
+        }
+        assert_eq!(duration(-0.0), "0ms");
+        for value in [f64::NEG_INFINITY, -1000.0, -1.0, -0.5, 0.0125, 9.5, 125.125, 999.99] {
+            assert_eq!(duration(value), format!("{}ms", opencode_api_types::js::number_to_string(value)));
+        }
+        assert_eq!(duration(1000.0), "1.0s");
     }
 }

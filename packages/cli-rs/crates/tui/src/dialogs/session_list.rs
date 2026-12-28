@@ -779,29 +779,49 @@ fn title_text(session: &SessionInfo) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn project_name(project: Option<&Project>) -> Option<String> {
+    project_name_text(project).map(str::to_owned)
+}
+
+fn project_name_text(project: Option<&Project>) -> Option<&str> {
     let canonical = project.map_or("", |project| project.canonical.as_str());
     if canonical == "/" {
         return None;
     }
     project
-        .and_then(|project| project.name.clone())
+        .and_then(|project| project.name.as_deref())
         .filter(|name| !name.is_empty())
-        .or_else(|| Some(basename(canonical).to_owned()))
+        .or_else(|| Some(basename(canonical)))
 }
 
 pub fn session_label(session: &SessionInfo, project: Option<&Project>) -> String {
-    let name = project_name(project).unwrap_or_default();
-    let base = basename(session.location.directory.as_str());
-    if !name.is_empty()
-        && Some(session.location.directory.as_str()) != project.map(|project| project.canonical.as_str())
-        && name.to_lowercase() != base.to_lowercase()
-    {
-        format!("{name} · {base}")
-    } else if name.is_empty() {
-        base.to_owned()
-    } else {
-        name
+    let directory = session.location.directory.as_str();
+    let Some(name) = project_name_text(project).filter(|name| !name.is_empty()) else {
+        return basename(directory).to_owned();
+    };
+    if Some(directory) == project.map(|project| project.canonical.as_str()) {
+        return name.to_owned();
     }
+    let base = basename(directory);
+    if same_label(name, base) {
+        return name.to_owned();
+    }
+    const SEP: &str = " · ";
+    let mut label = String::with_capacity(name.len() + SEP.len() + base.len());
+    label.push_str(name);
+    label.push_str(SEP);
+    label.push_str(base);
+    label
+}
+
+fn same_label(name: &str, base: &str) -> bool {
+    if name == base {
+        return true;
+    }
+    if name.is_ascii() && base.is_ascii() {
+        return name.eq_ignore_ascii_case(base);
+    }
+    // Keep the full Unicode lowercase comparison, including contextual and expanding mappings.
+    name.to_lowercase() == base.to_lowercase()
 }
 
 /// `sessionTabs.status(id).attention` as `sessionStatusGutter` marks it: `!` while a family member waits on a
@@ -959,6 +979,35 @@ mod tests {
         assert!(remote_session_rows(&state).is_none());
         state.all_projects = true;
         assert_eq!(remote_session_rows(&state).map(<[SessionInfo]>::len), Some(1));
+    }
+
+    #[test]
+    fn session_labels_keep_aliases_and_full_lowercase_equivalence() {
+        let mut session = SessionInfo::default();
+        let mut project = Project { canonical: "/repo/source".into(), ..Project::default() };
+        for (name, directory, want) in [
+            (None, "/repo/source", "source"),
+            (Some("Proteus"), "/repo/source", "Proteus"),
+            (Some(""), "/repo/other", "source · other"),
+            (Some("Proteus"), "/repo/PROTEUS/", "Proteus"),
+            (Some("Proteus"), "/repo/other", "Proteus · other"),
+            (Some("K"), "/repo/k", "K"),
+            (Some("k"), "/repo/K", "k"),
+            (Some("ΟΣ"), "/repo/ος", "ΟΣ"),
+            (Some("ΟΣ"), "/repo/οσ", "ΟΣ · οσ"),
+            (Some("İ"), "/repo/i\u{307}", "İ"),
+            (Some("Cafe\u{301}"), "/repo/Café", "Cafe\u{301} · Café"),
+        ] {
+            project.name = name.map(str::to_owned);
+            session.location.directory = directory.into();
+            assert_eq!(session_label(&session, Some(&project)), want);
+        }
+
+        project.canonical = "/".into();
+        session.location.directory = "/repo/other".into();
+        assert_eq!(project_name(Some(&project)), None);
+        assert_eq!(session_label(&session, Some(&project)), "other");
+        assert_eq!(session_label(&session, None), "other");
     }
 
     #[cfg(not(windows))]

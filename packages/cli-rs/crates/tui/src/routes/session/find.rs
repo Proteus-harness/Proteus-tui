@@ -82,16 +82,35 @@ pub struct FindList(Vec<(FindPartKey, usize)>);
 
 impl FindList {
     pub(super) fn from_counts(counts: impl IntoIterator<Item = (FindPartKey, usize)>) -> Self {
+        let mut list = Self::default();
+        list.extend_counts(counts);
+        list
+    }
+
+    pub(super) fn replace_counts(
+        &mut self,
+        minimum_hits: usize,
+        counts: impl IntoIterator<Item = (FindPartKey, usize)>,
+    ) {
+        let counts = counts.into_iter();
+        // Reuse only when we won't grow or keep storage from a bigger search.
+        if minimum_hits >= self.0.len() && counts.size_hint().1.is_some_and(|max_hits| max_hits <= self.0.capacity()) {
+            self.0.clear();
+            self.extend_counts(counts);
+        } else {
+            *self = Self::from_counts(counts);
+        }
+    }
+
+    fn extend_counts(&mut self, counts: impl IntoIterator<Item = (FindPartKey, usize)>) {
         // Do not collect in place: a cold plan can hold an entire transcript of zero-hit entries.
-        let mut matches = Vec::new();
         let mut total = 0;
         for (key, count) in counts {
             if count > 0 {
                 total += count;
-                matches.push((key, total));
+                self.0.push((key, total));
             }
         }
-        Self(matches)
     }
 
     pub fn total(&self) -> usize {
@@ -114,6 +133,31 @@ impl FindList {
 
     fn start(&self, at: usize) -> usize {
         at.checked_sub(1).map_or(0, |before| self.0[before].1)
+    }
+}
+
+#[cfg(test)]
+mod match_list_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn a_dense_refresh_keeps_storage_and_a_sparse_query_releases_it() {
+        let counts = || (0..200).map(|i| (FindPartKey::text(format!("msg_{i}"), 2), 1 + i % 4));
+        let mut list = FindList::from_counts(counts());
+        let allocation = list.0.as_ptr();
+        list.replace_counts(200, counts());
+        assert_eq!(list.0.as_ptr(), allocation);
+        assert_eq!(list.0, FindList::from_counts(counts()).0);
+
+        let one_hit = || counts().enumerate().map(|(at, (key, _))| (key, usize::from(at == 165)));
+        list.replace_counts(1, one_hit());
+        let expected = FindList::from_counts(one_hit());
+        assert_eq!(list.0, expected.0);
+        assert_eq!(list.0.capacity(), expected.0.capacity());
+
+        list.replace_counts(0, counts().map(|(key, _)| (key, 0)));
+        assert_eq!(list.total(), 0);
+        assert_eq!(list.0.capacity(), 0);
     }
 }
 
@@ -152,7 +196,55 @@ impl FindPattern {
     }
 
     pub(super) fn count(&self, text: &str) -> usize {
+        if text.len() >= 128
+            && let &[needle] = self.regex.as_str().as_bytes()
+            && let Some(count) = self.count_dense_literal(text, needle)
+        {
+            return count;
+        }
         self.regex.find_iter(text).count()
+    }
+
+    // Keep the general Regex loop separate from the bulk path.
+    #[inline(never)]
+    fn count_dense_literal(&self, mut text: &str, needle: u8) -> Option<usize> {
+        let (lower, upper) = (needle.to_ascii_lowercase(), needle.to_ascii_uppercase());
+        const BLOCK: usize = 4096;
+        let looks_dense = |bytes: &[u8]| {
+            if bytes.len() < 128 {
+                return false;
+            }
+            let head = &bytes[..bytes.len().min(512)];
+            // Prove enough actual matches to pay for counting the full block,
+            // not merely that a match was found near a sampled boundary.
+            let enough = bytes.len().min(BLOCK).div_ceil(96).max(4);
+            let mut hits = memchr::memchr2_iter(lower, upper, head);
+            hits.nth(3).is_some_and(|at| at < 128) && (enough == 4 || hits.nth(enough - 5).is_some())
+        };
+        let bytes = text.as_bytes();
+        if !looks_dense(bytes) || (bytes.len() > BLOCK && !looks_dense(&bytes[bytes.len() / 2..])) {
+            return None;
+        }
+        // A one-byte literal matches one character and has no overlap or
+        // context. Count ASCII blocks in bulk, keeping Regex for Unicode and
+        // sparse blocks. Bound each probe's effect if only one region is dense.
+        let mut count = 0;
+        let mut dense = true;
+        loop {
+            let (part, rest) = text.split_at(text.floor_char_boundary(BLOCK));
+            count += if dense && part.is_ascii() {
+                let bytes = part.as_bytes();
+                let count = memchr::memchr_iter(lower, bytes).count();
+                if lower == upper { count } else { count + memchr::memchr_iter(upper, bytes).count() }
+            } else {
+                self.regex.find_iter(part).count()
+            };
+            if rest.is_empty() {
+                return Some(count);
+            }
+            dense = looks_dense(rest.as_bytes());
+            text = rest;
+        }
     }
 }
 
@@ -575,6 +667,23 @@ mod tests {
             let pattern = find_pattern(query).unwrap();
             for text in ["", "Needle and needle", "K k", "a.b", "Straße", "a+b", "café", "☕\r\n"] {
                 assert_eq!(pattern.is_match(text), !find_ranges(text, Some(&pattern)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dense_single_byte_counts_match_unicode_regex_at_block_boundaries() {
+        for key in ["a", "E", "k", "s", "0", ".", "ab", "K"] {
+            let pattern = find_pattern(key).unwrap();
+            let dense = "all East K sk 0. aE Sks k 01. ".repeat(600);
+            let sparse = format!("z Z z Z {}z Z", " ".repeat(32_800));
+            let mixed = "aE sk 0. K S aE ".repeat(768);
+            for text in [dense, sparse] {
+                assert_eq!(pattern.count(&text), pattern.regex.find_iter(&text).count());
+            }
+            for at in [127, 128, 511, 512, 4094, 4095, 4096, 8191, 8192] {
+                let text = format!("{}Kſé🙂{}", &mixed[..at], &mixed[at..]);
+                assert_eq!(pattern.count(&text), pattern.regex.find_iter(&text).count());
             }
         }
     }

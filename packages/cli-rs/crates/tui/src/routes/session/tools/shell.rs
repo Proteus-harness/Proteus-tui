@@ -255,7 +255,8 @@ impl Inner {
             if !call.workdir.is_empty() && call.workdir != "." {
                 label.push_str(&format!("cd {} && ", call.workdir));
             }
-            label.push_str(command);
+            let shown = super::output::visible_command_suffix(&label, command, call.width, call.background);
+            label.push_str(shown);
         } else if !call.exec {
             label = if running { "Writing command…" } else { "shell" }.to_owned();
         }

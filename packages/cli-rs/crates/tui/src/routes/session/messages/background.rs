@@ -12,12 +12,41 @@ pub struct Hint(Rc<Inner>);
 /// Assistant ID, tool ID, and the tool's start time.
 type Running<T> = (T, T, f64);
 
+#[derive(Default)]
+struct RunningCheck(Cell<Option<(u64, usize)>>);
+
+impl RunningCheck {
+    /// None means reuse the previous answer. Some(None) means no blocking shell was found.
+    fn lookup<'a>(
+        &self,
+        messages: &'a [SessionMessageInfo],
+        enabled: bool,
+        revision: impl FnOnce() -> Option<u64>,
+    ) -> Option<Option<Running<&'a str>>> {
+        let snapshot = if enabled && messages.len() >= 128 {
+            revision().map(|revision| (revision, messages.len()))
+        } else {
+            None
+        };
+        let same = self.0.replace(snapshot) == snapshot;
+        if same && snapshot.is_some() {
+            return None;
+        }
+        Some(if enabled { running(messages) } else { None })
+    }
+
+    fn forget(&self) {
+        self.0.set(None);
+    }
+}
+
 struct Inner {
     app: App,
     theme: RefCell<Theme>,
     root: View,
     text: Text,
     running: RefCell<Option<Running<String>>>,
+    check: RunningCheck,
     shortcut: RefCell<Option<String>>,
     shown: Cell<bool>,
     timer: Cell<Option<TimerId>>,
@@ -39,6 +68,7 @@ impl Hint {
             root,
             text,
             running: RefCell::default(),
+            check: RunningCheck::default(),
             shortcut: RefCell::default(),
             shown: Cell::new(false),
             timer: Cell::new(None),
@@ -56,26 +86,37 @@ impl Hint {
         self.0.paint();
     }
 
+    pub(super) fn forget_snapshot(&self) {
+        self.0.check.forget();
+    }
+
     /// `shortcut` is `session.background`'s key; without one there is no hint.
-    pub fn update(&self, messages: &[SessionMessageInfo], shortcut: Option<&str>, now: f64) {
-        let running = shortcut.and_then(|_| running(messages));
+    pub fn update(
+        &self,
+        messages: &[SessionMessageInfo],
+        shortcut: Option<&str>,
+        revision: impl FnOnce() -> Option<u64>,
+        now: f64,
+    ) {
+        let running = self.0.check.lookup(messages, shortcut.is_some(), revision);
         if self.0.shortcut.borrow().as_deref() != shortcut {
             *self.0.shortcut.borrow_mut() = shortcut.map(str::to_owned);
         }
-        let same = self
-            .0
-            .running
-            .borrow()
-            .as_ref()
-            .map(|(message, tool, started)| (message.as_str(), tool.as_str(), *started))
-            == running;
-        if same {
+        let changed = running.filter(|running| {
+            self.0
+                .running
+                .borrow()
+                .as_ref()
+                .map(|(message, tool, started)| (message.as_str(), tool.as_str(), *started))
+                != *running
+        });
+        let Some(running) = changed else {
             // A shown hint may have a text selection that set_text needs to reapply.
             if self.0.shown.get() {
                 self.0.paint();
             }
             return;
-        }
+        };
         *self.0.running.borrow_mut() =
             running.map(|(message, tool, started)| (message.to_owned(), tool.to_owned(), started));
         if let Some(timer) = self.0.timer.take() {
@@ -141,4 +182,34 @@ fn running(messages: &[SessionMessageInfo]) -> Option<Running<&str>> {
         }
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_api::generated::SessionMessageUser;
+
+    #[test]
+    fn short_or_disabled_snapshots_do_not_query_a_revision() {
+        let check = RunningCheck::default();
+        let messages = vec![SessionMessageInfo::User(SessionMessageUser::default()); 140];
+        assert_eq!(check.lookup(&messages[..1], true, || panic!("short")), Some(None));
+        assert_eq!(check.lookup(&messages, false, || panic!("unbound")), Some(None));
+    }
+
+    #[test]
+    fn cached_hint_does_not_survive_checkout_or_dirty_prefixes() {
+        let check = RunningCheck::default();
+        let messages = vec![SessionMessageInfo::User(SessionMessageUser::default()); 140];
+        assert_eq!(check.lookup(&messages, true, || Some(3)), Some(None));
+        assert_eq!(check.lookup(&messages, true, || Some(3)), None);
+        assert_eq!(check.lookup(&messages, true, || None), Some(None));
+        assert_eq!(check.lookup(&messages, true, || Some(3)), Some(None));
+        assert_eq!(check.lookup(&messages[..139], true, || Some(3)), Some(None));
+        assert_eq!(check.lookup(&messages[..139], true, || Some(3)), None);
+        check.forget();
+        assert_eq!(check.lookup(&messages[..139], true, || Some(3)), Some(None));
+        assert_eq!(check.lookup(&messages[..139], false, || panic!("unbound")), Some(None));
+        assert_eq!(check.lookup(&messages[..139], true, || Some(3)), Some(None));
+    }
 }

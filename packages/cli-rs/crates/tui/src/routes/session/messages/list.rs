@@ -502,6 +502,7 @@ impl Transcript {
             model.projected_at = None;
             drop(model);
             self.0.limits.forget_snapshot();
+            self.0.background.forget_snapshot();
             *self.0.groups.expanded.borrow_mut() = tui.tabs.expanded_groups(&session.0);
             self.0.toggles.0.borrow_mut().clear();
             self.clear_find_pinned(tui);
@@ -798,11 +799,8 @@ impl Transcript {
         inner.render_window(tui, |_| false);
         let Some(session) = self.session() else { return false };
         let Some(key) = tui.data.read(|state| state.transcript(&session)?.key(id)) else { return false };
-        self.jump_to(tui, |spec| {
-            let mut shows = false;
-            spec.messages(&mut |message| shows |= message == key);
-            shows
-        })
+        // A single folded group can hold many parts. Stop as soon as it shows the message.
+        self.jump_to(tui, |spec| spec.any_message(&mut |message| message == key))
     }
 
     /// Leave a mounted row alone. Only a jump outside the current window releases sticky scrolling.
@@ -1123,8 +1121,7 @@ impl Model {
             SessionInboxInfo::Compaction(compaction) => Some(Spec::CompactionQueued(compaction.id.0.clone())),
             _ => None,
         }));
-        let weights: Vec<usize> =
-            specs.iter().map(|spec| groups.weight(spec, self.settings.hide_thinking, &lookup)).collect();
+        let weights = groups.weights(&specs, self.settings.hide_thinking, &lookup);
         self.window(Rows::New { specs, weights, revision }, legacy, layout)
     }
 
@@ -1374,7 +1371,7 @@ impl Inner {
                 break;
             }
             let Body::Group(view) = &row.body else { continue };
-            if let Some(open) = view.open().filter(|open| open.top - origin < top && open.end - origin > top) {
+            if let Some(open) = view.open_across(origin, top) {
                 stuck = Some(open);
                 break;
             }
@@ -1912,16 +1909,10 @@ impl Inner {
                 pinned[&key].update(cx, spec);
             }
         }
-        for (index, key) in window.iter().map(Spec::key).enumerate() {
-            if mounted.get(index) == Some(&key) {
-                continue;
-            }
-            if let Some(position) = mounted.iter().position(|other| *other == key) {
-                mounted.remove(position);
-            }
+        let unique = plan.wanted.as_ref().is_some_and(|wanted| wanted.len() == window.len());
+        order_mounted(window, mounted, unique, |index, key| {
             self.scroll.insert(index, &rows[&key].wrapper);
-            mounted.insert(index, key);
-        }
+        });
     }
 
     /// Updates the rows of the messages changed in place; false when the transcript must render.
@@ -2037,7 +2028,12 @@ impl Inner {
 
     /// The background hint and the revert banner after the rows.
     fn trailing(&self, tui: &Tui, visible: &Visible<'_>, keys: &Keys) {
-        self.background.update(visible.lookup.visible, keys.background.as_deref(), errors::now());
+        self.background.update(
+            visible.lookup.visible,
+            keys.background.as_deref(),
+            || tui.data.flushed_revision(),
+            errors::now(),
+        );
         // Short of the tail, the banner shows only when the loaded messages reach what a staged revert takes back, and
         // counts those as the least it takes back.
         let detached = self.model.borrow().detached;
@@ -2332,10 +2328,15 @@ impl Inner {
         let model = self.model.borrow();
         let start = model.window_start();
         let rows = self.rows.borrow();
+        let mut origin = None;
         let mut visible: Option<Range<usize>> = None;
         for (offset, key) in model.mounted.iter().enumerate() {
-            let Some(y) = self.row_y(key) else { continue };
-            let height = f64::from(rows.get(key).map_or(0.0, |row| row.wrapper.rect().height));
+            let Some(rect) = rows.get(key).map(|row| row.wrapper.rect()).filter(|rect| rect.height > 0.0) else {
+                continue;
+            };
+            // Geometry belongs to the same frame throughout this read-only visit.
+            let y = rect.screen_y - *origin.get_or_insert_with(|| self.scroll.content_view().rect().screen_y);
+            let height = f64::from(rect.height);
             if y + height > top && y < bottom {
                 let index = start + offset;
                 visible = Some(visible.map_or(index, |visible| visible.start)..index + 1);
@@ -2449,6 +2450,56 @@ impl Inner {
             let id = |at: usize| transcript.items()[at].id().to_owned();
             Some(Keep { oldest: id(first), newest: id(last) })
         })
+    }
+}
+
+/// Keep the already-mounted middle in place on a large prepend or append. Uniqueness
+/// makes the new rows outside that middle disjoint from every existing widget.
+fn order_mounted(window: &[Spec], mounted: &mut Vec<RowKey>, unique: bool, mut insert: impl FnMut(usize, RowKey)) {
+    let kept = mounted.len();
+    let added = window.len().saturating_sub(kept);
+    if unique && kept >= TAIL_ROWS && added >= 8 {
+        let first = mounted[0];
+        if let Some(before) = window[..=added].iter().position(|spec| spec.key() == first)
+            && window[before..before + kept].iter().map(Spec::key).eq(mounted.iter().copied())
+        {
+            let after = before + kept;
+            mounted.resize(window.len(), first);
+            if before != 0 {
+                mounted.copy_within(..kept, before);
+            }
+            for index in (0..before).chain(after..window.len()) {
+                let key = window[index].key();
+                insert(index, key);
+                mounted[index] = key;
+            }
+            return;
+        }
+    }
+    for (index, key) in window.iter().map(Spec::key).enumerate() {
+        if mounted.get(index) == Some(&key) {
+            continue;
+        }
+        if let Some(position) = mounted.iter().position(|other| *other == key) {
+            mounted.remove(position);
+        }
+        insert(index, key);
+        mounted.insert(index, key);
+    }
+}
+
+#[cfg(test)]
+mod mounted_order_tests {
+    use super::*;
+
+    #[test]
+    fn mounting_around_a_retained_middle_does_not_reinsert_it() {
+        let specs: Vec<_> = (0..150).map(|i| Spec::Message(MessageKey(i))).collect();
+        let mut mounted: Vec<_> = specs[60..130].iter().map(Spec::key).collect();
+        let mut operations = Vec::new();
+        order_mounted(&specs, &mut mounted, true, |at, key| operations.push((at, key)));
+        assert!(mounted.iter().copied().eq(specs.iter().map(Spec::key)));
+        assert!(operations.into_iter().eq((0..60).chain(130..150).map(|at| (at, specs[at].key()))));
     }
 }
 

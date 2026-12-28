@@ -133,11 +133,21 @@ pub struct GroupId {
 impl GroupId {
     /// The ID the expanded groups are kept under: `<message>␟<part>␟<kind>␟<level>`.
     pub fn name(self, messages: &Messages<'_>) -> String {
+        let mut name = String::new();
+        self.write_name(messages, &mut name);
+        name
+    }
+
+    fn write_name(self, messages: &Messages<'_>, name: &mut String) {
+        use std::fmt::Write;
+
         let message = messages.get(self.message);
-        let mut name = format!("{}\u{1f}", message.map_or("", SessionMessageInfo::id));
+        name.clear();
+        name.push_str(message.map_or("", SessionMessageInfo::id));
+        name.push('\u{1f}');
         match self.part {
-            Some(Part::Text(ordinal)) => name.push_str(&format!("text:{ordinal}")),
-            Some(Part::Reasoning(ordinal)) => name.push_str(&format!("reasoning:{ordinal}")),
+            Some(Part::Text(ordinal)) => write!(name, "text:{ordinal}").expect("write to String"),
+            Some(Part::Reasoning(ordinal)) => write!(name, "reasoning:{ordinal}").expect("write to String"),
             Some(part @ Part::Tool(_)) => {
                 if let Some(SessionMessageInfo::Assistant(assistant)) = message
                     && let Some(SessionMessageAssistantContentItem::Tool(tool)) = part.resolve(assistant)
@@ -147,8 +157,9 @@ impl GroupId {
             }
             None => name.push_str("message"),
         }
-        name.push_str(&format!("\u{1f}{}\u{1f}{}", self.kind.name(), self.level));
-        name
+        name.push('\u{1f}');
+        name.push_str(self.kind.name());
+        write!(name, "\u{1f}{}", self.level).expect("write to String");
     }
 }
 
@@ -197,18 +208,26 @@ impl Settings {
         grouping || verbosity
     }
 
-    pub fn expanded(&self, id: &str, kind: Kind) -> bool {
-        self.expanded.borrow().get(id).copied().unwrap_or(
-            self.verbosity.get() == Verbosity::High && matches!(kind, Kind::Exploration | Kind::Instructions),
-        )
+    fn open_by_default(&self, kind: Kind) -> bool {
+        self.verbosity.get() == Verbosity::High && matches!(kind, Kind::Exploration | Kind::Instructions)
     }
 
-    /// [`Self::expanded`] for a group ID, named only when the reader opened or closed some group.
+    pub fn expanded(&self, id: &str, kind: Kind) -> bool {
+        self.expanded.borrow().get(id).copied().unwrap_or_else(|| self.open_by_default(kind))
+    }
+
+    /// Return the disclosure preference, naming a group only if an override exists.
     pub fn group_expanded(&self, id: GroupId, messages: &Messages<'_>) -> bool {
-        if self.expanded.borrow().is_empty() {
-            return self.expanded("", id.kind);
+        self.group_expanded_into(id, messages, &mut String::new())
+    }
+
+    fn group_expanded_into(&self, id: GroupId, messages: &Messages<'_>, name: &mut String) -> bool {
+        let expanded = self.expanded.borrow();
+        if expanded.is_empty() {
+            return self.open_by_default(id.kind);
         }
-        self.expanded(&id.name(messages), id.kind)
+        id.write_name(messages, name);
+        expanded.get(name.as_str()).copied().unwrap_or_else(|| self.open_by_default(id.kind))
     }
 
     /// `groupedKind`: reasoning groups while thinking is hidden, exploration unless grouping is off.
@@ -220,25 +239,40 @@ impl Settings {
         }
     }
 
-    /// `rowWeight`: the entries a row renders. A closed group renders its header only.
-    pub fn weight(&self, spec: &Spec, hide_thinking: bool, messages: &Messages<'_>) -> usize {
-        let Spec::Group(group) = spec else { return 1 };
-        self.group_weight(group, 0, hide_thinking, messages)
+    /// `rowWeight`: the entries a row renders. Closed groups render their header only.
+    pub(super) fn weights(&self, specs: &[Spec], hide_thinking: bool, messages: &Messages<'_>) -> Vec<usize> {
+        // After a reader changes a disclosure, every group looks up its name.
+        // Reuse one temporary name for the whole projection, including nested groups.
+        let mut name = String::new();
+        specs
+            .iter()
+            .map(|spec| match spec {
+                Spec::Group(group) => self.group_weight(group, 0, hide_thinking, messages, &mut name),
+                _ => 1,
+            })
+            .collect()
     }
 
-    fn group_weight(&self, group: &Group, level: usize, hide_thinking: bool, messages: &Messages<'_>) -> usize {
+    fn group_weight(
+        &self,
+        group: &Group,
+        level: usize,
+        hide_thinking: bool,
+        messages: &Messages<'_>,
+        name: &mut String,
+    ) -> usize {
         if !self.grouped(group.kind, hide_thinking) {
             return group.size;
         }
         let Some(id) = group.id(level) else { return 1 };
-        if !self.group_expanded(id, messages) {
+        if !self.group_expanded_into(id, messages, name) {
             return 1;
         }
         1 + group
             .children
             .iter()
             .map(|child| match child {
-                Node::Group(child) => self.group_weight(child, level + 1, hide_thinking, messages),
+                Node::Group(child) => self.group_weight(child, level + 1, hide_thinking, messages, name),
                 Node::Entry(_) => 1,
             })
             .sum::<usize>()
@@ -724,15 +758,33 @@ impl GroupView {
 
     /// The open group's header and where it is: its top and the bottom of its body, on screen.
     pub fn open(&self) -> Option<Open> {
+        self.open_at(None)
+    }
+
+    /// The open group crosses the sticky header's line in the scroll content.
+    pub(super) fn open_across(&self, origin: f64, line: f64) -> Option<Open> {
+        self.open_at(Some((origin, line)))
+    }
+
+    fn open_at(&self, line: Option<(f64, f64)>) -> Option<Open> {
         let inner = &self.0;
         if !inner.open.get() {
             return None;
         }
         let group = inner.id.borrow().as_ref()?.0;
-        let header = inner.painted.borrow().as_ref()?.0.clone();
+        let painted = inner.painted.borrow();
+        let header = &painted.as_ref()?.0;
         let (top, body) = (inner.header.rect(), inner.body.rect());
-        let (end, x) = (body.screen_y + f64::from(body.height), top.screen_x + f64::from(INDENT));
-        Some(Open { group, header, top: top.screen_y, end, x })
+        let end = body.screen_y + f64::from(body.height);
+        // Observe the same geometry in order, but don't copy a header that won't be shown.
+        let crosses = line.is_none_or(|(origin, line)| top.screen_y - origin < line && end - origin > line);
+        crosses.then(|| Open {
+            group,
+            header: header.clone(),
+            top: top.screen_y,
+            end,
+            x: top.screen_x + f64::from(INDENT),
+        })
     }
 
     /// Closes the group, as a click on its header does, without holding its line.
@@ -1323,6 +1375,7 @@ struct Thought {
     root: View,
     bar: View,
     markdown: Markdown,
+    source: reasoning::ShownStream,
     streaming: Cell<bool>,
 }
 
@@ -1338,7 +1391,7 @@ impl Thought {
             .padding_edge(Edge::Left, 1)
             .child(&markdown);
         let root = View::new(cx.app).margin_edge(Edge::Top, 1).shrink(0.0).child(&bar);
-        Self { root, bar, markdown, streaming: Cell::new(true) }
+        Self { root, bar, markdown, source: reasoning::ShownStream::default(), streaming: Cell::new(true) }
     }
 
     fn restyle(&self, cx: &Context<'_>) {
@@ -1347,10 +1400,11 @@ impl Thought {
     }
 
     fn update(&self, message: &SessionMessageAssistant, part: &SessionMessageAssistantReasoning, conceal: bool) {
-        let content = reasoning::shown(&part.text);
-        self.root.visible(!content.is_empty());
+        let text = part.text.trim();
+        self.root.visible(reasoning::visible(text));
         self.markdown.conceal(conceal);
-        reasoning::paint_content(&self.markdown, content, self.streaming.get());
+        let (content, tail) = self.markdown.with_markdown(|current| self.source.project(text, current));
+        reasoning::paint_prepared(&self.markdown, content, tail, self.streaming.get());
         let streaming =
             part.time.as_ref().and_then(|time| time.completed).is_none() && message.time.completed.is_none();
         if self.streaming.replace(streaming) != streaming {
@@ -1463,12 +1517,12 @@ mod tests {
             completed: true,
             pending: Vec::new(),
         });
-        assert_eq!(settings.weight(&group, true, &lookup), 1);
+        assert_eq!(settings.weights(std::slice::from_ref(&group), true, &lookup), [1]);
         let Spec::Group(inner) = &group else { unreachable!() };
         settings.expanded.borrow_mut().insert(inner.id(0).unwrap().name(&lookup), true);
-        assert_eq!(settings.weight(&group, true, &lookup), 3);
+        assert_eq!(settings.weights(std::slice::from_ref(&group), true, &lookup), [3]);
         settings.grouping.set(false);
-        assert_eq!(settings.weight(&group, true, &lookup), 2);
+        assert_eq!(settings.weights(std::slice::from_ref(&group), true, &lookup), [2]);
         assert_eq!(rows_before(&[1, 3, 1, 1], 4, 4), 1);
         assert_eq!(rows_before(&[1, 3, 1, 1], 4, 40), 0);
     }

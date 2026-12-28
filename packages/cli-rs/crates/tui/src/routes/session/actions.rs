@@ -738,6 +738,13 @@ fn utf8_offsets(text: &str, targets: impl Iterator<Item = usize>) -> Vec<(usize,
     let mut chars = text.chars();
     let (mut units, mut bytes) = (0, 0);
     'targets: for (target, byte) in &mut offsets {
+        if target.saturating_sub(units) >= 512 {
+            let rest = chars.as_str();
+            let (skip, used) = utf16_prefix_blocks(rest, *target - units);
+            units += used;
+            bytes += skip;
+            chars = rest[skip..].chars();
+        }
         while units < *target {
             let Some(ch) = chars.next() else { break 'targets };
             units += ch.len_utf16();
@@ -748,6 +755,31 @@ fn utf8_offsets(text: &str, targets: impl Iterator<Item = usize>) -> Vec<(usize,
         }
     }
     offsets
+}
+
+#[inline(never)]
+fn utf16_prefix_blocks(text: &str, budget: usize) -> (usize, usize) {
+    const BLOCK: usize = 64;
+    let mut bytes = 0;
+    let mut units = 0;
+    for block in text.as_bytes().as_chunks::<BLOCK>().0 {
+        // Charge the whole scalar at its lead byte. Continuation bytes count zero
+        // even when the scalar crosses a block boundary.
+        let width =
+            block.iter().fold(0u8, |width, &byte| width + u8::from(byte & 0xc0 != 0x80) + u8::from(byte >= 0xf0));
+        let width = usize::from(width);
+        if width > budget - units {
+            break;
+        }
+        units += width;
+        bytes += BLOCK;
+        if units == budget {
+            break;
+        }
+    }
+    // The last accepted block may end inside an already counted scalar. The
+    // original iterator resumes after it and resolves the remaining units exactly.
+    (text.ceil_char_boundary(bytes), units)
 }
 
 fn matching_cell(source: &str, text: &str, current: usize, cell: usize, cells: impl Fn(usize) -> u32) -> bool {
@@ -776,6 +808,31 @@ mod restore_offset_tests {
             utf8_offsets("a🧪e\u{301}界", targets.into_iter()),
             [(0, Some(0)), (1, Some(1)), (2, None), (3, Some(5)), (6, Some(11)), (7, None)],
         );
+    }
+
+    #[test]
+    fn byte_blocks_do_not_consume_half_of_a_crossing_scalar() {
+        for border in 60..=67 {
+            let head = "x".repeat(8 * 64 + border);
+            let text = format!("{head}🧪a界");
+            let units = head.len();
+            let targets = [units + 5, units + 1, units + 2, units, units + 1, units + 4, units + 3];
+            assert_eq!(
+                utf8_offsets(&text, targets.into_iter()),
+                [
+                    (units, Some(units)),
+                    (units + 1, None),
+                    (units + 2, Some(units + 4)),
+                    (units + 3, Some(units + 5)),
+                    (units + 4, Some(units + 8)),
+                    (units + 5, None),
+                ],
+            );
+            assert_eq!(
+                utf8_offsets(&text, std::iter::once(units + 2)),
+                [(units + 2, Some(units + 4))],
+            );
+        }
     }
 
     #[test]

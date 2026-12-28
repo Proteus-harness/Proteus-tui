@@ -42,7 +42,7 @@ impl List {
         let list = self.clone();
         // The theme names in `localeCompare` base order.
         let mut names = tui.theme.borrow().names();
-        names.sort_by_key(|name| name.to_lowercase());
+        names.sort_by(|left, right| compare_theme_names(left, right));
         let rows: Vec<_> = names.into_iter().map(|name| SelectOption::new(name.clone(), name)).collect();
         tui.dialogs.replace(
             move |cx| {
@@ -116,4 +116,20 @@ impl List {
         tui.theme.borrow_mut().config_name(&self.initial);
         tui.theme_changed();
     }
+}
+
+fn compare_theme_names(left: &str, right: &str) -> std::cmp::Ordering {
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        if !(a | b).is_ascii() {
+            // Unicode lowercasing can be contextual (e.g. Greek sigma).
+            return left.to_lowercase().cmp(&right.to_lowercase());
+        }
+        let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    // One string ended in the identical ASCII prefix; lowercase does not
+    // erase the other string's remaining characters.
+    left.len().cmp(&right.len())
 }

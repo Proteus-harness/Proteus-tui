@@ -286,6 +286,7 @@ impl Workspaces {
         let mut deepest_first: Vec<_> = (0..roots.len()).collect();
         deepest_first.sort_unstable_by_key(|&index| std::cmp::Reverse((roots[index].directory.0.len(), index)));
         let mut canonical_roots = None;
+        let mut only_canonical_children = true;
         let mut deepest = |location: &str| {
             // Only the picker's display grouping uses this shortcut. If either side needs path resolution,
             // keep the existing platform-specific rule (including aliases to the same directory).
@@ -295,7 +296,10 @@ impl Workspaces {
             {
                 return deepest_first.iter().copied().find(|&index| picker_prefix(&roots[index].directory.0, location));
             }
-            deepest_first.iter().copied().find(|&index| contains(&roots[index].directory.0, location))
+            let assigned = deepest_first.iter().copied().find(|&index| contains(&roots[index].directory.0, location));
+            // The title shortcut can reuse the lookup's proof only if no displayed child needed this fallback.
+            only_canonical_children &= assigned.is_none();
+            assigned
         };
         let project = &self.props.project_id;
         let mut list: Vec<_> =
@@ -355,13 +359,15 @@ impl Workspaces {
                     )]);
                     option.bg = Some(theme.background.action.destructive.base);
                 } else if subdirectory {
-                    let suffix = format!("{}{}", Flavor::NATIVE.sep(), Flavor::NATIVE.relative(root, &location));
-                    let visible: Vec<char> = select::truncate_left(&title, title_width).chars().collect();
-                    let split = visible.len().saturating_sub(suffix.chars().count());
-                    option.title_spans = Some(vec![
-                        (visible[..split].iter().collect(), None),
-                        (visible[split..].iter().collect(), Some(theme.text.muted)),
-                    ]);
+                    let (parent, child) = styled_subdirectory(
+                        Flavor::NATIVE,
+                        root,
+                        &location,
+                        &title,
+                        title_width,
+                        only_canonical_children,
+                    );
+                    option.title_spans = Some(vec![(parent, None), (child, Some(theme.text.muted))]);
                 }
                 option
             })
@@ -735,6 +741,32 @@ fn actions(weak: &Weak<Workspaces>, session: bool) -> Vec<SelectAction<Selection
     actions
 }
 
+/// Split a left-clipped title into its ordinary prefix and its muted relative suffix.
+fn styled_subdirectory(
+    flavor: Flavor,
+    root: &str,
+    location: &str,
+    title: &str,
+    title_width: usize,
+    only_canonical_children: bool,
+) -> (String, String) {
+    // The grouping pass already checked both spellings and their whole-component prefix.
+    // Do not validate paths a second time while building their labels.
+    let child = if only_canonical_children && flavor == Flavor::Posix {
+        let prefix = if root == "/" { "" } else { root };
+        location.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('/'))
+    } else {
+        None
+    };
+    let relative_chars =
+        child.map_or_else(|| flavor.relative(root, location).chars().count(), |tail| tail.chars().count());
+    let visible = select::truncate_left(title, title_width);
+    // Walking back relative_chars + 1 keeps the original separator in the muted span.
+    let split = visible.char_indices().nth_back(relative_chars).map_or(0, |(at, _)| at);
+    let (parent, child) = visible.split_at(split);
+    (parent.to_owned(), child.to_owned())
+}
+
 /// A POSIX absolute spelling with no aliasing components to resolve.
 fn picker_absolute(path: &str) -> bool {
     path.strip_prefix('/')
@@ -757,12 +789,41 @@ fn contains_in(flavor: Flavor, root: &str, directory: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flavor, contains, contains_in};
+    use super::{Flavor, contains, contains_in, picker_absolute, picker_prefix, select, styled_subdirectory};
+
+    #[test]
+    fn styled_subdirectory_keeps_the_exact_title_runs() {
+        let paths = [
+            (Flavor::Posix, "/", "/", "/"),
+            (Flavor::Posix, "/", "/tmp/worktree", "/tmp/worktree"),
+            (Flavor::Posix, "/repo", "/repo/source/案🧭", "~/source/案🧭"),
+            (Flavor::Posix, "/repo", "/repo", "~/repo"),
+            (Flavor::Posix, "/repo", "/repo/sub/../src//main", "~/sub/../src//main"),
+            (Flavor::Posix, "/repo/", "/repo/sibling", "~/sibling"),
+            (Flavor::Posix, "/repo", "/repository/src", "/repository/src"),
+            (Flavor::Posix, "repo", "repo/src", "repo/src"),
+            (Flavor::Windows, "C:\\Repo", "c:\\repo\\Src\\é", "~/Src/é"),
+            (Flavor::Windows, "C:\\Repo", "D:\\src\\案", "D:\\src\\案"),
+            (Flavor::Windows, "\\\\nas\\share", "\\\\NAS\\share\\src", "\\\\NAS\\share\\src"),
+        ];
+        for (flavor, root, location, title) in paths {
+            for width in [0, 1, 2, 7, 15, 25, 80] {
+                let old_suffix = format!("{}{}", flavor.sep(), flavor.relative(root, location));
+                let visible: Vec<char> = select::truncate_left(title, width).chars().collect();
+                let split = visible.len().saturating_sub(old_suffix.chars().count());
+                let expected = (visible[..split].iter().collect(), visible[split..].iter().collect());
+                let proven = flavor == Flavor::Posix
+                    && picker_absolute(root)
+                    && picker_absolute(location)
+                    && picker_prefix(root, location);
+                assert_eq!(styled_subdirectory(flavor, root, location, title, width, false), expected);
+                assert_eq!(styled_subdirectory(flavor, root, location, title, width, proven), expected);
+            }
+        }
+    }
 
     #[test]
     fn canonical_picker_paths_keep_whole_components() {
-        use super::{picker_absolute, picker_prefix};
-
         let paths = ["/", "/source", "/source2", "/source/src", "/source/.dot", "/source/..name", "/source/文", "/src"];
         for root in paths {
             for path in paths {

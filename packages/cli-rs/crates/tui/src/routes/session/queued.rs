@@ -124,11 +124,24 @@ fn dock_preview(text: &str) -> Option<String> {
     };
     let separator = " · ";
     let ellipsis = if clipped { "…" } else { "" };
-    let mut preview = String::with_capacity(separator.len() + prefix.len() + ellipsis.len());
-    preview.push_str(separator);
-    preview.extend(prefix.chars().map(|ch| if ch == '\n' { ' ' } else { ch }));
-    preview.push_str(ellipsis);
-    Some(preview)
+    let capacity = separator.len() + prefix.len() + ellipsis.len();
+    if prefix.len() < 16 {
+        let mut preview = String::with_capacity(capacity);
+        preview.push_str(separator);
+        preview.extend(prefix.chars().map(|ch| if ch == '\n' { ' ' } else { ch }));
+        preview.push_str(ellipsis);
+        return Some(preview);
+    }
+
+    let mut preview = Vec::with_capacity(capacity);
+    preview.extend_from_slice(separator.as_bytes());
+    preview.extend_from_slice(prefix.as_bytes());
+    for byte in &mut preview[separator.len()..] {
+        *byte = if *byte == b'\n' { b' ' } else { *byte };
+    }
+    preview.extend_from_slice(ellipsis.as_bytes());
+    // Replacing one ASCII byte with another cannot change UTF-8 boundaries.
+    Some(String::from_utf8(preview).expect("queued preview replaces only ASCII line feeds"))
 }
 
 pub struct Queued(Rc<Inner>);
@@ -326,5 +339,29 @@ impl Inner {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dock_preview;
+
+    #[test]
+    fn dock_preview_replaces_only_lf_at_every_byte_boundary() {
+        assert_eq!(dock_preview(""), None);
+        assert_eq!(dock_preview("a\r\n末\n🧭\u{2028}").as_deref(), Some(" · a\r 末 🧭\u{2028}"));
+
+        for size in 0..=96 {
+            let suffix = "x\n\r\ń末";
+            let prompt = format!("{}{suffix}", "w".repeat(size));
+            let expected = format!(" · {}x \r ́末", "w".repeat(size));
+            assert_eq!(dock_preview(&prompt).as_deref(), Some(expected.as_str()));
+        }
+
+        // The visible prefix may end where a grapheme continues outside the byte limit.
+        for (prefix, ending) in [(1020, "👩‍🚀\nx"), (1022, "\r\nx"), (1022, "e\u{0301}\nx")] {
+            let plain = "w".repeat(prefix);
+            assert_eq!(dock_preview(&format!("{plain}{ending}")), Some(format!(" · {plain}…")));
+        }
     }
 }

@@ -66,7 +66,7 @@ impl Subagent {
         let title =
             if continuation { "Continue subagent".to_owned() } else { format!("{} Subagent", titlecase(agent)) };
         let find = |provider: &str, model: &str| cx.tui.local.find_model(cx.models, provider, model);
-        let model = model_label(input.model().str(), find).map(|model| format!(" · {model}")).unwrap_or_default();
+        let model = model_label(input.model().str(), find);
         let icon = match (running, continuation, status) {
             (_, _, Status::Error) => "✗",
             (true, _, _) => "│",
@@ -75,11 +75,9 @@ impl Subagent {
             _ => "·",
         };
         let inline = Inline::new(props, icon, "Delegating…", status != Status::Streaming);
-        let description = description.map_or_else(String::new, |value| format!(" — {value}"));
-        let link = if session.is_some() { "  ▶" } else { "" };
         self.inline.set(Inline {
             spinner: running,
-            text: format!("{title}{description}{model}{link}"),
+            text: caption(&title, description, model.as_deref(), session.is_some()),
             // A failed call without an address keeps InlineTool's error disclosure.
             clickable: session.is_some(),
             error_click: session.is_some(),
@@ -87,6 +85,28 @@ impl Subagent {
         });
         *self.session.borrow_mut() = session;
     }
+}
+
+fn caption(title: &str, description: Option<&str>, model: Option<&str>, linked: bool) -> String {
+    const DESCRIPTION: &str = " — ";
+    const MODEL: &str = " · ";
+    let link = if linked { "  ▶" } else { "" };
+    let bytes = title.len()
+        + description.map_or(0, |text| DESCRIPTION.len() + text.len())
+        + model.map_or(0, |text| MODEL.len() + text.len())
+        + link.len();
+    let mut result = String::with_capacity(bytes);
+    result.push_str(title);
+    if let Some(description) = description {
+        result.push_str(DESCRIPTION);
+        result.push_str(description);
+    }
+    if let Some(model) = model {
+        result.push_str(MODEL);
+        result.push_str(model);
+    }
+    result.push_str(link);
+    result
 }
 
 /// `find` looks a model up by provider and ID.
@@ -106,7 +126,20 @@ pub fn model_label<'m>(value: Option<&str>, find: impl FnOnce(&str, &str) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{child_session, model_label};
+    use super::{caption, child_session, model_label};
+
+    #[test]
+    fn caption_keeps_empty_optional_markers_and_unicode_bytes() {
+        for (title, description, model, linked, expected) in [
+            ("Continue subagent", None, None, false, "Continue subagent"),
+            ("x", Some(""), Some(""), true, "x —  ·   ▶"),
+            ("Разбор", Some("строка\r\n✓"), Some("模型"), true, "Разбор — строка\r\n✓ · 模型  ▶"),
+        ] {
+            let text = caption(title, description, model, linked);
+            assert_eq!(text, expected);
+            assert_eq!(text.len(), text.capacity());
+        }
+    }
 
     #[test]
     fn child_links_only_accept_bridge_session_ids() {

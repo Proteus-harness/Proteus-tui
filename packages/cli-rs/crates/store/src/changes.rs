@@ -89,6 +89,8 @@ pub struct Dirty {
     touched: Vec<(SessionKey, Touched)>,
     /// Messages changed in place, by their transcript's message key.
     messages: Vec<(SessionKey, MessageKey)>,
+    /// The log ceased to be one session's increasing sequence of message keys.
+    unordered_messages: bool,
     /// Each agent or model selection, in order: a batch can hold this client's acknowledgment and then another
     /// client's switch.
     selected: Vec<(SessionKey, Selected)>,
@@ -108,6 +110,7 @@ impl Dirty {
             global_forms: false,
             touched: Vec::new(),
             messages: Vec::new(),
+            unordered_messages: false,
             selected: Vec::new(),
             locations: Vec::new(),
         }
@@ -128,6 +131,7 @@ impl Dirty {
         (self.all, self.sessions, self.projects, self.global_forms) = (false, false, false, false);
         self.touched.clear();
         self.messages.clear();
+        self.unordered_messages = false;
         self.selected.clear();
         self.locations.clear();
     }
@@ -189,13 +193,33 @@ impl Log {
     /// Records message `message` of the session `key` as changed in place; the session must be touched.
     pub(crate) fn message(&mut self, key: SessionKey, message: MessageKey) {
         let dirty = &mut self.dirty;
-        if dirty.all || dirty.messages.contains(&(key, message)) {
+        if dirty.all {
             return;
         }
+        let unordered = if dirty.unordered_messages {
+            if dirty.messages.contains(&(key, message)) {
+                return;
+            }
+            true
+        } else if let Some(&(session, last)) = dirty.messages.last() {
+            if session != key {
+                true
+            } else if message > last {
+                false
+            } else {
+                if message == last || dirty.messages.binary_search_by_key(&message, |&(_, key)| key).is_ok() {
+                    return;
+                }
+                true
+            }
+        } else {
+            false
+        };
         if dirty.messages.len() == MESSAGE_LIMIT {
             dirty.all = true;
             return;
         }
+        dirty.unordered_messages = unordered;
         dirty.messages.push((key, message));
     }
 
@@ -208,6 +232,47 @@ impl Log {
     pub(crate) fn everything(&mut self) {
         self.unflushed = true;
         self.dirty.all = true;
+    }
+}
+
+#[cfg(test)]
+mod message_order_tests {
+    use super::*;
+    use crate::sessions::Sessions;
+
+    #[test]
+    fn dirty_rows_keep_first_occurrence_at_the_limit_and_after_reuse() {
+        let mut sessions = Sessions::default();
+        let a = sessions.entry("ses_a");
+        let b = sessions.entry("ses_b");
+        let mut log = Log::default();
+        let mut taken = Dirty::default();
+
+        for message in 0..MESSAGE_LIMIT as u32 {
+            log.message(a, MessageKey(message));
+        }
+        log.message(a, MessageKey(0));
+        assert!(!log.dirty.all);
+        log.message(b, MessageKey(0));
+        assert!(log.dirty.all);
+        log.take(&mut sessions, &mut taken);
+        assert!(taken.all);
+        assert!(taken.messages.iter().copied().eq((0..MESSAGE_LIMIT as u32).map(|id| (a, MessageKey(id)))));
+
+        let order = [(a, 4), (a, 8), (a, 4), (a, 6), (a, 8), (b, 4), (b, 4)];
+        for (session, message) in order {
+            log.message(session, MessageKey(message));
+        }
+        log.take(&mut sessions, &mut taken);
+        let expected = [(a, MessageKey(4)), (a, MessageKey(8)), (a, MessageKey(6)), (b, MessageKey(4))];
+        assert_eq!(taken.messages, expected);
+        assert!(!taken.all);
+
+        for key in [9, 19, 13, 19, 9] {
+            log.message(b, MessageKey(key));
+        }
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.messages, [(b, MessageKey(9)), (b, MessageKey(19)), (b, MessageKey(13))]);
     }
 }
 

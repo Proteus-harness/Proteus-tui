@@ -48,10 +48,7 @@ pub(crate) fn raster(width: u16, height: u16, color: Rgba, page: Option<Rgba>, p
                         if distance > outer || distance <= inner {
                             continue;
                         }
-                        cover += constant.unwrap_or_else(|| {
-                            let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
-                            if angle < sweep { 1.0 } else { TRACK }
-                        });
+                        cover += constant.unwrap_or_else(|| if sample_in_sweep(dx, dy, sweep) { 1.0 } else { TRACK });
                     }
                 }
             }
@@ -66,4 +63,45 @@ pub(crate) fn raster(width: u16, height: u16, color: Rgba, page: Option<Rgba>, p
         }
     }
     rgba
+}
+
+/// The 5×5 cell samples are bounded pixel coordinates, with each nonzero component
+/// at least about 0.1 pixels from the axis. In particular, a negative dx cannot
+/// round its angle to negative zero. The axes still use atan2, including signed zero.
+fn sample_in_sweep(dx: f64, dy: f64, sweep: f64) -> bool {
+    use std::f64::consts::{PI, TAU};
+
+    // In screen coordinates the right half is in [0, π], the left in [π, 2π).
+    if sweep <= PI {
+        if dx < 0.0 {
+            return false;
+        }
+    } else if dx > 0.0 {
+        return true;
+    }
+
+    // atan2 already returns an angle in [-π, π]. Its remainder by 2π is the angle
+    // itself; only a negative result needs one turn added.
+    let angle = dx.atan2(-dy);
+    let angle = if angle < 0.0 { angle + TAU } else { angle };
+    angle < sweep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_in_sweep;
+
+    #[test]
+    fn context_ring_preserves_the_angle_and_signed_zeros() {
+        let coords: [f64; 13] = [-32767.5, -255.3, -1.5, -0.9, -0.3, -0.1, -0.0, 0.0, 0.1, 0.3, 1.5, 255.3, 32767.5];
+        for dx in coords {
+            for dy in coords {
+                let old = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
+                for percent in 0..=100 {
+                    let sweep = f64::from(percent) / 100.0 * std::f64::consts::TAU;
+                    assert_eq!(sample_in_sweep(dx, dy, sweep), old < sweep, "{dx:?} {dy:?} {percent}");
+                }
+            }
+        }
+    }
 }

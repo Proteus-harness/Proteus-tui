@@ -431,7 +431,7 @@ fn video_lines(mut text: &str) -> impl Iterator<Item = &str> {
         let bytes = text.as_bytes();
         // Most lines have no playable suffix. Search the continuous source
         // for candidate dots, and find line bounds only after a hit.
-        let dot = memchr::memchr_iter(b'.', bytes).find(|&dot| video_extension_at(bytes, dot))?;
+        let dot = first_video_dot(bytes)?;
         let start = memchr::memrchr(b'\n', &bytes[..dot]).map_or(0, |n| n + 1);
         let end = memchr::memchr(b'\n', &bytes[dot + 4..]).map_or(text.len(), |n| dot + 4 + n);
         let line = &text[start..end];
@@ -441,10 +441,76 @@ fn video_lines(mut text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn first_video_dot(bytes: &[u8]) -> Option<usize> {
+    let mut dots = memchr::memchr_iter(b'.', bytes);
+    if bytes.len() >= 2_048 {
+        let mut last = 0;
+        for _ in 0..12 {
+            last = dots.next()?;
+            if video_extension_at(bytes, last) {
+                return Some(last);
+            }
+        }
+        // Code and command output can have enough path/version separators for
+        // per-dot scanning to dominate. Plain long prose keeps the sparse path.
+        if last < 256 {
+            let start = last + 1;
+            return dense_video_dot(&bytes[start..]).map(|dot| start + dot);
+        }
+    }
+    dots.find(|&dot| video_extension_at(bytes, dot))
+}
+
+// Case-fold only letters: a control byte must never match a digit.
+#[inline]
+fn video_suffix(first: u8, second: u8, third: u8) -> bool {
+    let letter = second | 0x20;
+    (first | 0x20 == b'm')
+        & (((letter == b'p') & (third == b'4')) | (((letter == b'o') | (second == b'4')) & (third | 0x20 == b'v')))
+}
+
 fn video_extension_at(bytes: &[u8], dot: usize) -> bool {
     bytes
         .get(dot + 1..dot + 4)
         .is_some_and(|extension| [b"mp4", b"mov", b"m4v"].iter().any(|known| extension.eq_ignore_ascii_case(*known)))
+}
+
+/// Check the same four bytes at once in overlapping lanes. Only a matching
+/// block needs a scalar pass to find its first matching dot.
+#[inline(never)]
+fn dense_video_dot(bytes: &[u8]) -> Option<usize> {
+    const BLOCK: usize = 64;
+    let starts = bytes.len().checked_sub(3)?;
+    let (dots, _) = bytes[..starts].as_chunks::<BLOCK>();
+    let (first, _) = bytes[1..starts + 1].as_chunks::<BLOCK>();
+    let (second, _) = bytes[2..starts + 2].as_chunks::<BLOCK>();
+    let (third, _) = bytes[3..].as_chunks::<BLOCK>();
+    let mut sparse = false;
+    for (index, (((dots, first), second), third)) in dots.iter().zip(first).zip(second).zip(third).enumerate() {
+        let dots_here = dots.iter().fold(0u8, |count, &byte| count + u8::from(byte == b'.'));
+        if dots_here < 3 && sparse {
+            // A technical introduction may turn back into ordinary prose. Don't
+            // keep walking that suffix a block at a time after density drops.
+            return sparse_video_dot(bytes, index * BLOCK);
+        }
+        sparse = dots_here < 3;
+        if dots_here == 0 {
+            continue;
+        }
+        let matching = |at: usize| (dots[at] == b'.') & video_suffix(first[at], second[at], third[at]);
+        if (0..BLOCK).fold(false, |any, at| any | matching(at)) {
+            return (0..BLOCK).find(|&at| matching(at)).map(|at| index * BLOCK + at);
+        }
+    }
+    sparse_video_dot(bytes, dots.len() * BLOCK)
+}
+
+#[inline(never)]
+fn sparse_video_dot(bytes: &[u8], start: usize) -> Option<usize> {
+    // Keep all repeated tests relative to the slice; restore the absolute
+    // offset only if the unchanged sparse matcher returns a valid extension.
+    let suffix = &bytes[start..];
+    memchr::memchr_iter(b'.', suffix).find(|&at| video_extension_at(suffix, at)).map(|at| start + at)
 }
 
 #[cfg(test)]
@@ -454,6 +520,32 @@ fn video_candidates_yield_complete_lines_in_order_once() {
     assert_eq!(video_lines(text).collect::<Vec<_>>(), ["'日本語 a.Mp4' and b.MoV\r", "clip.m4V"]);
     assert_eq!(video_lines("last clip.MOV").collect::<Vec<_>>(), ["last clip.MOV"]);
     assert_eq!(video_lines("split.M\nov\n no extension.").next(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn dense_video_candidate_windows_keep_digits_and_line_boundaries_exact() {
+    for padding in [0, 1, 2, 3, 60, 61, 62, 63, 64, 65, 127, 128, 129, 1023, 1024] {
+        let plain = ".".repeat(12) + &"a".repeat(padding);
+        for suffix in [".MP4", ".m4V", ".MoV", ".mP\u{14}", ".M\u{14}V", ".m\np4", ".mo"] {
+            let text = format!("{plain}{suffix}\r\n{}\nclip.MoV and ref.Mp4", " no video ".repeat(240));
+            let expected = text
+                .split('\n')
+                .filter(|line| line.match_indices('.').any(|(dot, _)| video_extension_at(line.as_bytes(), dot)))
+                .collect::<Vec<_>>();
+            assert_eq!(video_lines(&text).collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn falling_density_still_scans_candidates_in_and_after_the_fallback_block() {
+    for offset in [63, 64, 125, 126, 127, 128, 129, 255, 256, 2049] {
+        let text = format!("............{}clip.mp4 thread\n{}", "x".repeat(offset), "plain prose ".repeat(600));
+        let lines = video_lines(&text).collect::<Vec<_>>();
+        assert_eq!(lines, [&text[..text.find('\n').unwrap()]]);
+    }
 }
 
 /// JavaScript's `\s` under the `u` flag.

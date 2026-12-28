@@ -19,6 +19,7 @@ use opencode_ui::prompt_input;
 use opencode_ui::select::{move_wrap, truncate, truncate_middle};
 use opentui::app::{AppProxy, ProxyError, TaskHandle};
 use opentui::input::{MouseButton, MouseEventKind};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, AtomicU64};
@@ -1074,6 +1075,28 @@ fn exact_command_first(search: &str, targets: &[Target], ranked: &mut Vec<usize>
     ranked.insert(0, exact);
 }
 
+struct RankTarget<'a> {
+    key: &'a str,
+    description: Option<&'a str>,
+    aliases: Cow<'a, str>,
+}
+
+fn rank_fields<'a>(mode: Mode, targets: &[Target<'a>]) -> Vec<RankTarget<'a>> {
+    targets
+        .iter()
+        .map(|(key, description, aliases)| RankTarget {
+            key: parse::file_line_range(key.trim_end()).0,
+            // Descriptions count for slash commands only.
+            description: description.filter(|_| mode == Mode::Command),
+            aliases: match *aliases {
+                [] => Cow::Borrowed(""),
+                [alias] => Cow::Borrowed(alias.as_str()),
+                _ => Cow::Owned(aliases.join(" ")),
+            },
+        })
+        .collect()
+}
+
 /// The fuzzy order of the options `targets` for `search`, at most ten (`fuzzysort.go` in the `options` memo).
 /// Prefix matches score double, and frecency raises a path's score.
 fn rank(mode: Mode, search: &str, targets: &[Target], frecency: impl Fn(usize) -> f64) -> Vec<usize> {
@@ -1083,23 +1106,14 @@ fn rank(mode: Mode, search: &str, targets: &[Target], frecency: impl Fn(usize) -
         Mode::Directory => "",
     };
     let starts = format!("{prefix}{search}");
-    let keys: Vec<(&str, String)> =
-        targets.iter().map(|(key, _, aliases)| (parse::file_line_range(key.trim_end()).0, aliases.join(" "))).collect();
-    // Descriptions count for slash commands only; for `@` they surfaced unrelated items.
-    let fields: Vec<[Option<&str>; 3]> = targets
-        .iter()
-        .zip(&keys)
-        .map(|((_, description, _), (key, aliases))| {
-            [Some(*key), description.filter(|_| mode == Mode::Command), Some(aliases.as_str())]
-        })
-        .collect();
+    let fields = rank_fields(mode, targets);
     fuzzy::go_scored(
         parse::file_line_range(search).0,
         &fields,
-        |fields| *fields,
+        |field| [Some(field.key), field.description, Some(field.aliases.as_ref())],
         |_, score, index| {
             let (shown, _, aliases) = targets[index];
-            let named = keys[index].0.starts_with(&starts) || matched_alias(shown, aliases, search).is_some();
+            let named = fields[index].key.starts_with(&starts) || matched_alias(shown, aliases, search).is_some();
             let bonus = if named { 2.0 } else { 1.0 };
             score * bonus * (1.0 + frecency(index))
         },
@@ -1490,6 +1504,25 @@ mod tests {
         exact_command_first("mode", &targets, &mut ranked);
         assert_eq!(ranked[0], ROWS);
         assert!(ranked[1..].iter().copied().eq(0..ROWS - 1));
+    }
+
+    #[test]
+    fn rank_fields_borrow_single_aliases_without_changing_joined_text() {
+        let one = [String::from("another")];
+        let many = [String::from("one"), String::new(), String::from("dos")];
+        let words = [
+            ("/first   ", Some("first action"), &[][..]),
+            ("/second#2  ", Some("second action"), one.as_slice()),
+            ("/third ", Some("third action"), many.as_slice()),
+        ];
+        let commands = rank_fields(Mode::Command, &words);
+        assert_eq!(commands[0].key, "/first");
+        assert_eq!(commands[1].key, "/second");
+        assert!(matches!(commands[0].aliases, Cow::Borrowed("")));
+        assert!(matches!(&commands[1].aliases, Cow::Borrowed("another")));
+        assert!(matches!(&commands[2].aliases, Cow::Owned(text) if text == "one  dos"));
+        assert_eq!(commands[0].description, Some("first action"));
+        assert!(rank_fields(Mode::Reference, &words).iter().all(|field| field.description.is_none()));
     }
 
     /// Compare the ranked options, including ties and truncation, against the reference ordering.

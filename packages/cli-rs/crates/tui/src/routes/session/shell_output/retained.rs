@@ -5,6 +5,7 @@ pub(super) const LIMIT: usize = 1024 * 1024;
 const UTF8_LIMIT: usize = LIMIT * 3;
 /// At most this much discarded prefix can be left in front of the live view.
 const HEADROOM: usize = 64 * 1024;
+const ASCII_BLOCK: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Tail {
@@ -52,13 +53,23 @@ impl Tail {
         self.units += units;
         let clipped = self.units > LIMIT;
         if clipped {
-            // Drop whole scalars even when the cut would bisect a surrogate pair. Advancing the view is cheap;
-            // shifting a megabyte of retained shell output for every small poll is not.
-            for ch in self.buffer[self.first..].chars() {
-                self.first += ch.len_utf8();
-                self.units -= ch.len_utf16();
-                if self.units <= LIMIT {
-                    break;
+            let excess = self.units - LIMIT;
+            if excess >= ASCII_BLOCK {
+                // The new page is smaller than the limit, so this many old units are present.
+                // A verified ASCII byte is exactly one UTF-16 unit and ends on a scalar boundary.
+                let cut = discard_ascii_prefix(&self.buffer.as_bytes()[self.first..self.first + excess]);
+                self.first += cut;
+                self.units -= cut;
+            }
+            if self.units > LIMIT {
+                // Drop whole scalars even when the cut would bisect a surrogate pair. Advancing the view is cheap;
+                // shifting a megabyte of retained shell output for every small poll is not.
+                for ch in self.buffer[self.first..].chars() {
+                    self.first += ch.len_utf8();
+                    self.units -= ch.len_utf16();
+                    if self.units <= LIMIT {
+                        break;
+                    }
                 }
             }
         }
@@ -87,6 +98,20 @@ impl Tail {
     }
 }
 
+/// Stop at the first uncertain block. The scalar fallback need not revisit the proved prefix.
+#[inline(never)]
+fn discard_ascii_prefix(bytes: &[u8]) -> usize {
+    let (blocks, rest) = bytes.as_chunks::<ASCII_BLOCK>();
+    let mut prefix = 0;
+    for block in blocks {
+        if !block.is_ascii() {
+            return prefix;
+        }
+        prefix += ASCII_BLOCK;
+    }
+    if rest.is_ascii() { bytes.len() } else { prefix }
+}
+
 /// Each UTF-8 leading byte contributes a UTF-16 unit, and a four-byte
 /// lead contributes one more. Count large pages in byte groups without
 /// decoding scalars. Stop oversized pages at the first group over budget.
@@ -95,7 +120,18 @@ fn page_units(text: &str) -> usize {
     if text.len() < 2 * GROUP {
         return text.encode_utf16().take(LIMIT + 1).count();
     }
-    let (groups, rest) = text.as_bytes().as_chunks::<GROUP>();
+    let bytes = text.as_bytes();
+    let mut prefix = 0;
+    if bytes.len() >= 2 * ASCII_BLOCK {
+        // Only inspect enough ASCII to prove saturation. Restart the Unicode
+        // counter on the first uncertain block, not at the original page start.
+        let limit = bytes.len().min(LIMIT + 1);
+        prefix = discard_ascii_prefix(&bytes[..limit]);
+        if prefix == limit {
+            return prefix;
+        }
+    }
+    let (groups, rest) = bytes[prefix..].as_chunks::<GROUP>();
     let count = |bytes: &[u8]| {
         // A single byte contributes at most two; a group always fits in u8.
         usize::from(
@@ -104,9 +140,9 @@ fn page_units(text: &str) -> usize {
     };
     // Within the byte budget, the UTF-16 count cannot exceed the byte count.
     if text.len() <= LIMIT {
-        return groups.iter().map(|group| count(group)).sum::<usize>() + count(rest);
+        return prefix + groups.iter().map(|group| count(group)).sum::<usize>() + count(rest);
     }
-    let mut units = 0;
+    let mut units = prefix;
     for group in groups {
         units += count(group);
         if units > LIMIT {
@@ -135,6 +171,40 @@ mod tests {
         assert_eq!(page_units(&within_budget), LIMIT / 2);
         let just_over = format!("{}a", "x".repeat(LIMIT));
         assert_eq!(page_units(&just_over), LIMIT + 1);
+    }
+
+    #[test]
+    fn page_count_skips_only_complete_ascii_before_a_mixed_suffix() {
+        for at in [251, 255, 256, 257, 510, 511, 512, 513, 767, 768, 1023] {
+            for suffix in ["é", "京", "⛵", "🧪", "\r\n🧭"] {
+                let page = format!("{}{suffix}{}", "x".repeat(at), "y".repeat(1100));
+                assert_eq!(page_units(&page), page.encode_utf16().count());
+            }
+        }
+        for at in [LIMIT - 3, LIMIT - 1, LIMIT, LIMIT + 1] {
+            let page = format!("{}🧪", "x".repeat(at));
+            assert_eq!(page_units(&page), page.encode_utf16().take(LIMIT + 1).count());
+        }
+    }
+
+    #[test]
+    fn block_trim_keeps_exact_scalar_boundaries_on_mixed_pages() {
+        for (preceding, character) in [(254, "é"), (255, "🧭"), (256, "€"), (511, "🧭"), (512, "é")] {
+            for cut in preceding - 1..=preceding + 4 {
+                let mut old = "p".repeat(preceding);
+                old.push_str(character);
+                old.push_str(&"o".repeat(LIMIT - preceding - character.encode_utf16().count()));
+                let page = "x".repeat(cut);
+                let mut combined = old.clone();
+                combined.push_str(&page);
+                let mut tail = Tail::default();
+                assert!(!tail.push(old));
+                assert!(tail.push(page));
+                let expect = text_boundary::tail(&combined, LIMIT);
+                assert_eq!(tail.as_str().as_bytes(), expect.as_bytes());
+                assert_eq!(tail.units(), expect.encode_utf16().count());
+            }
+        }
     }
 
     #[test]
