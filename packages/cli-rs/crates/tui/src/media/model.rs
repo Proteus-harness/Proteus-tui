@@ -2,12 +2,14 @@
 //! the viewer names them.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use opencode_api::generated::{
     LocationRef, PromptFileAttachment, PromptFileSource, SessionInboxInfo, SessionMessageAssistantContentItem,
     SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent, ToolFileContent,
 };
+use opencode_ui::prompt_input::attach::data_uri;
 use opencode_ui::tool_info::tool_display_content;
 use opencode_util::path::Flavor;
 
@@ -114,13 +116,34 @@ pub fn message_media(
     location: Option<&LocationRef>,
     local_server: bool,
 ) -> Vec<MediaItem> {
+    project_message_media(message, location, local_server, None)
+}
+
+pub(super) fn archived_message_media(
+    message: &SessionMessageInfo,
+    location: Option<&LocationRef>,
+    local_server: bool,
+    session: &str,
+) -> Vec<MediaItem> {
+    project_message_media(message, location, local_server, Some(session))
+}
+
+fn project_message_media(
+    message: &SessionMessageInfo,
+    location: Option<&LocationRef>,
+    local_server: bool,
+    archive: Option<&str>,
+) -> Vec<MediaItem> {
     match message {
-        SessionMessageInfo::User(user) => user_media(user),
+        SessionMessageInfo::User(user) => user_files(&user.id.0, user.files.as_deref(), archive),
         SessionMessageInfo::Assistant(assistant) => assistant
             .content
             .iter()
             .flat_map(|part| match part {
-                SessionMessageAssistantContentItem::Tool(tool) => tool_media(&assistant.id.0, tool),
+                SessionMessageAssistantContentItem::Tool(tool) => match archive {
+                    Some(_) => project_tool_media(&assistant.id.0, tool, &[], archive),
+                    None => tool_media(&assistant.id.0, tool),
+                },
                 _ => Vec::new(),
             })
             .collect(),
@@ -141,7 +164,7 @@ pub(super) fn pending_media(
     local_server: bool,
 ) -> Option<Vec<MediaItem>> {
     Some(match item {
-        SessionInboxInfo::User(user) => user_files(&user.id.0, user.payload.files.as_deref()),
+        SessionInboxInfo::User(user) => user_files(&user.id.0, user.payload.files.as_deref(), None),
         SessionInboxInfo::Synthetic(synthetic) => generated(
             &synthetic.id.0,
             &synthetic.payload.text,
@@ -157,10 +180,10 @@ pub(super) fn pending_media(
 
 /// A user message's attachments, each visible image once.
 pub fn user_media(user: &SessionMessageUser) -> Vec<MediaItem> {
-    user_files(&user.id.0, user.files.as_deref())
+    user_files(&user.id.0, user.files.as_deref(), None)
 }
 
-fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem> {
+fn user_files(id: &str, files: Option<&[PromptFileAttachment]>, archive: Option<&str>) -> Vec<MediaItem> {
     visible_files(files.unwrap_or_default())
         .filter_map(|(index, file)| {
             item(&file.mime, file.name.as_deref(), || {
@@ -168,7 +191,9 @@ fn user_files(id: &str, files: Option<&[PromptFileAttachment]>) -> Vec<MediaItem
                     PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
                     _ => None,
                 };
-                (format!("{id}:file:{index}"), attachment_uri(file).into(), source)
+                let uri = attachment_uri(file);
+                let uri = archive.and_then(|session| archived_uri(session, &uri)).unwrap_or_else(|| uri.into());
+                (format!("{id}:file:{index}"), uri, source)
             })
         })
         .collect()
@@ -185,8 +210,15 @@ pub(crate) fn tool_media_reusing(
     tool: &SessionMessageAssistantTool,
     prior: &[MediaItem],
 ) -> Vec<MediaItem> {
-    use std::sync::Arc;
+    project_tool_media(message, tool, prior, None)
+}
 
+fn project_tool_media(
+    message: &str,
+    tool: &SessionMessageAssistantTool,
+    prior: &[MediaItem],
+    archive: Option<&str>,
+) -> Vec<MediaItem> {
     let mut prior = prior.iter();
     tool_display_content(&tool.state)
         .iter()
@@ -194,14 +226,24 @@ pub(crate) fn tool_media_reusing(
         .filter_map(|(index, content)| {
             let file = display_tool_file(content)?;
             item(&file.mime, file.name.as_ref().and_then(Option::as_deref), || {
-                let uri = prior
-                    .next()
-                    .filter(|last| last.uri.as_ref() == file.uri.as_str())
-                    .map_or_else(|| Arc::from(file.uri.as_str()), |last| Arc::clone(&last.uri));
+                let uri = prior.next().filter(|last| last.uri.as_ref() == file.uri.as_str()).map_or_else(
+                    || {
+                        archive
+                            .and_then(|session| archived_uri(session, &file.uri))
+                            .unwrap_or_else(|| Arc::from(file.uri.as_str()))
+                    },
+                    |last| Arc::clone(&last.uri),
+                );
                 (format!("{message}:tool:{}:{index}", tool.id), uri, None)
             })
         })
         .collect()
+}
+
+/// Decode directly from the source, before creating an owned display URI.
+pub(super) fn archived_uri(session: &str, uri: &str) -> Option<Arc<str>> {
+    let bytes = data_uri(uri)?;
+    Some(lazy_uri(session, &bytes).into())
 }
 
 /// Both the gallery and inline file recovery exclude placeholders whose payload was dropped.
@@ -830,8 +872,14 @@ pub fn file_url(file: &str) -> String {
 
 /// `viewerMedia`: each file once, at its first appearance, and where `item`'s file sits, or the last item without one.
 pub fn viewer_media(items: &[MediaItem], item: Option<&MediaItem>) -> (Vec<MediaItem>, usize) {
-    let (items, index) = selection(items.to_vec(), item);
-    (items, index.unwrap_or(0))
+    if items.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut sources = IndexSet::new();
+    let mut selected = Vec::with_capacity(items.len());
+    selected.extend(items.iter().filter(|entry| sources.insert(media_source(entry))).cloned());
+    selected.shrink_to_fit();
+    (selected, selected_index(&sources, item).unwrap_or(0))
 }
 
 /// Only the caller knows if a missing item means "wait for a page", "show the
@@ -842,13 +890,17 @@ pub(super) fn selection(mut items: Vec<MediaItem>, item: Option<&MediaItem>) -> 
     }
     let mut sources = indexmap::IndexSet::new();
     items.retain(|entry| sources.insert(media_source(entry)));
-    let index = match item {
-        Some(item) => sources.get_index_of(&media_source(item)),
-        None => sources.len().checked_sub(1),
-    };
+    let index = selected_index(&sources, item);
     // The viewer can outlive a page with many references to just one file.
     items.shrink_to_fit();
     (items, index)
+}
+
+fn selected_index(sources: &IndexSet<std::sync::Arc<str>>, item: Option<&MediaItem>) -> Option<usize> {
+    match item {
+        Some(item) => sources.get_index_of(&media_source(item)),
+        None => sources.len().checked_sub(1),
+    }
 }
 
 /// `mediaName`: the file name without the path a pasted file carries as its name, or the kind. A backslash
@@ -960,6 +1012,13 @@ mod pending_tests {
         assert!(!Arc::ptr_eq(&same[0].uri, &current[0].uri));
         assert_eq!(old[0].uri.as_ref(), a);
         assert_eq!(current[0].uri.as_ref(), b);
+
+        let archived = project_tool_media("msg", &renamed, &[], Some("ses:a"));
+        let expected = MediaItem { uri: lazy_uri("ses:a", b"ABC").into(), ..same[0].clone() };
+        assert_eq!(archived, [expected]);
+
+        let invalid = make("data:image/png;base64,##", "bad.png", "completed");
+        assert_eq!(project_tool_media("msg", &invalid, &[], Some("ses:a")), tool_media("msg", &invalid));
     }
 
     #[test]
@@ -972,7 +1031,7 @@ mod pending_tests {
             }
         ]))
         .unwrap();
-        let items = user_files("msg", Some(&files));
+        let items = user_files("msg", Some(&files), None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "msg:file:1");
         assert_eq!(items[0].kind, MediaKind::Video);

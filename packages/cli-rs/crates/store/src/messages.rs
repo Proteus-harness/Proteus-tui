@@ -1037,18 +1037,20 @@ impl State {
             })
             .filter_map(|(id, _)| position(id).map(HeadRow::Resident))
             .collect();
-        let local = resident
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                (self.outbox.contains(item.id()) || admitted.contains(item.id()))
-                    && !in_prefix(item.id())
-                    && kept.insert(item.id().to_owned())
-            })
-            .map(|(at, _)| HeadRow::Resident(at));
         let mut rest = fetched;
         rest.extend(streamed);
-        rest.extend(local);
+        if !self.outbox.is_empty() || !admitted.is_empty() {
+            let local = resident
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    (self.outbox.contains(item.id()) || admitted.contains(item.id()))
+                        && !in_prefix(item.id())
+                        && kept.insert(item.id().to_owned())
+                })
+                .map(|(at, _)| HeadRow::Resident(at));
+            rest.extend(local);
+        }
         // A window short of the tail dropped the rows of the inbox: they show again with the tail.
         let unshown =
             self.pending(session).iter().filter(|item| !in_prefix(item.id()) && kept.insert(item.id().to_owned()));
@@ -1068,7 +1070,8 @@ impl State {
         // Like TS `reconcile`: the same IDs in the same order only update the changed messages.
         let same = paged
             && transcript.items.len() == prefix.len() + rest.len()
-            && prefix.iter().enumerate().all(|(at, position)| at == *position)
+            // Positions are strictly increasing, so the last one proves contiguity from zero.
+            && prefix.last().is_none_or(|&at| at == prefix.len() - 1)
             && transcript.items[prefix.len()..]
                 .iter()
                 .map(SessionMessageInfo::id)
@@ -1092,9 +1095,11 @@ impl State {
                     changed = true;
                 }
             };
-            for &position in &prefix {
-                if let Some(message) = refreshed.remove(transcript.items[position].id()) {
-                    replace(&mut transcript.items, position, message);
+            if !refreshed.is_empty() {
+                for &position in &prefix {
+                    if let Some(message) = refreshed.remove(transcript.items[position].id()) {
+                        replace(&mut transcript.items, position, message);
+                    }
                 }
             }
             for (offset, row) in rest.into_iter().enumerate() {

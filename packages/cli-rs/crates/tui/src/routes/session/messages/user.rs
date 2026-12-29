@@ -10,7 +10,7 @@ use opencode_ui::theme::ThemeMode;
 use regex::Regex;
 
 use super::super::find::{FindMatch, FindPartKey, find_ranges, paint_spans, wrapped_row};
-use super::images::{self, Images};
+use super::images::Images;
 use super::list::Context;
 
 use crate::prelude::*;
@@ -191,7 +191,7 @@ impl User {
         if cx.rich_media {
             self.images.update_media(cx, || crate::media::model::user_media(message));
         } else {
-            self.images.update(cx, || images::user_images(files));
+            self.images.update_user(cx, files);
         }
     }
 

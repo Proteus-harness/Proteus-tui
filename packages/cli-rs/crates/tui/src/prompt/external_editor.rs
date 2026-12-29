@@ -1,6 +1,6 @@
 //! Edit the prompt in `$VISUAL` or `$EDITOR`, then restore its mentions.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use opencode_ui::prompt_input;
 use opencode_ui::prompt_input::editor::{Mention, edit, normalize, realign_mentions};
@@ -31,7 +31,7 @@ pub fn open(tui: &Tui, prompt: &Rc<Inner>) {
                 let text = normalize(&content);
                 // The buffer measures the mentions' new offsets, so it shows the text first.
                 prompt.textarea.set_text(&text);
-                let mut next = realign(&text, &snapshot, |index| prompt_input::offset_at(&prompt.textarea, index));
+                let mut next = realign_owned(text, snapshot, |index| prompt_input::offset_at(&prompt.textarea, index));
                 next["pasted"] = json!([]);
                 next["mode"] = Value::String(prompt.mode.get().as_str().to_owned());
                 prompt.restore(next);
@@ -67,30 +67,62 @@ fn working_directory(tui: &Tui, prompt: &Inner) -> PathBuf {
 /// nearest its old offset, and a part whose text is gone is dropped (`realignPromptInputMentions`). `offset` gives the
 /// cursor offset of a byte index of `content`.
 pub fn realign(content: &str, prompt: &Value, offset: impl Fn(usize) -> u32) -> Value {
-    const KEYS: [&str; 3] = ["files", "agents", "skills"];
-    let lists = KEYS.map(|key| prompt.get(key).and_then(Value::as_array));
-    let mentions: Vec<Option<Mention>> = lists.iter().flatten().flat_map(|list| list.iter().map(mention)).collect();
-    let aligned = realign_mentions(content, &mentions, offset);
+    let lists =
+        PART_KEYS.map(|key| prompt.get(key).and_then(Value::as_array).map(|list| Cow::Borrowed(list.as_slice())));
+    realign_lists(Cow::Borrowed(content), lists, offset)
+}
 
-    let mut next = json!({ "text": content });
-    let mut index = 0;
-    for (key, list) in KEYS.iter().zip(lists) {
+const PART_KEYS: [&str; 3] = ["files", "agents", "skills"];
+
+fn realign_owned(content: String, mut prompt: Value, offset: impl Fn(usize) -> u32) -> Value {
+    let lists = PART_KEYS.map(|key| match prompt.get_mut(key).map(Value::take) {
+        Some(Value::Array(list)) => Some(Cow::Owned(list)),
+        _ => None,
+    });
+    drop(prompt);
+    realign_lists(Cow::Owned(content), lists, offset)
+}
+
+fn realign_lists(content: Cow<'_, str>, lists: [Option<Cow<'_, [Value]>>; 3], offset: impl Fn(usize) -> u32) -> Value {
+    let mentions: Vec<Option<Mention>> = lists.iter().flatten().flat_map(|list| list.iter().map(mention)).collect();
+    let aligned = realign_mentions(&content, &mentions, offset);
+    let mut select = mentions
+        .iter()
+        .zip(&aligned)
+        .map(|(original, aligned)| if original.is_none() { Some(None) } else { aligned.as_ref().map(Some) });
+    let update = |part: &mut Value, mention: Option<&Mention>| {
+        if let Some(mention) = mention {
+            part["mention"] = json!({ "text": mention.text, "start": mention.start, "end": mention.end });
+        }
+    };
+
+    let mut next = Value::Object(serde_json::Map::new());
+    next["text"] = Value::String(content.into_owned());
+    for (key, list) in PART_KEYS.into_iter().zip(lists) {
         let Some(list) = list else { continue };
-        let kept: Vec<Value> = list
-            .iter()
-            .filter_map(|part| {
-                let at = index;
-                index += 1;
-                if mentions[at].is_none() {
-                    return Some(part.clone());
+        let kept = match list {
+            Cow::Borrowed(parts) => parts
+                .iter()
+                .filter_map(|part| {
+                    let mention = select.next().flatten()?;
+                    let mut part = part.clone();
+                    update(&mut part, mention);
+                    Some(part)
+                })
+                .collect(),
+            Cow::Owned(mut parts) => {
+                parts.retain_mut(|part| {
+                    let Some(mention) = select.next().flatten() else { return false };
+                    update(part, mention);
+                    true
+                });
+                if parts.capacity() > parts.len().saturating_mul(2).max(32) {
+                    parts.shrink_to_fit();
                 }
-                let mention = aligned[at].as_ref()?;
-                let mut part = part.clone();
-                part["mention"] = json!({ "text": mention.text, "start": mention.start, "end": mention.end });
-                Some(part)
-            })
-            .collect();
-        next[*key] = Value::Array(kept);
+                parts
+            }
+        };
+        next[key] = Value::Array(kept);
     }
     next
 }
@@ -137,6 +169,28 @@ mod tests {
         let gone = realign_default("nothing left", &prompt);
         assert_eq!(gone["files"], json!([{ "uri": "file:///w/b.ts", "name": "b.ts" }]));
         assert_eq!(gone["agents"], json!([]));
+    }
+
+    #[test]
+    fn owned_realign_moves_the_text_and_files_without_changing_selection() {
+        let prompt = json!({
+            "text": "old @a @gone",
+            "files": [
+                {"uri": "data:image/png;base64,aGVsbG8=", "mention": {"text": "@a", "start": 4, "end": 6}},
+                {"uri": "file:///gone", "mention": {"text": "@gone", "start": 7, "end": 12}},
+            ],
+            "agents": null,
+            "skills": [],
+        });
+        let text = "日本 @a".to_owned();
+        let offset = |index| index as u32;
+        let before = realign(&text, &prompt, offset);
+        let text_ptr = text.as_ptr();
+        let uri_ptr = prompt["files"][0]["uri"].as_str().unwrap().as_ptr();
+        let result = realign_owned(text, prompt, offset);
+        assert_eq!(result, before);
+        assert_eq!(result["text"].as_str().unwrap().as_ptr(), text_ptr);
+        assert_eq!(result["files"][0]["uri"].as_str().unwrap().as_ptr(), uri_ptr);
     }
 
     #[test]

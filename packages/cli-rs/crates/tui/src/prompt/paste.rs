@@ -308,14 +308,18 @@ fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Option<Before>) {
 }
 
 fn insert(prompt: &Inner, mut normalized: String) {
-    let pasted = normalized.trim();
-    let lines = pasted.matches('\n').count() + 1;
     let compact = prompt
         .tui
         .upgrade()
         .is_none_or(|tui| tui.settings.info().prompt.and_then(|prompt| prompt.paste) != Some(PromptPaste::Full));
-    // Count UTF-16 units for the paste threshold.
-    if (lines >= 3 || pasted.encode_utf16().count() > 150) && compact {
+    if !compact {
+        prompt.textarea.insert(normalized);
+        return;
+    }
+    let pasted = normalized.trim();
+    let lines = pasted.matches('\n').count() + 1;
+    // Count only enough UTF-16 units to decide the paste threshold.
+    if lines >= 3 || pasted.encode_utf16().take(151).count() > 150 {
         // The same text pasted right after its mark expands it.
         let cursor = prompt.textarea.cursor_offset();
         let repeat = prompt.textarea.extmarks().into_iter().find(|mark| {
@@ -457,6 +461,19 @@ pub fn clipboard_text<'a>(tui: &crate::app::Tui, text: &'a str) -> Cow<'a, str> 
 /// `expandPastedTextPlaceholders`: each paste's label, found in order of where the paste sits, becomes its
 /// text.
 fn expand_placeholders<'a>(text: &'a str, pasted: &[Value]) -> Cow<'a, str> {
+    if let [part] = pasted {
+        let (Some(label), Some(content)) = (part["source"]["text"].as_str(), part["text"].as_str()) else {
+            return Cow::Borrowed(text);
+        };
+        let Some(index) = text.find(label) else {
+            return Cow::Borrowed(text);
+        };
+        let mut result = String::with_capacity(text.len() - label.len() + content.len());
+        result.push_str(&text[..index]);
+        result.push_str(content);
+        result.push_str(&text[index + label.len()..]);
+        return Cow::Owned(result);
+    }
     let mut parts: Vec<&Value> = pasted.iter().collect();
     parts.sort_by(|a, b| {
         let start = |part: &Value| part["source"]["start"].as_f64().unwrap_or(0.0);
@@ -625,6 +642,17 @@ mod tests {
         ];
         assert_eq!(expand_placeholders("[Pasted ~3 lines] and [Pasted ~3 lines]!", &pasted), "A and B!");
         assert!(matches!(expand_placeholders("plain", &pasted), Cow::Borrowed("plain")));
+    }
+
+    #[test]
+    fn one_copied_paste_expands_only_the_first_label() {
+        let pasted = [json!({ "text": "α [paste]", "source": { "text": "[paste]" } })];
+        assert_eq!(expand_placeholders("до [paste] → [paste]", &pasted), "до α [paste] → [paste]");
+        assert!(matches!(expand_placeholders("plain", &pasted), Cow::Borrowed("plain")));
+        let empty = [json!({ "text": "🌿", "source": { "text": "" } })];
+        assert_eq!(expand_placeholders("β", &empty), "🌿β");
+        let malformed = [json!({ "text": false, "source": { "text": "[paste]" } })];
+        assert!(matches!(expand_placeholders("[paste]", &malformed), Cow::Borrowed("[paste]")));
     }
 
     #[test]

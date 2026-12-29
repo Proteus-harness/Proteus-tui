@@ -65,7 +65,7 @@ impl Live {
     fn copy_text(&self, kind: Copied) -> Option<Cow<'_, str>> {
         if let Some(given) = &self.given {
             return match kind {
-                Copied::Code => given.code.as_deref(),
+                Copied::Code => given.code.as_deref().map(String::as_str),
                 Copied::Output => given.text.as_deref(),
             }
             .map(Cow::Borrowed);
@@ -74,7 +74,7 @@ impl Live {
         let snapshot = snapshot.as_ref()?;
         // Copy needs only one source field, not the displayed code, pretty JSON and its layout.
         match kind {
-            Copied::Code => snapshot.code.clone(),
+            Copied::Code => snapshot.code.as_deref().cloned(),
             Copied::Output => snapshot.cleaned_output(),
         }
         .map(Cow::Owned)
@@ -114,7 +114,7 @@ pub fn show_given(tui: &Tui, given: Given, back: Rc<dyn Fn()>) {
     let text = given.output.filter(|text| !text.trim().is_empty());
     let shown = Shown {
         highlighted: text.as_deref().and_then(highlighted),
-        code: Some(given.body).filter(|body| !body.is_empty()),
+        code: Some(given.body).filter(|body| !body.is_empty()).map(Rc::new),
         text,
         failed: given.failed,
         completed: true,
@@ -275,7 +275,7 @@ struct Shown {
     /// The body's heading and language.
     label: &'static str,
     filetype: Option<&'static str>,
-    code: Option<String>,
+    code: Option<Rc<String>>,
     text: Option<String>,
     /// The output split into its JSON result and the warnings and logs after it.
     highlighted: Option<(String, Option<std::ops::Range<usize>>)>,
@@ -309,8 +309,9 @@ impl Shown {
 
     fn digits(&self) -> usize {
         let lines = |text: Option<&str>| text.map_or(0, |text| memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1);
-        let longest =
-            lines(self.code.as_deref()).max(lines(self.highlighted.as_ref().map(|(json, _)| json.as_str()))).max(1);
+        let longest = lines(self.code.as_deref().map(String::as_str))
+            .max(lines(self.highlighted.as_ref().map(|(json, _)| json.as_str())))
+            .max(1);
         longest.ilog10() as usize + 1
     }
 
@@ -324,7 +325,7 @@ impl Shown {
                 height += wrapped_rows(text, width, room).max(min);
             }
         };
-        add(self.code.as_deref(), code_width, 1);
+        add(self.code.as_deref().map(String::as_str), code_width, 1);
         match self.highlighted_output() {
             Some((json, rest)) => {
                 add(Some(json), code_width, 0);
@@ -343,7 +344,7 @@ fn tool_code(state: &SessionMessageAssistantToolState) -> Option<&str> {
 /// Exactly the data the Execute dialog uses. Nested calls, inputs other than code, file
 /// attachments and change metadata stay in the transcript instead of being cloned into the dialog.
 pub(crate) struct Snapshot {
-    code: Option<String>,
+    code: Option<Rc<String>>,
     output: Option<String>,
     phase: Phase,
 }
@@ -361,12 +362,12 @@ impl Snapshot {
             }
             _ => None,
         };
-        Self { code: tool_code(state).map(str::to_owned), output, phase }
+        Self { code: tool_code(state).map(|code| Rc::new(code.to_owned())), output, phase }
     }
 
     fn matches(&self, state: &SessionMessageAssistantToolState, phase: Phase) -> bool {
         self.phase == phase
-            && self.code.as_deref() == tool_code(state)
+            && self.code.as_deref().map(String::as_str) == tool_code(state)
             && match state {
                 SessionMessageAssistantToolState::Error(state) => {
                     self.output.as_deref() == Some(state.error.message.as_str())
@@ -435,8 +436,12 @@ fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, w
     let heading = |label: &str| Text::new(app, label).fg(theme.text.muted).bold();
     let code = View::new(app).column().child(&heading(shown.label));
     match (&shown.code, shown.filetype) {
-        (Some(value), Some(filetype)) => code.add(&guttered(app, theme, syntax, value, filetype, digits, code_width)),
-        (Some(value), None) => code.add(&Text::new(app, value.clone()).fg(theme.text.base).wrap(WrapMode::Word)),
+        (Some(value), Some(filetype)) => {
+            code.add(&guttered(app, theme, syntax, value.as_str(), filetype, digits, code_width))
+        }
+        (Some(value), None) => {
+            code.add(&Text::new(app, value.as_str().to_owned()).fg(theme.text.base).wrap(WrapMode::Word))
+        }
         (None, _) => code.add(&Text::new(app, "Waiting for code…").fg(theme.text.muted)),
     };
     let output = View::new(app).column().child(&heading("Output"));
@@ -613,6 +618,21 @@ mod sizing_tests {
     }
 
     #[test]
+    fn execute_draws_share_the_captured_code() {
+        let code = Rc::new("// пример 🦀\r\n".repeat(4096));
+        let snapshot = Snapshot {
+            code: Some(Rc::clone(&code)),
+            output: Some("unchanged result".to_owned()),
+            phase: Phase::Running { failed: false },
+        };
+        for shown in [Shown::new(&snapshot), Shown::new(&snapshot)] {
+            assert!(Rc::ptr_eq(shown.code.as_ref().unwrap(), &code));
+            assert_eq!(shown.text.as_deref(), Some("unchanged result"));
+            assert_eq!(shown.status, "Running");
+        }
+    }
+
+    #[test]
     fn gutter_digits_count_empty_lines_and_decimal_boundaries() {
         let mut shown = Shown {
             title: String::new(),
@@ -627,7 +647,7 @@ mod sizing_tests {
         };
         assert_eq!(shown.digits(), 1);
         for (lines, digits) in [(1, 1), (9, 1), (10, 2), (99, 2), (100, 3), (1000, 4), (10_000, 5)] {
-            shown.code = Some("\r\n".repeat(lines - 1));
+            shown.code = Some(Rc::new("\r\n".repeat(lines - 1)));
             shown.highlighted = Some(("{}".into(), None));
             assert_eq!(shown.digits(), digits);
             shown.highlighted = Some(("\n".repeat(lines), None));

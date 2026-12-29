@@ -10,7 +10,6 @@ use opencode_api::client::Client;
 use opencode_api::error::Error;
 use opencode_api::generated::{LocationRef, SessionInboxInfo};
 use opencode_store::State;
-use opencode_ui::prompt_input::attach::data_uri;
 use opentui::app::TaskHandle;
 
 use super::model::{self, MediaItem};
@@ -409,8 +408,7 @@ async fn read(
     let mentioned = model::Mentioned { home, exists: &exists };
     let mut groups = Vec::new();
     for message in &messages {
-        let media = model::message_media(message, location, place.local);
-        let mut items: Vec<MediaItem> = media.into_iter().map(|item| compact(&session, item)).collect();
+        let mut items = model::archived_message_media(message, location, place.local, &session.0);
         if let (SessionMessageInfo::Assistant(reply), Some(location)) = (message, location) {
             items.extend(model::reply_media(reply, location, &mentioned));
         }
@@ -418,14 +416,6 @@ async fn read(
     }
     let head = messages.first().map(|message| message.id().to_owned());
     Ok(Page { groups, head, revert, next, found })
-}
-
-/// `item` without the bytes of a data URI, which its message keeps.
-fn compact(session: &SessionID, item: MediaItem) -> MediaItem {
-    match item.uri.starts_with("data:").then(|| data_uri(&item.uri)).flatten() {
-        Some(bytes) => MediaItem { uri: model::lazy_uri(&session.0, &bytes).into(), ..item },
-        None => item,
-    }
 }
 
 /// Whether each of `files` exists, a few checked at a time, leaving out those the server gave no answer for.
@@ -718,7 +708,11 @@ mod tests {
     #[test]
     fn an_image_is_one_file_loaded_or_not() {
         let inline = MediaItem { uri: "data:image/png;base64,iVBORw0KGgo=".into(), ..image("msg_1:file:0") };
-        let compact = super::compact(&"ses:a".into(), MediaItem { id: "msg_2:file:0".into(), ..inline.clone() });
+        let compact = MediaItem {
+            id: "msg_2:file:0".into(),
+            uri: super::model::archived_uri("ses:a", &inline.uri).unwrap(),
+            ..inline.clone()
+        };
         assert_eq!(viewer_media(&[inline, compact], None).0.len(), 1);
     }
 

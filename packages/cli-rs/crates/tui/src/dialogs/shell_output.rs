@@ -288,8 +288,16 @@ impl Poll {
         let mut output = self.output.borrow_mut();
         let changed = output.is_none() || !loaded.page.output.is_empty();
         if changed {
-            let next = output.get_or_insert_with(String::new);
-            if append_tail(next, &loaded.page.output, PAGE_BYTES as usize) {
+            let limit = PAGE_BYTES as usize;
+            let dropped = match output.as_mut() {
+                Some(next) => append_tail(next, &loaded.page.output, limit),
+                None => {
+                    let (first, dropped) = first_page(loaded.page.output, limit);
+                    *output = Some(first);
+                    dropped
+                }
+            };
+            if dropped {
                 self.omitted.set(true);
             }
         }
@@ -412,6 +420,14 @@ fn append_tail(buffer: &mut String, page: &str, limit: usize) -> bool {
     drop != 0
 }
 
+/// The first reply already owns its text. Keep that allocation only
+/// when all of it fits and it carries no unused capacity.
+fn first_page(page: String, limit: usize) -> (String, bool) {
+    let tail = output_tail(&page, limit);
+    let dropped = tail.len() != page.len();
+    if !dropped && page.capacity() == page.len() { (page, false) } else { (tail.to_owned(), dropped) }
+}
+
 /// An ASCII suffix uses one byte per unit. The prefix does not have to be ASCII.
 fn output_tail(text: &str, limit: usize) -> &str {
     if limit >= 512 && text.len() > limit {
@@ -473,6 +489,32 @@ mod tests {
         let mut buffer = page;
         assert!(append_tail(&mut buffer, "ok", 514));
         assert_eq!(buffer, tail + "ok");
+    }
+
+    #[test]
+    fn first_page_moves_fitted_storage_and_preserves_the_existing_tail() {
+        let text = "猫".repeat(4096);
+        let page = text.clone().into_boxed_str().into_string();
+        let address = page.as_ptr();
+        let (retained, dropped) = first_page(page, 4096);
+        assert!(!dropped);
+        assert_eq!(retained.as_ptr(), address);
+        assert_eq!(retained, text);
+
+        let mut spare = String::with_capacity(4096);
+        spare.push_str("abc");
+        let (trimmed, dropped) = first_page(spare, 64);
+        assert_eq!(trimmed, "abc");
+        assert!(!dropped);
+        assert!(trimmed.capacity() < 4096);
+
+        for text in ["", "a🦀", "é猫\x1b[", "ab\r\n"] {
+            for limit in 0..=text.len() {
+                let mut expected = String::new();
+                let dropped = append_tail(&mut expected, text, limit);
+                assert_eq!(first_page(text.to_owned(), limit), (expected, dropped));
+            }
+        }
     }
 
     #[test]

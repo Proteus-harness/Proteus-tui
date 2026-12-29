@@ -704,66 +704,66 @@ pub fn same(a: &Value, b: &Value) -> bool {
 
 /// `JSON.stringify(value)`.
 pub fn stringify(value: &Value) -> String {
-    let mut out = String::new();
+    let mut out = Vec::new();
     write_value(&mut out, value, None, 0);
-    out
+    String::from_utf8(out).expect("JSON writer emits UTF-8")
 }
 
 /// `JSON.stringify(value, null, 2)`.
 pub fn stringify_pretty(value: &Value) -> String {
-    let mut out = String::new();
+    let mut out = Vec::new();
     write_value(&mut out, value, Some(2), 0);
-    out
+    String::from_utf8(out).expect("JSON writer emits UTF-8")
 }
 
-fn write_value(out: &mut String, value: &Value, indent: Option<usize>, depth: usize) {
-    let newline = |out: &mut String, depth: usize| {
+fn write_value(out: &mut Vec<u8>, value: &Value, indent: Option<usize>, depth: usize) {
+    let newline = |out: &mut Vec<u8>, depth: usize| {
         if let Some(width) = indent {
-            out.push('\n');
-            out.extend(std::iter::repeat_n(' ', width * depth));
+            out.push(b'\n');
+            out.resize(out.len() + width * depth, b' ');
         }
     };
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-        Value::Number(number) => out.push_str(&number_text(number)),
-        Value::String(text) => out.push_str(&serde_json::to_string(text).unwrap_or_default()),
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+        Value::Number(number) => out.extend_from_slice(number_text(number).as_bytes()),
+        Value::String(text) => serde_json::to_writer(&mut *out, text).expect("writing a string to Vec cannot fail"),
         Value::Array(items) => {
             if items.is_empty() {
-                out.push_str("[]");
+                out.extend_from_slice(b"[]");
                 return;
             }
-            out.push('[');
+            out.push(b'[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 newline(out, depth + 1);
                 write_value(out, item, indent, depth + 1);
             }
             newline(out, depth);
-            out.push(']');
+            out.push(b']');
         }
         Value::Object(map) => {
             if map.is_empty() {
-                out.push_str("{}");
+                out.extend_from_slice(b"{}");
                 return;
             }
-            out.push('{');
+            out.push(b'{');
             for (index, (key, item)) in map.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 newline(out, depth + 1);
-                out.push_str(&serde_json::to_string(key).unwrap_or_default());
-                out.push(':');
+                serde_json::to_writer(&mut *out, key).expect("writing a key to Vec cannot fail");
+                out.push(b':');
                 if indent.is_some() {
-                    out.push(' ');
+                    out.push(b' ');
                 }
                 write_value(out, item, indent, depth + 1);
             }
             newline(out, depth);
-            out.push('}');
+            out.push(b'}');
         }
     }
 }
@@ -1098,6 +1098,20 @@ fn format_range(document: &str, range_start: usize, range_end: usize) -> Vec<Edi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_and_pretty_keep_the_same_string_and_key_escapes() {
+        let key = "key\t\"🦀";
+        let text = "\0\u{1b}Привет\r\n\"\\";
+        let value = serde_json::Value::Object(serde_json::Map::from_iter([(
+            key.to_owned(),
+            serde_json::Value::String(text.to_owned()),
+        )]));
+        let key = serde_json::to_string(key).unwrap();
+        let text = serde_json::to_string(text).unwrap();
+        assert_eq!(super::stringify(&value), format!("{{{key}:{text}}}"));
+        assert_eq!(super::stringify_pretty(&value), format!("{{\n  {key}: {text}\n}}"));
+    }
+
     use super::*;
 
     // Nesting past the bound is a parse error rather than a stack overflow, and an edit fails rather than formatting

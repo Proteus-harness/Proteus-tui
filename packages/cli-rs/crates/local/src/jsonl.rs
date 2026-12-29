@@ -115,7 +115,10 @@ fn last_line<T>(file: &Path, chunk: u64, keep: impl Fn(Value) -> Option<T>) -> i
             let found = if rest.is_empty() {
                 parse(&bytes[start..end])
             } else {
-                let mut line = bytes[start..end].to_vec();
+                let initial = &bytes[start..end];
+                let size = initial.len() + rest.iter().map(Vec::len).sum::<usize>();
+                let mut line = Vec::with_capacity(size);
+                line.extend_from_slice(initial);
                 rest.drain(..).rev().for_each(|piece| line.extend_from_slice(&piece));
                 parse(&line)
             };
@@ -453,6 +456,11 @@ impl Stash {
         &self.entries
     }
 
+    /// Transfers the loaded entries without cloning their prompt payloads.
+    pub fn into_entries(self) -> Vec<Value> {
+        self.entries
+    }
+
     pub fn push(&mut self, prompt: Value, now: i64) {
         let entry = stash_entry(prompt, now);
         self.entries.push(entry.clone());
@@ -770,6 +778,20 @@ mod tests {
     }
 
     #[test]
+    fn save_deduplicates_a_wide_record_before_a_broken_tail() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let path = history_file(state.path());
+        let entry = prompt(&"é😀".repeat(TAIL_CHUNK as usize / 2));
+        let mut contents = jsonc::stringify(&entry).into_bytes();
+        assert!(contents.len() > 2 * TAIL_CHUNK as usize);
+        contents.extend_from_slice(b"\r\ninvalid \xff\n");
+        fs::write(&path, &contents).unwrap();
+        assert_eq!(last_line(&path, TAIL_CHUNK, parse_prompt).unwrap(), Some(entry.clone()));
+        save_history(state.path(), &entry).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+
+    #[test]
     fn save_preserves_a_valid_unterminated_history_entry() {
         let state = opencode_util::temp::tempdir().unwrap();
         let path = history_file(state.path());
@@ -833,6 +855,22 @@ mod tests {
         assert!(save_stash(state.path(), &stash_entry(prompt("a"), 1)).is_err());
         assert!(save_history(state.path(), &prompt("a")).is_err());
         assert!(save_frecency(state.path(), Path::new("/w"), "a", 1).is_err());
+    }
+
+    #[test]
+    fn taking_loaded_stash_entries_keeps_order_and_storage() {
+        let entries = parse_stash(concat!(
+            "{\"timestamp\":1,\"prompt\":{\"pasted\":[],\"text\":\"старый 🦀\"}}\n",
+            "invalid\n",
+            "{\"timestamp\":2,\"prompt\":{\"pasted\":[],\"text\":\"новый\"}}\n",
+        ));
+        assert_eq!(entries.len(), 2);
+        let original = entries.as_ptr();
+        let stash = Stash { state: PathBuf::new(), entries };
+        let moved = stash.into_entries();
+        assert_eq!(moved.as_ptr(), original);
+        assert_eq!(moved[0]["prompt"]["text"], "старый 🦀");
+        assert_eq!(moved[1]["prompt"]["text"], "новый");
     }
 
     #[test]

@@ -122,32 +122,41 @@ impl Images {
             self.hide();
             return;
         }
-        if let Some(height) = self.inline_height(cx, tool_images(tool)) {
+        if let Some(height) = self.inline_height(cx, tool_images(tool), |shown, incoming| shown == incoming) {
             self.show_inline(tool_images(tool).map(str::to_owned), height);
         }
     }
 
-    pub fn update(&self, cx: &Context<'_>, build: impl FnOnce() -> Vec<String>) {
+    pub(super) fn update_user(&self, cx: &Context<'_>, files: &[PromptFileAttachment]) {
         if !cx.image_preview {
             self.hide();
             return;
         }
-        let uris = build();
-        if let Some(height) = self.inline_height(cx, uris.iter().map(String::as_str)) {
-            self.show_inline(uris.into_iter(), height);
+        let visible = AttachmentDisplay::Images.files(files).map(|(_, file)| file);
+        if let Some(height) = self.inline_height(cx, visible, matches_attachment_uri) {
+            self.show_inline(user_images(files).into_iter(), height);
         }
     }
 
-    /// Check the displayed URI bytes before owning any new ones for a tool's gallery.
-    fn inline_height<'a>(&self, cx: &Context<'_>, uris: impl Iterator<Item = &'a str>) -> Option<u16> {
-        let mut uris = uris.peekable();
-        if uris.peek().is_none() {
+    /// Check the displayed URI bytes before owning new ones for the inline gallery.
+    fn inline_height<T>(
+        &self,
+        cx: &Context<'_>,
+        items: impl Iterator<Item = T>,
+        matches: impl Fn(&str, T) -> bool,
+    ) -> Option<u16> {
+        let mut items = items.peekable();
+        if items.peek().is_none() {
             self.hide();
             return None;
         }
         self.clear_tiles();
         let height = preview::height(cx.app);
-        let same = |(shown, at): &(Gallery, u16)| *at == height && shown.iter().map(|(uri, _)| uri.as_str()).eq(uris);
+        let same = |(shown, at): &(Gallery, u16)| {
+            *at == height
+                && shown.iter().all(|(uri, _)| items.next().is_some_and(|item| matches(uri, item)))
+                && items.next().is_none()
+        };
         (!self.rendered.borrow().as_ref().is_some_and(same)).then_some(height)
     }
 
@@ -238,6 +247,17 @@ pub fn user_images(files: &[PromptFileAttachment]) -> Vec<String> {
     AttachmentDisplay::Images.files(files).map(|(_, file)| attachment_uri(file)).collect()
 }
 
+fn matches_attachment_uri(uri: &str, file: &PromptFileAttachment) -> bool {
+    let data = file.data.0.as_str();
+    if media_hash(data).is_some() {
+        return uri == data;
+    }
+    uri.strip_prefix("data:")
+        .and_then(|rest| rest.strip_prefix(file.mime.as_str()))
+        .and_then(|rest| rest.strip_prefix(";base64,"))
+        .is_some_and(|payload| payload == data)
+}
+
 fn tool_images(tool: &SessionMessageAssistantTool) -> impl Iterator<Item = &str> {
     let content = match &tool.state {
         SessionMessageAssistantToolState::Completed(done) => done.content.as_slice(),
@@ -283,5 +303,13 @@ mod tests {
         let shown: Vec<_> = crate::media::model::visible_files(&files).map(|(index, _)| index).collect();
         assert_eq!(shown, [0, 1, 2, 4]);
         assert_eq!(user_images(&files), ["data:image/png;base64,QQ=="; 3]);
+        for file in &files {
+            assert!(matches_attachment_uri(&attachment_uri(file), file));
+            assert!(!matches_attachment_uri("data:image/png;base64,QA==", file));
+        }
+        let mut media = image("@m");
+        media.data.0 = format!("media:{}", "a".repeat(64));
+        assert!(matches_attachment_uri(&media.data.0, &media));
+        assert!(!matches_attachment_uri("data:image/png;base64,QQ==", &media));
     }
 }

@@ -220,6 +220,19 @@ mod utf16_name_order_tests {
     }
 
     #[test]
+    fn adjacent_navigation_matches_collecting_all_file_indices() {
+        for paths in [vec![], vec!["", "nested/a/b/z.rs", "/q.rs", "q.rs", "𐀀.rs", "\u{e000}.rs"], vec!["only.rs"]] {
+            let tree = build(paths.iter().copied());
+            let ordered = project(&tree, None, |_, _, node, _| node.file);
+            for current in std::iter::once(None).chain((0..=paths.len()).map(Some)) {
+                for (forward, offset) in [(false, -1), (true, 1)] {
+                    assert_eq!(adjacent_file(&tree, current, forward), move_file(&ordered, current, offset));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn paths_keep_folder_precedence_duplicates_and_utf16_order() {
         let tree = build(["𐀀.rs", "\u{e000}.rs", "nested/abc.rs", "𐀀.rs", "\u{d7ff}.rs", "\u{d7ff}/sub.rs"]);
         assert_eq!(ordered_files(&flatten(&tree, None)), [2, 5, 4, 0, 3, 1]);
@@ -317,6 +330,32 @@ pub(super) fn first_file(tree: &Tree) -> Option<usize> {
         Some(file) => std::ops::ControlFlow::Break(file),
         None => std::ops::ControlFlow::Continue(()),
     })
+}
+
+/// Navigate one file in tree order without collecting the indices or formatting labels.
+pub(super) fn adjacent_file(tree: &Tree, current: Option<usize>, forward: bool) -> Option<usize> {
+    let Some(current) = current else { return first_file(tree) };
+    use std::ops::ControlFlow;
+
+    let mut first = None;
+    let mut previous = None;
+    let mut after_current = false;
+    let found = visit::<_, false>(tree, None, |_, _, node, _| {
+        let Some(file) = node.file else { return ControlFlow::Continue(()) };
+        first.get_or_insert(file);
+        if after_current {
+            return ControlFlow::Break(file);
+        }
+        if file == current {
+            if !forward {
+                return ControlFlow::Break(previous.unwrap_or(file));
+            }
+            after_current = true;
+        }
+        previous = Some(file);
+        ControlFlow::Continue(())
+    });
+    found.or(if after_current { Some(current) } else { first })
 }
 
 /// `flattenFileTree`: every row, or with `expanded` only the rows under expanded directories.

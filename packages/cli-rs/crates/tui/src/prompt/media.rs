@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use opencode_local::jsonl::server_file;
@@ -195,23 +195,88 @@ pub fn prune_prompt_media(state: &Path, now: std::time::SystemTime) {
                     .is_some_and(|age| age >= PROMPT_MEDIA_GRACE)
         })
     };
-    let mut candidates: Vec<_> = entries.flatten().filter(&expired).collect();
-    // Each journal can be large. Drop its text before opening the other one, and don't open either
-    // unless a file could be removed. A missing journal is empty; any other read failure keeps everything.
+    let mut candidates: Vec<_> = entries
+        .flatten()
+        .filter(&expired)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (entry, name)
+        })
+        .collect();
+    // Only a filename containing a newline can match across journal lines.
+    let line_safe = candidates.iter().all(|(_, name)| !name.contains('\n'));
+    // A missing journal is empty; any other read failure keeps everything.
     for journal in ["prompt-history.jsonl", "prompt-stash.jsonl"] {
         if candidates.is_empty() {
             return;
         }
-        match fs::read_to_string(state.join(journal)) {
-            Ok(text) => candidates.retain(|entry| !text.contains(entry.file_name().to_string_lossy().as_ref())),
+        match retain_unreferenced(&state.join(journal), &mut candidates, line_safe) {
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return,
         }
     }
     // A file reused while the journals were being read may have restarted its grace window.
-    for entry in candidates.into_iter().filter(expired) {
+    for (entry, _) in candidates.into_iter().filter(|(entry, _)| expired(entry)) {
         let _ = fs::remove_file(entry.path());
     }
+}
+
+fn retain_unreferenced(
+    journal: &Path,
+    candidates: &mut Vec<(fs::DirEntry, String)>,
+    line_safe: bool,
+) -> io::Result<()> {
+    if !line_safe {
+        let text = fs::read_to_string(journal)?;
+        candidates.retain(|(_, name)| !text.contains(name.as_str()));
+        return Ok(());
+    }
+    const STREAM_AT_BYTES: u64 = 16 * 1024 * 1024;
+    let mut file = fs::File::open(journal)?;
+    if let Ok(info) = file.metadata()
+        && info.len() < STREAM_AT_BYTES
+    {
+        // A single search over a small journal avoids per-line overhead.
+        let mut text = String::with_capacity(info.len() as usize);
+        file.read_to_string(&mut text)?;
+        candidates.retain(|(_, name)| !text.contains(name.as_str()));
+        return Ok(());
+    }
+    retain_unreferenced_lines(io::BufReader::new(file), candidates)
+}
+
+fn retain_unreferenced_lines<T>(mut reader: impl BufRead, candidates: &mut Vec<(T, String)>) -> io::Result<()> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut chunk = String::new();
+    let mut named = vec![false; candidates.len()];
+    let mut unnamed = candidates.len();
+    while unnamed != 0 {
+        let mut eof = false;
+        while chunk.len() < CHUNK_BYTES {
+            if reader.read_line(&mut chunk)? == 0 {
+                eof = true;
+                break;
+            }
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        for ((_, name), named) in candidates.iter().zip(&mut named) {
+            if !*named && chunk.contains(name.as_str()) {
+                *named = true;
+                unnamed -= 1;
+            }
+        }
+        if eof {
+            break;
+        }
+        chunk.clear();
+    }
+    // Publish matches only after a complete read, or once all candidates are known to be referenced.
+    let mut named = named.into_iter();
+    candidates.retain(|_| !named.next().expect("one match flag per file"));
+    Ok(())
 }
 
 /// Kept files a submit cannot send: a `file://` file with a local path that was not read again, or, on a remote server,
@@ -325,6 +390,27 @@ pub fn put_kept(prompt: &mut Value, read: Vec<(usize, String, String)>) -> bool 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn journal_chunks_keep_references_and_do_not_commit_on_read_error() {
+        use std::io::{Cursor, ErrorKind};
+
+        let entries = vec![(0, "видимое.png".to_owned()), (1, "late.png".to_owned()), (2, "unused.png".to_owned())];
+        let prefix = format!("{}\r\nвидимое.png\n", "p".repeat(70 * 1024));
+        let complete = format!("{prefix}late.png");
+        let mut candidates = entries.clone();
+        super::retain_unreferenced_lines(Cursor::new(complete), &mut candidates).unwrap();
+        assert_eq!(candidates, &entries[2..]);
+
+        let mut invalid = prefix.into_bytes();
+        invalid.extend_from_slice(b"\xff\n");
+        let mut candidates = entries.clone();
+        assert_eq!(
+            super::retain_unreferenced_lines(Cursor::new(invalid), &mut candidates).unwrap_err().kind(),
+            ErrorKind::InvalidData,
+        );
+        assert_eq!(candidates, entries);
+    }
 
     #[test]
     fn wire_files_keep_the_old_projection_and_warning_order() {

@@ -770,12 +770,22 @@ impl Inner {
 
     /// `clearPrompt`: long or rich prompts go to history first.
     pub(crate) fn clear(&self, tui: &Tui) {
-        let prompt = self.snapshot();
-        let rich = ["pasted", "files", "agents"]
-            .iter()
-            .any(|key| prompt.get(*key).and_then(Value::as_array).is_some_and(|items| !items.is_empty()));
-        let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
-        if rich || keep_cleared_text(text) {
+        let text = self.textarea.text();
+        let rich = {
+            let prompt = self.prompt.borrow();
+            ["pasted", "files", "agents"]
+                .iter()
+                .any(|key| prompt.get(*key).and_then(Value::as_array).is_some_and(|items| !items.is_empty()))
+        };
+        if rich || keep_cleared_text(&text) {
+            // Reset normally discards this draft immediately. Keep it installed only if
+            // reset must refresh the armed-interrupt footer first.
+            let draft = if self.interrupt.get() == 0 {
+                self.prompt.replace(empty_prompt())
+            } else {
+                self.prompt.borrow().clone()
+            };
+            let prompt = self.draft_with_text(draft, text);
             let server = super::media::prompt_server(tui.data.client().base_url());
             tui.prompt.history.append(&tui.app, prompt, server);
         }

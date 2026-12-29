@@ -61,7 +61,7 @@ impl Stash {
         let (send, receive) = oneshot::channel();
         let file = state.clone();
         writer.run(move || {
-            let entries = jsonl::Stash::load(&file).list().to_vec();
+            let entries = jsonl::Stash::load(&file).into_entries();
             // The kept videos no entry names go once both files are read and rewritten.
             super::media::prune_prompt_media(&file, std::time::SystemTime::now());
             let _ = send.send(entries);

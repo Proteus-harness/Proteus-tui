@@ -457,8 +457,8 @@ impl Viewer {
             }
             Action::NextHunk => self.jump_hunk(host, 1),
             Action::PreviousHunk => self.jump_hunk(host, -1),
-            Action::NextFile => self.jump_file(host, 1),
-            Action::PreviousFile => self.jump_file(host, -1),
+            Action::NextFile => self.jump_file(host, true),
+            Action::PreviousFile => self.jump_file(host, false),
             Action::MarkReviewed => {
                 let file = self.selected.or_else(|| self.current_file(host));
                 if file.is_none() || file != self.exhausted {
@@ -536,10 +536,10 @@ impl Viewer {
         }
     }
 
-    fn jump_file(&mut self, host: &dyn Host, offset: i64) {
+    fn jump_file(&mut self, host: &dyn Host, forward: bool) {
         self.forget(host);
         let current = self.selected.or_else(|| self.current_file(host));
-        let next = tree::move_file(&self.patch_files(), current, offset);
+        let next = tree::adjacent_file(&self.tree, current, forward);
         if self.single {
             let Some(next) = next else { return };
             self.select_file(next);
@@ -612,7 +612,7 @@ impl Viewer {
         }
         let single = self.single;
         let next =
-            if single && !was { tree::move_file(&self.patch_files(), Some(file), 1).unwrap_or(file) } else { file };
+            if single && !was { tree::adjacent_file(&self.tree, Some(file), true).unwrap_or(file) } else { file };
         self.select_file(next);
         if single && !was && next == file {
             self.exhausted = Some(file);

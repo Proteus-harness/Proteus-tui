@@ -111,11 +111,29 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         };
         state.answers.set(state.answers.get() + 1);
         let answer =
-            Answer { key: format!("answer.{}", state.answers.get()), question, text: output.text.trim().to_owned() };
+            Answer { key: format!("answer.{}", state.answers.get()), question, text: trim_answer(output.text) };
         host.dialog(Dialog::Panel(panel(&answer, false)));
         *state.shown.borrow_mut() = Some(answer);
     });
     Ok(())
+}
+
+/// The response already owns its text. Trim in place when doing so
+/// won't keep a much larger allocation alive with the displayed answer.
+fn trim_answer(mut text: String) -> String {
+    let start = text.len() - text.trim_start().len();
+    let len = text[start..].trim_end().len();
+    if len == 0 {
+        return String::new();
+    }
+    if text.capacity() > len.saturating_add(64) {
+        return text[start..start + len].to_owned();
+    }
+    text.truncate(start + len);
+    if start != 0 {
+        text.drain(..start);
+    }
+    text
 }
 
 fn hidden(name: &str) -> Command {
@@ -159,4 +177,26 @@ fn panel(answer: &Answer, copied: bool) -> Panel {
         .binds(vec![PanelBind { key: "c".to_owned(), title: "Copy answer".to_owned(), action: copy }])
         .bleed()
         .centered()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_answer;
+
+    #[test]
+    fn answer_trim_preserves_unicode_and_reuses_compact_storage() {
+        let content = "кот 🦀".repeat(4096);
+        let input = format!("\u{2003}{content}\r\n").into_boxed_str().into_string();
+        let buffer = input.as_ptr();
+        let answer = trim_answer(input);
+        assert_eq!(answer, content);
+        assert_eq!(answer.as_ptr(), buffer);
+
+        let mut roomy = String::with_capacity(4096);
+        roomy.push_str("\u{85}\0русский\u{2029}");
+        let answer = trim_answer(roomy);
+        assert_eq!(answer, "\0русский");
+        assert!(answer.capacity() < 4096);
+        assert_eq!(trim_answer("\u{2003}\r\n".into()), "");
+    }
 }
