@@ -140,11 +140,15 @@ pub fn prewarm<'a>(filetypes: impl IntoIterator<Item = &'a str>) {
 /// The language each fenced code block in Markdown `text` names: the first word of its info string.
 pub fn fence_languages(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter_map(|line| {
-        let fence = line.trim_start_matches(' ');
-        let mark = fence.chars().next().filter(|mark| matches!(mark, '`' | '~'))?;
-        let info = fence.trim_start_matches(mark);
-        let fenced = line.len() - fence.len() <= 3 && fence.len() - info.len() >= 3;
-        fenced.then(|| info.split_whitespace().next()).flatten()
+        let bytes = line.as_bytes();
+        // The fourth leading space already rules out a fence.
+        let indent = bytes.iter().take(4).position(|&byte| byte != b' ')?;
+        let [mark, second, third, rest @ ..] = &bytes[indent..] else { return None };
+        if !matches!(*mark, b'`' | b'~') || second != mark || third != mark {
+            return None;
+        }
+        let tail = rest.iter().position(|byte| byte != mark).unwrap_or(rest.len());
+        line[indent + 3 + tail..].split_whitespace().next()
     })
 }
 

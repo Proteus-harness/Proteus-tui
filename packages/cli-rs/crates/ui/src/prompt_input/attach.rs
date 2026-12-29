@@ -286,7 +286,8 @@ fn read_local_attachment(path: &str, max: u64) -> Option<Local> {
     let mime = mime(path)?;
     let bytes = read_bounded(path, max)?;
     if mime == "image/svg+xml" {
-        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let content =
+            String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         return (!content.is_empty() && content.len() as u64 <= max).then_some(Local::Text(content));
     }
     Some(Local::Binary(mime, bytes))

@@ -652,22 +652,23 @@ fn append(mut prompt: Value, mut following: Value, end: u32) -> Value {
     let mut merged = Value::Object(serde_json::Map::new());
     merged["text"] = Value::String(text);
     for (key, range) in [("files", "mention"), ("agents", "mention"), ("skills", "mention"), ("pasted", "source")] {
-        let before = prompt.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
-        let after = following
-            .get_mut(key)
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|mut part| {
-                for edge in ["start", "end"] {
-                    if let Some(at) = part[range][edge].as_f64() {
-                        part[range][edge] = (at as u64 + u64::from(offset)).into();
-                    }
+        let mut before = prompt.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+        let mut after = following.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+        for part in &mut after {
+            for edge in ["start", "end"] {
+                if let Some(at) = part[range][edge].as_f64() {
+                    part[range][edge] = (at as u64 + u64::from(offset)).into();
                 }
-                part
-            });
-        merged[key] = Value::Array(before.into_iter().chain(after).collect());
+            }
+        }
+        let parts = if before.is_empty() {
+            after
+        } else {
+            before.reserve_exact(after.len());
+            before.append(&mut after);
+            before
+        };
+        merged[key] = Value::Array(parts);
     }
     merged
 }
@@ -828,10 +829,7 @@ mod restore_offset_tests {
                     (units + 5, None),
                 ],
             );
-            assert_eq!(
-                utf8_offsets(&text, std::iter::once(units + 2)),
-                [(units + 2, Some(units + 4))],
-            );
+            assert_eq!(utf8_offsets(&text, std::iter::once(units + 2)), [(units + 2, Some(units + 4))],);
         }
     }
 
@@ -966,8 +964,9 @@ fn markdown(mut transcript: Value, thinking: bool, tools: bool, out: &mut dyn Wr
     let info = take("info");
     let messages = take("messages");
     drop(transcript);
-    let title =
-        serde_json::from_value(info.clone()).map(|info| crate::dialogs::session_list::title(&info)).unwrap_or_default();
+    let title = <SessionInfo as serde::Deserialize>::deserialize(&info)
+        .map(|info| crate::dialogs::session_list::title(&info))
+        .unwrap_or_default();
     let time = |key: &str| locale_string(info["time"][key].as_f64().unwrap_or(f64::NAN));
     write!(
         out,

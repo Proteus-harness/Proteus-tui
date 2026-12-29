@@ -538,13 +538,26 @@ fn highlighted(text: &str) -> Option<(String, Option<std::ops::Range<usize>>)> {
     if !text.starts_with('{') && !text.starts_with('[') {
         return None;
     }
-    let end =
-        ["\n\nWarnings:\n", "\n\nLogs:\n"].iter().filter_map(|marker| text.find(marker)).min().unwrap_or(text.len());
+    let end = json_end(text);
     let json = serde_json::from_str::<Value>(&text[..end]).ok()?;
     let tail = text[end..].trim_start();
     let rest = tail.trim_end();
     let start = text.len() - tail.len();
     Some((opencode_local::jsonc::stringify_pretty(&json), (!rest.is_empty()).then_some(start..start + rest.len())))
+}
+
+fn json_end(text: &str) -> usize {
+    // Code mode normally emits compact JSON. Both trailers start with a
+    // newline; neither search needs to traverse the JSON before the first LF.
+    let tail = if text.len() >= 256 {
+        let Some(first) = text.find('\n') else { return text.len() };
+        &text[first..]
+    } else {
+        text
+    };
+    let end =
+        ["\n\nWarnings:\n", "\n\nLogs:\n"].iter().filter_map(|marker| tail.find(marker)).min().unwrap_or(tail.len());
+    text.len() - tail.len() + end
 }
 
 fn wrapped_rows(text: Option<&str>, width: usize, cap: usize) -> usize {

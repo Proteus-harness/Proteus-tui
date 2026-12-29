@@ -44,6 +44,33 @@ impl ScannerOptions {
 
 /// One string per frame: lit cells and unlit dots.
 pub fn scanner_frames(options: &ScannerOptions) -> Vec<String> {
+    // Blocks use exactly three bytes per cell. Leave the variable-width
+    // Diamonds loop on the original construction path.
+    if options.style == ScannerStyle::Blocks
+        && let Some(capacity) = options.width.checked_mul(3)
+    {
+        return scanner_block_frames(options, capacity);
+    }
+    scanner_frames_general(options)
+}
+
+fn scanner_block_frames(options: &ScannerOptions, capacity: usize) -> Vec<String> {
+    let trail = options.trail_steps as i64;
+    (0..options.width + options.hold_end + (options.width - 1) + options.hold_start)
+        .map(|frame| {
+            let state = State::at(frame as i64, options);
+            let mut line = String::with_capacity(capacity);
+            for column in 0..options.width as i64 {
+                let index = state.color_index(column, trail);
+                line.push_str(if index >= 0 && index < trail { "■" } else { "⬝" });
+            }
+            line
+        })
+        .collect()
+}
+
+#[inline(never)]
+fn scanner_frames_general(options: &ScannerOptions) -> Vec<String> {
     let trail = options.trail_steps as i64;
     (0..options.width + options.hold_end + (options.width - 1) + options.hold_start)
         .map(|frame| {

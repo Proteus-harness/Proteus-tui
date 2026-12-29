@@ -98,13 +98,16 @@ impl Decoder {
 
     /// Ends the line made of the buffered bytes and `tail`, retaining only small scratch buffers.
     fn end_line(&mut self, tail: &[u8], payloads: &mut VecDeque<String>) {
-        (self.line_units, self.owed) = (0, 0);
+        // The buffered prefix was already counted, including UTF-8 lead bytes
+        // whose continuations arrive in the tail.
+        let mut owed = std::mem::take(&mut self.owed);
+        let units = std::mem::take(&mut self.line_units) + utf16_units(tail, &mut owed);
         if self.line.is_empty() {
-            return self.decode_line(tail, payloads);
+            return self.decode_line(tail, units, payloads);
         }
         let mut line = std::mem::take(&mut self.line);
         line.extend_from_slice(tail);
-        self.decode_line(&line, payloads);
+        self.decode_line(&line, units, payloads);
         if line.capacity() <= REUSABLE_LINE_BYTES {
             line.clear();
             self.line = line;
@@ -112,7 +115,7 @@ impl Decoder {
     }
 
     /// Decodes a complete line: an empty one ends the block, a `data:` line adds to it.
-    fn decode_line(&mut self, line: &[u8], payloads: &mut VecDeque<String>) {
+    fn decode_line(&mut self, line: &[u8], units: usize, payloads: &mut VecDeque<String>) {
         let mut bytes = line;
         if !std::mem::replace(&mut self.started, true) {
             bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
@@ -122,7 +125,7 @@ impl Decoder {
             return;
         }
         self.block_bytes += line.len() + 1;
-        self.block_units += utf16_units(line, &mut 0) + 1;
+        self.block_units += units + 1;
         // The prefix is ASCII, so decoding only the value gives the same text as decoding the whole line.
         if let Some(value) = bytes.strip_prefix(b"data:") {
             let value = String::from_utf8_lossy(value);

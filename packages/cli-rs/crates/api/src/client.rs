@@ -385,7 +385,7 @@ async fn json_body(response: Response) -> Result<Bytes, Error> {
     {
         return Err(Error::UnsupportedContentType(content_type));
     }
-    let bytes = response.bytes().await.map_err(Error::Transport)?;
+    let bytes = response.transient_bytes().await.map_err(Error::Transport)?;
     if bytes.is_empty() {
         return Err(Error::MalformedResponse("empty body".to_owned()));
     }

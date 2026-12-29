@@ -241,11 +241,9 @@ fn entry(session: &SessionInfo, prefix: String, current: &SessionID, running: bo
         (None, Some(found)) => opencode_ui::tool_info::titlecase(&found[1]),
         (None, None) => "Subagent".to_owned(),
     };
-    let title = match &found {
-        Some(found) => {
-            let stripped = title.replacen(&found[0], "", 1).trim().to_owned();
-            if stripped.is_empty() { title } else { stripped }
-        }
+    let marker = found.and_then(|found| found.get(0).map(|marker| marker.range()));
+    let title = match marker {
+        Some(marker) => title_without_marker(title, marker),
         None => title,
     };
     Entry {
@@ -257,6 +255,22 @@ fn entry(session: &SessionInfo, prefix: String, current: &SessionID, running: bo
         jobs: Vec::new(),
         prefix,
     }
+}
+
+fn title_without_marker(title: String, matched: std::ops::Range<usize>) -> String {
+    let left = title[..matched.start].trim_start();
+    let right = title[matched.end..].trim_end();
+    if left.is_empty() {
+        return if right.is_empty() { title } else { right.trim_start().to_owned() };
+    }
+    if right.is_empty() {
+        return left.trim_end().to_owned();
+    }
+    // Preserve whitespace on both sides of the marker when it is internal.
+    let mut stripped = String::with_capacity(left.len() + right.len());
+    stripped.push_str(left);
+    stripped.push_str(right);
+    stripped
 }
 
 /// `sessionFamily`: every descendant of the root of `id`, depth first, each with its tree prefix.

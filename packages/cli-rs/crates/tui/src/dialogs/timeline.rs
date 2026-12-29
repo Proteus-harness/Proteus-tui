@@ -165,10 +165,13 @@ fn owned_message_prompt(message: SessionMessageInfo) -> Option<Prompt> {
 fn owned_prompt_title(mut text: String) -> String {
     // Small prompts are cheaper to handle on the original path. Only large,
     // sparsely broken prompts repay checking for the last line break first.
-    if text.len() >= 512 && replace_sparse_line_breaks(&mut text) {
-        return text;
-    }
-    if !text.contains('\n') {
+    let ready = if text.len() >= 512 {
+        // On failure the sparse probe already found at least three breaks.
+        replace_sparse_line_breaks(&mut text)
+    } else {
+        !text.contains('\n')
+    };
+    if ready {
         return text;
     }
     let mut bytes = text.into_bytes();

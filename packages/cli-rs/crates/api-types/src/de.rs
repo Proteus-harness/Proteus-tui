@@ -48,7 +48,8 @@ pub fn well_formed(text: &[u8]) -> Option<Vec<u8>> {
             at += if pair { 12 } else { 6 };
             continue;
         }
-        let out = out.get_or_insert_with(Vec::new);
+        // A repaired escape has the same six-byte width as the original.
+        let out = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
         out.extend_from_slice(&text[copied..at]);
         out.extend_from_slice(b"\\ufffd");
         at += 6;

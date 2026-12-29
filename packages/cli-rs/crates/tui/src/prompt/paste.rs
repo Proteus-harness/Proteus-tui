@@ -546,10 +546,35 @@ pub fn expand_prompt(app: &App, mut next: Value, index: impl Fn(u32) -> usize) -
     next
 }
 
+fn reuse_tail_paste(text: &mut String, ranges: &[(usize, usize, &str)]) -> bool {
+    let &[(start, end, part)] = ranges else { return false };
+    // Only a large owned prefix with a short tail is worth keeping in place.
+    if text.len() < 128 * 1024 || text.get(start..end).is_none() || text.len() - end > 16 {
+        return false;
+    }
+    let size = text.len() - (end - start) + part.len();
+    if size < text.capacity() {
+        return false;
+    }
+    let mut suffix = [0; 16];
+    let tail = &text.as_bytes()[end..];
+    suffix[..tail.len()].copy_from_slice(tail);
+    let suffix = std::str::from_utf8(&suffix[..tail.len()]).expect("copied UTF-8 tail");
+    // The replacement is a bulk append, not a byte-by-byte String splice.
+    text.truncate(start);
+    text.reserve_exact(size - start);
+    text.push_str(part);
+    text.push_str(suffix);
+    true
+}
+
 /// Build the final prompt once, without scanning text inserted by another paste.
-fn expand_tracked(text: String, mut ranges: Vec<(usize, usize, &str)>) -> String {
+fn expand_tracked(mut text: String, mut ranges: Vec<(usize, usize, &str)>) -> String {
     if ranges.is_empty() {
         return text;
+    }
+    if reuse_tail_paste(&mut text, &ranges) {
+        return text.into_boxed_str().into_string();
     }
     ranges.sort_by_key(|range| std::cmp::Reverse(range.0));
     let (mut right, mut size) = (text.len(), text.len());

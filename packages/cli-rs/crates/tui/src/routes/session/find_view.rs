@@ -596,27 +596,36 @@ impl FindInner {
         }
         let parsed = self.parse_markdown(tui, source, conceal);
         let renderers = self.transcript.renderers();
-        let sized = parsed.blocks.iter().any(|block| match block {
-            ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => true,
-            ShownBlock::Code { kind: CodeBlockKind::Code, language: Some(language), .. } => {
-                renderers.get(language).is_some()
-            }
-            _ => false,
-        });
-        let blocks: Vec<CachedBlock> = parsed
+        let mut sized = false;
+        let mut has_claimed_match = false;
+        let mut total = 0;
+        let blocks = parsed
             .blocks
             .into_iter()
-            .filter_map(|block| match block {
-                ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => None,
-                ShownBlock::Code { kind: CodeBlockKind::Dynamic, text, .. } => {
-                    Some(CachedBlock { claimed: true, text })
+            .filter_map(|block| {
+                if !sized {
+                    sized = match &block {
+                        ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => true,
+                        ShownBlock::Code { kind: CodeBlockKind::Code, language: Some(language), .. } => {
+                            renderers.get(language).is_some()
+                        }
+                        _ => false,
+                    };
                 }
-                ShownBlock::Code { text, .. } | ShownBlock::Prose { text, .. } | ShownBlock::TableCell { text, .. } => {
-                    Some(CachedBlock { claimed: false, text })
-                }
+                let cached = match block {
+                    ShownBlock::Code { kind: CodeBlockKind::Drawn, .. } => return None,
+                    ShownBlock::Code { kind: CodeBlockKind::Dynamic, text, .. } => CachedBlock { claimed: true, text },
+                    ShownBlock::Code { text, .. }
+                    | ShownBlock::Prose { text, .. }
+                    | ShownBlock::TableCell { text, .. } => CachedBlock { claimed: false, text },
+                };
+                let count = pattern.count(&cached.text);
+                has_claimed_match |= cached.claimed && count > 0;
+                total += count;
+                Some(cached)
             })
             .collect();
-        let result = scan_cached_blocks(&blocks, pattern);
+        let result = (has_claimed_match, total);
         let entry = CachedBlocks {
             seen: false,
             count: (self.pattern.borrow().as_ref() == Some(pattern)).then_some(result),

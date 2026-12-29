@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -46,8 +46,31 @@ impl Response {
     }
 
     /// Reads the whole body.
-    pub async fn bytes(mut self) -> Result<Bytes, String> {
-        let mut buffer = Vec::new();
+    pub async fn bytes(self) -> Result<Bytes, String> {
+        self.collect_bytes(Vec::new()).await
+    }
+
+    /// For immediately decoded bodies only: a single chunk can pin a larger shared backing buffer.
+    pub(crate) async fn transient_bytes(mut self) -> Result<Bytes, String> {
+        let Some(first) = self.body.next().await.transpose()? else {
+            return Ok(Bytes::new());
+        };
+        // Custom transports may need the first chunk's buffer back to produce
+        // the next one. Only retain it if EOF is already available.
+        match self.body.next().now_or_never() {
+            Some(None) => Ok(first),
+            next => {
+                let second = next.flatten().transpose()?.unwrap_or_default();
+                let mut buffer = Vec::with_capacity(first.len() + second.len());
+                buffer.extend_from_slice(&first);
+                buffer.extend_from_slice(&second);
+                drop((first, second));
+                self.collect_bytes(buffer).await
+            }
+        }
+    }
+
+    async fn collect_bytes(mut self, mut buffer: Vec<u8>) -> Result<Bytes, String> {
         while let Some(chunk) = self.body.next().await {
             buffer.extend_from_slice(&chunk?);
         }
@@ -380,6 +403,57 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn transient_response_releases_the_first_chunk_before_waiting_for_more() {
+        let first = Bytes::from(vec![b'{']);
+        let mut step = 0;
+        let body = futures_util::stream::poll_fn(move |cx| {
+            use std::task::Poll;
+            step += 1;
+            match step {
+                1 => Poll::Ready(Some(Ok(first.clone()))),
+                2 => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                3 => {
+                    assert!(first.is_unique(), "first buffer still held across Pending");
+                    Poll::Ready(Some(Ok(Bytes::from_static(b"}"))))
+                }
+                _ => Poll::Ready(None),
+            }
+        });
+        let response = Response { status: 200, headers: vec![], body: Box::pin(body) };
+        assert_eq!(&response.transient_bytes().await.unwrap()[..], b"{}");
+    }
+
+    #[tokio::test]
+    async fn transient_response_preserves_chunks_and_reuses_a_single_chunk() {
+        let response = |chunks: Vec<Result<Bytes, String>>| Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Box::pin(futures_util::stream::iter(chunks)),
+        };
+
+        assert!(response(vec![]).transient_bytes().await.unwrap().is_empty());
+        let single = Bytes::from(vec![1, 2, 3]);
+        let address = single.as_ptr();
+        let body = response(vec![Ok(single)]).transient_bytes().await.unwrap();
+        assert_eq!(&body[..], &[1, 2, 3]);
+        assert_eq!(body.as_ptr(), address);
+        let detached = response(vec![Ok(body.clone())]).bytes().await.unwrap();
+        assert_eq!(&detached[..], &body[..]);
+        assert_ne!(detached.as_ptr(), address);
+
+        let chunks = vec![Ok(Bytes::from_static(b"a")), Ok(Bytes::new()), Ok(Bytes::from_static(b"bc"))];
+        assert_eq!(&response(chunks).transient_bytes().await.unwrap()[..], b"abc");
+        for prefix in [vec![], vec![Ok(Bytes::from_static(b"partial"))], vec![Ok(Bytes::new()), Ok(Bytes::new())]] {
+            let mut chunks = prefix;
+            chunks.push(Err("body failed".into()));
+            assert_eq!(response(chunks).transient_bytes().await.unwrap_err(), "body failed");
+        }
+    }
 
     /// A request a test server saw. Header names are lowercase.
     #[derive(Debug)]

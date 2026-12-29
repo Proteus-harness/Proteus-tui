@@ -1,6 +1,7 @@
 //! A ticket socket authenticates with a query parameter obtained over HTTP with `x-opencode-ticket: 1`. Other sockets
 //! use `authorization` in the handshake.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -130,6 +131,10 @@ pub async fn open<T: Frame>(url: Url, headers: Vec<(String, String)>) -> Result<
 /// The socket URL for `path` (relative, without a leading slash) under `base`: a path prefix and the
 /// query on `base` are kept, `query` pairs are set in order, and `http`/`https` become `ws`/`wss`.
 pub fn url(base: &Url, path: &str, query: &[(&str, &str)]) -> Url {
+    url_with_query(base, path, query.iter().copied())
+}
+
+fn url_with_query<'a>(base: &Url, path: &str, query: impl IntoIterator<Item = (&'a str, &'a str)>) -> Url {
     let mut base = base.clone();
     if !base.path().ends_with('/') {
         let path = format!("{}/", base.path());
@@ -137,18 +142,18 @@ pub fn url(base: &Url, path: &str, query: &[(&str, &str)]) -> Url {
     }
     let mut url = crate::js::join_url(&base, path).unwrap_or_else(|_| base.clone());
     // `URLSearchParams.set`: replace the first pair with the key in place and drop the others, or append.
-    let mut pairs = base.query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())).collect::<Vec<_>>();
+    let mut pairs = base.query_pairs().collect::<Vec<_>>();
     for (key, value) in query {
-        match pairs.iter().position(|pair| pair.0 == *key) {
+        match pairs.iter().position(|pair| pair.0 == key) {
             Some(index) => {
-                pairs[index].1 = (*value).to_owned();
+                pairs[index].1 = Cow::Borrowed(value);
                 let mut seen = 0;
                 pairs.retain(|pair| {
-                    seen += usize::from(pair.0 == *key);
-                    pair.0 != *key || seen == 1
+                    seen += usize::from(pair.0 == key);
+                    pair.0 != key || seen == 1
                 });
             }
-            None => pairs.push(((*key).to_owned(), (*value).to_owned())),
+            None => pairs.push((Cow::Borrowed(key), Cow::Borrowed(value))),
         }
     }
     url.set_query(None);
@@ -163,8 +168,7 @@ pub fn url(base: &Url, path: &str, query: &[(&str, &str)]) -> Url {
 
 /// The URL of a ticket socket: `url` with `ticket` set first, as the PTY client does.
 pub fn ticket_url(base: &Url, path: &str, ticket: &str, query: &[(&str, &str)]) -> Url {
-    let pairs = std::iter::once(("ticket", ticket)).chain(query.iter().copied()).collect::<Vec<_>>();
-    url(base, path, &pairs)
+    url_with_query(base, path, std::iter::once(("ticket", ticket)).chain(query.iter().copied()))
 }
 
 /// Opens a socket, sending `headers` (for example `authorization`) in the handshake.
@@ -218,6 +222,13 @@ pub(crate) async fn silent_peer() -> (Url, tokio::task::JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_query_keeps_pair_order_and_sequential_overrides() {
+        let base = crate::js::parse_url("https://example.org/root?x=1&%74icket=old&x=2&ticket=extra&a=%2B").unwrap();
+        let result = ticket_url(&base, "pty", "first", &[("x", "3"), ("ticket", "last"), ("new", "a b")]);
+        assert_eq!(result.as_str(), "wss://example.org/root/pty?x=3&ticket=last&a=%2B&new=a+b");
+    }
 
     #[tokio::test]
     async fn a_stream_that_ends_without_a_close_frame_closes_the_socket() {

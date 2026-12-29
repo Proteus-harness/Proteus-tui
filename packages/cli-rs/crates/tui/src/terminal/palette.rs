@@ -26,11 +26,7 @@ pub fn osc(theme: &Theme, mode: ThemeMode, background: Color) -> Vec<u8> {
         .chain([theme.text.muted])
         .chain(normal[..6].iter().map(|color| theme.decrease(color, 1)))
         .chain([*bright_white]);
-    let mut text: String =
-        colors.enumerate().map(|(index, color)| format!("\x1b]4;{index};{}\x1b\\", hex(color))).collect();
-    text.push_str(&format!("\x1b]10;{}\x1b\\", hex(theme.text.base)));
-    text.push_str(&format!("\x1b]11;{}\x1b\\", hex(background)));
-    text.into_bytes()
+    palette_bytes(colors, theme.text.base, background)
 }
 
 fn terminal_hues(theme: &Theme, targets: [f64; 2]) -> [&Color; 2] {
@@ -65,8 +61,37 @@ fn distance(first: f64, second: f64) -> f64 {
     difference.min(360.0 - difference)
 }
 
-fn hex(color: Color) -> String {
-    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+fn palette_bytes(colors: impl Iterator<Item = Color>, foreground: Color, background: Color) -> Vec<u8> {
+    use std::io::Write as _;
+
+    // The 16 palette entries and the two default colors total 274 bytes.
+    let mut out = Vec::with_capacity(274);
+    for (index, color) in colors.enumerate() {
+        let _ = write!(out, "\x1b]4;{index};");
+        append_hex(&mut out, color);
+    }
+    out.extend_from_slice(b"\x1b]10;");
+    append_hex(&mut out, foreground);
+    out.extend_from_slice(b"\x1b]11;");
+    append_hex(&mut out, background);
+    out
+}
+
+fn append_hex(out: &mut Vec<u8>, color: Color) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let high = |channel: u8| DIGITS[(channel >> 4) as usize];
+    let low = |channel: u8| DIGITS[(channel & 0xf) as usize];
+    out.extend_from_slice(&[
+        b'#',
+        high(color.r),
+        low(color.r),
+        high(color.g),
+        low(color.g),
+        high(color.b),
+        low(color.b),
+        b'\x1b',
+        b'\\',
+    ]);
 }
 
 fn hue(red: f64, green: f64, blue: f64) -> f64 {
