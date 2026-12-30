@@ -266,6 +266,57 @@ async fn omits_inline_tool_result_file_payloads_from_read_and_live_tool_results_
 }
 
 #[tokio::test(flavor = "local")]
+async fn terminal_tool_events_keep_fresh_metadata_order_and_optional_presence() {
+    let patch = "old α\n".repeat(16_384);
+    let progress = json!({"toolCalls":[{"status":"running","input":{"patch":patch}}],"old":true});
+    let data = data(
+        handler(move |_req: Req| {
+            let progress = progress.clone();
+            async move {
+                let tool = |id: &str| json!({
+                    "type":"tool","id":id,"name":"execute","time":{"created":1,"ran":1},
+                    "executed":true,"state":{"status":"running","input":{"id":id},"metadata":progress},
+                });
+                ok(json!({"data":[{"id":"msg_assistant","type":"assistant","agent":"build",
+                    "model":{"providerID":"provider","id":"model"},"time":{"created":1},
+                    "content":[tool("success"),tool("failed"),
+                        {"type":"tool","id":"stream","name":"execute","time":{"created":1},
+                         "state":{"status":"streaming","input":"partial"}}]
+                }],"cursor":{}}))
+            }
+        }),
+        Options::default(),
+    );
+    data.message_sync(&id(SESSION)).await.unwrap();
+
+    let next = json!({"new":true,"toolCalls":[{"input":{"patch":"new α\n".repeat(16_384)},"status":"completed"}]});
+    emit(&data, durable("session.tool.success","evt_success",2,json!({
+        "sessionID":SESSION,"assistantMessageID":"msg_assistant","id":"success","executed":false,
+        "content":[],"metadata":next
+    })));
+    emit(&data, durable("session.tool.failed","evt_fail",3,json!({
+        "sessionID":SESSION,"assistantMessageID":"msg_assistant","id":"failed","executed":false,
+        "error":{"type":"tool-error","message":"failure"},"content":[],"metadata":next
+    })));
+    emit(&data, durable("session.tool.failed","evt_stream",4,json!({
+        "sessionID":SESSION,"assistantMessageID":"msg_assistant","id":"stream","executed":false,
+        "error":{"type":"tool-error","message":"partial"},"metadata":{}
+    })));
+
+    let row = message(&data, SESSION, "msg_assistant");
+    let content = row["content"].as_array().unwrap();
+    for (index, status) in [(0,"completed"),(1,"error")] {
+        assert_eq!(content[index]["state"]["status"], status);
+        assert_eq!(content[index]["executed"], true);
+        assert_eq!(serde_json::to_vec(&content[index]["state"]["metadata"]).unwrap(), serde_json::to_vec(&next).unwrap());
+    }
+    assert_eq!(content[0]["state"]["input"]["id"], "success");
+    assert_eq!(content[1]["state"]["input"]["id"], "failed");
+    assert_eq!(content[2]["state"]["status"], "error");
+    assert_eq!(content[2]["state"]["metadata"], json!({}));
+}
+
+#[tokio::test(flavor = "local")]
 async fn follows_a_changed_omit_setting_and_restores_dropped_tool_files_from_the_server() {
     let screenshot = format!("data:image/png;base64,{}", "A".repeat(64));
     let shot = screenshot.clone();

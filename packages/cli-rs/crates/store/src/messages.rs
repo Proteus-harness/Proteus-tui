@@ -1,5 +1,6 @@
 //! Paged transcripts and streaming message updates.
 
+use indexmap::IndexMap;
 use opencode_api::generated::*;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -624,6 +625,102 @@ fn refresh_progress_value(current: &mut Value, next: &Value) {
         }
         (current, next) => current.clone_from(next),
     }
+}
+
+/// A terminal event borrows its metadata while the earlier progress event
+/// still owns another copy. Keep the terminal tree freshly sized, but donate
+/// exactly sized large buffers from the previous tree instead of cloning them.
+fn settled_metadata(
+    current: &mut IndexMap<String, Value>,
+    next: &Option<IndexMap<String, Value>>,
+) -> Option<IndexMap<String, Value>> {
+    fn large(value: &Value, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match value {
+            Value::String(text) => text.len() >= 64 * 1024,
+            Value::Array(values) => values.iter().take(*budget).any(|value| large(value, budget)),
+            Value::Object(values) => values.values().take(*budget).any(|value| large(value, budget)),
+            _ => false,
+        }
+    }
+
+    fn fits(old: &String, next: &str) -> bool {
+        next.len() >= 64 * 1024 && old.capacity() == next.len()
+    }
+
+    // Admission is just a bounded probe; if it does not find a reusable
+    // allocation, take the original clone path with all metadata intact.
+    fn donates(old: &Value, next: &Value, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match (old, next) {
+            (Value::String(old), Value::String(next)) => fits(old, next),
+            (Value::Array(old), Value::Array(next)) => {
+                for (old, next) in old.iter().zip(next) {
+                    if *budget == 0 {
+                        break;
+                    }
+                    if donates(old, next, budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            (Value::Object(old), Value::Object(next)) => {
+                for (key, next) in next.iter().take(*budget) {
+                    if *budget == 0 {
+                        break;
+                    }
+                    if old.get(key).is_some_and(|old| donates(old, next, budget)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn owned(old: Option<&mut Value>, next: &Value) -> Value {
+        match (old, next) {
+            (Some(Value::String(old)), Value::String(next)) if fits(old, next) => {
+                let mut text = std::mem::take(old);
+                if text != *next {
+                    text.clone_from(next);
+                }
+                Value::String(text)
+            }
+            (Some(Value::Array(old)), Value::Array(next)) => {
+                Value::Array(next.iter().enumerate().map(|(index, next)| owned(old.get_mut(index), next)).collect())
+            }
+            (Some(Value::Object(old)), Value::Object(next)) => {
+                Value::Object(next.iter().map(|(key, next)| (key.clone(), owned(old.get_mut(key), next))).collect())
+            }
+            (_, next) => next.clone(),
+        }
+    }
+
+    let next = next.as_ref()?;
+    if current.is_empty() {
+        return Some(next.clone());
+    }
+    let mut budget = 64;
+    if !next.values().take(budget).any(|value| large(value, &mut budget)) {
+        return Some(next.clone());
+    }
+    let mut budget = 64;
+    let reuse = next.iter().take(budget).any(|(key, next)| {
+        budget != 0 && current.get(key).is_some_and(|old| donates(old, next, &mut budget))
+    });
+    if !reuse {
+        return Some(next.clone());
+    }
+    Some(next.iter().map(|(key, next)| (key.clone(), owned(current.get_mut(key), next))).collect())
 }
 
 /// A tool file whose `data:` payload [`omit_file_data`] emptied (`isDroppedFile`).
@@ -1406,7 +1503,7 @@ impl State {
         self.edit_tool(&data.session_id, &data.assistant_message_id, &data.id, |tool| {
             let SessionMessageAssistantToolState::Running(state) = &mut tool.state else { return };
             let content = project_tool_content(&data.content, omit);
-            let metadata = data.metadata.clone();
+            let metadata = settled_metadata(&mut state.metadata, &data.metadata);
             tool.state = SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
                 status: tag::Completed,
                 input: std::mem::take(&mut state.input),
@@ -1429,8 +1526,12 @@ impl State {
             };
             let content = data.content.as_deref().map(|content| project_tool_content(content, omit));
             let error = data.error.clone();
-            let metadata = data.metadata.clone();
-            let input = running.map(|state| std::mem::take(&mut state.input)).unwrap_or_default();
+            let (input, metadata) = match running {
+                Some(state) => {
+                    (std::mem::take(&mut state.input), settled_metadata(&mut state.metadata, &data.metadata))
+                }
+                None => (Default::default(), data.metadata.clone()),
+            };
             tool.state = SessionMessageAssistantToolState::Error(SessionMessageToolStateError {
                 status: tag::Error,
                 error,
@@ -2845,6 +2946,36 @@ mod tests {
         refresh_progress_value(&mut array, &json!([0]));
         let Value::Array(array) = array else { panic!("expected array") };
         assert!(array.capacity() <= 128);
+    }
+
+    #[test]
+    fn settled_metadata_reuses_exact_buffers_without_retaining_slack_or_old_order() {
+        use serde_json::json;
+        let text = "aé中".repeat(20_000);
+        let changed = "zé中".repeat(20_000);
+        let mut current = IndexMap::from([
+            ("toolCalls".to_owned(), json!([{"status":"running","input":{"patch":text},"ignored":true}])),
+            ("other".to_owned(), json!(1)),
+        ]);
+        let ptr = current["toolCalls"][0]["input"]["patch"].as_str().unwrap().as_ptr();
+        let next = Some(IndexMap::from([
+            ("other".to_owned(), json!(2)),
+            ("toolCalls".to_owned(), json!([{"input":{"patch":changed},"status":"completed","result":"ok"}])),
+        ]));
+        let settled = settled_metadata(&mut current, &next).unwrap();
+        assert_eq!(settled["toolCalls"][0]["input"]["patch"].as_str().unwrap().as_ptr(), ptr);
+        assert_eq!(serde_json::to_vec(&Some(settled)).unwrap(), serde_json::to_vec(&next).unwrap());
+
+        let mut spare = text.clone();
+        spare.reserve(text.len());
+        let mut current = IndexMap::from([("log".to_owned(), Value::String(spare))]);
+        let ptr = current["log"].as_str().unwrap().as_ptr();
+        let next = Some(IndexMap::from([("log".to_owned(), Value::String(text))]));
+        let settled = settled_metadata(&mut current, &next).unwrap();
+        assert_ne!(settled["log"].as_str().unwrap().as_ptr(), ptr);
+        assert_eq!(Some(settled), next);
+        assert!(settled_metadata(&mut current, &None).is_none());
+        assert_eq!(settled_metadata(&mut current, &Some(IndexMap::new())), Some(IndexMap::new()));
     }
 
     fn restore_assistant(parts: &[(&str, &str, &str)]) -> SessionMessageInfo {

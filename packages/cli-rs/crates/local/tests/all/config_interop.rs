@@ -202,6 +202,35 @@ nope
 }
 
 #[test]
+fn large_frecency_preserves_entries_at_the_distinct_path_boundary() {
+    use std::fmt::Write;
+
+    let extra = "ёж".repeat(540);
+    for distinct in [2047, 2048, 2049] {
+        let mut text = String::new();
+        for index in 0..distinct {
+            let path = format!("/{index}");
+            writeln!(
+                text,
+                "{}",
+                json!({"path": path, "frequency": 1, "lastOpen": 42, "extra": extra})
+            )
+            .unwrap();
+        }
+        text.push_str("\n{\"path\":\"/0\",\"frequency\":2,\"lastOpen\":42,\"新\":[true,null]}\r\n");
+        text.push_str(" {\"path\":\"/1\",\"frequency\":3,\"lastOpen\":42,\"broken\"\n");
+        text.push_str("{\"path\":\"/3\",\"frequency\":4,\"lastOpen\":42,\"lastOpen\":42,\"tag\":\"tie\"}");
+        assert!(text.len() >= 4 * 1024 * 1024);
+        let actual = jsonl::parse_frecency(&text);
+        assert_eq!(actual.len(), 1000);
+        assert_eq!(actual[0], json!({"path":"/0","frequency":2,"lastOpen":42,"新":[true,null]}));
+        assert_eq!(actual[1], json!({"path":"/1","frequency":1,"lastOpen":42,"extra":extra}));
+        assert_eq!(actual[3], json!({"path":"/3","frequency":4,"lastOpen":42,"tag":"tie"}));
+        assert!(actual.iter().enumerate().all(|(index, v)| v["path"] == format!("/{index}")));
+    }
+}
+
+#[test]
 fn flag_resolution_obeys_explicit_overrides_and_channel_restrictions() {
     use opencode_local::flag::Source::{Config, Default, Env};
     use opencode_local::generated::flags::FLAGS;

@@ -1,6 +1,7 @@
 //! Converts pasted or dropped images and documents to prompt attachments.
 
 use std::borrow::Cow;
+use std::io::{self, Read};
 use std::path::Path;
 
 use base64::Engine;
@@ -46,8 +47,7 @@ pub fn resolve(text: &str, windows: bool, video: bool) -> Option<Vec<Resolved>> 
     if is_web_url(&filepath) {
         return None;
     }
-    let read_local_attachment = |path: &str, max: u64| read_pasted(path, max, video);
-    let attachments = match read_local_attachment(&filepath, MAX_LOCAL_ATTACHMENT_BYTES) {
+    let attachments = match read_pasted(&filepath, MAX_LOCAL_ATTACHMENT_BYTES, video, true) {
         Some(attachment) => vec![(filepath, attachment)],
         None => {
             let paths = parse_pasted_filepaths(pasted, windows);
@@ -57,7 +57,7 @@ pub fn resolve(text: &str, windows: bool, video: bool) -> Option<Vec<Resolved>> 
             let mut remaining = MAX_LOCAL_ATTACHMENT_BYTES;
             let mut attachments = Vec::new();
             for path in paths {
-                let next = read_local_attachment(&path, remaining)?;
+                let next = read_pasted(&path, remaining, video, false)?;
                 remaining -= next.len() as u64;
                 attachments.push((path, next));
             }
@@ -80,6 +80,7 @@ pub fn resolve(text: &str, windows: bool, video: bool) -> Option<Vec<Resolved>> 
                     Local::Binary(mime, content) => {
                         Resolved::File { uri: inline_data_uri(mime, &content), filename, path: absolute }
                     }
+                    Local::Encoded { uri, .. } => Resolved::File { uri, filename, path: absolute },
                 }
             })
             .collect(),
@@ -226,6 +227,7 @@ pub fn images(prompt: &Value) -> Vec<(String, Option<String>)> {
 enum Local {
     Text(String),
     Binary(&'static str, Vec<u8>),
+    Encoded { uri: String, bytes: usize },
 }
 
 impl Local {
@@ -233,18 +235,65 @@ impl Local {
         match self {
             Local::Text(content) => content.len(),
             Local::Binary(_, content) => content.len(),
+            Local::Encoded { bytes, .. } => *bytes,
         }
     }
 }
 
-/// `readPastedAttachment`: with `video`, a video within `max` bytes; otherwise [`read_local_attachment`]. The paste
-/// reads it on a worker, so typing does not wait for it (RM-prompt-video).
-fn read_pasted(path: &str, max: u64, video: bool) -> Option<Local> {
-    if !video || video_mime(path).is_none() {
-        return read_local_attachment(path, max);
+/// Reads an image, PDF or (with `video`) a video on the paste worker. Keep SVGs as text.
+fn read_pasted(path: &str, max: u64, video: bool, stream: bool) -> Option<Local> {
+    let mime = if video { video_mime(path).or_else(|| mime(path)) } else { mime(path) }?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > max {
+        return None;
     }
-    let bytes = read_bounded(path, max)?;
-    Some(Local::Binary(video_mime(path)?, bytes))
+    // Only the single-path attempt encodes while reading. A multi-file paste
+    // still validates all members before encoding any of them.
+    if stream && mime != "image/svg+xml" && metadata.len() >= 256 * 1024 {
+        let file = std::fs::File::open(path).ok()?;
+        let (uri, bytes) = encode_pasted(file, mime, metadata.len() as usize, max as usize)?;
+        return Some(Local::Encoded { uri, bytes });
+    }
+    let bytes = std::fs::read(path).ok().filter(|bytes| bytes.len() as u64 <= max)?;
+    if mime == "image/svg+xml" {
+        let content =
+            String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        return (!content.is_empty() && content.len() as u64 <= max).then_some(Local::Text(content));
+    }
+    Some(Local::Binary(mime, bytes))
+}
+
+#[cold]
+fn encode_pasted(input: impl Read, mime: &str, expected: usize, max: usize) -> Option<(String, usize)> {
+    const CHUNK: usize = 48 * 1024; // A full chunk never adds Base64 padding.
+    let prefix = "data:".len() + mime.len() + ";base64,".len();
+    let mut uri = String::with_capacity(base64::encoded_len(expected, true)?.checked_add(prefix)?);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    let mut input = input.take(u64::try_from(max).ok()?.checked_add(1)?);
+    let mut bytes = 0;
+    let mut scratch = [0; CHUNK];
+    let encoder = base64::engine::general_purpose::STANDARD;
+    loop {
+        let mut filled = 0;
+        while filled < scratch.len() {
+            match input.read(&mut scratch[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        bytes += filled;
+        if bytes > max {
+            return None;
+        }
+        encoder.encode_string(&scratch[..filled], &mut uri);
+        if filled < scratch.len() {
+            return Some((uri, bytes));
+        }
+    }
 }
 
 /// `oversizedPastedVideo`: the video that takes a paste of otherwise attachable files over the attachment limit, so
@@ -279,27 +328,6 @@ fn video_mime(path: &str) -> Option<&'static str> {
         "mp4" => "video/mp4",
         _ => return None,
     })
-}
-
-/// `readLocalAttachment`: images and PDFs by extension, within `max` bytes; SVGs as text.
-fn read_local_attachment(path: &str, max: u64) -> Option<Local> {
-    let mime = mime(path)?;
-    let bytes = read_bounded(path, max)?;
-    if mime == "image/svg+xml" {
-        let content =
-            String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        return (!content.is_empty() && content.len() as u64 <= max).then_some(Local::Text(content));
-    }
-    Some(Local::Binary(mime, bytes))
-}
-
-fn read_bounded(path: &str, max: u64) -> Option<Vec<u8>> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > max {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 /// The attachable types by extension; anything else is `application/octet-stream`, which never attaches.
@@ -458,6 +486,37 @@ pub fn parse_pasted_filepaths(value: &str, windows: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_binary_stream_matches_base64_across_short_reads() {
+        struct Choppy<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+        impl Read for Choppy<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.interrupt, false) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = out.len().min(701);
+                self.bytes.read(&mut out[..n])
+            }
+        }
+        let bytes: Vec<_> = (0..48 * 1024 + 3).map(|i| (i % 251) as u8).collect();
+        for len in [0, 1, 48 * 1024 - 1, 48 * 1024, 48 * 1024 + 1, bytes.len()] {
+            let input = &bytes[..len];
+            let mime = "image/png";
+            let expected = inline_data_uri(mime, input);
+            for hint in [len.saturating_sub(1), len, len + 1] {
+                let file = Choppy { bytes: input, interrupt: true };
+                assert_eq!(encode_pasted(file, mime, hint, len), Some((expected.clone(), len)));
+            }
+            if len > 0 {
+                assert!(encode_pasted(input, mime, len - 1, len - 1).is_none());
+            }
+        }
+        assert!(encode_pasted(io::repeat(0).chain(io::empty()), "image/png", 5, 5).is_none());
+    }
 
     #[test]
     fn inline_uri_keeps_standard_padding_at_the_encoder_chunk_boundary() {

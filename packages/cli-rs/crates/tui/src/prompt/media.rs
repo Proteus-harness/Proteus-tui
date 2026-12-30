@@ -356,16 +356,51 @@ pub(super) fn restore_kept(files: Vec<KeptFile>, state: Option<&Path>) -> Vec<(u
             let uri = uri?;
             let limit = opencode_ui::prompt_input::attach::MAX_LOCAL_ATTACHMENT_BYTES;
             let info = fs::metadata(&path).ok().filter(|info| info.is_file() && info.len() <= limit)?;
-            let bytes = fs::read(&path).ok().filter(|bytes| bytes.len() as u64 == info.len())?;
             let extension =
                 Path::new(&path).extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
             // The file's type when it is an image's or a video's, else a video type named for its extension.
             let typed = opencode_util::mime::mime_type(&path);
             let media = typed.starts_with("video/") || typed.starts_with("image/");
             let mime = if media { typed.to_owned() } else { format!("video/{extension}") };
-            Some((index, uri, opencode_ui::prompt_input::attach::inline_data_uri(&mime, &bytes)))
+            let data = kept_data_uri(Path::new(&path), &mime, info.len() as usize)?;
+            Some((index, uri, data))
         })
         .collect()
+}
+
+fn kept_data_uri(path: &Path, mime: &str, len: usize) -> Option<String> {
+    if len < 256 * 1024 {
+        let bytes = fs::read(path).ok().filter(|bytes| bytes.len() == len)?;
+        return Some(opencode_ui::prompt_input::attach::inline_data_uri(mime, &bytes));
+    }
+    encode_kept_file(fs::File::open(path).ok()?, mime, len)
+}
+
+#[cold]
+fn encode_kept_file(mut file: impl io::Read, mime: &str, len: usize) -> Option<String> {
+    use base64::Engine as _;
+
+    // Only the final block can add padding, so the chunks form one compact encoding.
+    const CHUNK: usize = 48 * 1024;
+    let prefix = "data:".len() + mime.len() + ";base64,".len();
+    let mut data = String::with_capacity(base64::encoded_len(len, true)?.checked_add(prefix)?);
+    data.push_str("data:");
+    data.push_str(mime);
+    data.push_str(";base64,");
+    let mut scratch = [0; CHUNK];
+    let mut remaining = len;
+    let encoder = base64::engine::general_purpose::STANDARD;
+    while remaining != 0 {
+        let count = remaining.min(CHUNK);
+        file.read_exact(&mut scratch[..count]).ok()?;
+        encoder.encode_string(&scratch[..count], &mut data);
+        remaining -= count;
+    }
+    // As before, the file must still have the exact length reported by metadata.
+    match file.read_exact(&mut scratch[..1]) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Some(data),
+        _ => None,
+    }
 }
 
 /// `readKeptAttachments`: the bytes of each kept `file://` file with a local path, as `data:` URIs by index; the
@@ -447,6 +482,21 @@ mod tests {
         std::fs::remove_file(kept["files"][0]["path"].as_str().unwrap()).unwrap();
         assert!(super::read_kept(&kept).is_empty());
         assert_eq!(super::sendable(&kept, true, None).1, ["a.png"]);
+    }
+
+    #[test]
+    fn restoring_large_kept_media_matches_inline_encoding_and_rejects_length_changes() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let path = state.path().join("clip.mp4");
+        for len in [256 * 1024 - 1, 256 * 1024, 256 * 1024 + 1, 6 * 48 * 1024 + 1] {
+            let bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let prompt = json!({"files": [{"uri": "file:///clip.mp4", "path": path}]});
+            let old = opencode_ui::prompt_input::attach::inline_data_uri("video/mp4", &bytes);
+            assert_eq!(super::read_kept(&prompt), [(0, "file:///clip.mp4".to_owned(), old)]);
+            assert!(super::kept_data_uri(&path, "video/mp4", len + 1).is_none());
+            assert!(super::kept_data_uri(&path, "video/mp4", len - 1).is_none());
+        }
     }
 
     #[test]

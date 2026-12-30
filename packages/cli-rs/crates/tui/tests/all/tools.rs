@@ -1186,6 +1186,28 @@ fn execute_lists_its_calls_and_opens_the_dialog() {
     }
 }
 
+#[test]
+fn execute_an_unchanged_nested_argument_stays_visible_after_status_changes() {
+    let calls = json!([{ "tool": "read", "status": "running", "input": { "path": "src/a.rs", "limit": 41 } }]);
+    let messages = turn(vec![timed(
+        "c1",
+        "execute",
+        running(json!({ "code": "await read()" }), json!({ "toolCalls": calls })),
+    )]);
+    let h = open(100, 40, messages, Vec::new());
+    h.wait_for("▶ read [path=src/a.rs, limit=41]");
+    h.click("read [path=src/a.rs");
+    h.wait_for("path: src/a.rs");
+
+    let next = json!([{ "tool": "read", "status": "error", "input": { "path": "src/a.rs", "limit": 41 } }]);
+    let data = json!({"sessionID": "ses_t", "assistantMessageID": "msg_2", "id": "c1", "metadata": {"toolCalls": next}});
+    h.tui.data.apply(vec![support::event("ses_t", "session.tool.progress", 1, data)]);
+    h.wait_for_all(&["✗ read", "path: src/a.rs", "limit: 41"]);
+
+    h.click("✗ read");
+    h.wait_for("✗ read [path=src/a.rs, limit=41]");
+}
+
 /// A script's changes show below its execute block, one block per change in order, while it runs too; a change without
 /// its diff shows its counts, or only its path (`PatchedFiles`, script-changes.test.ts).
 #[test]

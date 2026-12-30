@@ -156,9 +156,10 @@ impl List {
             }
             _ => {}
         }
-        let mut old: HashMap<String, Item> = self.items.drain(..).map(|item| (item.key.clone(), item)).collect();
+        let mut old: HashMap<String, Item> =
+            self.items.drain(..).map(|mut item| (std::mem::take(&mut item.key), item)).collect();
         for item in items {
-            let key = item.node.id().unwrap_or_default().to_owned();
+            let key = item.node.id().unwrap_or_default();
             let estimate = item.estimate.max(1);
             // An item a placeholder absorbed is not the list's.
             let node = match over.get(&std::ptr::from_ref(&item.node)) {
@@ -166,7 +167,11 @@ impl List {
                 Some(None) => continue,
                 None => &item.node,
             };
-            let next = match (old.remove(&key), node) {
+            let held = old.remove_entry(key).map(|(key, mut held)| {
+                held.key = key;
+                held
+            });
+            let next = match (held, node) {
                 (Some(mut held), Node::Keep { .. }) => {
                     count_kept();
                     held.estimate = estimate;
@@ -197,7 +202,7 @@ impl List {
                 (None, node) => {
                     count_item();
                     Item {
-                        key: key.clone(),
+                        key: key.to_owned(),
                         node: node.clone(),
                         estimate,
                         measured: None,
@@ -217,11 +222,13 @@ impl List {
         }
         // A draft goes with its input: once the input's item went, or the plugin gave it another value, which would
         // replace the text of a mounted input.
-        let mut values = HashMap::new();
-        for item in &self.items {
-            inputs(&item.node, &mut values);
+        if !self.drafts.is_empty() {
+            let mut values = HashMap::new();
+            for item in &self.items {
+                inputs(&item.node, &mut values);
+            }
+            self.drafts.retain(|id, (given, _)| values.get(id.as_str()) == Some(&given.as_str()));
         }
-        self.drafts.retain(|id, (given, _)| values.get(id.as_str()) == Some(&given.as_str()));
         self.owners.clear();
         for (index, item) in self.items.iter().enumerate() {
             ids(&item.node, &mut |id| {

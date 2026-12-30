@@ -52,17 +52,30 @@ pub fn locale_compare(a: &str, b: &str) -> Ordering {
 // ICU's root order of the ASCII punctuation and symbols, checked against Bun.
 const SYMBOLS: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
 
+// Rank ASCII once at compile time instead of scanning SYMBOLS for each character of a sort key.
+const ASCII_PRIMARY: [(u8, u32); 128] = {
+    let mut primary = [(0, 0); 128];
+    let mut index = 0;
+    while index < primary.len() {
+        let c = index as u8;
+        primary[index] = match c {
+            b'0'..=b'9' => (1, c as u32),
+            b'A'..=b'Z' | b'a'..=b'z' => (2, c.to_ascii_lowercase() as u32),
+            _ => (3, c as u32),
+        };
+        index += 1;
+    }
+    let symbols = SYMBOLS.as_bytes();
+    let mut index = symbols.len();
+    while index > 0 {
+        index -= 1;
+        primary[symbols[index] as usize] = (0, index as u32);
+    }
+    primary
+};
+
 fn primary(c: char) -> (u8, u32) {
-    if let Some(index) = SYMBOLS.find(c) {
-        return (0, index as u32);
-    }
-    if c.is_ascii_digit() {
-        return (1, c as u32);
-    }
-    if c.is_ascii_alphabetic() {
-        return (2, c.to_ascii_lowercase() as u32);
-    }
-    (3, c as u32)
+    ASCII_PRIMARY.get(c as usize).copied().unwrap_or((3, c as u32))
 }
 
 /// `Number.prototype.toString()`: shortest round-trip digits, with exponent notation outside

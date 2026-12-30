@@ -17,6 +17,7 @@ use opencode_ui::motion::{ScannerOptions, ScannerStyle, Spinner, SpinnerColor, s
 use opentui::input::Keymap;
 use std::cell::OnceCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::autocomplete::{self, Autocomplete, parts};
 use super::draft::{Draft, Drafts};
@@ -313,7 +314,7 @@ pub struct Inner {
     theme: RefCell<Theme>,
     footer: Text,
     editor_file: Text,
-    dismissed: RefCell<Option<Rc<Selection>>>,
+    dismissed: RefCell<Option<Arc<Selection>>>,
     followed: Cell<bool>,
     footer_row: View,
     location_box: View,
@@ -848,7 +849,7 @@ impl Inner {
         }
     }
 
-    pub(crate) fn editor_context(&self, tui: &Tui) -> Option<Rc<Selection>> {
+    pub(crate) fn editor_context(&self, tui: &Tui) -> Option<Arc<Selection>> {
         let enabled = tui.config().info.prompt.as_ref().and_then(|prompt| prompt.editor).unwrap_or(true);
         let selection = tui.prompt.editor.shared_selection().filter(|_| enabled)?;
         let dismissed = self.dismissed.borrow().as_deref().is_some_and(|previous| previous.same_content(&selection));

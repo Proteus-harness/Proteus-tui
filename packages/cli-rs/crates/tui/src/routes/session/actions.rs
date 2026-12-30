@@ -884,13 +884,15 @@ pub(crate) fn projected(
         .unwrap_or_default()
         .iter()
         .map(|skill| part(vec![("id", Some(Value::String(skill.id.0.clone())))], &skill.mention));
-    serde_json::json!({
-        "text": text,
-        "files": files.collect::<Vec<_>>(),
-        "agents": agents.collect::<Vec<_>>(),
-        "skills": skills.collect::<Vec<_>>(),
-        "pasted": [],
-    })
+    // The projection owns its attachment URIs. Move the arrays into the draft
+    // instead of reserializing and copying their inline bytes.
+    let mut draft = serde_json::Map::with_capacity(5);
+    draft.insert("text".into(), Value::String(text.to_owned()));
+    draft.insert("files".into(), Value::Array(files.collect()));
+    draft.insert("agents".into(), Value::Array(agents.collect()));
+    draft.insert("skills".into(), Value::Array(skills.collect()));
+    draft.insert("pasted".into(), Value::Array(Vec::new()));
+    Value::Object(draft)
 }
 
 /// `experimental.session.export`, read as the JSON the server sent, so a JSON export keeps its fields and order.
@@ -922,12 +924,56 @@ enum Exported {
     Saved(String),
 }
 
+// One-shot wrappers for to_writer_pretty. Keep serde's map and sequence
+// formatting, but release each owned row once its clipboard bytes are written.
+struct JsonClipboard(RefCell<Value>);
+
+impl serde::Serialize for JsonClipboard {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let value = self.0.take();
+        let Value::Object(fields) = value else {
+            return value.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            match value {
+                Value::Array(rows) if key == "messages" => {
+                    map.serialize_entry(&key, &JsonClipboardRows(RefCell::new(rows)))?;
+                }
+                value => map.serialize_entry(&key, &value)?,
+            }
+        }
+        map.end()
+    }
+}
+
+struct JsonClipboardRows(RefCell<Vec<Value>>);
+
+impl serde::Serialize for JsonClipboardRows {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+
+        let rows = self.0.take();
+        let mut seq = serializer.serialize_seq(Some(rows.len()))?;
+        for row in rows {
+            seq.serialize_element(&row)?;
+        }
+        seq.end()
+    }
+}
+
 /// Writes an export of `transcript` as `choice` asks: the text to copy, or the file it saved.
 fn save(transcript: Value, choice: export::Choice) -> Option<Exported> {
     let write = |out: &mut dyn Write| match choice.format {
         export::Format::Markdown => markdown(transcript, choice.thinking, choice.tools, out),
         export::Format::Json => {
-            serde_json::to_writer_pretty(&mut *out, &transcript)?;
+            if choice.action == export::Action::Copy {
+                serde_json::to_writer_pretty(&mut *out, &JsonClipboard(RefCell::new(transcript)))?;
+            } else {
+                serde_json::to_writer_pretty(&mut *out, &transcript)?;
+            }
             out.write_all(b"\n")
         }
     };

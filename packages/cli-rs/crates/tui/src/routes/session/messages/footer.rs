@@ -160,47 +160,20 @@ impl TurnUsage {
         if let Some(first) = messages.first().and_then(|key| cx.message(*key)) {
             self.0.expanded.key(format!("usage {}", first.id()));
         }
-        let mut previous = previous.cloned();
-        let steps = messages
-            .iter()
-            .filter_map(|key| cx.assistant(*key))
-            .filter_map(|message| {
-                let tokens = message.tokens.as_ref()?;
-                let total = total(message);
-                if total == 0.0 {
-                    return None;
-                }
-                let current = CacheUsage::of(message);
-                let reuse_drop = cache_reuse_drop(previous.as_ref(), &current);
-                previous = Some(current);
-                Some(Step {
-                    finish: match &message.finish {
-                        Some(SessionMessageAssistantFinish::ToolCalls) => "tool-call".to_owned(),
-                        Some(finish) => finish.as_str().to_owned(),
-                        None => "unknown".to_owned(),
-                    },
-                    tools: if cx.verbose_tokens {
-                        message
-                            .content
-                            .iter()
-                            .filter_map(|item| match item {
-                                SessionMessageAssistantContentItem::Tool(tool) => {
-                                    Some((tool.name.clone(), tool_summary(tool)))
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
-                    new_tokens: total - tokens.cache.read,
-                    cached: tokens.cache.read,
-                    total,
-                    reuse_drop,
-                })
-            })
-            .collect();
-        if *self.0.steps.borrow() == steps && self.0.verbose.get() == cx.verbose_tokens {
+        let donated = cx.verbose_tokens
+            && self.0.verbose.get()
+            && self.0.steps.borrow().iter().flat_map(|step| &step.tools).any(|(_, summary)| summary.len() >= 64 * 1024);
+        let assistants = messages.iter().filter_map(|key| cx.assistant(*key));
+        let (steps, same) = if donated {
+            build_steps::<true>(assistants, previous, cx.verbose_tokens, self.0.steps.take())
+        } else {
+            build_steps::<false>(assistants, previous, cx.verbose_tokens, Vec::new())
+        };
+        if donated && same {
+            *self.0.steps.borrow_mut() = steps;
+            return;
+        }
+        if !donated && *self.0.steps.borrow() == steps && self.0.verbose.get() == cx.verbose_tokens {
             return;
         }
         self.0.verbose.set(cx.verbose_tokens);
@@ -337,28 +310,120 @@ pub fn cache_reuse_drop(previous: Option<&CacheUsage>, current: &CacheUsage) -> 
     (drop > 0.0).then_some(drop)
 }
 
-fn tool_summary(tool: &opencode_api::generated::SessionMessageAssistantTool) -> String {
+// Reuse retained summaries on large verbose turns without changing what
+// the table will display when opened later.
+#[inline]
+fn build_steps<'a, const REUSE: bool>(
+    messages: impl Iterator<Item = &'a SessionMessageAssistant>,
+    previous: Option<&CacheUsage>,
+    verbose: bool,
+    old: Vec<Step>,
+) -> (Vec<Step>, bool) {
+    let mut same = REUSE;
+    let mut old = old.into_iter();
+    let mut previous = previous.cloned();
+    let steps = messages
+        .filter_map(|message| {
+            let tokens = message.tokens.as_ref()?;
+            let total = total(message);
+            if total == 0.0 {
+                return None;
+            }
+            let current = CacheUsage::of(message);
+            let reuse_drop = cache_reuse_drop(previous.as_ref(), &current);
+            previous = Some(current);
+            let finish = match &message.finish {
+                Some(SessionMessageAssistantFinish::ToolCalls) => "tool-call".to_owned(),
+                Some(finish) => finish.as_str().to_owned(),
+                None => "unknown".to_owned(),
+            };
+            let prior = if REUSE { old.next() } else { None };
+            if REUSE {
+                same &= prior.as_ref().is_some_and(|step| {
+                    step.finish == finish
+                        && step.new_tokens == total - tokens.cache.read
+                        && step.cached == tokens.cache.read
+                        && step.total == total
+                        && step.reuse_drop == reuse_drop
+                });
+            }
+            let mut prior_tools = prior.map(|step| step.tools.into_iter());
+            let tools = if verbose {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        SessionMessageAssistantContentItem::Tool(tool) => {
+                            if REUSE && let Some((name, summary)) = prior_tools.as_mut().and_then(Iterator::next) {
+                                let name_same = name == tool.name;
+                                let (summary, summary_same) = tool_summary::<true>(tool, Some(summary));
+                                same &= name_same && summary_same;
+                                Some((if name_same { name } else { tool.name.clone() }, summary))
+                            } else {
+                                same = false;
+                                Some((tool.name.clone(), tool_summary::<false>(tool, None).0))
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if REUSE {
+                same &= prior_tools.and_then(|mut tools| tools.next()).is_none();
+            }
+            Some(Step {
+                finish,
+                tools,
+                new_tokens: total - tokens.cache.read,
+                cached: tokens.cache.read,
+                total,
+                reuse_drop,
+            })
+        })
+        .collect();
+    if REUSE {
+        same &= old.next().is_none();
+    }
+    (steps, same)
+}
+
+fn raw_summary<const REUSE: bool>(text: &str, previous: Option<String>) -> (String, bool) {
+    if REUSE && let Some(previous) = previous {
+        if previous == text {
+            return (previous, true);
+        }
+    }
+    (text.to_owned(), false)
+}
+
+fn tool_summary<const REUSE: bool>(
+    tool: &opencode_api::generated::SessionMessageAssistantTool,
+    previous: Option<String>,
+) -> (String, bool) {
     use opencode_api::generated::SessionMessageAssistantToolState as State;
     let input = match &tool.state {
-        State::Streaming(state) => return state.input.clone(),
+        State::Streaming(state) => return raw_summary::<REUSE>(&state.input, previous),
         State::Running(state) => &state.input,
         State::Completed(state) => &state.input,
         State::Error(state) => &state.input,
         State::Unknown(value) => match value.get("input") {
-            Some(serde_json::Value::String(text)) => return text.clone(),
+            Some(serde_json::Value::String(text)) => return raw_summary::<REUSE>(text, previous),
             Some(serde_json::Value::Object(map)) => {
-                return summarize(map.iter().map(|(k, v)| (k.as_str(), v)), |key| map.get(key));
+                return summarize::<REUSE>(map.iter().map(|(k, v)| (k.as_str(), v)), |key| map.get(key), previous);
             }
-            _ => return String::new(),
+            _ => return raw_summary::<REUSE>("", previous),
         },
     };
-    summarize(input.iter().map(|(k, v)| (k.as_str(), v)), |key| input.get(key))
+    summarize::<REUSE>(input.iter().map(|(k, v)| (k.as_str(), v)), |key| input.get(key), previous)
 }
 
-fn summarize<'a>(
+fn summarize<'a, const REUSE: bool>(
     input: impl Iterator<Item = (&'a str, &'a serde_json::Value)> + Clone,
     get: impl Fn(&str) -> Option<&'a serde_json::Value>,
-) -> String {
+    previous: Option<String>,
+) -> (String, bool) {
     use serde_json::Value;
     use std::fmt::{self, Write};
 
@@ -396,6 +461,21 @@ fn summarize<'a>(
         }
         Ok(())
     };
+    // Compare formatted bytes, not JSON equality: field order and formatted
+    // numbers are part of the visible summary.
+    struct Matches<'a>(&'a str);
+    impl Write for Matches<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+    if REUSE && let Some(previous) = previous {
+        let mut out = Matches(&previous);
+        if render(&mut out).is_ok() && out.0.is_empty() {
+            return (previous, true);
+        }
+    }
     // Preallocate the visible text exactly so one long argument followed by
     // a short one does not double the capacity of a retained summary.
     struct Length(usize);
@@ -410,7 +490,7 @@ fn summarize<'a>(
     render(&mut length).expect("string lengths are countable");
     let mut out = String::with_capacity(length.0);
     render(&mut out).expect("write to string");
-    out
+    (out, false)
 }
 
 /// The footer's duration and fallback throughput use the same prompt.
@@ -602,6 +682,56 @@ pub fn locale(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_verbose_usage_reuses_exact_tool_summaries() {
+        use serde_json::json;
+        let argument = "aé中".repeat(20_000);
+        let message = |input: serde_json::Value, output: u64| {
+            serde_json::from_value::<SessionMessageAssistant>(json!({
+                "id":"msg_test", "type":"assistant", "agent":"build",
+                "model":{"providerID":"provider","id":"model"}, "time":{"created":1000},
+                "finish":"tool-calls",
+                "tokens":{"input":100,"output":output,"reasoning":0,"cache":{"read":0,"write":0}},
+                "content":[
+                    {"type":"tool","name":"read","id":"call_1","time":{"created":1000},
+                     "state":{"status":"completed","input":input,"content":[]}},
+                    {"type":"tool","name":"patch","id":"call_2","time":{"created":1000},
+                     "state":{"status":"streaming","input":argument}},
+                    {"type":"tool","name":"future","id":"call_3","time":{"created":1000},
+                     "state":{"status":"future","input":{"command":"other","flag":true,"ignored":{"x":1}}}}
+                ]
+            })).unwrap()
+        };
+        let input = json!({"zeta":"tail","command":argument,"id":"target","ignored":{"secret":true}});
+        let m = message(input.clone(), 5);
+        let (old, _) = build_steps::<false>(std::iter::once(&m), None, true, Vec::new());
+        let ptr = old[0].tools[0].1.as_ptr();
+        let (same_rows, same) = build_steps::<true>(std::iter::once(&m), None, true, old);
+        assert!(same);
+        assert_eq!(same_rows[0].tools[0].1.as_ptr(), ptr);
+        assert!(same_rows[0].tools[0].1.ends_with("  zeta: tail  id: target"));
+        assert_eq!(same_rows[0].tools[2].1, "other  flag: true");
+
+        // Token changes must refresh the row while preserving unchanged text.
+        let m = message(input, 6);
+        let (updated, same) = build_steps::<true>(std::iter::once(&m), None, true, same_rows);
+        assert!(!same);
+        assert_eq!(updated[0].tools[0].1.as_ptr(), ptr);
+        let (expected, _) = build_steps::<false>(std::iter::once(&m), None, true, Vec::new());
+        assert_eq!(updated, expected);
+
+        // Map equality alone is not enough: output order is observable.
+        let reordered = message(json!({"id":"target","command":argument,"zeta":"tail"}), 6);
+        let (changed, same) = build_steps::<true>(std::iter::once(&reordered), None, true, updated);
+        assert!(!same);
+        assert!(changed[0].tools[0].1.ends_with("  id: target  zeta: tail"));
+        let (expected, _) = build_steps::<false>(std::iter::once(&reordered), None, true, Vec::new());
+        assert_eq!(changed, expected);
+        let (empty, same) = build_steps::<true>(std::iter::empty(), None, true, changed);
+        assert!(empty.is_empty());
+        assert!(!same);
+    }
 
     #[test]
     fn usage_rows_preserve_scalar_alignment_and_spacing() {

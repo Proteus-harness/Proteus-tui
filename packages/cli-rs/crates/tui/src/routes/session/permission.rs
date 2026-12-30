@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use opencode_api::generated::{
     PermissionID, PermissionReply, PermissionReplyInput, PermissionRequest, SessionMessageAssistantContentItem,
+    SessionMessageAssistantToolState,
 };
 use opencode_local::cli_config::{DiffView as ConfigDiffView, Permissions};
 use opencode_store::State;
@@ -764,15 +765,41 @@ fn source(state: &State, request: &PermissionRequest) -> (Value, Value) {
         };
         message.content.iter().find_map(|item| match item {
             SessionMessageAssistantContentItem::Tool(part) if part.id == source.id => {
-                serde_json::to_value(&part.state).ok()
+                Some(source_fields(&part.state))
             }
             _ => None,
         })
     });
-    match found {
-        Some(state) if state.get("status").and_then(Value::as_str) != Some("streaming") => {
-            (state.get("input").cloned().unwrap_or(Value::Null), state.get("metadata").cloned().unwrap_or(Value::Null))
+    found.unwrap_or((Value::Null, Value::Null))
+}
+
+fn source_fields(state: &SessionMessageAssistantToolState) -> (Value, Value) {
+    use SessionMessageAssistantToolState::*;
+
+    // Permission presentation only uses input and metadata. Leave the tool
+    // output and any embedded files with the original message.
+    let (input, metadata) = match state {
+        Streaming(_) => return (Value::Null, Value::Null),
+        Running(state) => (&state.input, Some(&state.metadata)),
+        Completed(state) => (&state.input, state.metadata.as_ref()),
+        Error(state) => (&state.input, state.metadata.as_ref()),
+        Unknown(state) => {
+            if state.get("status").and_then(Value::as_str) == Some("streaming") {
+                return (Value::Null, Value::Null);
+            }
+            return (
+                state.get("input").cloned().unwrap_or(Value::Null),
+                state.get("metadata").cloned().unwrap_or(Value::Null),
+            );
         }
-        _ => (Value::Null, Value::Null),
-    }
+    };
+    let object = |fields: &indexmap::IndexMap<String, Value>| {
+        Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    };
+    (object(input), metadata.map(object).unwrap_or(Value::Null))
 }

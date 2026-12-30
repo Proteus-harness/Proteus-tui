@@ -251,11 +251,75 @@ impl Call {
     }
 
     fn set(&self, call: ExecuteCallRef<'_>) {
-        if self.0.call.borrow().borrowed() == call {
-            return;
+        let update = update_call(&mut self.0.call.borrow_mut(), call);
+        match update {
+            CallUpdate::Unchanged => {}
+            CallUpdate::Status if self.0.details.is_visible() == self.0.expanded.get() => {
+                self.0.paint_status(&self.0.theme.get(), &self.0.call.borrow(), self.0.expanded.get());
+            }
+            _ => self.0.paint(),
         }
-        *self.0.call.borrow_mut() = call.into_owned();
-        self.0.paint();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallUpdate {
+    Unchanged,
+    Status,
+    Content,
+}
+
+/// Retain the argument buffer only when it would paint the same text.
+fn update_call(current: &mut ExecuteCall, next: ExecuteCallRef<'_>) -> CallUpdate {
+    if current.tool == next.tool && same_arguments(current, next) {
+        if current.status == next.status {
+            return CallUpdate::Unchanged;
+        }
+        current.status = next.status;
+        CallUpdate::Status
+    } else {
+        *current = next.into_owned();
+        CallUpdate::Content
+    }
+}
+
+fn same_arguments(current: &ExecuteCall, next: ExecuteCallRef<'_>) -> bool {
+    match (current.input.as_ref(), next.input) {
+        (None, None) => true,
+        (Some(old), Some(new)) if old.len() == new.len() => {
+            let mut pairs = old.iter().zip(new);
+            // Check ordered shape before comparing a potentially large
+            // string. A real edit often changes the length or final bytes.
+            pairs.clone().all(|((left, a), (right, b))| {
+                left == right && match (a, b) {
+                    (Value::String(a), Value::String(b)) => {
+                        let tail = a.len().saturating_sub(16);
+                        a.len() == b.len() && a.as_bytes()[tail..] == b.as_bytes()[tail..]
+                    }
+                    (Value::Bool(_), Value::Bool(_)) | (Value::Null, Value::Null) => true,
+                    (Value::Number(_), Value::Number(_))
+                    | (Value::Array(_), Value::Array(_))
+                    | (Value::Object(_), Value::Object(_)) => true,
+                    _ => false,
+                }
+            }) && pairs.all(|((_, a), (_, b))| same_display(a, b))
+        }
+        _ => false,
+    }
+}
+
+// Map equality ignores order and float equality can merge distinct text
+// (-0.0). Both are visible even if the call status has not changed.
+fn same_display(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|((k, v), (l, w))| k == l && same_display(v, w))
+        }
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_display(v, w)),
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        _ => a == b,
     }
 }
 
@@ -299,18 +363,22 @@ impl CallInner {
         self.text.fg(color);
     }
 
-    fn paint(&self) {
-        let call = self.call.borrow();
-        let theme = &self.theme.get();
-        let expanded = self.expanded.get();
+    fn paint_status(&self, theme: &Theme, call: &ExecuteCall, expanded: bool) {
         self.paint_color(theme, call.status, expanded);
         self.icon.set_text(if call.status == ExecuteStatus::Error {
             "✗"
-        } else if self.expandable() {
+        } else if call.input.as_ref().is_some_and(|input| !input.is_empty()) {
             opencode_ui::disclosure(expanded)
         } else {
             "·"
         });
+    }
+
+    fn paint(&self) {
+        let call = self.call.borrow();
+        let theme = &self.theme.get();
+        let expanded = self.expanded.get();
+        self.paint_status(theme, &call, expanded);
         self.text.set_text(if expanded { call.tool.clone() } else { execute_call_summary(&call) });
         self.details.clear();
         self.details.visible(expanded);
@@ -329,5 +397,50 @@ impl CallInner {
                     .child(&Text::new(&self.app, value).grow(1.0).wrap(WrapMode::Word).fg(theme.text.base)),
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn execute_status_reuses_only_arguments_with_the_same_display_order() {
+        let text = "patch line\\n".repeat(10_000);
+        let fields = json!({"patch": text, "limit": 10});
+        let fields = fields.as_object().unwrap();
+        let mut call =
+            ExecuteCallRef { tool: "apply_patch", status: ExecuteStatus::Running, input: Some(fields) }.into_owned();
+        let source = call.input.as_ref().unwrap()["patch"].as_str().unwrap().as_ptr();
+        let changed = ExecuteCallRef { tool: "apply_patch", status: ExecuteStatus::Completed, input: Some(fields) };
+        assert_eq!(update_call(&mut call, changed), CallUpdate::Status);
+        assert_eq!(call.input.as_ref().unwrap()["patch"].as_str().unwrap().as_ptr(), source);
+        assert_eq!(call.status, ExecuteStatus::Completed);
+        assert_eq!(update_call(&mut call, changed), CallUpdate::Unchanged);
+
+        let reordered = json!({"limit": 10, "patch": text});
+        let reordered = reordered.as_object().unwrap();
+        let running = ExecuteCallRef { status: ExecuteStatus::Running, ..changed };
+        let mut active = running.into_owned();
+        let reordering = ExecuteCallRef { input: Some(reordered), ..running };
+        assert_eq!(update_call(&mut active, reordering), CallUpdate::Content);
+        assert_eq!(update_call(&mut active, reordering), CallUpdate::Unchanged);
+        assert!(!same_display(&json!([{"a": 1, "b": 2}]), &json!([{"b": 2, "a": 1}])));
+        assert!(!same_display(&json!(-0.0), &json!(0.0)));
+        let next = ExecuteCallRef { status: ExecuteStatus::Error, input: Some(reordered), ..changed };
+        assert_eq!(update_call(&mut call, next), CallUpdate::Content);
+        assert_eq!(call.input.as_ref().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["limit", "patch"]);
+
+        let shape = json!({"map": {"a": 1, "b": 2}, "number": -0.0});
+        let shape = shape.as_object().unwrap();
+        let expected = ExecuteCallRef { status: ExecuteStatus::Running, input: Some(shape), ..changed };
+        call = expected.into_owned();
+        let altered = json!({"map": {"b": 2, "a": 1}, "number": 0.0});
+        let altered = altered.as_object().unwrap();
+        let next = ExecuteCallRef { status: ExecuteStatus::Interrupted, input: Some(altered), ..changed };
+        assert_eq!(update_call(&mut call, next), CallUpdate::Content);
+        assert_eq!(serde_json::to_string(call.input.as_ref().unwrap()).unwrap(), serde_json::to_string(altered).unwrap());
     }
 }

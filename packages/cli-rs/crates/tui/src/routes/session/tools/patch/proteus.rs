@@ -78,7 +78,7 @@ fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
                 if unified == Some(false)
                     && let Some(file) = files.last_mut()
                 {
-                    render_patch_body(file, body.take(count));
+                    render_patch_body(file, body.take(count), raw.len());
                 }
                 body = lines.clone();
                 count = 0;
@@ -100,12 +100,20 @@ fn parse_patch(raw: &str, open: bool) -> Vec<Change> {
     if unified == Some(false)
         && let Some(file) = files.last_mut()
     {
-        render_patch_body(file, body.take(count));
+        render_patch_body(file, body.take(count), raw.len());
     }
     files
 }
 
-fn render_patch_body<'a>(file: &mut Change, lines: impl Iterator<Item = &'a str>) {
+fn render_patch_body<'a>(file: &mut Change, lines: impl Iterator<Item = &'a str>, patch_bytes: usize) {
+    if patch_bytes >= 512 * 1024 {
+        render_relative_body::<true>(file, lines);
+    } else {
+        render_relative_body::<false>(file, lines);
+    }
+}
+
+fn render_relative_body<'a, const WIDE: bool>(file: &mut Change, lines: impl Iterator<Item = &'a str>) {
     // Codex patch hunks have no absolute positions. Preserve the old local
     // headers, including normalizing the CR of a line's second pass.
     file.relative = file.operation != "+";
@@ -123,22 +131,58 @@ fn render_patch_body<'a>(file: &mut Change, lines: impl Iterator<Item = &'a str>
         }
         let start = file.text.len();
         let (mut old, mut new) = (0, 0);
+        // A minified replacement can put most of the patch in two lines.
+        // Count at most those lines before writing the header and body.
+        if WIDE && let Some(first) = lines.next_if(|line| line.len() >= 64 * 1024 && !line.starts_with("@@")) {
+            let second = lines.next_if(|line| !line.starts_with("@@"));
+            let prefetched = std::iter::once(first).chain(second);
+            for line in prefetched.clone() {
+                old += usize::from(!line.starts_with('+'));
+                new += usize::from(!line.starts_with('-'));
+            }
+            if lines.peek().is_none_or(|line| line.starts_with("@@")) {
+                hunk_header.clear();
+                write_local_header(&mut hunk_header, label, old, new);
+                let body_bytes = prefetched
+                    .clone()
+                    .map(|line| line.len() + 1 + usize::from(!line.starts_with(['+', '-', ' '])))
+                    .sum::<usize>();
+                file.text.reserve(hunk_header.len() + body_bytes);
+                file.text.push_str(&hunk_header);
+                for line in prefetched {
+                    write_local_line(&mut file.text, line);
+                }
+                continue;
+            }
+            for line in prefetched {
+                write_local_line(&mut file.text, line);
+            }
+        }
         while let Some(l) = lines.next_if(|s| !s.starts_with("@@")) {
             old += usize::from(!l.starts_with('+'));
             new += usize::from(!l.starts_with('-'));
-            if !l.starts_with(['+', '-', ' ']) {
-                file.text.push(' ');
-            }
-            file.text.push_str(l);
-            file.text.push('\n');
+            write_local_line(&mut file.text, l);
         }
         if file.text.len() != start {
             hunk_header.clear();
-            let _ =
-                writeln!(hunk_header, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
+            write_local_header(&mut hunk_header, label, old, new);
             file.text.insert_str(start, &hunk_header);
         }
     }
+}
+
+#[inline]
+fn write_local_header(out: &mut String, label: &str, old: usize, new: usize) {
+    let _ = writeln!(out, "@@ -{},{old} +{},{new} @@{label}", usize::from(old > 0), usize::from(new > 0));
+}
+
+#[inline]
+fn write_local_line(out: &mut String, line: &str) {
+    if !line.starts_with(['+', '-', ' ']) {
+        out.push(' ');
+    }
+    out.push_str(line);
+    out.push('\n');
 }
 
 fn parse_git(raw: &str, open: bool) -> Vec<Change> {
@@ -499,6 +543,23 @@ mod tests {
         assert!(!items[2].relative);
         assert_eq!(items[2].text, "@@ -0,0 +1,1 @@\n+line\n");
     }
+    #[test]
+    fn wide_relative_hunks_keep_counts_crlf_and_fallback_text() {
+        let wide = "雪".repeat(100_000);
+        for tail in ["", " context\r\n"] {
+            let patch = format!(
+                "*** Begin Patch\r\n*** Update File: a\r\n@@ label\r\n-{wide}\r\n+{wide}\r\n{tail}@@ next\r\n+last\r\n*** End Patch\r\n",
+            );
+            let files = parse_patch(&patch, true);
+            let hunk_count = if tail.is_empty() { 1 } else { 2 };
+            let tail = tail.replace('\r', "");
+            let expected = format!("@@ -1,{hunk_count} +1,{hunk_count} @@ label\n-{wide}\n+{wide}\n{tail}@@ -0,0 +1,1 @@ next\n+last\n");
+            assert_eq!(files[0].text, expected);
+            assert_eq!((files[0].added, files[0].removed), (2, 1));
+            assert!(parse_patch(&patch, false)[0].text.is_empty());
+        }
+    }
+
     #[test]
     fn git_numbers_and_content_that_looks_like_a_header_are_preserved() {
         let items = parse_git(

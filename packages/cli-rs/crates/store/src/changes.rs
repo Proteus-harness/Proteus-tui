@@ -2,7 +2,7 @@
 //! and messages touched, recorded without allocating once the buffers are warm. The consumer swaps its own [`Dirty`]
 //! in, so the buffers go back and forth.
 
-use std::ops::BitOr;
+use std::{collections::HashSet, ops::BitOr};
 
 use opencode_api::generated::{AgentID, ModelRef, SessionID};
 
@@ -19,6 +19,7 @@ pub type Selected = (Option<AgentID>, Option<ModelRef>);
 
 /// Content changes kept before the consumer gets [`Changes::all`] instead.
 const MESSAGE_LIMIT: usize = 4096;
+const MESSAGE_INDEX_AT: usize = 192;
 
 /// What changed of one session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,6 +150,9 @@ pub(crate) struct Log {
     /// Something changed since the last flush.
     unflushed: bool,
     dirty: Dirty,
+    // Producer-only membership for large unordered batches. Dirty keeps arrival order.
+    message_members: Option<HashSet<(SessionKey, MessageKey)>>,
+    message_index_at: usize,
 }
 
 impl Log {
@@ -167,6 +171,7 @@ impl Log {
 
     /// Swaps the changes into `into` and unmarks their records.
     pub(crate) fn take(&mut self, sessions: &mut crate::sessions::Sessions, into: &mut Dirty) {
+        self.message_members = None;
         into.clear();
         std::mem::swap(&mut self.dirty, into);
         for (key, _) in &into.touched {
@@ -197,12 +202,17 @@ impl Log {
             return;
         }
         let unordered = if dirty.unordered_messages {
+            if dirty.messages.len() >= self.message_index_at {
+                self.index_message(key, message);
+                return;
+            }
             if dirty.messages.contains(&(key, message)) {
                 return;
             }
             true
         } else if let Some(&(session, last)) = dirty.messages.last() {
             if session != key {
+                self.message_index_at = dirty.messages.len() + MESSAGE_INDEX_AT;
                 true
             } else if message > last {
                 false
@@ -210,6 +220,7 @@ impl Log {
                 if message == last || dirty.messages.binary_search_by_key(&message, |&(_, key)| key).is_ok() {
                     return;
                 }
+                self.message_index_at = dirty.messages.len() + MESSAGE_INDEX_AT;
                 true
             }
         } else {
@@ -223,6 +234,32 @@ impl Log {
         dirty.messages.push((key, message));
     }
 
+
+    #[cold]
+    #[inline(never)]
+    fn index_message(&mut self, key: SessionKey, message: MessageKey) {
+        let dirty = &mut self.dirty;
+        let entry = (key, message);
+        if dirty.messages.last() == Some(&entry) {
+            return;
+        }
+        if dirty.messages.len() == MESSAGE_LIMIT {
+            let known = self.message_members.as_ref().map_or_else(
+                || dirty.messages.contains(&entry),
+                |members| members.contains(&entry),
+            );
+            if !known {
+                dirty.all = true;
+                self.message_members = None;
+            }
+            return;
+        }
+        let members = self.message_members.get_or_insert_with(|| dirty.messages.iter().copied().collect());
+        if members.insert(entry) {
+            dirty.messages.push(entry);
+        }
+    }
+
     pub(crate) fn projects(&mut self) {
         self.unflushed = true;
         self.dirty.projects = true;
@@ -232,6 +269,7 @@ impl Log {
     pub(crate) fn everything(&mut self) {
         self.unflushed = true;
         self.dirty.all = true;
+        self.message_members = None;
     }
 }
 
@@ -239,6 +277,31 @@ impl Log {
 mod message_order_tests {
     use super::*;
     use crate::sessions::Sessions;
+
+    #[test]
+    fn unordered_index_keeps_order_and_releases_members_at_handoff() {
+        let mut sessions = Sessions::default();
+        let a = sessions.entry("ses_index_a");
+        let b = sessions.entry("ses_index_b");
+        let mut log = Log::default();
+        let mut taken = Dirty::default();
+        for i in 0..MESSAGE_LIMIT as u32 {
+            let key = if i % 2 == 0 { a } else { b };
+            log.message(key, MessageKey(i));
+            log.message(key, MessageKey(i));
+        }
+        log.message(a, MessageKey(0));
+        assert!(!log.dirty.all);
+        assert_eq!(log.message_members.as_ref().unwrap().len(), MESSAGE_LIMIT);
+        log.take(&mut sessions, &mut taken);
+        assert!(log.message_members.is_none());
+        assert!(taken.messages.iter().copied().eq(
+            (0..MESSAGE_LIMIT as u32).map(|i| (if i % 2 == 0 { a } else { b }, MessageKey(i)))
+        ));
+        log.message(a, MessageKey(0));
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.messages, [(a, MessageKey(0))]);
+    }
 
     #[test]
     fn dirty_rows_keep_first_occurrence_at_the_limit_and_after_reuse() {
@@ -430,6 +493,7 @@ impl State {
         let dirty = &mut self.log.dirty;
         if dirty.selected.len() == MESSAGE_LIMIT {
             dirty.all = true;
+            self.log.message_members = None;
             return;
         }
         dirty.selected.push((key, selected));

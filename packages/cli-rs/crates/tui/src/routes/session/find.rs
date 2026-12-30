@@ -415,6 +415,31 @@ fn paint_ranges<'a, T: Clone>(
                 return spans;
             }
         }
+        if let [range] = ranges
+            && range.start >= 64 * 1024
+        {
+            let content = &text(span).content;
+            let len = content.len();
+            let end = range.end.min(len);
+            if range.start < end
+                && matches!(content, Cow::Owned(source)
+                    if source.capacity().saturating_sub(range.start) <= 4096
+                        && source.is_char_boundary(range.start)
+                        && source.is_char_boundary(end))
+            {
+                // Keep the large unpainted prefix in the original allocation.
+                let content = std::mem::take(&mut text(span).content);
+                let mut found = slice(span, &content, range.start..end);
+                paint(&mut found, 0);
+                let tail = (end < len).then(|| slice(span, &content, end..len));
+                let Cow::Owned(mut prefix) = content else { unreachable!("checked owned source") };
+                prefix.truncate(range.start);
+                text(span).content = Cow::Owned(prefix);
+                spans.push(found);
+                spans.extend(tail);
+                return spans;
+            }
+        }
         // Do the exact-sizing pass only when nearby matches share boundaries.
         // Separated hits already need roughly two pieces per match.
         if ranges.len() >= 16
@@ -917,6 +942,31 @@ mod tests {
         assert!(spans.iter().all(|span| span.link.as_deref() == Some(url)));
         assert_eq!(spans[20].style.bg, None);
         assert_eq!(spans[21].style.bg, Some(theme.find.background.current));
+    }
+
+    #[test]
+    fn owned_near_tail_match_keeps_the_prefix_allocation() {
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let url = "https://example.test/reference";
+        let head = "猫".repeat(24_000);
+        let mut source = String::with_capacity(head.len() + "βneedle終".len());
+        source.push_str(&head);
+        source.push_str("βneedle終");
+        let allocation = source.as_ptr();
+        let end = head.len() + "βneedle".len();
+        let mut span = Span::raw("").link(url);
+        span.content = Cow::Owned(source);
+        let spans = paint_spans(vec![span], &[FindRange { start: head.len(), end }], 4, Some(4), &theme);
+        let [prefix, hit, suffix] = spans.as_slice() else { panic!("expected three pieces") };
+        assert_eq!(prefix.content, head.as_str());
+        assert_eq!(prefix.content.as_ptr(), allocation);
+        assert_eq!(hit.content, "βneedle");
+        assert_eq!(hit.style.fg, Some(theme.find.text.current));
+        assert_eq!(hit.style.bg, Some(theme.find.background.current));
+        assert_eq!(prefix.style.bg, None);
+        assert_eq!(suffix.content, "終");
+        assert_eq!(suffix.style.bg, None);
+        assert!(spans.iter().all(|s| s.link.as_deref() == Some(url)));
     }
 
     #[test]

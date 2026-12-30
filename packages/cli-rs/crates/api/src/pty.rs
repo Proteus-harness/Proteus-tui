@@ -54,7 +54,7 @@ pub enum Message {
 /// Decodes a text message; `None` for malformed JSON, a missing or mistyped field, or an unknown type. A lone
 /// surrogate escape reads as U+FFFD (deviation A01-lone-surrogate-escapes).
 pub fn decode(text: &str) -> Option<Message> {
-    let value: Value = serde_json::from_str(text)
+    let mut value: Value = serde_json::from_str(text)
         .ok()
         .or_else(|| serde_json::from_slice(&opencode_api_types::de::well_formed(text.as_bytes())?).ok())?;
     let field = |name: &str| value.get(name);
@@ -87,7 +87,11 @@ pub fn decode(text: &str) -> Option<Message> {
             },
         },
         "replay_complete" => Message::ReplayComplete,
-        "resized" => Message::Resized { size: size(&value)?, checkpoint: field("checkpoint")?.as_str()?.to_owned() },
+        "resized" => {
+            let size = size(&value)?;
+            let Value::String(checkpoint) = value.get_mut("checkpoint")?.take() else { return None };
+            Message::Resized { size, checkpoint }
+        }
         "controller_changed" => Message::ControllerChanged {
             attachment_id: match optional("attachmentID")? {
                 None => None,

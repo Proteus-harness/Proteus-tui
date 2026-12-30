@@ -1023,10 +1023,11 @@ impl Surface {
                 .iter()
                 .filter(|(of, _, _)| of == group)
                 .filter_map(|(_, anchor, widget)| {
-                    Some(AnchorAt { row: scrolled.y(widget, &behave.translated)?, ..anchor.clone() })
+                    Some((scrolled.y(widget, &behave.translated)?, anchor))
                 })
-                .filter(|anchor| i64::from(anchor.row) <= line)
-                .max_by_key(|anchor| anchor.row);
+                .filter(|(row, _)| i64::from(*row) <= line)
+                .max_by_key(|(row, _)| *row)
+                .map(|(row, anchor)| AnchorAt { row, ..anchor.clone() });
             Some((line, mounted))
         })?;
         let mut unmounted = None;
@@ -1354,9 +1355,9 @@ impl Surface {
                 (view.viewport, view.extent, view.revision, view.above, &view.rows).hash(&mut rects);
                 view.offset.hash(&mut offsets);
             }
-            geometry.groups = groups.clone();
-            geometry.tops = tops.clone();
-            geometry.transcript = transcript.clone();
+            geometry.groups = groups;
+            geometry.tops = tops;
+            geometry.transcript = transcript;
             let signature = Signature {
                 rects: rects.finish(),
                 offsets: offsets.finish(),

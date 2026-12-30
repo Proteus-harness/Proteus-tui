@@ -476,18 +476,31 @@ async fn image_payload(item: MediaItem, sources: Sources) -> Result<Bytes, Strin
 /// `item`'s picture, decoded off the UI thread: scaled down to cover `target` pixels, or whole without one. The
 /// encoded bytes go once it is decoded. Two decode at a time: each holds the whole picture while it does, 32 MB for 8
 /// megapixels, and a row of tiles scrolling in would otherwise decode all of them at once.
+/// Inline-only sources wait for a slot before allocating their decoded byte buffer.
 pub async fn picture(item: MediaItem, sources: Sources, target: Option<(u32, u32)>) -> Result<Pixels, String> {
     static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    if item.uri.starts_with("data:") && item.path.is_none() && item.source.is_none() {
+        let uri = item.uri;
+        let turn = DECODING.acquire().await.map_err(|error| error.to_string())?;
+        return blocking(move || {
+            // Keep the slot until decoding finishes even if the awaiting task is cancelled.
+            let _turn = turn;
+            let bytes = data_uri(&uri).ok_or_else(|| "Invalid data URI".to_owned())?;
+            decode_picture(&bytes, target)
+        })
+        .await;
+    }
     let bytes = image_payload(item, sources).await?;
     let _turn = DECODING.acquire().await.map_err(|error| error.to_string())?;
-    blocking(move || {
-        let pixels = match target {
-            Some(target) => opencode_plugin::image::thumbnail(&bytes, target),
-            None => opencode_plugin::image::decode(&bytes),
-        };
-        pixels.ok_or_else(|| "The picture does not decode".into())
-    })
-    .await
+    blocking(move || decode_picture(&bytes, target)).await
+}
+
+fn decode_picture(bytes: &[u8], target: Option<(u32, u32)>) -> Result<Pixels, String> {
+    let pixels = match target {
+        Some(target) => opencode_plugin::image::thumbnail(bytes, target),
+        None => opencode_plugin::image::decode(bytes),
+    };
+    pixels.ok_or_else(|| "The picture does not decode".into())
 }
 
 async fn blocking<T: Send + 'static>(run: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {

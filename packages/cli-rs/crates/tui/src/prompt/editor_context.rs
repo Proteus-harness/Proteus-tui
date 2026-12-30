@@ -143,6 +143,26 @@ impl Selection {
         })
     }
 
+    fn decode_owned(value: Value) -> Option<Self> {
+        let Value::Object(mut fields) = value else {
+            return Self::decode(&value);
+        };
+        let file_path = String::deserialize(fields.remove("filePath")?).ok()?;
+        let source = Option::<SourceKind>::deserialize(fields.remove("source").unwrap_or(Value::Null)).ok()?;
+        // Move the selected strings out of the received JSON. A non-empty
+        // range list wins, as in the borrowed decoder; malformed lists may
+        // still carry a valid legacy single selection.
+        if let Some(value) = fields.remove("ranges")
+            && let Ok(ranges) = Vec::<Range>::deserialize(value)
+            && !ranges.is_empty()
+        {
+            return Some(Self { file_path, source, ranges });
+        }
+        let text = String::deserialize(fields.remove("text")?).ok()?;
+        let selection = Span::deserialize(fields.remove("selection")?).ok()?;
+        Some(Self { file_path, source, ranges: vec![Range { text, selection }] })
+    }
+
     /// Match the selected input, independently of which IDE supplied it.
     pub(super) fn same_content(&self, other: &Self) -> bool {
         self.file_path == other.file_path && self.ranges == other.ranges
@@ -238,7 +258,7 @@ pub struct Context(Rc<RefCell<State>>);
 #[derive(Default)]
 struct State {
     status: Status,
-    selection: Option<Rc<Selection>>,
+    selection: Option<Arc<Selection>>,
     sent: bool,
     server: Option<Value>,
     last_zed_key: Option<String>,
@@ -280,7 +300,7 @@ struct Posted {
 
 enum Event {
     Status(Status),
-    Selection(Selection),
+    Selection(Arc<Selection>),
     Mention(Mention),
     Server(Value),
     Zed(Option<Selection>),
@@ -323,7 +343,7 @@ impl Context {
         self.0.borrow().selection.as_deref().cloned()
     }
 
-    pub(super) fn shared_selection(&self) -> Option<Rc<Selection>> {
+    pub(super) fn shared_selection(&self) -> Option<Arc<Selection>> {
         self.0.borrow().selection.clone()
     }
 
@@ -420,7 +440,7 @@ impl Context {
         state.next_listener
     }
 
-    fn set_selection(&self, selection: Option<Selection>) {
+    fn set_selection(&self, selection: Option<Arc<Selection>>) {
         let changed = {
             let mut state = self.0.borrow_mut();
             let changed = match (state.selection.as_deref(), selection.as_ref()) {
@@ -428,7 +448,7 @@ impl Context {
                 (None, None) => false,
                 _ => true,
             };
-            state.selection = selection.map(Rc::new);
+            state.selection = selection;
             if changed {
                 state.sent = false;
             }
@@ -451,9 +471,7 @@ impl Context {
         match &posted.event {
             Event::Status(status) => self.0.borrow_mut().status = *status,
             Event::Server(server) => self.0.borrow_mut().server = Some(server.clone()),
-            Event::Selection(selection) => {
-                self.set_selection(Some(Selection { source: Some(SourceKind::Websocket), ..selection.clone() }))
-            }
+            Event::Selection(selection) => self.set_selection(Some(selection.clone())),
             Event::Mention(mention) => {
                 let listeners: Vec<_> = self.0.borrow().mentions.iter().map(|(_, listener)| listener.clone()).collect();
                 listeners.iter().for_each(|listener| listener(mention));
@@ -465,7 +483,7 @@ impl Context {
                 }
                 self.0.borrow_mut().last_zed_key = key;
                 self.0.borrow_mut().status = if selection.is_some() { Status::Connected } else { Status::Disabled };
-                self.set_selection(selection.clone());
+                self.set_selection(selection.clone().map(Arc::new));
             }
         }
     }
@@ -667,24 +685,28 @@ async fn session(mut socket: Socket, request_id: &mut i64, post: &impl Fn(Event)
     let mut pending = Some(initialize);
     while let Some(Ok(frame)) = socket.next().await {
         let Frame::Text(text) = frame else { continue };
-        let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
-        let method = message.get("method").and_then(Value::as_str);
-        let params = message.get("params").unwrap_or(&Value::Null);
-        if method == Some("selection_changed")
-            && let Some(selection) = Selection::decode(params)
-        {
-            if !post(Event::Selection(selection)) {
-                return false;
+        let Ok(mut message) = serde_json::from_str::<Value>(&text) else { continue };
+        match message.get("method").and_then(Value::as_str) {
+            Some("selection_changed") => {
+                let params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+                if let Some(mut selection) = Selection::decode_owned(params) {
+                    selection.source = Some(SourceKind::Websocket);
+                    if !post(Event::Selection(Arc::new(selection))) {
+                        return false;
+                    }
+                    continue;
+                }
             }
-            continue;
-        }
-        if method == Some("at_mentioned")
-            && let Ok(mention) = Mention::deserialize(params)
-        {
-            if !post(Event::Mention(mention)) {
-                return false;
+            Some("at_mentioned") => {
+                let params = message.get("params").unwrap_or(&Value::Null);
+                if let Ok(mention) = Mention::deserialize(params) {
+                    if !post(Event::Mention(mention)) {
+                        return false;
+                    }
+                    continue;
+                }
             }
-            continue;
+            _ => {}
         }
         let id = message.get("id").and_then(Value::as_f64);
         if id.is_none() || id != pending.map(|id| id as f64) {
@@ -763,8 +785,34 @@ pub mod zed {
     impl Seen {
         /// Records `read`; whether it is new.
         fn read(&mut self, read: Option<Read>) -> bool {
-            self.0.replace(read.clone()) != Some(read)
+            let changed = self.0.as_ref() != Some(&read);
+            self.0 = Some(read);
+            changed
         }
+    }
+
+
+    #[cfg(test)]
+    #[test]
+    fn seen_compares_previous_read_without_copying_its_replacement() {
+        let mut seen = Seen::default();
+        assert!(seen.read(None));
+        assert!(!seen.read(None));
+        let unchanged = |text| Some((7, "/tmp/f.rs".into(), Version::Selected(text), vec![(0, 2)]));
+
+        assert!(seen.read(unchanged("selected".into())));
+        let key = "selected".to_owned();
+        let address = key.as_ptr();
+        assert!(!seen.read(unchanged(key)));
+        let Some(Some((_, _, Version::Selected(key), _))) = &seen.0 else {
+            panic!("selected buffer missing");
+        };
+        assert_eq!(key.as_ptr(), address);
+        assert!(seen.read(unchanged("changed".into())));
+        assert!(seen.read(None));
+        assert!(!seen.read(None));
+        assert!(seen.read(Some((7, "/tmp/f.rs".into(), Version::File(2, None), vec![(0, 2)]))));
+        assert!(!seen.read(Some((7, "/tmp/f.rs".into(), Version::File(2, None), vec![(0, 2)]))));
     }
 
     #[doc(hidden)]
@@ -1327,6 +1375,62 @@ mod sqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivered_websocket_selection_shares_the_mailbox_payload() {
+        let context = Context::default();
+        let selection = Arc::new(Selection {
+            source: Some(SourceKind::Websocket),
+            file_path: "src/lib.rs".into(),
+            ranges: vec![Range {
+                text: "данные".repeat(16384),
+                selection: Span {
+                    start: Position { line: 1, character: 0 },
+                    end: Position { line: 2, character: 0 },
+                },
+            }],
+        });
+        context.apply(&Posted { generation: 1, event: Event::Selection(selection.clone()) });
+        assert!(context.shared_selection().is_none());
+        let posted = Posted { generation: 0, event: Event::Selection(selection.clone()) };
+        context.apply(&posted);
+        let retained = context.shared_selection().unwrap();
+        assert!(Arc::ptr_eq(&retained, &selection));
+        assert_eq!(context.label_state(), LabelState::Pending);
+        context.mark_sent();
+        context.apply(&posted);
+        assert_eq!(context.label_state(), LabelState::Sent);
+        drop(posted);
+        drop(selection);
+        assert_eq!(retained.ranges[0].text.len(), "данные".len() * 16384);
+        context.clear_selection();
+        assert_eq!(context.label_state(), LabelState::None);
+    }
+
+
+    #[test]
+    fn owned_editor_selection_matches_borrowed_wire_forms() {
+        let span = json!({"start":{"line":1,"character":3},"end":{"line":2,"character":1}});
+        let multi = json!([{"text":"界🧭","selection":span}, {"text":"\r\n","selection":span}]);
+        let cases = [
+            json!({"filePath":"x.rs","text":"single","selection":span}),
+            json!({"filePath":"x.rs","source":null,"ranges":multi}),
+            json!({"filePath":"x.rs","source":"websocket","ranges":multi,"text":false}),
+            json!({"filePath":"x.rs","source":"zed","ranges":[],"text":"empty fallback","selection":span}),
+            json!({"filePath":"x.rs","ranges":[{"text":1,"selection":span}],"text":"invalid fallback","selection":span}),
+            json!({"filePath":"x.rs","source":"invalid","ranges":multi,"text":"x","selection":span}),
+            json!({"filePath":null,"ranges":multi,"text":"x","selection":span}),
+            json!({"text":"x","selection":span}),
+            json!({"filePath":"x.rs","ranges":null}),
+            json!(["x.rs", null, multi]),
+            json!(["positional", "x.rs", null, span]),
+            Value::Null,
+        ];
+        for value in cases {
+            assert_eq!(Selection::decode_owned(value.clone()), Selection::decode(&value), "{value}");
+        }
+    }
+
 
     /// A POSIX test path as an absolute path of this platform: `/w/app` is `C:\w\app` on Windows.
     fn abs(posix: &str) -> String {

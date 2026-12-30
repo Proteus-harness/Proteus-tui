@@ -50,6 +50,18 @@ impl Tail {
             return clipped;
         }
 
+        // The first bounded page already owns the output we would otherwise copy.
+        // Keep existing reusable storage, and do not adopt a large ANSI-stripping reserve.
+        if self.buffer.capacity() == 0
+            && chunk.len() >= HEADROOM
+            && chunk.capacity() <= UTF8_LIMIT
+            && chunk.capacity() - chunk.len() <= HEADROOM
+        {
+            self.buffer = chunk;
+            self.units = units;
+            return false;
+        }
+
         self.units += units;
         let clipped = self.units > LIMIT;
         if clipped {
@@ -155,6 +167,19 @@ fn page_units(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_wide_page_can_donate_its_allocation() {
+        let chunk = "文".repeat(LIMIT / 2);
+        let pointer = chunk.as_ptr();
+        let mut tail = Tail::default();
+        assert!(!tail.push(chunk));
+        assert_eq!(tail.as_str().as_ptr(), pointer);
+        assert_eq!(tail.units(), LIMIT / 2);
+        assert!(!tail.push("more".into()));
+        assert_eq!(tail.units(), LIMIT / 2 + 4);
+        assert!(tail.as_str().ends_with("more"));
+    }
 
     #[test]
     fn byte_groups_keep_the_exact_utf16_page_count() {

@@ -432,7 +432,11 @@ pub fn decode_text(text: &str) -> Option<Info> {
 /// `merge(...values)`: normalizes legacy `tabs.enabled`, deep-merges plain objects left to right, and
 /// decodes the result, which is `{}` when it does not decode.
 pub fn merge(values: &[Option<Value>]) -> Info {
-    let merged = values.iter().flatten().fold(Map::new(), |result, value| match normalize_legacy_tabs(value) {
+    merge_owned(values.iter().flatten().cloned())
+}
+
+fn merge_owned(values: impl IntoIterator<Item = Value>) -> Info {
+    let merged = values.into_iter().fold(Map::new(), |result, value| match normalize_legacy_tabs(value) {
         Value::Object(overlay) => merge_records(result, overlay),
         _ => result,
     });
@@ -440,13 +444,12 @@ pub fn merge(values: &[Option<Value>]) -> Info {
 }
 
 // `normalizeLegacyTabs`: `tabs.mode ??= enabled ? "on" : "off"`, then drop `enabled`.
-fn normalize_legacy_tabs(value: &Value) -> Value {
-    let mut value = value.clone();
+fn normalize_legacy_tabs(mut value: Value) -> Value {
     if let Some(tabs) = value.get_mut("tabs").and_then(Value::as_object_mut)
-        && let Some(enabled) = tabs.get("enabled").cloned()
+        && let Some(enabled) = tabs.get("enabled").map(truthy)
     {
         if tabs.get("mode").is_none_or(Value::is_null) {
-            let mode = if truthy(&enabled) { "on" } else { "off" };
+            let mode = if enabled { "on" } else { "off" };
             tabs.insert("mode".into(), Value::String(mode.into()));
         }
         tabs.shift_remove("enabled");
@@ -617,7 +620,7 @@ impl CliConfig {
 
     fn load(&self, migration: Option<Value>) -> Info {
         if let Some(base) = migration {
-            return merge(&[Some(base), self.content.clone()]);
+            return self.merge_overlay(Some(base));
         }
         let decoded = crate::read_text(&self.file).ok().and_then(|text| decode_text(&text));
         self.merge_decoded(decoded)
@@ -630,7 +633,11 @@ impl CliConfig {
         if self.content.is_none() && tabs.is_none_or(|tabs| tabs.enabled.is_none()) {
             return decoded.unwrap_or_default();
         }
-        merge(&[decoded.map(|info| info.to_value()), self.content.clone()])
+        self.merge_overlay(decoded.map(|info| info.to_value()))
+    }
+
+    fn merge_overlay(&self, base: Option<Value>) -> Info {
+        merge_owned(base.into_iter().chain(self.content.iter().cloned()))
     }
 
     fn locked<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {
@@ -743,6 +750,21 @@ impl Resolved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_layers_keep_nested_overrides_and_legacy_tabs() {
+        use serde_json::json;
+
+        let base = json!({"tabs": {"enabled": false}, "scroll": {"kitty_smooth": false, "middle_button": false}});
+        let overlay = json!({"tabs": {"enabled": true, "mode": "off"}, "scroll": {"middle_button": true}});
+        let expected = merge(&[Some(base.clone()), Some(overlay.clone())]).to_value();
+        let merged = merge_owned([base, overlay]).to_value();
+        assert_eq!(merged, expected);
+        assert_eq!(merged["tabs"]["mode"], "off");
+        assert!(merged["tabs"].get("enabled").is_none());
+        assert_eq!(merged["scroll"]["kitty_smooth"], false);
+        assert_eq!(merged["scroll"]["middle_button"], true);
+    }
 
     #[test]
     fn reloading_keeps_the_initial_tabs_environment() {

@@ -936,6 +936,19 @@ enum MatchLoc {
     Table { top_index: usize, row: usize, total_rows: usize },
 }
 
+/// Deferred wrapping needs all prior lines and the complete hit line, not later lines.
+fn code_locator_text(code: &str, offset: usize) -> String {
+    const SEARCH: usize = 4 * 1024;
+    const SAVING: usize = 64 * 1024;
+    if let Some(tail) = code.as_bytes().get(offset..)
+        && tail.len() >= SEARCH + SAVING
+        && let Some(line_end) = memchr::memchr(b'\n', &tail[..SEARCH])
+    {
+        return code[..offset + line_end].to_owned();
+    }
+    code.to_owned()
+}
+
 #[derive(Clone)]
 struct CodeSlot {
     drawn: bool,
@@ -1205,7 +1218,7 @@ impl FindMarkdown {
                     let range = ranges[occ - first];
                     inner.current_loc = Some(MatchLoc::Code {
                         widget: text.downgrade(),
-                        code: block.code.to_owned(),
+                        code: code_locator_text(block.code, range.start),
                         byte_offset: range.start,
                     });
                 }
@@ -1337,10 +1350,11 @@ impl FindMarkdown {
                     };
                     widget.set_text(painted);
                     if let Some(occ) = inner.current.filter(|&occ| occ >= first && occ < first + ranges.len()) {
+                        let at = ranges[occ - first].start;
                         inner.current_loc = Some(MatchLoc::Code {
                             widget: widget.downgrade(),
-                            code: text.clone(),
-                            byte_offset: ranges[occ - first].start,
+                            code: code_locator_text(text, at),
+                            byte_offset: at,
                         });
                     }
                 }
@@ -1553,6 +1567,19 @@ mod cache_tests {
             hyperlinks: false,
             blocks: vec![CachedBlock { text: source.to_owned(), claimed }],
         }
+    }
+
+    #[test]
+    fn deferred_code_location_keeps_the_hit_line_and_its_wrap() {
+        let text = format!("old\r\n\tα 🍄 before needle-and-the-same-word\n{}", "unused\r\n".repeat(10_000));
+        let at = text.find("needle").unwrap();
+        let snapshot = code_locator_text(&text, at);
+        assert_eq!(snapshot, "old\r\n\tα 🍄 before needle-and-the-same-word");
+        for width in [0, 1, 12, 24, 80] {
+            assert_eq!(wrapped_row(&snapshot, at, width), wrapped_row(&text, at, width));
+        }
+        let long_word = "a".repeat(100_000);
+        assert_eq!(code_locator_text(&long_word, 3), long_word);
     }
 
     #[test]

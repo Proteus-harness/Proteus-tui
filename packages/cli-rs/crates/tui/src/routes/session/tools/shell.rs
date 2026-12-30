@@ -42,6 +42,24 @@ struct Call {
     directory: Option<String>,
 }
 
+impl Call {
+    /// The new call has no command or error yet. Compare the remaining fields
+    /// and move equal text from the previous call, even on a sibling's update.
+    fn reuse_text(&mut self, previous: Option<Self>, command: Option<&str>, error: Option<&str>) -> bool {
+        let (same_command, same_error, same_rest, old_command, old_error) = match previous {
+            Some(mut old) => {
+                let (same_command, same_error) = (old.command.as_deref() == command, old.error.as_deref() == error);
+                let (old_command, old_error) = (old.command.take(), old.error.take());
+                (same_command, same_error, same_command && same_error && old == *self, old_command, old_error)
+            }
+            None => (false, false, false, None, None),
+        };
+        self.command = if same_command { old_command } else { command.map(str::to_owned) };
+        self.error = if same_error { old_error } else { error.map(str::to_owned) };
+        same_command && same_error && same_rest
+    }
+}
+
 impl Shell {
     pub fn new(cx: &Context<'_>) -> Self {
         let inner = Rc::new(Inner {
@@ -104,23 +122,27 @@ impl Shell {
         } else {
             input.command().non_empty().or(input.cmd().non_empty())
         };
-        let call = Call {
+        let mut call = Call {
             id: props.part.id.clone(),
             exec,
             shell,
-            command: command.map(str::to_owned),
+            command: None,
             workdir: format_path(cx, input.workdir().non_empty().or(input.cwd().non_empty())),
             status,
             background: status == Status::Completed
                 && props.metadata.get("status").and_then(serde_json::Value::as_str) == Some("running"),
             permission: props.permission,
-            error: stopped.map(|(_, notice)| notice).or(props.error()).map(str::to_owned),
+            error: None,
             width: cx.content_width(),
             directory,
         };
         let listed = call.shell.as_ref().is_some_and(|id| cx.state.shell(&ShellID(id.clone())).is_some());
-        let unchanged = self.0.listed.replace(listed) == listed && same && self.0.call.borrow().as_ref() == Some(&call);
-        let first = self.0.call.replace(Some(call)).is_none();
+        let error = stopped.map(|(_, notice)| notice).or(props.error());
+        let previous = self.0.call.take();
+        let first = previous.is_none();
+        let same_call = call.reuse_text(previous, command, error);
+        let unchanged = self.0.listed.replace(listed) == listed && same && same_call;
+        self.0.call.replace(Some(call));
         self.0.row.expanded.key(format!("shell {}", props.part.id));
         // A row built again for a call the reader opened reads its output, as the click that opened it did.
         if first && self.0.row.expanded.get() {
@@ -276,5 +298,44 @@ impl Inner {
             output,
             error: call.error.as_deref(),
         });
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call() -> Call {
+        Call {
+            id: "c".into(), exec: true, shell: None, command: None, workdir: ".".into(),
+            status: Status::Error, background: false, permission: false, error: None, width: 80, directory: None,
+        }
+    }
+
+    #[test]
+    fn shell_reuse_preserves_exact_text_and_every_other_field() {
+        let command = "echo 😀".repeat(8192);
+        let error = "error\n".repeat(32768);
+        let mut old = call();
+        old.command = Some(command.clone());
+        old.error = Some(error.clone());
+        let command_allocation = old.command.as_ref().unwrap().as_ptr();
+        let error_allocation = old.error.as_ref().unwrap().as_ptr();
+        let mut next = call();
+        assert!(next.reuse_text(Some(old.clone()), Some(&command), Some(&error)));
+        let mut resized = call();
+        resized.width = 90;
+        assert!(!resized.reuse_text(Some(old), Some(&command), Some(&error)));
+        assert_eq!(resized.command.as_ref().unwrap().as_ptr(), command_allocation);
+        assert_eq!(resized.error.as_ref().unwrap().as_ptr(), error_allocation);
+        let mut changed = call();
+        assert!(!changed.reuse_text(Some(resized), None, Some("another error")));
+        assert_eq!(changed.command, None);
+        assert_eq!(changed.error.as_deref(), Some("another error"));
+        let mut first = call();
+        assert!(!first.reuse_text(None, None, None));
+        let mut blank = call();
+        assert!(blank.reuse_text(Some(first), None, None));
     }
 }

@@ -425,7 +425,7 @@ pub fn parse_stash(text: &str) -> Vec<Value> {
         .filter_map(|mut entry| {
             let prompt = parse_prompt(entry.get_mut("prompt")?.take())?;
             let timestamp = entry.get_mut("timestamp").filter(|t| t.is_number())?.take();
-            Some(json!({"prompt": prompt, "timestamp": timestamp}))
+            Some(stash_record(prompt, timestamp))
         })
         .take(MAX_STASH_ENTRIES)
         .collect();
@@ -485,7 +485,16 @@ impl Stash {
 
 /// A stash entry, `{prompt, timestamp}`.
 pub fn stash_entry(prompt: Value, now: i64) -> Value {
-    json!({"prompt": prompt, "timestamp": now})
+    stash_record(prompt, Value::from(now))
+}
+
+fn stash_record(prompt: Value, timestamp: Value) -> Value {
+    // The JSON macro serializes these expressions by reference, cloning
+    // the prompt again. Both values are already owned here.
+    let mut fields = Map::with_capacity(2);
+    fields.insert("prompt".into(), prompt);
+    fields.insert("timestamp".into(), timestamp);
+    Value::Object(fields)
 }
 
 /// `push`'s write, under the lock: appends the entry. It never trims, as [`save_history`] never does;
@@ -528,15 +537,66 @@ pub struct Visit {
 
 /// `parseFrecency`: the latest line per path, newest first, at most 1000. Lines are kept as written.
 pub fn parse_frecency(text: &str) -> Vec<Value> {
+    if text.len() >= 4 * 1024 * 1024 {
+        return parse_large_frecency(text);
+    }
     let mut latest: IndexMap<String, Value> = IndexMap::new();
     for entry in lines(text) {
         if let Some(path) = entry.get("path").and_then(Value::as_str) {
             latest.insert(path.to_string(), entry);
         }
     }
-    // Rank compact indices, looking up each timestamp once. A path keeps its first position even when
-    // a later line replaces its value; use that position to preserve the stable order of equal ranks.
-    let mut order: Vec<_> = latest.values().map(last_open).enumerate().collect();
+    rank_frecency(latest.values().map(last_open))
+        .into_iter()
+        .map(|(pos, _)| std::mem::take(&mut latest[pos]))
+        .collect()
+}
+
+fn parse_large_frecency(text: &str) -> Vec<Value> {
+    // Retain decoded rows for smaller path sets, even when the journal is large from repeated visits.
+    let mut lines = text.split('\n').filter(|line| !line.is_empty()).filter_map(|line| {
+        serde_json::from_str::<Value>(line).ok().map(|entry| (line, entry))
+    });
+    let mut latest: IndexMap<String, (Value, &str)> = IndexMap::new();
+    for (line, entry) in lines.by_ref() {
+        if let Some(path) = entry.get("path").and_then(Value::as_str) {
+            if let Some(prior) = latest.get_mut(path) {
+                *prior = (entry, line);
+                continue;
+            }
+            latest.insert(path.to_owned(), (entry, line));
+            if latest.len() == 2048 {
+                // Release decoded rows; the accepted lines can recreate just the winning entries.
+                return indexed_frecency(latest, lines);
+            }
+        }
+    }
+    rank_frecency(latest.values().map(|(entry, _)| last_open(entry)))
+        .into_iter()
+        .map(|(pos, _)| std::mem::take(&mut latest[pos].0))
+        .collect()
+}
+
+fn indexed_frecency<'a>(
+    first_entries: IndexMap<String, (Value, &'a str)>,
+    rest: impl Iterator<Item = (&'a str, Value)>,
+) -> Vec<Value> {
+    let mut latest: IndexMap<_, _> =
+        first_entries.into_iter().map(|(path, (entry, line))| (path, (last_open(&entry), line))).collect();
+    for (line, entry) in rest {
+        if let Some(path) = entry.get("path").and_then(Value::as_str) {
+            latest.insert(path.to_owned(), (last_open(&entry), line));
+        }
+    }
+    rank_frecency(latest.values().map(|&(opened, _)| opened))
+        .into_iter()
+        .map(|(pos, _)| serde_json::from_str(latest[pos].1).expect("accepted the same line above"))
+        .collect()
+}
+
+fn rank_frecency(opens: impl Iterator<Item = f64>) -> Vec<(usize, f64)> {
+    // A path keeps its first position, even when a later line replaces its value.
+    let mut order: Vec<_> = opens.enumerate().collect();
     let newest_first = |(a_pos, a_open): &(usize, f64), (b_pos, b_open): &(usize, f64)| {
         b_open.total_cmp(a_open).then_with(|| a_pos.cmp(b_pos))
     };
@@ -545,7 +605,7 @@ pub fn parse_frecency(text: &str) -> Vec<Value> {
         order.truncate(MAX_FRECENCY_ENTRIES);
     }
     order.sort_unstable_by(newest_first);
-    order.into_iter().map(|(pos, _)| std::mem::take(&mut latest[pos])).collect()
+    order
 }
 
 fn last_open(entry: &Value) -> f64 {
@@ -886,6 +946,28 @@ mod tests {
         let expected =
             (11..60).map(|i| stash_entry(prompt(&i.to_string()), i)).chain([stash_entry(prompt("last"), 60)]);
         assert_eq!(parse_stash(&file), expected.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stash_record_moves_the_prompt_without_changing_jsonl() {
+        let input = json!({
+            "text": "черновик 🦀",
+            "pasted": [],
+            "files": [{"uri": format!("data:image/png;base64,{}", "A".repeat(65_536))}],
+        });
+        let old = json!({"prompt": input, "timestamp": -5});
+        let storage = input["files"][0]["uri"].as_str().unwrap().as_ptr();
+        let moved = stash_entry(input, -5);
+        assert_eq!(moved["prompt"]["files"][0]["uri"].as_str().unwrap().as_ptr(), storage);
+        assert_eq!(jsonc::stringify(&moved), jsonc::stringify(&old));
+
+        let records = parse_stash(
+            "{\"prompt\":{\"text\":\"fraction\",\"pasted\":[]},\"timestamp\":-0.5,\"ignored\":true}\n",
+        );
+        assert_eq!(
+            jsonc::stringify(&records[0]),
+            r#"{"prompt":{"text":"fraction","pasted":[]},"timestamp":-0.5}"#,
+        );
     }
 
     #[test]

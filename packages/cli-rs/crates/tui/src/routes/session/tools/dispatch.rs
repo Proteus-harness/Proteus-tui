@@ -366,18 +366,48 @@ impl Inline {
             error_click: false,
         }
     }
+}
 
-    /// A denied call: rejected, ruled out, or dismissed by the user, drawn struck through.
+/// The error classification belongs to one immutable painted Inline. UI
+/// callbacks need its meaning, not another search through the error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    None,
+    Denied,
+    Failed,
+}
+
+impl ErrorKind {
+    fn of(error: Option<&str>) -> Self {
+        let Some(error) = error.filter(|error| !error.is_empty()) else { return Self::None };
+        if ["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"]
+            .iter()
+            .any(|needle| error.contains(needle))
+        {
+            Self::Denied
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+struct InlineState {
+    inline: Inline,
+    error: ErrorKind,
+}
+
+impl InlineState {
+    fn new(inline: Inline) -> Self {
+        let error = ErrorKind::of(inline.error.as_deref());
+        Self { inline, error }
+    }
+
     fn denied(&self) -> bool {
-        self.error.as_deref().is_some_and(|error| {
-            ["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"]
-                .iter()
-                .any(|needle| error.contains(needle))
-        })
+        self.error == ErrorKind::Denied
     }
 
     fn failed(&self) -> bool {
-        self.error.as_deref().is_some_and(|error| !error.is_empty()) && !self.denied()
+        self.error == ErrorKind::Failed
     }
 }
 
@@ -390,7 +420,7 @@ struct InlineInner {
     theme: Live,
     root: View,
     error: View,
-    state: RefCell<Option<Inline>>,
+    state: RefCell<Option<InlineState>>,
     /// The status badge beside a running call's spinner.
     badge: RefCell<Option<Text>>,
     hover: Cell<bool>,
@@ -425,7 +455,7 @@ impl InlineTool {
             click: RefCell::default(),
         });
         inner.root.on_hover(bind!(inner, |inner, _, hovered| {
-            let clickable = inner.state.borrow().as_ref().is_some_and(|state| state.clickable || state.failed());
+            let clickable = inner.state.borrow().as_ref().is_some_and(|state| state.inline.clickable || state.failed());
             inner.root.mouse_pointer(opencode_ui::click_pointer(clickable));
             inner.hover.set(hovered && clickable);
             inner.recolor();
@@ -435,7 +465,7 @@ impl InlineTool {
                 return;
             }
             let (failed, error_click) =
-                inner.state.borrow().as_ref().map_or((false, false), |state| (state.failed(), state.error_click));
+                inner.state.borrow().as_ref().map_or((false, false), |state| (state.failed(), state.inline.error_click));
             if failed && !error_click {
                 inner.expanded.flip();
                 inner.paint_error();
@@ -464,12 +494,14 @@ impl InlineTool {
         let rebuild = {
             let stored = inner.state.borrow();
             let Some(state) = stored.as_ref() else { return };
-            matches!(*inner.painted.borrow(), Painted::Row(..)) || state.counts.is_some() || state.disclosure.is_some()
+            matches!(*inner.painted.borrow(), Painted::Row(..))
+                || state.inline.counts.is_some()
+                || state.inline.disclosure.is_some()
         };
         if rebuild {
             let state = inner.state.take();
             if let Some(state) = state {
-                self.set(state);
+                self.paint(state);
             }
             return;
         }
@@ -482,14 +514,20 @@ impl InlineTool {
 
     pub fn set(&self, inline: Inline) {
         let inner = &self.0;
-        if inner.state.borrow().as_ref() == Some(&inline) {
+        if inner.state.borrow().as_ref().is_some_and(|state| state.inline == inline) {
             return;
         }
+        self.paint(InlineState::new(inline));
+    }
+
+    fn paint(&self, state: InlineState) {
+        let inner = &self.0;
+        let inline = &state.inline;
         inner.expanded.key(format!("error {}", inline.id));
         inner.root.clear();
         inner.badge.take();
         let theme = &inner.theme.get();
-        let fg = inner.fg(&inline);
+        let fg = inner.fg(&state);
         let error_color = theme.text.feedback.error.base;
         let badge = |app: &App| {
             let badge = inline.badge.as_deref().map(|label| status_badge(app, theme, label, false));
@@ -531,7 +569,7 @@ impl InlineTool {
                 );
             }
         };
-        let painted = if inline.spinner || !(inline.complete || inline.failed()) {
+        let painted = if inline.spinner || !(inline.complete || state.failed()) {
             let text = if inline.spinner { inline.text.clone() } else { inline.pending.clone() };
             let spinner = Spinner::new(&inner.app).color(fg);
             match badge(&inner.app).filter(|_| inline.spinner) {
@@ -554,18 +592,18 @@ impl InlineTool {
                 }
             }
         } else {
-            let failed = inline.failed();
+            let failed = state.failed();
             let icon = Text::new(&inner.app, inline.icon)
                 .width(ICON_WIDTH)
                 .shrink(0.0)
                 .selectable(false)
-                .fg(inner.icon_color(&inline, fg));
+                .fg(inner.icon_color(&state, fg));
             let text = Text::new(&inner.app, inline.text.clone())
                 .grow(1.0)
                 .selectable(!inline.clickable && !failed)
                 .fg(if failed { error_color } else { fg });
-            inner.paint_name(&text, &inline);
-            if inline.denied() {
+            inner.paint_name(&text, &state);
+            if state.denied() {
                 icon.strikethrough();
                 text.strikethrough();
             }
@@ -580,46 +618,51 @@ impl InlineTool {
         };
         inner.root.add(&inner.error);
         *inner.painted.borrow_mut() = painted;
-        *inner.state.borrow_mut() = Some(inline);
+        *inner.state.borrow_mut() = Some(state);
         inner.paint_error();
     }
 }
 
 impl InlineInner {
-    fn fg(&self, state: &Inline) -> Color {
-        if let Some(color) = state.color {
+    fn fg(&self, state: &InlineState) -> Color {
+        if let Some(color) = state.inline.color {
             return color;
         }
-        if state.permission {
+        if state.inline.permission {
             return self.theme.get().text.feedback.warning.base;
         }
         if state.failed() {
             return self.theme.get().text.feedback.error.base;
         }
-        if self.hover.get() && state.clickable {
+        if self.hover.get() && state.inline.clickable {
             return self.theme.get().text.base;
         }
         let theme = self.theme.get();
-        if state.spinner {
+        if state.inline.spinner {
             return theme.text.feedback.info.base;
         }
-        if state.icon == "✓" {
+        if state.inline.icon == "✓" {
             return opencode_ui::theme::tint(theme.text.base, theme.text.muted, 0.52);
         }
         theme.text.muted
     }
 
-    fn paint_name(&self, text: &Text, state: &Inline) {
-        if state.icon != "✓" || state.color.is_some() || state.permission || state.failed() || state.denied() {
+    fn paint_name(&self, text: &Text, state: &InlineState) {
+        if state.inline.icon != "✓"
+            || state.inline.color.is_some()
+            || state.inline.permission
+            || state.failed()
+            || state.denied()
+        {
             return;
         }
         let theme = self.theme.get();
-        let name = if state.text.starts_with("Code Mode") {
+        let name = if state.inline.text.starts_with("Code Mode") {
             "Code Mode"
         } else {
-            state.text.split_whitespace().next().unwrap_or_default()
+            state.inline.text.split_whitespace().next().unwrap_or_default()
         };
-        let color = if self.hover.get() && state.clickable {
+        let color = if self.hover.get() && state.inline.clickable {
             theme.text.base
         } else {
             match name {
@@ -631,14 +674,14 @@ impl InlineInner {
         };
         text.set_text(vec![
             Span::styled(name.to_owned(), Style::new().fg(color)),
-            Span::raw(state.text[name.len()..].to_owned()),
+            Span::raw(state.inline.text[name.len()..].to_owned()),
         ]);
     }
 
-    fn icon_color(&self, state: &Inline, fg: Color) -> Color {
+    fn icon_color(&self, state: &InlineState, fg: Color) -> Color {
         if state.failed() {
             self.theme.get().text.feedback.error.base
-        } else if state.icon == "✓" && !state.permission {
+        } else if state.inline.icon == "✓" && !state.inline.permission {
             self.theme.get().text.feedback.success.base
         } else {
             fg
@@ -667,8 +710,10 @@ impl InlineInner {
 
     fn paint_error(&self) {
         let state = self.state.borrow();
-        let error =
-            state.as_ref().filter(|state| state.failed() && self.expanded.get()).and_then(|state| state.error.clone());
+        let error = state
+            .as_ref()
+            .filter(|state| state.failed() && self.expanded.get())
+            .and_then(|state| state.inline.error.clone());
         self.error.clear();
         self.error.visible(error.is_some());
         if let Some(error) = error {
@@ -986,4 +1031,26 @@ pub fn paint_badge(badge: &Text, theme: &Theme, raised: bool) {
     // `decrease` finds the token by reference, so this borrows the theme's own field.
     let background = if raised { &theme.background.raised.base } else { &theme.background.base };
     badge.bg(theme.decrease(background, 1)).fg(theme.text.muted);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorKind;
+
+    #[test]
+    fn inline_error_kind_matches_exact_denial_markers() {
+        let text = "α ordinary failure\n".repeat(8192);
+        for marker in ["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"] {
+            assert_eq!(ErrorKind::of(Some(&format!("{marker}{text}"))), ErrorKind::Denied);
+            assert_eq!(ErrorKind::of(Some(&format!("{text}{marker}"))), ErrorKind::Denied);
+            assert_eq!(
+                ErrorKind::of(Some(&format!("{text}{}{text}", marker.to_uppercase()))),
+                ErrorKind::Failed
+            );
+        }
+        assert_eq!(ErrorKind::of(Some(&text)), ErrorKind::Failed);
+        assert_eq!(ErrorKind::of(Some(" ")), ErrorKind::Failed);
+        assert_eq!(ErrorKind::of(Some("")), ErrorKind::None);
+        assert_eq!(ErrorKind::of(None), ErrorKind::None);
+    }
 }

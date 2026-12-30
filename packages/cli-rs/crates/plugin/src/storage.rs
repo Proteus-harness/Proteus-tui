@@ -2,6 +2,11 @@
 //! `(acme.cloud, token)` and `(acme, cloud.token)` cannot collide. A dotted key's TS name is not read: it is also
 //! another plugin's undotted key's name.
 
+use std::io::{self, Write};
+
+use serde::Serializer as _;
+use serde_json::{Map, Value};
+
 use crate::Host;
 
 pub const KEYS: usize = 128;
@@ -50,7 +55,34 @@ pub(crate) fn bounded_merge(
     name: &str,
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    bounded(merged(host.storage_read(name), fields.iter().map(|(k, v)| (k.clone(), v.clone()))).len())
+    let previous = host.storage_read(name).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    bounded(merged_bytes(&previous, fields)?)
+}
+
+// The host still owns the write under its storage lock. Here we only need
+// the exact compact length of the overlay, without cloning or buffering it.
+fn merged_bytes(previous: &Map<String, Value>, fields: &Map<String, Value>) -> Result<usize, String> {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_add(bytes.len()).ok_or_else(|| io::Error::other("merge size overflow"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entries = previous
+        .iter()
+        .map(|(key, old)| (key, fields.get(key).unwrap_or(old)))
+        .chain(fields.iter().filter(|(key, _)| !previous.contains_key(*key)));
+    let mut count = Count::default();
+    serde_json::Serializer::new(&mut count).collect_map(entries).map_err(|error| error.to_string())?;
+    Ok(count.0)
 }
 
 pub(crate) fn merged(
@@ -74,6 +106,30 @@ pub(crate) fn bounded(bytes: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_counts_the_same_bytes_as_the_owned_merge() {
+        for previous in [None, Some("[]"), Some("false"), Some("{"), Some(r#"{"z":99,"текст":"старый","a":-0.0}"#)] {
+            for fields in [
+                serde_json::json!({}),
+                serde_json::json!({"z": {"escaped": "\\t\t\n\u{0000}", "float": 1.2345}, "🌿": ["ё",true,null]}),
+                serde_json::json!({"текст": "new", "a": false, "new": "\\\""}),
+            ] {
+                let fields = fields.as_object().unwrap();
+                let own = previous.map(str::to_owned);
+                let expected = merged(own.clone(), fields.clone()).len();
+                let old = own.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                assert_eq!(merged_bytes(&old, fields), Ok(expected));
+            }
+        }
+        for size in [VALUE_BYTES - 1, VALUE_BYTES, VALUE_BYTES + 1, 4 * VALUE_BYTES] {
+            let fields = serde_json::json!({"x": "a".repeat(size - 8)});
+            let fields = fields.as_object().unwrap();
+            let expected = merged(None, fields.clone()).len();
+            assert_eq!(expected, size, "compact object adds eight bytes");
+            assert_eq!(merged_bytes(&Map::new(), fields).and_then(bounded), bounded(expected));
+        }
+    }
 
     #[test]
     fn what_a_plugin_keeps_is_bounded() {

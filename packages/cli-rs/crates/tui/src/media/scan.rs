@@ -239,6 +239,14 @@ pub fn gallery(tui: &Tui, session: &SessionID) -> Vec<MediaItem> {
 pub(crate) fn has_media(tui: &Tui, session: &SessionID) -> bool {
     tui.data.read(|state| {
         let scans = tui.media.scans.borrow();
+        // Before the first gallery scan, a paged transcript can show the
+        // command without searching the text of its loaded messages.
+        if !scans.iter().any(|scan| scan.session == *session)
+            && (state.has_more_messages(session) || state.has_newer_messages(session))
+        {
+            return true;
+        }
+
         !window(tui, state, session, 1).is_empty()
             || !unchecked(tui, state, session).is_empty()
             || match scans.iter().find(|scan| scan.session == *session && scan.current(state)) {

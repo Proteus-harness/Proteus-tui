@@ -1,5 +1,6 @@
 //! Restore the server-sized terminal from its checkpoint before applying live output.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use base64::Engine;
@@ -140,7 +141,10 @@ impl Pane {
         });
         pane.apply_theme();
         pane.wire(&view);
-        tui.terminals.attach_writer(pty, Rc::new(bind!(pane, |pane, data: &[u8]| pane.send_input(data.to_vec()))));
+        tui.terminals.attach_writer(
+            pty,
+            Rc::new(bind!(pane, |pane, data: &[u8]| pane.send_input(Cow::Borrowed(data)))),
+        );
         pane.connect(tui);
         pane
     }
@@ -185,7 +189,7 @@ impl Pane {
             return;
         }
         view.scroll_to_bottom();
-        self.send_input(bytes);
+        self.send_input(Cow::Owned(bytes));
     }
 
     pub fn dispose(&self) {
@@ -198,7 +202,7 @@ impl Pane {
 
     fn wire(self: &Rc<Self>, view: &TerminalView) {
         view.on_data(bind!(self, |pane, _, data, source| if let TerminalData::Input = source {
-            pane.send_input(data.to_vec());
+            pane.send_input(Cow::Borrowed(data));
         }));
         view.on_terminal_resize(bind!(self, |pane, _, cols, rows| {
             pane.state.borrow_mut().terminal_size = Some(Size { cols, rows });
@@ -267,20 +271,20 @@ impl Pane {
         }
     }
 
-    fn send_input(&self, data: Vec<u8>) {
+    fn send_input(&self, data: Cow<'_, [u8]>) {
         if self.disposed.get() || self.view.borrow().is_none() {
             return;
         }
         let size = {
             let mut state = self.state.borrow_mut();
             if !state.restored {
-                state.pending_input.push(data);
+                state.pending_input.push(data.into_owned());
                 return;
             }
             state.size
         };
         if let Some(size) = size {
-            self.send(pty::frame(size, Some(&data)));
+            self.send(pty::frame(size, Some(data.as_ref())));
         }
     }
 
@@ -334,7 +338,7 @@ impl Pane {
                         state.wants_control = false;
                         (input, claim)
                     };
-                    input.into_iter().for_each(|data| self.send_input(data));
+                    input.into_iter().for_each(|data| self.send_input(Cow::Owned(data)));
                     if claim {
                         self.interact();
                     }
@@ -441,6 +445,7 @@ impl Pane {
             }
         };
         let Some(message) = pty::decode(&text) else { return true };
+        drop(text);
         match message {
             Message::Exited { .. } => self.state.borrow_mut().exited = true,
             Message::Resized { size, checkpoint } => {

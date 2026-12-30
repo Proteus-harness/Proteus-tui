@@ -324,12 +324,48 @@ impl State {
 
 /// The inbox item of an enqueue event: its item with the event's ID, session, and time.
 fn inbox_item(event: &SessionInboxEnqueued) -> Option<SessionInboxInfo> {
+    if let SessionInboxItem::User(user) = &event.data.item
+        && event.created.is_sign_positive()
+        && event.created < (1_u64 << 49) as f64
+        && event.created.fract() == 0.0
+        && !matches!(user.delivery, SessionInboxDelivery::Unknown(_))
+        && plain_user_payload(&user.payload)
+    {
+        // The incoming event and stored row share the same typed payload.
+        // Keep serde's normalization for values outside the canonical shape.
+        return Some(SessionInboxInfo::User(SessionInboxUser {
+            id: event.data.inbox_id.clone(),
+            session_id: event.data.session_id.clone(),
+            time: SessionInboxUserTime { created: event.created },
+            r#type: user.r#type,
+            payload: user.payload.clone(),
+            delivery: user.delivery.clone(),
+        }));
+    }
     let mut value = serde_json::to_value(&event.data.item).ok()?;
     let object = value.as_object_mut()?;
     object.insert("id".into(), event.data.inbox_id.as_str().into());
     object.insert("sessionID".into(), event.data.session_id.as_str().into());
     object.insert("time".into(), serde_json::json!({ "created": event.created }));
     serde_json::from_value(value).ok()
+}
+
+fn exact_inbox_number(value: f64) -> bool {
+    value.is_sign_positive() && value <= f64::from(u32::MAX) && value.fract() == 0.0
+}
+
+fn plain_user_payload(payload: &SessionInboxUserPayload) -> bool {
+    let exact_mention = |mention: &Option<PromptMention>| {
+        mention.as_ref().is_none_or(|mention| {
+            exact_inbox_number(mention.start) && exact_inbox_number(mention.end)
+        })
+    };
+    payload.metadata.as_ref().is_none_or(IndexMap::is_empty)
+        && payload.files.iter().flatten().all(|file| {
+            !matches!(file.source, PromptFileSource::Unknown(_)) && exact_mention(&file.mention)
+        })
+        && payload.agents.iter().flatten().all(|agent| exact_mention(&agent.mention))
+        && payload.skills.iter().flatten().all(|skill| exact_mention(&skill.mention))
 }
 
 /// Inline `data:` attachments of an optimistic row (`optimisticFiles`). File URIs stay off it:
@@ -391,24 +427,7 @@ impl State {
         if self.deleted_since(session, list.started) {
             return;
         }
-        let mut current: IndexMap<String, SessionInboxInfo> =
-            response.into_iter().map(|item| (item.id().to_owned(), item)).collect();
-        for (id, update) in updates {
-            match update {
-                PendingUpdate::Removed => {
-                    current.shift_remove(&id);
-                }
-                PendingUpdate::Delivery(delivery) => {
-                    if let Some(item) = current.get_mut(&id) {
-                        item.set_delivery(delivery);
-                    }
-                }
-                PendingUpdate::Item(item) => {
-                    current.insert(id, *item);
-                }
-            }
-        }
-        let pending: Vec<_> = current.into_values().collect();
+        let pending = reconcile_pending(response, updates);
         // A positive read acknowledges admission even when its echo is delayed.
         for item in &pending {
             self.outbox.remove(item.id());
@@ -598,6 +617,39 @@ pub(crate) struct Admission {
 }
 
 /// Ends the inbox read `token`: the events that overtook it, while that read is still the current one.
+fn reconcile_pending(response: Vec<SessionInboxInfo>, updates: IndexMap<String, PendingUpdate>) -> Vec<SessionInboxInfo> {
+    // Do not retain excess decoder capacity just to avoid rebuilding the vector.
+    if updates.is_empty() && response.capacity().saturating_sub(response.len()) <= 32 && unique_pending(&response) {
+        return response;
+    }
+    let mut current: IndexMap<String, SessionInboxInfo> =
+        response.into_iter().map(|item| (item.id().to_owned(), item)).collect();
+    for (id, update) in updates {
+        match update {
+            PendingUpdate::Removed => {
+                current.shift_remove(&id);
+            }
+            PendingUpdate::Delivery(delivery) => {
+                if let Some(item) = current.get_mut(&id) {
+                    item.set_delivery(delivery);
+                }
+            }
+            PendingUpdate::Item(item) => {
+                current.insert(id, *item);
+            }
+        }
+    }
+    current.into_values().collect()
+}
+
+fn unique_pending(pending: &[SessionInboxInfo]) -> bool {
+    if pending.len() <= 1 {
+        return true;
+    }
+    let mut ids = HashSet::with_capacity(pending.len());
+    pending.iter().all(|item| ids.insert(item.id()))
+}
+
 fn release_updates(state: &mut State, session: &SessionID, token: u64) -> Option<IndexMap<String, PendingUpdate>> {
     let read = state.sessions.get_mut(session)?.pending_read.take_if(|(current, _)| *current == token);
     read.map(|(_, updates)| updates)
@@ -605,6 +657,40 @@ fn release_updates(state: &mut State, session: &SessionID, token: u64) -> Option
 
 #[cfg(test)]
 mod tests {
+    use super::{IndexMap, PendingUpdate, SessionInboxInfo, reconcile_pending};
+    use serde_json::json;
+
+    fn listed_item(id: &str, body: &str) -> SessionInboxInfo {
+        serde_json::from_value(json!({
+            "id": id, "sessionID": "ses_remote", "type": "user", "delivery": "steer",
+            "time": { "created": 1 }, "payload": { "text": body },
+        })).unwrap()
+    }
+
+    #[test]
+    fn pending_reuses_unique_rows_and_keeps_duplicate_and_event_order() {
+        let rows = vec![listed_item("b", "first"), listed_item("a", "second")];
+        let address = rows.as_ptr();
+        let rows = reconcile_pending(rows, IndexMap::new());
+        assert_eq!(rows.as_ptr(), address);
+        assert_eq!(rows.iter().map(SessionInboxInfo::id).collect::<Vec<_>>(), ["b", "a"]);
+
+        let repeated = rows.into_iter().chain([listed_item("b", "replacement")]).collect();
+        let pending = reconcile_pending(repeated, IndexMap::new());
+        let encoded = serde_json::to_value(&pending).unwrap();
+        assert_eq!(encoded[0]["payload"]["text"], "replacement");
+        assert_eq!(encoded[1]["id"], "a");
+
+        let updates = IndexMap::from([
+            ("a".to_owned(), PendingUpdate::Removed),
+            ("b".to_owned(), PendingUpdate::Delivery(serde_json::from_value(json!("queue")).unwrap())),
+            ("c".to_owned(), PendingUpdate::Item(Box::new(listed_item("c", "event")))),
+        ]);
+        let merged = reconcile_pending(pending, updates);
+        assert_eq!(merged.iter().map(SessionInboxInfo::id).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(serde_json::to_value(&merged).unwrap()[0]["delivery"], "queue");
+    }
+
     /// Queued prompts and optimistic sessions take their time from the sim's fixed clock (`OPENCODE_DRIVE_NOW`). A
     /// process reads that once, so a child of this test binary sets it.
     #[test]

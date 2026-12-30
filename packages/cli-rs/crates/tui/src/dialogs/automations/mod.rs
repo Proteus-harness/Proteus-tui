@@ -15,6 +15,7 @@ use opencode_ui::dialog::{DIALOG_INSET, DIALOG_LIST_INSET, DialogCx, FooterActio
 use opencode_ui::motion::Spinner;
 use opencode_ui::select::{ActionDisabled, ActionRun, Gutter, Select, SelectAction, Truncate};
 use opencode_util::time::{self, Zone};
+use serde_json::Value;
 
 use crate::dialogs::execute::{self, guttered};
 use crate::dialogs::session_list::{basename, dialog_theme};
@@ -699,11 +700,7 @@ impl Automations {
             AutomationAction::Code(code) => {
                 let total = code.code.lines().count();
                 // The arguments take a line of their own only where the code shows more than one.
-                let args = code
-                    .args
-                    .as_ref()
-                    .filter(|_| lines > 1)
-                    .map(|args| serde_json::to_string(args).unwrap_or_default());
+                let args = code.args.as_ref().filter(|_| lines > 1);
                 let shown = if args.is_some() { lines.saturating_sub(1).max(1) } else { lines }.min(total);
                 let digits = shown.max(1).to_string().len();
                 let room = width.saturating_sub(digits + 1).max(1);
@@ -725,11 +722,10 @@ impl Automations {
                     digits,
                     room,
                 ));
-                if let Some(args) = &args {
-                    let line = format!("args {args}");
-                    cut |= line.chars().count() > width;
-                    block
-                        .add(&Text::new(app, select::truncate(&line, width)).fg(theme.text.muted).wrap(WrapMode::None));
+                if let Some(args) = args {
+                    let (line, over) = args_preview(args, width);
+                    cut |= over;
+                    block.add(&Text::new(app, line).fg(theme.text.muted).wrap(WrapMode::None));
                 }
                 content.add(&block);
                 ("Code", Some("typescript"))
@@ -924,6 +920,60 @@ fn output_preview(output: &PreviewLines<'_>, shell: bool, lines: usize, width: u
     preview.lines().map(|line| select::truncate(line, width)).collect::<Vec<_>>().join("\n")
 }
 
+/// A borrowed projection of the visible prefix; never used for execution or full details.
+struct PreviewValue<'a>(&'a Value, usize);
+
+impl serde::Serialize for PreviewValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::String(text) => serializer.serialize_str(preview_prefix(text, self.1)),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&PreviewValue(item, self.1))?;
+                }
+                seq.end()
+            }
+            Value::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(preview_prefix(key, self.1), &PreviewValue(value, self.1))?;
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+// At most three bytes are lost at this boundary. With a 4*(width+1) prefix there
+// are still enough characters to decide clipping. JSON escaping can only add characters.
+fn preview_prefix(text: &str, cap: usize) -> &str {
+    &text[..text.floor_char_boundary(cap.min(text.len()))]
+}
+
+fn args_preview(args: &Value, width: usize) -> (String, bool) {
+    const PREFIX: &str = "args ";
+    let cap = 4 * (width + 1);
+    let mut bytes = vec![0; cap.max(PREFIX.len())];
+    bytes[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+    let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
+    writer.set_position(PREFIX.len() as u64);
+    let written = serde_json::to_writer(&mut writer, &PreviewValue(args, cap));
+    let len = writer.position() as usize;
+    let line = if written.is_ok() || written.is_err_and(|error| error.is_io() && len == bytes.len()) {
+        let prefix = &bytes[..len];
+        match std::str::from_utf8(prefix) {
+            Ok(line) => line,
+            Err(error) => std::str::from_utf8(&prefix[..error.valid_up_to()]).unwrap_or_default(),
+        }
+    } else {
+        PREFIX
+    };
+    (select::truncate(line, width), line.chars().nth(width).is_some())
+}
+
 /// Materialize the full action when the open-details control is activated.
 fn detail_body(action: &AutomationAction) -> String {
     match action {
@@ -1044,6 +1094,25 @@ mod tests {
     use super::*;
     use format::tests::{NOW, automation};
     use opencode_util::rng::SplitMix64;
+
+    #[test]
+    fn code_args_preview_matches_full_compact_json_at_utf8_boundaries() {
+        let large = "🧭é日\r\n\u{0000}".repeat(2000);
+        let cases = [
+            serde_json::json!({"a": true, "b": ["some", null, 1.0]}),
+            serde_json::json!({"payload": large, "trailing": false}),
+            serde_json::json!({(large): ["nested", "unchanged"]}),
+        ];
+        for args in &cases {
+            let full = format!("args {}", serde_json::to_string(args).unwrap());
+            for width in [0, 1, 4, 5, 19, 20, 31, 32, 33, 67, 80, 130] {
+                assert_eq!(
+                    args_preview(args, width),
+                    (select::truncate(&full, width), full.chars().count() > width)
+                );
+            }
+        }
+    }
 
     #[test]
     fn detail_snapshot_shares_its_output_until_the_listing_changes() {

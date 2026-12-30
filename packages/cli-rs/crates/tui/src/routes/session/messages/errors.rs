@@ -18,6 +18,18 @@ pub fn message(error: &SessionStructuredError) -> String {
     serde_json::to_string_pretty(error).unwrap_or_else(|_| "unknown error".to_owned())
 }
 
+const ERROR_PREFIX: &str = "Error: ";
+
+fn prefixed_error(error: &SessionStructuredError) -> String {
+    if error.message.is_empty() {
+        return format!("{ERROR_PREFIX}{}", message(error));
+    }
+    let mut text = String::with_capacity(ERROR_PREFIX.len() + error.message.len());
+    text.push_str(ERROR_PREFIX);
+    text.push_str(&error.message);
+    text
+}
+
 pub struct ExecutionError {
     root: View,
     text: Text,
@@ -42,7 +54,7 @@ impl ExecutionError {
         if let SessionMessageInfo::Idle(idle) = message
             && let Some(error) = &idle.error
         {
-            self.text.set_text(format!("Error: {}", self::message(error)));
+            self.text.set_text(prefixed_error(error));
         }
     }
 }
@@ -101,7 +113,13 @@ impl StepError {
                 } else if let Some(limit) = limit_notice(cx, message, error) {
                     Notice::Limit(limit)
                 } else {
-                    Notice::Plain(format!("Error: {}", self::message(error)))
+                    if !error.message.is_empty()
+                        && matches!(self.rendered.borrow().as_ref(), Some(Notice::Plain(previous))
+                            if previous.strip_prefix(ERROR_PREFIX) == Some(error.message.as_str()))
+                    {
+                        return;
+                    }
+                    Notice::Plain(prefixed_error(error))
                 }
             }
             _ => Notice::None,
