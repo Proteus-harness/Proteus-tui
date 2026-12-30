@@ -130,6 +130,55 @@ async fn hydration_retains_concurrent_inbox_events() {
 }
 
 #[tokio::test(flavor = "local")]
+async fn discard_prompt_keeps_admission_order_and_typed_reply_validation() {
+    for malformed in [false, true] {
+        let response = Slot::<Reply>::default();
+        let admission = Slot::<Reply>::default();
+        let data = fixture(&response, Some(&admission));
+        let gate = Slot::<()>::default();
+        let wait = gate.wait();
+        let first = data.prompt_discard(Prompt {
+            input: SessionPromptInput {
+                session_id: session(),
+                id: Some(Some(SessionMessageID("msg_first".into()))),
+                text: "First".into(),
+                ..Default::default()
+            },
+            gate: Some(async move {
+                wait.await;
+                Ok(())
+            }.boxed()),
+            prepare: None,
+        });
+        let second = data.prompt_discard(SessionPromptInput {
+            session_id: session(),
+            id: Some(Some(SessionMessageID("msg_second".into()))),
+            text: "Second".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            data.read(|state| state.inputs(&session()).into_iter().map(str::to_owned).collect::<Vec<_>>()),
+            ["msg_first", "msg_second"]
+        );
+        let reply = if malformed {
+            json!({"data": { "id": "invalid" }})
+        } else {
+            json!({"data": {
+                "id": "msg_admitted", "sessionID": SESSION, "type": "user", "delivery": "steer",
+                "time": { "created": 1 }, "payload": { "text": "body", "files": [{
+                    "data": "a".repeat(1024 * 1024), "mime": "image/png", "source": { "type": "inline" }
+                }] },
+            }})
+        };
+        admission.resolve(ok(reply));
+        gate.resolve(());
+        assert_eq!(first.await.is_err(), malformed);
+        assert_eq!(second.await.is_err(), malformed);
+        assert_eq!(data.read(|state| state.pending(&session()).is_empty()), malformed);
+    }
+}
+
+#[tokio::test(flavor = "local")]
 async fn hydration_preserves_submission_order_across_optimistic_admissions() {
     let response = Slot::<Reply>::default();
     let admission = Slot::<Reply>::default();

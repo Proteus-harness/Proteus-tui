@@ -373,7 +373,7 @@ fn take_back(tui: &Tui, session: SessionID, message: Option<SessionMessageUser>)
     };
     let prompt = restored(
         &tui.app,
-        projected(&message.text, message.files.as_deref(), message.agents.as_deref(), message.skills.as_deref()),
+        projected_owned(message.text, message.files, message.agents, message.skills),
     );
     // A cancel or a committed revert releases the prompt's `media:` files, and a redo must not race their reads: the
     // bytes are read back before anything changes, and the prompt goes back at once when it does.
@@ -846,48 +846,130 @@ pub(crate) fn projected(
     agents: Option<&[PromptAgentAttachment]>,
     skills: Option<&[PromptSkillAttachment]>,
 ) -> Value {
-    let part = |fields: Vec<(&str, Option<Value>)>, mention: &Option<PromptMention>| {
-        let mut part = serde_json::Map::new();
-        for (key, value) in fields {
-            if let Some(value) = value {
-                part.insert(key.to_owned(), value);
+    projected_parts(
+        text.to_owned(),
+        files.unwrap_or_default().iter().map(project_file),
+        agents.unwrap_or_default().iter().map(project_agent),
+        skills.unwrap_or_default().iter().map(project_skill),
+    )
+}
+
+/// For a detached prompt, retire each input attachment immediately after its
+/// projection. The caller no longer needs its text or the old encoded bytes.
+pub(crate) fn projected_owned(
+    text: String,
+    files: Option<Vec<PromptFileAttachment>>,
+    agents: Option<Vec<PromptAgentAttachment>>,
+    skills: Option<Vec<PromptSkillAttachment>>,
+) -> Value {
+    projected_parts(
+        tight_owned_prompt_string(text),
+        files.unwrap_or_default().into_iter().map(project_file_owned),
+        agents.unwrap_or_default().into_iter().map(|agent| project_agent(&agent)),
+        skills.unwrap_or_default().into_iter().map(|skill| project_skill(&skill)),
+    )
+}
+
+fn project_part(fields: Vec<(&str, Option<Value>)>, mention: &Option<PromptMention>) -> Value {
+    let mut part = serde_json::Map::new();
+    for (key, value) in fields {
+        if let Some(value) = value {
+            part.insert(key.to_owned(), value);
+        }
+    }
+    if let Some(mention) = mention {
+        let mention = serde_json::json!({
+            "start": mention.start as u64, "end": mention.end as u64, "text": mention.text,
+        });
+        part.insert("mention".to_owned(), mention);
+    }
+    Value::Object(part)
+}
+
+fn project_file(file: &PromptFileAttachment) -> Value {
+    let uri = match &file.source {
+        PromptFileSource::Uri(source) => source.uri.clone(),
+        _ => attachment_uri(file),
+    };
+    // A `media:` ref keeps its type for [`read_back`].
+    let mime = media_hash(&uri).map(|_| Value::String(file.mime.clone()));
+    project_file_fields(uri, mime, file.name.clone(), file.description.clone(), &file.mention)
+}
+
+fn project_file_owned(file: PromptFileAttachment) -> Value {
+    let uri = match file.source {
+        PromptFileSource::Uri(source) => tight_owned_prompt_string(source.uri),
+        _ => {
+            let mut uri = file.data.0;
+            if media_hash(&uri).is_some() {
+                tight_owned_prompt_string(uri)
+            } else {
+                let header = format!("data:{};base64,", file.mime);
+                // Avoid retaining unusually overallocated input in the draft.
+                if uri.capacity().saturating_sub(uri.len().saturating_add(header.len())) > 64 * 1024 {
+                    format!("{header}{uri}")
+                } else {
+                    uri.reserve_exact(header.len());
+                    uri.insert_str(0, &header);
+                    uri
+                }
             }
         }
-        if let Some(mention) = mention {
-            let mention = serde_json::json!({
-                "start": mention.start as u64, "end": mention.end as u64, "text": mention.text,
-            });
-            part.insert("mention".to_owned(), mention);
-        }
-        Value::Object(part)
     };
-    let files = files.unwrap_or_default().iter().map(|file| {
-        let uri = match &file.source {
-            PromptFileSource::Uri(source) => source.uri.clone(),
-            _ => attachment_uri(file),
-        };
-        // A `media:` ref keeps its type for [`read_back`].
-        let mime = media_hash(&uri).map(|_| Value::String(file.mime.clone()));
-        let fields = vec![
+    let mime = media_hash(&uri).map(|_| Value::String(tight_owned_prompt_string(file.mime)));
+    project_file_fields(
+        uri,
+        mime,
+        file.name.map(tight_owned_prompt_string),
+        file.description.map(tight_owned_prompt_string),
+        &file.mention,
+    )
+}
+
+fn tight_owned_prompt_string(text: String) -> String {
+    if text.capacity().saturating_sub(text.len()) > 64 * 1024 {
+        text.as_str().to_owned()
+    } else {
+        text
+    }
+}
+
+fn project_file_fields(
+    uri: String,
+    mime: Option<Value>,
+    name: Option<String>,
+    description: Option<String>,
+    mention: &Option<PromptMention>,
+) -> Value {
+    project_part(
+        vec![
             ("uri", Some(Value::String(uri))),
             ("mime", mime),
-            ("name", file.name.clone().map(Value::String)),
-            ("description", file.description.clone().map(Value::String)),
-        ];
-        part(fields, &file.mention)
-    });
-    let agents = agents
-        .unwrap_or_default()
-        .iter()
-        .map(|agent| part(vec![("name", Some(Value::String(agent.name.clone())))], &agent.mention));
-    let skills = skills
-        .unwrap_or_default()
-        .iter()
-        .map(|skill| part(vec![("id", Some(Value::String(skill.id.0.clone())))], &skill.mention));
+            ("name", name.map(Value::String)),
+            ("description", description.map(Value::String)),
+        ],
+        mention,
+    )
+}
+
+fn project_agent(agent: &PromptAgentAttachment) -> Value {
+    project_part(vec![("name", Some(Value::String(agent.name.clone())))], &agent.mention)
+}
+
+fn project_skill(skill: &PromptSkillAttachment) -> Value {
+    project_part(vec![("id", Some(Value::String(skill.id.0.clone())))], &skill.mention)
+}
+
+fn projected_parts(
+    text: String,
+    files: impl Iterator<Item = Value>,
+    agents: impl Iterator<Item = Value>,
+    skills: impl Iterator<Item = Value>,
+) -> Value {
     // The projection owns its attachment URIs. Move the arrays into the draft
     // instead of reserializing and copying their inline bytes.
     let mut draft = serde_json::Map::with_capacity(5);
-    draft.insert("text".into(), Value::String(text.to_owned()));
+    draft.insert("text".into(), Value::String(text));
     draft.insert("files".into(), Value::Array(files.collect()));
     draft.insert("agents".into(), Value::Array(agents.collect()));
     draft.insert("skills".into(), Value::Array(skills.collect()));
@@ -1239,5 +1321,40 @@ mod media_read_tests {
             }
         }
         panic!("the released reads did not complete");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_prompt_projection_keeps_exact_values_and_moves_text() {
+    let text = "Review @note [Image 1] [Image 2]".to_owned();
+    let files: Vec<PromptFileAttachment> = serde_json::from_value(serde_json::json!([
+        {"data": "", "mime": "text/plain", "name": "note", "source": {"type": "uri", "uri": "file:///test/note"},
+         "mention": {"start": 7, "end": 12, "text": "@note"}},
+        {"data": "A".repeat(2 * 1024 * 1024), "mime": "image/png", "source": {"type": "inline"},
+         "description": "inline", "mention": {"start": 13, "end": 22, "text": "[Image 1]"}},
+        {"uri": format!("media:{}", "b".repeat(64)), "bytes": 20, "mime": "image/jpeg",
+         "source": {"type": "inline"}, "mention": {"start": 23, "end": 32, "text": "[Image 2]"}},
+    ])).unwrap();
+    let agents: Vec<PromptAgentAttachment> = serde_json::from_value(serde_json::json!([{"name": "build"}])).unwrap();
+    let skills: Vec<PromptSkillAttachment> = serde_json::from_value(serde_json::json!([{"id": "skl_1", "name": "rust", "text": "skill body"}])).unwrap();
+    let expected = projected(&text, Some(&files), Some(&agents), Some(&skills));
+    let address = text.as_ptr();
+    let actual = projected_owned(text, Some(files), Some(agents), Some(skills));
+    assert_eq!(actual.to_string(), expected.to_string());
+    assert_eq!(actual["text"].as_str().unwrap().as_ptr(), address);
+    assert_eq!(projected_owned(String::new(), None, None, None), projected("", None, None, None));
+    let mut text = String::with_capacity(1024 * 1024);
+    text.push_str("small");
+    let mut files: Vec<PromptFileAttachment> = serde_json::from_value(serde_json::json!([
+        {"data": "YQ==", "mime": "image/png", "source": {"type": "inline"}}
+    ])).unwrap();
+    files[0].data.0.reserve(1024 * 1024);
+    let expected = projected(&text, Some(&files), None, None);
+    let actual = projected_owned(text, Some(files), None, None);
+    assert_eq!(actual, expected);
+    for value in [&actual["text"], &actual["files"][0]["uri"]] {
+        let Value::String(value) = value else { panic!("expected a string") };
+        assert!(value.capacity().saturating_sub(value.len()) <= 64 * 1024);
     }
 }

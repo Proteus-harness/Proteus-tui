@@ -156,6 +156,41 @@ impl Loaded {
     }
 }
 
+/// Keep the first equal model list, without comparing the same immutable allocation twice.
+fn reuse_model_catalog<'a>(
+    mut held: impl Iterator<Item = &'a Arc<[ModelInfo]>>,
+    models: Arc<[ModelInfo]>,
+) -> Arc<[ModelInfo]> {
+    // A small catalog has no large repeated comparison to remove. Keep its original lookup.
+    if models.len() < 128 {
+        return held.cloned().find(|candidate| *candidate == models).unwrap_or(models);
+    }
+    let Some(first) = held.next() else { return models };
+    if first == &models {
+        return first.clone();
+    }
+    // Most directories share the first list. Remember a few failed, shared allocations without a heap table.
+    // Further distinct lists still use the original value comparison.
+    let mut mismatched = [Arc::as_ptr(first); 8];
+    let mut count = 1;
+    held.find(|candidate| {
+        let ptr = Arc::as_ptr(candidate);
+        if mismatched[..count].iter().any(|&known| std::ptr::eq(ptr, known)) {
+            return false;
+        }
+        if *candidate == &models {
+            return true;
+        }
+        if count < mismatched.len() && Arc::strong_count(candidate) > 1 {
+            mismatched[count] = ptr;
+            count += 1;
+        }
+        false
+    })
+    .cloned()
+    .unwrap_or(models)
+}
+
 impl State {
     /// The location new sessions and unqualified reads use. A read of the default location's
     /// info replaces it with the server's directory.
@@ -307,13 +342,10 @@ impl State {
         // Directories mostly list the same models, about 15 MB of them, and a reload mostly lists what it reloads: an
         // answer equal to a list a location holds keeps that one, and its own copy goes when the read ends.
         let loaded = match loaded {
-            Loaded::Model(models) => Loaded::Model(
-                self.locations
-                    .values()
-                    .filter_map(|data| data.model.clone())
-                    .find(|held| *held == models)
-                    .unwrap_or(models),
-            ),
+            Loaded::Model(models) => Loaded::Model(reuse_model_catalog(
+                self.locations.values().filter_map(|data| data.model.as_ref()),
+                models,
+            )),
             loaded => loaded,
         };
         if read.catalog.alias() && at != read.location {
@@ -425,4 +457,35 @@ fn located(event: &V2Event) -> Option<&LocationRef> {
         _ => return None,
     };
     location.as_ref()
+}
+
+#[cfg(test)]
+mod model_reuse_tests {
+    use super::*;
+
+    fn model(name: &str) -> Arc<[ModelInfo]> {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": "chat", "modelID": "chat", "providerID": "company", "name": name,
+            "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+            "variants": [], "time": { "released": 0 }, "cost": [], "status": "active", "enabled": true,
+            "limit": { "context": 8192, "output": 1024 },
+        }))
+        .unwrap();
+        vec![info; 128].into()
+    }
+
+    #[test]
+    fn aliased_mismatches_do_not_hide_the_first_equal_catalog() {
+        let a = model("old");
+        let b = model("other");
+        let first = model("new");
+        let second = model("new");
+        let incoming = model("new");
+        let held = [a.clone(), b.clone(), a, b, first.clone(), second];
+        assert!(Arc::ptr_eq(&reuse_model_catalog(held.iter(), incoming), &first));
+        let fresh = model("fresh");
+        assert!(Arc::ptr_eq(&reuse_model_catalog(held.iter(), fresh.clone()), &fresh));
+        assert!(Arc::ptr_eq(&reuse_model_catalog(std::iter::empty(), fresh.clone()), &fresh));
+        assert!(Arc::ptr_eq(&reuse_model_catalog([first.clone()].iter(), model("new")), &first));
+    }
 }

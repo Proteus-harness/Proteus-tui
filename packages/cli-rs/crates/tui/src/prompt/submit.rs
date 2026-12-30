@@ -95,7 +95,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         return false;
     };
     let session = prompt.session_info(tui);
-    let Some(selection) = crate::dialogs::model::prompt_selection(tui) else { return false };
+    let Some(selection) = crate::dialogs::model::prompt_selection_id(tui) else { return false };
     let Some(model) = selection.model.clone() else {
         warn(tui, "Модель не выбрана. Откройте /models или проверьте профиль Proteus.");
         return false;
@@ -114,27 +114,36 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     if prompt.wait_for_kept(&delivery) {
         return true;
     }
-    // Snapshot before starting the request so new typing survives and history records the sent content.
-    let entry = prompt.snapshot();
     // Files history or the stash kept as local paths go as the bytes read again, never as this machine's paths.
     let local = tui.startup.args.local;
     let server = super::media::prompt_server(tui.data.client().base_url());
     let origin = tui.rich_media().then_some(server.as_str());
     let kept = tui.state_dir().map(|state| super::media::prompt_media_directory(&state));
-    let (files, unreadable) = super::media::sendable_files(&entry, local, origin, kept.as_deref());
+    // These projections only read the attachment arrays. Keep the live
+    // draft until they are prepared, then let history and recovery own it.
+    let (files, unreadable, agents, skills) = {
+        let live = prompt.prompt.borrow();
+        let (files, unreadable) = super::media::sendable_files(&live, local, origin, kept.as_deref());
+        (files, unreadable, parts::agents(&live), parts::skills(&live))
+    };
     if !unreadable.is_empty() {
         let them = if unreadable.len() == 1 { "it" } else { "them" };
         let message = format!("Could not read {} again, so the prompt was sent without {them}", unreadable.join(", "));
         tui.toasts.show(ToastOptions::new(Variant::Warning, message));
     }
-    let (files, agents, skills) = (serde_json::from_value(files).ok(), parts::agents(&entry), parts::skills(&entry));
-    if !empty {
-        prompt.reset();
+    let files = serde_json::from_value(files).ok();
+    // A blank Enter does not reset the input. A real send already replaces
+    // the draft; transfer the exact outgoing snapshot rather than cloning it.
+    let entry = if empty {
+        prompt.snapshot()
+    } else {
+        let entry = prompt.reset_and_snapshot();
         let hook = prompt.on_submit.borrow().clone();
         if let Some(hook) = hook {
             hook(tui);
         }
-    }
+        entry
+    };
     // Check staging before moving the draft: ordinary first sends need no backup copy.
     if prompt.session.is_none()
         && let Some(name) = prompt.staging.pending_new()
@@ -155,7 +164,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         });
         return true;
     }
-    let agent = selection.agent.id.clone();
+    let agent = selection.agent.clone();
     let model = model.model_ref();
     // `--session` with an unknown ID names the first session created here (`takeNewSessionID`).
     let startup_id = prompt.session.is_none().then(|| tui.startup.take_new_session_id()).flatten();
@@ -187,7 +196,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         switch_agent: session.as_ref().is_some_and(|session| session.agent.as_ref() != Some(&agent)).then_some(agent),
         model,
     };
-    tui.local.track_commit(&target, &commit.model, &selection.agent.id.0);
+    tui.local.track_commit(&target, &commit.model, &selection.agent.0);
 
     if empty {
         // A blank Enter commits the selection, then steers the first queued prompt.
@@ -278,12 +287,12 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
             // Revert and send are sequential. Pass the original recovery snapshot along, never
             // re-read the editor or keep a second copy while the revert is pending.
             let send = move |tui: &Tui, failure: Failure| {
-                let task = tui.data.prompt(Prompt {
+                let task = tui.data.prompt_discard(Prompt {
                     input,
                     gate,
                     prepare: Some(Box::new(move || -> Gate { Box::pin(commit.run()) })),
                 });
-                tui.app.spawn(task, move |_, result| failure.check("Failed to send prompt", result.map(drop)));
+                tui.app.spawn(task, move |_, result| failure.check("Failed to send prompt", result));
             };
             // A staged revert is committed before the prompt is admitted: the committed event drops every
             // inbox row at or after the boundary, which would include the new prompt.

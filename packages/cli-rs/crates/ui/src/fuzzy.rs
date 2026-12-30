@@ -18,7 +18,7 @@ struct Search {
 struct Prepared {
     lower: Vec<u16>,
     bitflags: u32,
-    next: Vec<usize>,
+    next: Boundaries,
     /// Number of runs in `next`, before a word search inserts extra boundaries.
     beginnings: usize,
 }
@@ -341,10 +341,69 @@ fn prepare(target: &str) -> Prepared {
     prepare_folded(&folded)
 }
 
+// Large prompts are searched in the queued-prompts picker. Their boundary positions
+// need only four bytes while they fit in u32; keep ordinary names and the unbounded
+// wide fallback on the existing usize implementation.
+const COMPACT_MIN: usize = 128 * 1024;
+
+fn compact_positions(bytes: usize) -> bool {
+    bytes >= COMPACT_MIN && u32::try_from(bytes).is_ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Boundaries {
+    Wide(Box<[usize]>),
+    Compact(Box<[u32]>),
+}
+
+trait Boundary: Copy {
+    fn from_index(index: usize) -> Self;
+    fn index(self) -> usize;
+    fn store(next: Vec<Self>) -> Boundaries;
+}
+
+impl Boundary for usize {
+    fn from_index(index: usize) -> Self {
+        index
+    }
+    fn index(self) -> usize {
+        self
+    }
+    fn store(next: Vec<Self>) -> Boundaries {
+        Boundaries::Wide(next.into_boxed_slice())
+    }
+}
+
+impl Boundary for u32 {
+    fn from_index(index: usize) -> Self {
+        // Both ASCII and UTF-16 positions fit within the checked input byte length.
+        index as u32
+    }
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn store(next: Vec<Self>) -> Boundaries {
+        Boundaries::Compact(next.into_boxed_slice())
+    }
+}
+
 fn prepare_ascii(target: &str) -> Prepared {
+    if compact_positions(target.len()) {
+        prepare_ascii_compact(target)
+    } else {
+        prepare_ascii_with::<usize>(target)
+    }
+}
+
+#[inline(never)]
+fn prepare_ascii_compact(target: &str) -> Prepared {
+    prepare_ascii_with::<u32>(target)
+}
+
+fn prepare_ascii_with<B: Boundary>(target: &str) -> Prepared {
     let mut lower = Vec::with_capacity(target.len());
     let mut bitflags = 0;
-    let mut next = Beginnings::new(target.len());
+    let mut next = Beginnings::<B>::new(target.len());
     for (index, byte) in target.bytes().enumerate() {
         let code = u16::from(byte.to_ascii_lowercase());
         lower.push(code);
@@ -352,30 +411,43 @@ fn prepare_ascii(target: &str) -> Prepared {
         next.add(index, u16::from(byte));
     }
     let (next, beginnings) = next.finish(target.len());
-    Prepared { lower, bitflags, next, beginnings }
+    Prepared { lower, bitflags, next: B::store(next), beginnings }
 }
 
 fn prepare_folded(folded: &str) -> Prepared {
+    if compact_positions(folded.len()) {
+        prepare_folded_compact(folded)
+    } else {
+        prepare_folded_with::<usize>(folded)
+    }
+}
+
+#[inline(never)]
+fn prepare_folded_compact(folded: &str) -> Prepared {
+    prepare_folded_with::<u32>(folded)
+}
+
+fn prepare_folded_with<B: Boundary>(folded: &str) -> Prepared {
     let (lower, bitflags, _) = lower_info(folded);
-    let mut next = Beginnings::new(lower.len());
+    let mut next = Beginnings::<B>::new(lower.len());
     let mut len = 0;
     for (i, code) in folded.encode_utf16().enumerate() {
         next.add(i, code);
         len = i + 1;
     }
     let (next, beginnings) = next.finish(len);
-    Prepared { lower, bitflags, next, beginnings }
+    Prepared { lower, bitflags, next: B::store(next), beginnings }
 }
 
 /// Beginnings use UTF-16 positions before lowercasing. Each new boundary ends the previous run.
-struct Beginnings {
-    next: Vec<usize>,
+struct Beginnings<B> {
+    next: Vec<B>,
     runs: usize,
     was_upper: bool,
     was_alnum: bool,
 }
 
-impl Beginnings {
+impl<B: Boundary> Beginnings<B> {
     fn new(capacity: usize) -> Self {
         Self { next: Vec::with_capacity(capacity), runs: 0, was_upper: false, was_alnum: false }
     }
@@ -385,14 +457,14 @@ impl Beginnings {
         let alnum = upper || (97..=122).contains(&code) || (48..=57).contains(&code);
         if upper && !self.was_upper || !self.was_alnum || !alnum {
             self.runs += usize::from(index != 0);
-            self.next.resize(index, index);
+            self.next.resize(index, B::from_index(index));
         }
         self.was_upper = upper;
         self.was_alnum = alnum;
     }
 
-    fn finish(mut self, len: usize) -> (Vec<usize>, usize) {
-        self.next.resize(len, len);
+    fn finish(mut self, len: usize) -> (Vec<B>, usize) {
+        self.next.resize(len, B::from_index(len));
         (self.next, self.runs + usize::from(len != 0))
     }
 }
@@ -419,8 +491,8 @@ fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     (from..haystack.len().saturating_sub(needle.len() - 1)).find(|&i| haystack[i..].starts_with(needle))
 }
 
-fn next_beginning(original: &[usize], moved: &[usize], index: usize) -> usize {
-    let original = original[index];
+fn next_beginning<B: Boundary>(original: &[B], moved: &[usize], index: usize) -> usize {
+    let original = original[index].index();
     let extra = match moved {
         [] => None,
         [only] => (*only > index).then_some(*only),
@@ -429,8 +501,8 @@ fn next_beginning(original: &[usize], moved: &[usize], index: usize) -> usize {
     extra.map_or(original, |at| original.min(at))
 }
 
-fn move_beginning(original: &[usize], moved: &mut Vec<usize>, beginning: usize) {
-    if original[beginning - 1] != beginning
+fn move_beginning<B: Boundary>(original: &[B], moved: &mut Vec<usize>, beginning: usize) {
+    if original[beginning - 1].index() != beginning
         && let Err(at) = moved.binary_search(&beginning)
     {
         moved.insert(at, beginning);
@@ -439,9 +511,23 @@ fn move_beginning(original: &[usize], moved: &mut Vec<usize>, beginning: usize) 
 
 // `algorithm`: the score of one search against one target, or `None`. Leaves the match indexes in `matched.best`.
 fn single(search: &[u16], target: &Prepared, moved: &[usize], matched: &mut Match) -> Option<f64> {
+    match &target.next {
+        Boundaries::Wide(next) => single_with(search, target, next, moved, matched),
+        Boundaries::Compact(next) => single_with(search, target, next, moved, matched),
+    }
+}
+
+#[inline(never)]
+fn single_with<B: Boundary>(
+    search: &[u16],
+    target: &Prepared,
+    original: &[B],
+    moved: &[usize],
+    matched: &mut Match,
+) -> Option<f64> {
     let codes = &target.lower;
-    let next_len = target.next.len();
-    let next = |index| next_beginning(&target.next, moved, index);
+    let next_len = original.len();
+    let next = |index| next_beginning(original, moved, index);
     let search_len = search.len();
     let target_len = codes.len();
     if search_len == 0 || target_len == 0 {
@@ -584,7 +670,11 @@ fn algorithm(search: &Search, target: &Prepared, partial: &mut [f64], scratch: &
         any = true;
         let indexes = &matched.best;
         if i != count - 1 && indexes.windows(2).all(|pair| pair[1] - pair[0] == 1) {
-            move_beginning(&target.next, moved, indexes[indexes.len() - 1] + 1);
+            let boundary = indexes[indexes.len() - 1] + 1;
+            match &target.next {
+                Boundaries::Wide(next) => move_beginning(next, moved, boundary),
+                Boundaries::Compact(next) => move_beginning(next, moved, boundary),
+            }
         }
         score += result / count as f64;
         partial[i] = result / count as f64;
@@ -637,6 +727,7 @@ mod tests {
             assert_eq!(lower, previous.lower, "{text:?}");
             assert_eq!(bitflags, previous.bitflags, "{text:?}");
             assert_eq!(next, previous.next, "{text:?}");
+            let Boundaries::Wide(next) = next else { panic!("small ASCII test uses wide positions") };
             assert_eq!(
                 beginnings,
                 usize::from(!next.is_empty()) + next.windows(2).filter(|run| run[0] != run[1]).count()
@@ -653,9 +744,48 @@ mod tests {
     }
 
     #[test]
+    fn compact_boundaries_keep_exact_scores_and_positions() {
+        assert!(!compact_positions(COMPACT_MIN - 1));
+        assert!(compact_positions(COMPACT_MIN));
+        assert!(compact_positions(u32::MAX as usize));
+        if let Some(overflow) = (u32::MAX as usize).checked_add(1) {
+            assert!(!compact_positions(overflow));
+        }
+        for target in [
+            "alpha sentence a word repeatedly ".repeat(4096) + "needle red target",
+            "Café İßΣ русский 中文😀 ".repeat(8192) + "needle red target",
+            "Aq7_".repeat(40000) + "needle red target",
+        ] {
+            let folded = remove_accents(&target);
+            let wide = prepare_folded_with::<usize>(&folded);
+            let compact = prepare_folded_with::<u32>(&folded);
+            let (Boundaries::Wide(a), Boundaries::Compact(b)) = (&wide.next, &compact.next) else {
+                panic!("explicit position widths")
+            };
+            assert!(a.iter().copied().eq(b.iter().map(|&x| x as usize)));
+            assert_eq!(wide.lower, compact.lower);
+            assert_eq!(wide.bitflags, compact.bitflags);
+            assert_eq!(wide.beginnings, compact.beginnings);
+            for query in ["needle", "red target", "target red", "n", "aa", "café", "рус", "😀", "missing"] {
+                let search = prepare_search(query);
+                let mut ap = vec![NEG; search.spaces.len()];
+                let mut bp = ap.clone();
+                let (mut ascratch, mut bscratch) = (Scratch::default(), Scratch::default());
+                assert_eq!(
+                    algorithm(&search, &wide, &mut ap, &mut ascratch),
+                    algorithm(&search, &compact, &mut bp, &mut bscratch),
+                    "{query}"
+                );
+                assert_eq!(ap, bp);
+                assert_eq!(ascratch.matched.best, bscratch.matched.best);
+            }
+        }
+    }
+
+    #[test]
     fn moved_beginnings_split_runs_without_a_copy() {
         // Includes repeat starts, original boundaries and an earlier split after a later one.
-        let original = [5, 5, 5, 5, 5, 12, 12, 12, 12, 12, 12, 12];
+        let original: [usize; 12] = [5, 5, 5, 5, 5, 12, 12, 12, 12, 12, 12, 12];
         let mut dense = original;
         let mut moved = Vec::new();
         for beginning in [9, 3, 7, 9, 1, 4, 5, 12] {

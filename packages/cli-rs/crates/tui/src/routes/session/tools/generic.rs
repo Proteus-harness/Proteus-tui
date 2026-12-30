@@ -130,7 +130,7 @@ fn fallback(props: &Props<'_>) -> Inline {
     Inline {
         spinner: matches!(status, Status::Streaming | Status::Running),
         text,
-        ..Inline::new(props, icon, tool, true)
+        ..Inline::new_preview(props, icon, tool, true)
     }
 }
 
@@ -196,9 +196,6 @@ impl Generic {
             code_mode || long || props.error().is_some() || (!props.output_is(None) && !props.output_is(Some("")));
         inline.disclosure = inline.clickable.then_some(open);
         inline.error_click = true;
-        if let Some(error) = &mut inline.error {
-            error.truncate(error.floor_char_boundary(512));
-        }
         let key = cx.lookup.key(props.message).filter(|_| inline.clickable);
         let events = cx.events.clone();
         self.inline.on_click(move || {

@@ -180,6 +180,29 @@ impl Client {
             .map_err(|error| Error::MalformedResponse(error.to_string()))
     }
 
+    /// Send an owned prompt after its optimistic admission. The generated
+    /// call owns its JSON fields, so release the input before HTTP encoding
+    /// and waiting for the full typed reply. The regular borrowed endpoint
+    /// remains available for a caller that needs to reuse its input.
+    pub async fn session_prompt_owned(
+        &self,
+        input: crate::generated::SessionPromptInput,
+    ) -> Result<crate::generated::SessionPromptOutput, Error> {
+        // Preserve the existing several-inline request path. A single large
+        // inline URI can donate its required string before serializing the body.
+        let mut inline = input.files.as_deref().unwrap_or_default().iter().filter(|file| file.uri.starts_with("data:"));
+        let first = inline.next();
+        if inline.next().is_none() {
+            if first.is_some_and(|file| large_inline_uri(&file.uri)) {
+                return self.data(owned_inline_prompt_call(input)?).await;
+            }
+            return self.session_prompt(&input).await;
+        }
+        let call = Self::session_prompt_call(&input)?;
+        drop(input);
+        self.data(call).await
+    }
+
     pub(crate) async fn data<T: DeserializeOwned>(&self, call: Call) -> Result<T, Error> {
         #[derive(serde::Deserialize)]
         struct Data<T> {
@@ -197,7 +220,7 @@ impl Client {
         if !(200..300).contains(&response.status) {
             return Err(status_error(response).await);
         }
-        let bytes = response.bytes().await.map_err(Error::Transport)?;
+        let bytes = response.transient_bytes().await.map_err(Error::Transport)?;
         if bytes.is_empty() {
             return Ok(Value::Null);
         }
@@ -312,6 +335,38 @@ impl Call {
     }
 }
 
+// Keep the generated endpoint and every optional field/order it produces. Only
+// donate a required inline URI string, which serializes as a string even when empty.
+fn large_inline_uri(uri: &str) -> bool {
+    uri.len() >= 128 * 1024 && uri.starts_with("data:")
+}
+
+fn owned_inline_prompt_call(mut input: crate::generated::SessionPromptInput) -> Result<Call, Error> {
+    let Some((at, file)) =
+        input.files.iter_mut().flatten().enumerate().find(|(_, file)| large_inline_uri(&file.uri))
+    else {
+        return Client::session_prompt_call(&input);
+    };
+    let uri = std::mem::take(&mut file.uri);
+    let mut call = Client::session_prompt_call(&input);
+    if let Ok(built) = &mut call
+        && let Some(Body::Json(value)) = &mut built.body
+        && let Some(slot) =
+            value.get_mut("files").and_then(|files| files.get_mut(at)).and_then(|file| file.get_mut("uri"))
+        && slot.as_str() == Some("")
+    {
+        *slot = Value::String(uri);
+        return call;
+    }
+    // If a later generated builder changes the required field shape, fall
+    // back to the original builder with the original input restored.
+    drop(call);
+    if let Some(files) = &mut input.files {
+        files[at].uri = uri;
+    }
+    Client::session_prompt_call(&input)
+}
+
 /// A path parameter: `String(value)` encoded like `encodeURIComponent`.
 pub fn path_param<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     opencode_api_types::call::path_param(value).map_err(Error::Transport)
@@ -351,10 +406,15 @@ async fn response_error(response: Response, declared: &[u16]) -> Error {
 }
 
 async fn status_error(response: Response) -> Error {
-    const LIMIT: usize = 200;
     let json = is_content_type(&response, "application/json")
         || response.header("content-type").is_some_and(|value| value.contains("+json"));
     let status = response.status;
+    if !json {
+        return match non_json_status_body(response).await {
+            Ok(body) => Error::Status { status, body },
+            Err(error) => Error::Transport(error),
+        };
+    }
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(error) => return Error::Transport(error),
@@ -367,13 +427,142 @@ async fn status_error(response: Response) -> Error {
     if let Some(declared) = declared {
         return Error::Declared(Box::new(declared));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    Error::Status { status, body: status_body(&bytes) }
+}
+
+fn status_body(bytes: &[u8]) -> String {
+    const LIMIT: usize = 200;
+    let text = String::from_utf8_lossy(bytes);
     let text = text.trim();
-    let body = match text.char_indices().nth(LIMIT) {
+    match text.char_indices().nth(LIMIT) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
-    };
-    Error::Status { status, body }
+    }
+}
+
+
+/// Keep the original small-body path. Large non-JSON bodies only need their trimmed preview;
+/// still drain the source, including any transport error after the visible prefix.
+async fn non_json_status_body(mut response: Response) -> Result<String, String> {
+    use futures_util::StreamExt;
+    let mut bytes = Vec::new();
+    let mut preview = None;
+    while let Some(chunk) = response.body.next().await {
+        let chunk = chunk?;
+        if let Some(preview) = &mut preview {
+            StatusPreview::feed(preview, &chunk);
+        } else if chunk.len() > (64 * 1024usize).saturating_sub(bytes.len()) {
+            let mut next = StatusPreview::default();
+            next.feed(&bytes);
+            bytes = Vec::new();
+            next.feed(&chunk);
+            preview = Some(next);
+        } else {
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Ok(preview.map_or_else(|| status_body(&bytes), StatusPreview::finish))
+}
+
+#[derive(Default)]
+struct StatusPreview {
+    prefix: String,
+    chars: usize,
+    visible: usize,
+    long: bool,
+    pending: [u8; 3],
+    pending_len: usize,
+}
+
+impl StatusPreview {
+    fn feed(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(4096) {
+            if self.long {
+                return;
+            }
+            if self.pending_len == 0 {
+                self.decode(chunk);
+            } else {
+                // UTF-8 can have at most three unfinished bytes at a chunk end.
+                let mut block = [0; 4099];
+                let len = self.pending_len + chunk.len();
+                block[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+                block[self.pending_len..len].copy_from_slice(chunk);
+                self.pending_len = 0;
+                self.decode(&block[..len]);
+            }
+        }
+    }
+
+    fn decode(&mut self, mut rest: &[u8]) {
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.text(text);
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    self.text(std::str::from_utf8(&rest[..valid]).expect("valid UTF-8 prefix"));
+                    if self.long {
+                        return;
+                    }
+                    rest = &rest[valid..];
+                    if let Some(len) = error.error_len() {
+                        self.text("�");
+                        rest = &rest[len..];
+                    } else {
+                        self.pending_len = rest.len();
+                        self.pending[..rest.len()].copy_from_slice(rest);
+                        break;
+                    }
+                }
+            }
+            if self.long {
+                return;
+            }
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        // Long ASCII whitespace needs no scalar decoding before the first
+        // visible character or after the 200-character prefix is complete.
+        if (self.chars == 0 || self.chars == 200)
+            && text.len() >= 64
+            && text.as_bytes().chunks(64).all(|chunk| {
+                chunk.iter().fold(true, |plain, &byte| plain & (byte == b' ' || (b'\t'..=b'\r').contains(&byte)))
+            })
+        {
+            return;
+        }
+        for ch in text.chars() {
+            if self.chars == 0 && ch.is_whitespace() {
+                continue;
+            }
+            if self.chars < 200 {
+                self.chars += 1;
+                self.prefix.push(ch);
+                if !ch.is_whitespace() {
+                    self.visible = self.prefix.len();
+                }
+            } else if !ch.is_whitespace() {
+                self.long = true;
+                return;
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if !self.long && self.pending_len != 0 {
+            self.text("�");
+        }
+        if self.long {
+            self.prefix.push('…');
+        } else {
+            self.prefix.truncate(self.visible);
+        }
+        self.prefix
+    }
 }
 
 /// The body of a JSON response: checks the content type and rejects an empty body, as `json` does in
@@ -435,4 +624,45 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn owned_inline_prompt_preserves_generated_request_bytes_and_fields() {
+        use crate::generated::{PromptInputFileAttachment, PromptFileSource, SessionID, SessionPromptInput};
+        let client = Client::new("http://127.0.0.1:4096/base").unwrap();
+        let uri = format!("data:image/png;base64,{}", "a".repeat(131_072));
+        for files in [
+            None,
+            Some(vec![]),
+            Some(vec![PromptInputFileAttachment { uri: uri.clone(), ..Default::default() }]),
+            Some(vec![
+                PromptInputFileAttachment { uri: "file:///a".into(), ..Default::default() },
+                PromptInputFileAttachment {
+                    uri: uri.clone(),
+                    source: Some(PromptFileSource::Unknown(serde_json::json!({"type":"future","value":42}))),
+                    name: Some("é\n".into()),
+                    ..Default::default()
+                },
+                PromptInputFileAttachment { uri: uri.clone(), description: Some("🧭".into()), ..Default::default() },
+            ]),
+        ] {
+            let input = SessionPromptInput {
+                session_id: SessionID("ses_é".into()),
+                id: Some(None),
+                text: "text\n\"🧭".into(),
+                files,
+                resume: Some(Some(false)),
+                ..Default::default()
+            };
+            let old = Client::session_prompt_call(&input).unwrap();
+            let new = owned_inline_prompt_call(input).unwrap();
+            assert_eq!(old.success_status, new.success_status);
+            assert_eq!(old.declared_statuses, new.declared_statuses);
+            let old = client.prepare(old).unwrap();
+            let new = client.prepare(new).unwrap();
+            assert_eq!(old.method, new.method);
+            assert_eq!(old.url, new.url);
+            assert_eq!(old.headers, new.headers);
+            assert_eq!(old.body, new.body);
+        }
+    }
+
 }

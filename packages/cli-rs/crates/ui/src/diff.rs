@@ -314,7 +314,7 @@ pub struct AddedChunk {
 /// `splitAddedPatch`: a patch that only adds one whole file, in chunks of `size` lines, each with the file headers
 /// and its own `@@` line. `None` for any other patch.
 pub fn split_added(patch: &str, size: usize) -> Option<Vec<AddedChunk>> {
-    let file = added_file(patch, 0)?;
+    let file = added_file(patch, 0, Some(size))?;
     let prefix_end = file.prefix_end;
     Some(
         file.ranges(size)
@@ -325,28 +325,28 @@ pub fn split_added(patch: &str, size: usize) -> Option<Vec<AddedChunk>> {
 
 /// Whether [`Chunked::new`] takes `patch`: it adds one whole file of more than 3,000 lines.
 pub fn chunks(patch: &str) -> bool {
-    chunked_file(patch).is_some()
+    added_file(patch, CHUNKED_MIN_LINES + 1, None).is_some()
 }
 
-fn chunked_file(patch: &str) -> Option<AddedFile<'_>> {
-    added_file(patch, CHUNKED_MIN_LINES + 1)
+fn chunked_file(patch: &str) -> Option<AddedFile> {
+    added_file(patch, CHUNKED_MIN_LINES + 1, Some(CHUNK_LINES))
 }
 
 /// The lines of the file `patch` adds, when [`split_added`] takes it, counted without splitting it; `None` for any
 /// other patch.
 pub fn added_lines(patch: &str) -> Option<usize> {
-    Some(added_file(patch, 0)?.lines)
+    Some(added_file(patch, 0, None)?.lines)
 }
 
-struct AddedFile<'a> {
-    patch: &'a str,
+struct AddedFile {
     prefix_end: usize,
     body: Range<usize>,
     lines: usize,
+    cuts: Vec<usize>,
 }
 
 /// Validate the whole addition before allocating chunks or replacing a visible diff.
-fn added_file(patch: &str, minimum_lines: usize) -> Option<AddedFile<'_>> {
+fn added_file(patch: &str, minimum_lines: usize, chunk_size: Option<usize>) -> Option<AddedFile> {
     let (start, tag) = patch.match_indices("@@ -0,0 +1,").find(|&(i, _)| i == 0 || patch.as_bytes()[i - 1] == b'\n')?;
     let (header, body) = patch[start + tag.len()..].split_once('\n')?;
     let lines = header.split_once(" @@")?.0.parse().ok()?;
@@ -355,17 +355,36 @@ fn added_file(patch: &str, minimum_lines: usize) -> Option<AddedFile<'_>> {
         return None;
     }
     let body = body.strip_suffix('\n').unwrap_or(body);
+    let body_start = start + tag.len() + header.len() + 1;
     let mut rows = body.split('\n');
-    for _ in 0..lines {
-        rows.next()?.strip_prefix('+')?;
+    let mut cuts = Vec::new();
+    if let Some(size) = chunk_size.filter(|&size| size != 0) {
+        // Validate and record each chunk boundary in one visit to the body.
+        // No widgets or patch copies are created until validation succeeds.
+        let mut offset = body_start;
+        let mut until_cut = size;
+        for index in 0..lines {
+            let row = rows.next()?;
+            row.strip_prefix('+')?;
+            offset += row.len();
+            until_cut -= 1;
+            if until_cut == 0 && index + 1 < lines {
+                cuts.push(offset);
+                until_cut = size;
+            }
+            offset += 1;
+        }
+    } else {
+        for _ in 0..lines {
+            rows.next()?.strip_prefix('+')?;
+        }
     }
     if let Some(last) = rows.next()
         && (!last.starts_with("\\ No newline at end of file") || rows.next().is_some())
     {
         return None;
     }
-    let body_start = start + tag.len() + header.len() + 1;
-    Some(AddedFile { patch, prefix_end: start, body: body_start..body_start + body.len(), lines })
+    Some(AddedFile { prefix_end: start, body: body_start..body_start + body.len(), lines, cuts })
 }
 
 struct AddedRange {
@@ -374,10 +393,10 @@ struct AddedRange {
     rows: usize,
 }
 
-impl<'a> AddedFile<'a> {
-    fn ranges(self, size: usize) -> impl Iterator<Item = AddedRange> + 'a {
-        let Self { patch, body, lines, .. } = self;
-        let mut cuts = patch[body.clone()].match_indices('\n');
+impl AddedFile {
+    fn ranges(self, size: usize) -> impl Iterator<Item = AddedRange> {
+        let Self { body, lines, cuts, .. } = self;
+        let mut cuts = cuts.into_iter();
         let mut start = body.start;
         (0..lines).step_by(size).map(move |first| {
             let rows = size.min(lines - first);
@@ -385,7 +404,7 @@ impl<'a> AddedFile<'a> {
             let end = if first + rows == lines {
                 body.end
             } else {
-                body.start + cuts.nth(rows - 1).expect("validated rows").0
+                cuts.next().expect("validated chunk boundary")
             };
             let range = AddedRange { body: start..end, first: first + 1, rows };
             start = end + 1;
@@ -417,7 +436,7 @@ struct ChunkContent {
 }
 
 impl ChunkContent {
-    fn attach(root: &View, app: &App, file: AddedFile<'_>, patch: Rc<str>) -> Self {
+    fn attach(root: &View, app: &App, file: AddedFile, patch: Rc<str>) -> Self {
         let prefix_end = file.prefix_end;
         let slots = file
             .ranges(CHUNK_LINES)
@@ -476,7 +495,7 @@ impl Chunked {
         app: &App,
         theme: &Theme,
         syntax: &Arc<SyntaxTheme>,
-        file: AddedFile<'_>,
+        file: AddedFile,
         patch: Rc<str>,
         filetype: Option<&str>,
         gutter_padding: u32,
@@ -520,7 +539,7 @@ impl Chunked {
         true
     }
 
-    fn replace(&self, file: AddedFile<'_>, patch: Rc<str>) {
+    fn replace(&self, file: AddedFile, patch: Rc<str>) {
         crate::grammars::register();
         self.gutter.set(chunk_gutter(self.gutter_padding, file.lines));
         self.root.clear();
@@ -724,6 +743,25 @@ mod tests {
         assert!(!chunks(&truncated));
         assert!(added_lines(&truncated).is_none());
         assert!(split_added(&truncated, 128).is_none());
+    }
+
+    #[test]
+    fn chunk_boundaries_are_recorded_only_for_planned_valid_additions() {
+        let rows = 3001;
+        let patch = format!("@@ -0,0 +1,{rows} @@\n{}", "+界🧭\r\n".repeat(rows));
+        assert!(added_file(&patch, 0, None).unwrap().cuts.is_empty());
+        for size in [1, 2, 127, 128, 129, rows + 1] {
+            let file = added_file(&patch, 0, Some(size)).unwrap();
+            assert_eq!(file.cuts.len(), (rows - 1) / size);
+            let source = &patch[file.body.clone()];
+            let expected: Vec<_> = source.split('\n').collect();
+            for range in file.ranges(size) {
+                let first = range.first - 1;
+                assert_eq!(&patch[range.body], expected[first..first + range.rows].join("\n"));
+            }
+        }
+        let truncated = format!("@@ -0,0 +1,{rows} @@\n{}", "+界\n".repeat(rows - 1));
+        assert!(added_file(&truncated, 0, Some(128)).is_none());
     }
 
     #[test]

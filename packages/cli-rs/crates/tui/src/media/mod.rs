@@ -153,6 +153,11 @@ impl Media {
         }));
     }
 
+    /// The transcript owns its scroll registration; weak handles keep an Rc allocation until removed.
+    pub(crate) fn forget_scroll(&self, id: u32) {
+        self.scrolls.borrow_mut().retain(|(key, _)| *key != id);
+    }
+
     /// The protocol images draw with (`resolveImageRenderProtocol("auto", …)`).
     pub fn protocol(tui: &Tui) -> ImageProtocol {
         let Ok(capabilities) = tui.app.session().capabilities() else { return ImageProtocol::Blocks };
@@ -479,4 +484,37 @@ pub fn rich_media(info: &Info, channel: &str, overrides: Option<&str>) -> bool {
 pub fn transcript_media(info: &Info, rich_media: bool) -> bool {
     let preview = info.session.as_ref().and_then(|session| session.image_preview);
     if rich_media { preview != Some(false) } else { preview == Some(true) }
+}
+
+
+#[cfg(test)]
+mod scroll_registration_tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_one_transcript_does_not_forget_another_live_scroll() {
+        let app = opentui::testing::TestApp::new(40, 8);
+        // The media constructor prunes its cache asynchronously. Give this test a unique,
+        // nonexistent directory so it never inspects a working profile or other files.
+        let directory = std::env::temp_dir().join(format!("opencode-scroll-test-{}", opencode_local::id::v4()));
+        let media = Media::new(directory);
+        let one = ScrollBox::new(app.app());
+        let two = ScrollBox::new(app.app());
+        app.root().add(&one);
+        app.root().add(&two);
+        media.scrolls.borrow_mut().extend([(one.id(), one.downgrade()), (two.id(), two.downgrade())]);
+        let id = one.id();
+        one.detach();
+        media.forget_scroll(id);
+        drop(one);
+        assert_eq!(media.scrolls.borrow().len(), 1);
+        assert_eq!(media.scrolls.borrow()[0].1.upgrade().unwrap().id(), two.id());
+        media.forget_scroll(id);
+        assert_eq!(media.scrolls.borrow().len(), 1);
+        let id = two.id();
+        two.detach();
+        media.forget_scroll(id);
+        drop(two);
+        assert!(media.scrolls.borrow().is_empty());
+    }
 }

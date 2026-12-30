@@ -107,11 +107,48 @@ impl Decoder {
         }
         let mut line = std::mem::take(&mut self.line);
         line.extend_from_slice(tail);
-        self.decode_line(&line, units, payloads);
+        // The usual small fragmented line keeps its scratch buffer.
         if line.capacity() <= REUSABLE_LINE_BYTES {
+            self.decode_line(&line, units, payloads);
             line.clear();
             self.line = line;
+            return;
         }
+        // A large first data line is an owned buffer that the ordinary path would drop.
+        if line.len() >= 1024 * 1024 && !self.has_data {
+            line = match self.take_large_data_line(line, units) {
+                Ok(()) => return,
+                Err(line) => line,
+            };
+        }
+        self.decode_line(&line, units, payloads);
+    }
+
+    /// Move the fragmented first data line into its event instead of allocating a second full payload.
+    #[inline(never)]
+    fn take_large_data_line(&mut self, line: Vec<u8>, units: usize) -> Result<(), Vec<u8>> {
+        let bytes = if self.started { &line[..] } else { line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line) };
+        let Some(value) = bytes.strip_prefix(b"data:") else { return Err(line) };
+        let start = line.len() - value.len();
+        self.started = true;
+        self.block_bytes += line.len() + 1;
+        self.block_units += units + 1;
+        self.has_data = true;
+        // The prefix is complete UTF-8 (ASCII, possibly preceded by a BOM); decoding the owned line
+        // is the same lossy decode as decoding its value alone.
+        let mut text = String::from_utf8_lossy_owned(line);
+        let trimmed = text[start..].trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+        let end = text.len() - trimmed.len();
+        // Do not retain a mostly-trimmed or unusually overallocated large buffer.
+        // Modest capacity slack stays with this event until decoding. Shrinking it here can
+        // allocate another full payload just as the copy-based path would.
+        if trimmed.len() < REUSABLE_LINE_BYTES || text.capacity() > trimmed.len().saturating_mul(2) {
+            self.data = trimmed.to_owned();
+        } else {
+            text.drain(..end);
+            self.data = text;
+        }
+        Ok(())
     }
 
     /// Decodes a complete line: an empty one ends the block, a `data:` line adds to it.
@@ -283,6 +320,36 @@ mod tests {
         assert_eq!(payloads.into_iter().collect::<Vec<_>>(), ["next event", "final"]);
         assert_eq!(decoder.line.capacity(), reused, "ordinary fragmented lines still reuse scratch");
         assert!(retained <= 64 * 1024, "an idle decoder retained {retained} bytes after emitting its event");
+    }
+
+    #[test]
+    fn fragmented_large_data_line_matches_complete_line_and_preserves_followups() {
+        let cases = [
+            [b"data: ".as_slice(), &[b'x'].repeat(2 * 1024 * 1024)].concat(),
+            ["\u{feff}data: \t\u{feff}\u{2003}\u{85}".as_bytes(), &"🧭é".repeat(300_000).into_bytes()].concat(),
+            [b"data: ".as_slice(), &[0xff, 0xe2, 0x98, b'x'].repeat(300_000)].concat(),
+            [b"data: ".as_slice(), &[b' '].repeat(2 * 1024 * 1024), b"small"].concat(),
+            [b": keepalive ".as_slice(), &[b'x'].repeat(2 * 1024 * 1024)].concat(),
+        ];
+        for line in cases {
+            let wire = [line.as_slice(), b"\r\ndata: next\r\n\r\ndata: final\n\n"].concat();
+            let mut complete = Decoder::new();
+            let mut expected = VecDeque::new();
+            complete.push(&wire, &mut expected).unwrap();
+            complete.finish(&mut expected);
+            for step in [7, 4093, 16 * 1024, 64 * 1024] {
+                let mut decoder = Decoder::new();
+                let mut actual = VecDeque::new();
+                for part in wire.chunks(step) {
+                    decoder.push(part, &mut actual).unwrap();
+                }
+                decoder.finish(&mut actual);
+                assert_eq!(actual, expected);
+                assert_eq!(decoder.block_bytes, complete.block_bytes);
+                assert_eq!(decoder.block_units, complete.block_units);
+                assert!(decoder.line.capacity() <= REUSABLE_LINE_BYTES);
+            }
+        }
     }
 
     #[test]

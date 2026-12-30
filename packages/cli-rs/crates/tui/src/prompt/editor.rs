@@ -16,8 +16,9 @@ use opencode_store::location::Location;
 use opencode_ui::motion::{ScannerOptions, ScannerStyle, Spinner, SpinnerColor, scanner_colors, scanner_frames};
 use opentui::input::Keymap;
 use std::cell::OnceCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::autocomplete::{self, Autocomplete, parts};
 use super::draft::{Draft, Drafts};
@@ -104,12 +105,58 @@ pub struct Shared {
 
 type Interrupt = futures_util::future::Shared<BoxFuture<'static, ()>>;
 
+/// Startup loads both journals on their independent workers. Only the worker
+/// that finishes second prunes shared media. Standalone loads still prune;
+/// if a startup worker cannot finish, leave this best-effort cleanup to the
+/// next launch rather than pruning against an incomplete load.
+#[derive(Clone, Default)]
+pub(super) struct StartupPrune(Option<Arc<AtomicBool>>);
+
+impl StartupPrune {
+    fn paired() -> Self {
+        Self(Some(Arc::new(AtomicBool::new(false))))
+    }
+
+    pub(super) fn loaded(&self, state: &Path) {
+        if self.second() {
+            super::media::prune_prompt_media(state, std::time::SystemTime::now());
+        }
+    }
+
+    fn second(&self) -> bool {
+        self.0.as_ref().is_none_or(|other| other.swap(true, Ordering::AcqRel))
+    }
+}
+
+#[cfg(test)]
+mod startup_prune_tests {
+    use super::*;
+
+    #[test]
+    fn the_second_startup_worker_alone_prunes_and_standalone_still_prunes() {
+        assert!(StartupPrune::default().second());
+        for _ in 0..32 {
+            let first = StartupPrune::paired();
+            let second = first.clone();
+            let (a, b) = std::thread::scope(|scope| {
+                let a = scope.spawn(move || first.second());
+                let b = scope.spawn(move || second.second());
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_ne!(a, b);
+        }
+        let incomplete = StartupPrune::paired();
+        assert!(!incomplete.second());
+    }
+}
+
 impl Shared {
     pub fn new(app: &App, state: Option<PathBuf>) -> Self {
+        let prune = StartupPrune::paired();
         Self {
-            history: History::load(app, state.clone()),
+            history: History::load_with_prune(app, state.clone(), prune.clone()),
             drafts: Drafts::default(),
-            stash: super::stash::Stash::load(app, state),
+            stash: super::stash::Stash::load_with_prune(app, state, prune),
             current: RefCell::new(Weak::new()),
             complete: autocomplete::Shared::default(),
             editor: editor_context::Context::default(),
@@ -214,17 +261,18 @@ fn wait_and_take_back(tui: &Tui, session: SessionID) {
             let Some(message) = unanswered_prompt(&newest) else {
                 return;
             };
-            let prompt = crate::routes::session::actions::restored(
-                &tui.app,
-                crate::routes::session::actions::projected(
-                    &message.text,
-                    message.files.as_deref(),
-                    message.agents.as_deref(),
-                    message.skills.as_deref(),
-                ),
+            let id = message.id.clone();
+            let prompt = crate::routes::session::actions::projected(
+                &message.text,
+                message.files.as_deref(),
+                message.agents.as_deref(),
+                message.skills.as_deref(),
             );
+            // The projected draft owns the required fields; the fetched page is no longer needed.
+            drop(newest);
+            let prompt = crate::routes::session::actions::restored(&tui.app, prompt);
             // The commit releases the prompt's `media:` files, so their bytes are read back first.
-            let (session, id) = (target.clone(), message.id);
+            let session = target.clone();
             crate::routes::session::actions::read_back(&tui, prompt, true, move |tui, prompt| {
                 commit_take_back(tui, session, id, prompt);
             });
@@ -276,7 +324,7 @@ fn interrupt_error(tui: &Tui, error: &opencode_api::error::Error) {
 
 /// The latest user prompt, unless the model has already answered it with text or a tool call, or a shell command,
 /// compaction, or synthetic prompt has run since.
-fn unanswered_prompt(messages: &[SessionMessageInfo]) -> Option<SessionMessageUser> {
+fn unanswered_prompt(messages: &[SessionMessageInfo]) -> Option<&SessionMessageUser> {
     let index = messages.iter().rposition(|message| matches!(message, SessionMessageInfo::User(_)))?;
     let SessionMessageInfo::User(message) = &messages[index] else { return None };
     // A shell command, a compaction and a synthetic prompt each start a run of their own, so the one just stopped
@@ -290,7 +338,7 @@ fn unanswered_prompt(messages: &[SessionMessageInfo]) -> Option<SessionMessageUs
         }),
         _ => false,
     });
-    (!answered).then(|| message.clone())
+    (!answered).then_some(message)
 }
 
 pub struct Prompt {
@@ -746,6 +794,18 @@ impl Inner {
     }
 
     pub(crate) fn reset(&self) {
+        self.reset_with(|prompt| *prompt = empty_prompt());
+    }
+
+    /// Submission has already projected its wire fields and passed the
+    /// validation gates. Preserve the old draft for history/recovery at the
+    /// same point reset normally drops it.
+    pub(super) fn reset_and_snapshot(&self) -> Value {
+        let text = self.textarea.text();
+        self.reset_with(|prompt| self.draft_with_text(std::mem::replace(prompt, empty_prompt()), text))
+    }
+
+    fn reset_with<T>(&self, replace: impl FnOnce(&mut Value) -> T) -> T {
         if let (Some(tui), Some(session)) = (self.tui.upgrade(), &self.session) {
             tui.prompt.drafts.forget(session);
         }
@@ -755,12 +815,13 @@ impl Inner {
             self.refresh(&tui);
         }
         self.history.reset();
-        *self.prompt.borrow_mut() = empty_prompt();
+        let result = replace(&mut self.prompt.borrow_mut());
         self.retire_draft_work();
         self.kept.take();
         self.parts.clear();
         self.textarea.set_text("");
         self.parts_changed();
+        result
     }
 
     pub(crate) fn parts_changed(&self) {
@@ -931,9 +992,9 @@ impl Inner {
     pub(crate) fn refresh(&self, tui: &Tui) {
         let theme = tui.page();
         let catalog = self.catalog.borrow().clone();
-        let selection = catalog.as_ref().and_then(|_| crate::dialogs::model::prompt_selection(tui));
+        let selection = catalog.as_ref().and_then(|_| crate::dialogs::model::prompt_selection_id(tui));
         let agent_color =
-            selection.as_ref().and_then(|selection| catalog.as_ref()?.color(&theme, selection.agent.id.as_str()));
+            selection.as_ref().and_then(|selection| catalog.as_ref()?.color(&theme, selection.agent.as_str()));
         let mode = self.mode.get();
         let highlight = match mode {
             // The new designs' interactive color matches the first agent's, so shell takes the second categorical
@@ -948,7 +1009,7 @@ impl Inner {
             (Some(catalog), Some(selection)) => {
                 let (model, provider, variant) = catalog.model_display(selection.model.as_ref());
                 Display {
-                    agent: Some(opencode_ui::tool_info::titlecase(selection.agent.id.as_str())),
+                    agent: Some(opencode_ui::tool_info::titlecase(selection.agent.as_str())),
                     auto: tui.config().permissions == Permissions::Autoaccept,
                     model,
                     provider,
@@ -1230,6 +1291,12 @@ fn insert_skill(prompt: Weak<Inner>) -> crate::dialogs::skill::OnSelect {
     Rc::new(bind!(prompt, |prompt, _, id| parts::insert_skill(&prompt, &id.0)))
 }
 
+/// A keymap condition runs for unrelated keys too. Read only the editor's byte count,
+/// falling back to its text if the native metadata query fails.
+pub(crate) fn has_text(textarea: &Textarea) -> bool {
+    textarea.buffer().info().map_or_else(|_| !textarea.text().is_empty(), |info| info.byte_count != 0)
+}
+
 fn install_layers(tui: &Tui, inner: &Rc<Inner>) {
     let target = inner.textarea.id();
     let when = |check: fn(&Inner, &Tui) -> bool| {
@@ -1341,7 +1408,7 @@ fn install_layers(tui: &Tui, inner: &Rc<Inner>) {
         ]),
         KeymapLayer::default().target(target).bindings(["prompt.paste"]),
         KeymapLayer::default()
-            .enabled(when(|prompt, _| !prompt.textarea.text().is_empty()))
+            .enabled(when(|prompt, _| has_text(&prompt.textarea)))
             .target(target)
             .bindings(["prompt.clear"]),
         // History moves the cursor first, then steps (`prompt.history.*`).
@@ -1436,9 +1503,25 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_prompt_borrows_the_fetched_user_attachment() {
+        let encoded = "A".repeat(4 * 1024 * 1024);
+        let messages = [
+            message(json!({
+                "type": "user", "id": "msg_attachment", "text": "attached", "time": { "created": 1 },
+                "files": [{ "data": encoded.as_str(), "mime": "image/png", "source": { "type": "inline" } }],
+            })),
+            assistant("msg_thinking", json!([{ "type": "reasoning", "text": "thinking" }])),
+        ];
+        let SessionMessageInfo::User(user) = &messages[0] else { panic!("expected user") };
+        let selected = unanswered_prompt(&messages).unwrap();
+        assert!(std::ptr::eq(selected, user));
+        assert_eq!(selected.files.as_ref().unwrap()[0].data.0, encoded);
+    }
+
+    #[test]
     fn unanswered_prompt_matches_typescript_rules() {
         assert_eq!(unanswered_prompt(&[]), None);
-        assert_eq!(unanswered_prompt(&[user("msg_1", "hello")]).map(|m| m.id.0), Some("msg_1".into()));
+        assert_eq!(unanswered_prompt(&[user("msg_1", "hello")]).map(|m| m.id.0.as_str()), Some("msg_1"));
         // Reasoning and blank text do not count as an answer.
         let reasoning_only = [
             user("msg_1", "hello"),
@@ -1447,7 +1530,7 @@ mod tests {
                 json!([{ "type": "reasoning", "text": "thinking" }, { "type": "text", "text": " \n " }]),
             ),
         ];
-        assert_eq!(unanswered_prompt(&reasoning_only).map(|m| m.id.0), Some("msg_1".into()));
+        assert_eq!(unanswered_prompt(&reasoning_only).map(|m| m.id.0.as_str()), Some("msg_1"));
         // Non-empty text or a tool call counts as an answer.
         let answered_text = [user("msg_1", "hello"), assistant("msg_2", json!([{ "type": "text", "text": "hi" }]))];
         assert_eq!(unanswered_prompt(&answered_text), None);
@@ -1491,6 +1574,6 @@ mod tests {
             user("msg_3", "second"),
             assistant("msg_4", json!([])),
         ];
-        assert_eq!(unanswered_prompt(&second_turn).map(|m| m.id.0), Some("msg_3".into()));
+        assert_eq!(unanswered_prompt(&second_turn).map(|m| m.id.0.as_str()), Some("msg_3"));
     }
 }

@@ -387,6 +387,32 @@ impl MarkdownParser {
         renderers: &CodeBlockRenderers,
         conceal: bool,
         syntax: &SyntaxTheme,
+        inline: impl FnMut(Vec<InlineSpan>, &InlineContext<'_>) -> Vec<InlineSpan>,
+    ) -> ParsedMarkdown {
+        self.parse_impl::<true>(app, source, renderers, conceal, syntax, inline)
+    }
+
+    /// Projects a document when the caller's inline transform only needs spans and whether
+    /// they belong to a table cell. Math still receives its original source when it needs it.
+    pub fn parse_spans(
+        &mut self,
+        app: &App,
+        source: &str,
+        renderers: &CodeBlockRenderers,
+        conceal: bool,
+        syntax: &SyntaxTheme,
+        mut inline: impl FnMut(Vec<InlineSpan>, bool) -> Vec<InlineSpan>,
+    ) -> ParsedMarkdown {
+        self.parse_impl::<false>(app, source, renderers, conceal, syntax, |spans, cx| inline(spans, cx.table_cell))
+    }
+
+    fn parse_impl<const READ_SOURCE: bool>(
+        &mut self,
+        app: &App,
+        source: &str,
+        renderers: &CodeBlockRenderers,
+        conceal: bool,
+        syntax: &SyntaxTheme,
         mut inline: impl FnMut(Vec<InlineSpan>, &InlineContext<'_>) -> Vec<InlineSpan>,
     ) -> ParsedMarkdown {
         if source.is_empty() {
@@ -427,11 +453,22 @@ impl MarkdownParser {
                 sys::OT_MD_PARAGRAPH | sys::OT_MD_HEADING | sys::OT_MD_TABLE_CELL => {
                     let table_cell = kind == sys::OT_MD_TABLE_CELL;
                     let Some(spans) = self.doc.read_leaf_spans(block.index, conceal) else { continue };
-                    let inline_source = self.doc.read_source(block, &mut inline_source_buffer).unwrap_or_default();
+                    // The source read is already cheap for short blocks. Keep the established allocation
+                    // pattern for dense styled spans; skip it only for a large, sparse block whose hook
+                    // explicitly has no source dependency.
+                    let skip_source = !READ_SOURCE
+                        && block.source_end_byte.saturating_sub(block.source_start_byte) >= 128 * 1024
+                        && spans.len() <= 64
+                        && !(conceal && renderers.math.is_some() && spans.iter().any(|span| span.math.is_some()));
+                    let inline_source = if skip_source {
+                        Cow::Borrowed("")
+                    } else {
+                        self.doc.read_source(block, &mut inline_source_buffer).unwrap_or_default()
+                    };
                     let cx = InlineContext { source: &inline_source, conceal, syntax, table_cell };
                     let spans = match &renderers.math {
-                        Some(math) => math_spans(math, spans, &cx),
-                        None => spans,
+                        Some(math) if !skip_source => math_spans(math, spans, &cx),
+                        _ => spans,
                     };
                     let mut spans = inline(spans, &cx);
                     let text = if let [span] = spans.as_mut_slice() {
@@ -616,6 +653,40 @@ mod rewrite_code_tests {
     use super::*;
 
     #[test]
+    fn span_only_projection_matches_source_hook_with_math_fallback() {
+        let app = opentui::testing::TestApp::with_hyperlinks(96, 24);
+        let theme = crate::theme::Catalog::default().load("opencode", crate::theme::ThemeMode::Dark).unwrap().theme;
+        let syntax = crate::code::syntax_theme(&theme);
+        let mut parser = MarkdownParser::new(app.app()).unwrap();
+        let mut renderers = CodeBlockRenderers::default();
+        renderers.register_math(Rc::new(|tex| (tex == "x").then(|| vec![Span::raw("rendered")])));
+        let large = "plain words α 🧭 ".repeat(16_000);
+        let sources = [
+            format!("{large}\n\n**bold** [link](https://example.org) $x$ and $bad$"),
+            format!("> {large}\n\n| A | B |\n| --- | --- |\n| $bad$ | $x$ |"),
+            format!("**{large}** then \\(bad\\) and $x$"),
+            "short $bad$ then $x$ and [link](https://example.test)".to_owned(),
+        ];
+        for conceal in [true, false] {
+            for source in &sources {
+                let mut full = Vec::new();
+                let expected = parser.parse(app.app(), source, &renderers, conceal, &syntax, |spans, cx| {
+                    full.push((spans.clone(), cx.table_cell));
+                    assert!(!cx.source.is_empty());
+                    spans
+                });
+                let mut span_only = Vec::new();
+                let actual = parser.parse_spans(app.app(), source, &renderers, conceal, &syntax, |spans, cell| {
+                    span_only.push((spans.clone(), cell));
+                    spans
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(span_only, full);
+            }
+        }
+    }
+
+    #[test]
     fn tagged_indented_code_preserves_crlf_and_ticks_crossing_a_group() {
         let body = format!("{}{} suffix\r\n\n", "x".repeat(127), "\x60".repeat(9));
         let fence = "\x60".repeat(10);
@@ -727,6 +798,9 @@ mod native {
     use opentui::sys;
     use opentui::widget::InlineSpan;
 
+    // Large leaf text becomes the parser result, not long-lived native-read scratch.
+    const DONATE_LEAF_BYTES: usize = 128 * 1024;
+
     pub(super) struct Doc {
         context: Context,
         handle: sys::ot_handle,
@@ -814,11 +888,22 @@ mod native {
 
         pub(super) fn read_leaf_text(&mut self, index: u32) -> Option<String> {
             self.read_leaf(index).ok()?;
-            Some(String::from_utf8_lossy(&self.bytes).into_owned())
+            Some(if self.bytes.len() >= DONATE_LEAF_BYTES {
+                source_text(std::mem::take(&mut self.bytes))
+            } else {
+                String::from_utf8_lossy(&self.bytes).into_owned()
+            })
         }
 
         pub(super) fn read_leaf_spans(&mut self, index: u32, conceal: bool) -> Option<Vec<InlineSpan>> {
             self.read_leaf(index).ok()?;
+            if self.bytes.len() >= DONATE_LEAF_BYTES
+                && let ([chunk], [flags]) = (self.chunks.as_slice(), self.spans.as_slice())
+                && chunk.byte_count as usize == self.bytes.len()
+            {
+                let text = source_text(std::mem::take(&mut self.bytes));
+                return Some(vec![leaf_span(chunk, *flags, &self.urls, text, conceal)]);
+            }
             let mut at = 0usize;
             let spans = self
                 .chunks
@@ -828,33 +913,7 @@ mod native {
                     let end = (at + chunk.byte_count as usize).min(self.bytes.len());
                     let text = String::from_utf8_lossy(&self.bytes[at..end]).into_owned();
                     at = end;
-                    let color = |flag: u32, raw: [u16; 4]| (chunk.flags & flag != 0).then(|| Color::from_raw(raw));
-                    let style = Style {
-                        fg: color(sys::OT_SCENE_TEXT_FOREGROUND, chunk.foreground),
-                        bg: color(sys::OT_SCENE_TEXT_BACKGROUND, chunk.background),
-                        attributes: Attributes::from_bits(chunk.attributes as u8),
-                    };
-                    let mut span = Span::styled(text, style);
-                    if chunk.flags & sys::OT_SCENE_TEXT_LINK != 0 {
-                        let start = (chunk.link_offset as usize).min(self.urls.len());
-                        let url_end = (start + chunk.link_byte_count as usize).min(self.urls.len());
-                        span = span.link(String::from_utf8_lossy(&self.urls[start..url_end]).into_owned());
-                    }
-                    let tex = span.content.as_ref();
-                    let (open, close) = if conceal {
-                        ("", "")
-                    } else if tex.starts_with('$') {
-                        ("$", "$")
-                    } else {
-                        ("\\(", "\\)")
-                    };
-                    let math = (flags & sys::OT_MD_SPAN_MATH != 0)
-                        .then(|| Some(tex.strip_prefix(open)?.strip_suffix(close)?.to_owned()))
-                        .flatten();
-                    let mut inline = InlineSpan::from(span);
-                    inline.code = flags & sys::OT_MD_SPAN_CODE != 0;
-                    inline.math = math;
-                    inline
+                    leaf_span(chunk, *flags, &self.urls, text, conceal)
                 })
                 .collect();
             Some(spans)
@@ -948,6 +1007,42 @@ mod native {
         }
     }
 
+    fn leaf_span(
+        chunk: &sys::ot_styled_text_chunk,
+        flags: u32,
+        urls: &[u8],
+        text: String,
+        conceal: bool,
+    ) -> InlineSpan {
+        let color = |flag: u32, raw: [u16; 4]| (chunk.flags & flag != 0).then(|| Color::from_raw(raw));
+        let style = Style {
+            fg: color(sys::OT_SCENE_TEXT_FOREGROUND, chunk.foreground),
+            bg: color(sys::OT_SCENE_TEXT_BACKGROUND, chunk.background),
+            attributes: Attributes::from_bits(chunk.attributes as u8),
+        };
+        let mut span = Span::styled(text, style);
+        if chunk.flags & sys::OT_SCENE_TEXT_LINK != 0 {
+            let start = (chunk.link_offset as usize).min(urls.len());
+            let url_end = (start + chunk.link_byte_count as usize).min(urls.len());
+            span = span.link(String::from_utf8_lossy(&urls[start..url_end]).into_owned());
+        }
+        let tex = span.content.as_ref();
+        let (open, close) = if conceal {
+            ("", "")
+        } else if tex.starts_with('$') {
+            ("$", "$")
+        } else {
+            ("\\(", "\\)")
+        };
+        let math = (flags & sys::OT_MD_SPAN_MATH != 0)
+            .then(|| Some(tex.strip_prefix(open)?.strip_suffix(close)?.to_owned()))
+            .flatten();
+        let mut inline = InlineSpan::from(span);
+        inline.code = flags & sys::OT_MD_SPAN_CODE != 0;
+        inline.math = math;
+        inline
+    }
+
     // The native source is normally valid UTF-8 and already fills this buffer exactly.
     fn source_text(bytes: Vec<u8>) -> String {
         match String::from_utf8(bytes) {
@@ -971,6 +1066,31 @@ mod native {
                 assert_eq!(text.capacity(), expected.capacity());
             }
         }
+    }
+
+    #[test]
+    fn large_native_leaf_donates_bytes_and_small_leaves_keep_scratch() {
+        let app = opentui::testing::TestApp::new(96, 24);
+        let flags = sys::OT_MD_CONCEAL | sys::OT_MD_HOOK;
+        let mut doc = Doc::new(app.app().session().context().clone(), flags).unwrap();
+        let body = "plain words α 🧭 ".repeat(16_000);
+        let code = format!("\x60\x60\x60\n{body}\n\x60\x60\x60\n");
+        let blocks = doc.parse(&code).unwrap();
+        let block = blocks.iter().find(|block| u32::from(block.kind) == sys::OT_MD_CODE).unwrap();
+        let text = doc.read_leaf_text(block.index).unwrap();
+        assert_eq!(text.trim_end(), body.trim_end());
+        assert_eq!(doc.bytes.capacity(), 0);
+        let blocks = doc.parse(&body).unwrap();
+        let paragraph = blocks.iter().find(|block| u32::from(block.kind) == sys::OT_MD_PARAGRAPH).unwrap();
+        let spans = doc.read_leaf_spans(paragraph.index, true).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].span.content.trim_end(), body.trim_end());
+        assert_eq!(doc.bytes.capacity(), 0);
+        let blocks = doc.parse("small paragraph").unwrap();
+        let paragraph = blocks.iter().find(|block| u32::from(block.kind) == sys::OT_MD_PARAGRAPH).unwrap();
+        let spans = doc.read_leaf_spans(paragraph.index, true).unwrap();
+        assert_eq!(spans[0].span.content, "small paragraph");
+        assert!(doc.bytes.capacity() > 0 && doc.bytes.capacity() < DONATE_LEAF_BYTES);
     }
 
     fn make_options(flags: u32) -> sys::ot_markdown_options {

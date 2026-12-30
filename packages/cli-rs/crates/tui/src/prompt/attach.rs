@@ -54,7 +54,7 @@ impl Previews {
             self.root.clear();
             self.rendered.take();
         }
-        let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview).unwrap_or(false);
+        let enabled = tui.config().info.prompt.as_ref().and_then(|prompt| prompt.image_preview).unwrap_or(false);
         let height = preview::height(&tui.app);
         if !update_preview_key(&mut self.rendered.borrow_mut(), &prompt.prompt.borrow(), height, enabled) {
             return;
@@ -106,7 +106,7 @@ impl Previews {
 impl Previews {
     /// The draft's images and videos as media tiles, unless `prompt.image_preview` is off.
     fn update_media(&self, tui: &Tui, prompt: &Inner) {
-        let enabled = tui.settings.info().prompt.and_then(|prompt| prompt.image_preview) != Some(false);
+        let enabled = tui.config().info.prompt.as_ref().and_then(|prompt| prompt.image_preview) != Some(false);
         let height = preview::height(&tui.app);
         let laid = self.root.element().rect().width as u16;
         let width = if laid > 0 { laid } else { tui.app.size().0.saturating_sub(6) };

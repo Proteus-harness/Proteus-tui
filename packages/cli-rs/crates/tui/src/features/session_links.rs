@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use opencode_ui::markdown::CodeBlockRenderers;
+use opentui::syntax::SyntaxTheme;
 use opentui::widget::{InlineContext, InlineSpan, Markdown};
 
 use crate::prelude::*;
@@ -113,7 +114,18 @@ fn mentions_any(source: &str, sessions: &HashSet<String>) -> bool {
 /// Transforms inline Markdown spans to link known session IDs without recording or triggering
 /// fetches, for unmounted Markdown inspection.
 pub fn transform_readonly(tui: &Tui, spans: Vec<InlineSpan>, cx: &InlineContext<'_>) -> Vec<InlineSpan> {
-    link_spans(tui, None, spans, cx)
+    transform_readonly_spans(tui, spans, cx.conceal, cx.syntax, cx.table_cell)
+}
+
+/// The unmounted parser's same link transform, which needs no raw Markdown source.
+pub(crate) fn transform_readonly_spans(
+    tui: &Tui,
+    spans: Vec<InlineSpan>,
+    conceal: bool,
+    syntax: &SyntaxTheme,
+    table_cell: bool,
+) -> Vec<InlineSpan> {
+    link_spans(tui, None, spans, conceal, syntax, table_cell)
 }
 
 impl Links {
@@ -121,14 +133,14 @@ impl Links {
     pub fn hook(&self, tui: &Tui, renderers: &CodeBlockRenderers) {
         let (weak, used) = (tui.weak(), self.used.clone());
         opencode_ui::markdown::inline_hook(&self.markdown, renderers, move |spans, cx| match weak.upgrade() {
-            Some(tui) => link_spans(&tui, Some(&used), spans, cx),
+            Some(tui) => link_spans(&tui, Some(&used), spans, cx.conceal, cx.syntax, cx.table_cell),
             None => spans,
         });
     }
 
     /// Transforms inline Markdown spans to link known session IDs, using this instance's tracked IDs.
     pub fn transform(&self, tui: &Tui, spans: Vec<InlineSpan>, cx: &InlineContext<'_>) -> Vec<InlineSpan> {
-        link_spans(tui, Some(&self.used), spans, cx)
+        link_spans(tui, Some(&self.used), spans, cx.conceal, cx.syntax, cx.table_cell)
     }
 
     /// The session a plain left click opens: a press and a release on the same cell, without a modifier or selected
@@ -156,10 +168,12 @@ fn link_spans(
     tui: &Tui,
     used: Option<&RefCell<HashMap<SessionID, Option<String>>>>,
     spans: Vec<InlineSpan>,
-    cx: &InlineContext<'_>,
+    conceal: bool,
+    syntax: &SyntaxTheme,
+    table_cell: bool,
 ) -> Vec<InlineSpan> {
     // Table cells bypass the chunk callback and keep literal IDs.
-    if cx.table_cell {
+    if table_cell {
         return spans;
     }
     let may_link = |span: &InlineSpan| {
@@ -193,7 +207,7 @@ fn link_spans(
         return spans;
     };
     let mut leading = Some(leading);
-    let url = cx.syntax.merge(["markup.link.url"]);
+    let url = syntax.merge(["markup.link.url"]);
     let mut out = Vec::with_capacity(spans.len());
     for (index, mut span) in spans.into_iter().enumerate() {
         if index < first || (index > first && !may_link(&span)) {
@@ -211,7 +225,7 @@ fn link_spans(
             if last < mention.start {
                 out.push(piece(&span, text[last..mention.start].to_owned()));
             }
-            let shown = if cx.conceal { format!("@{label}") } else { text[mention.start..mention.end].to_owned() };
+            let shown = if conceal { format!("@{label}") } else { text[mention.start..mention.end].to_owned() };
             let mut link = piece(&span, shown);
             link.span.style = Style {
                 fg: url.fg.or(span.span.style.fg),

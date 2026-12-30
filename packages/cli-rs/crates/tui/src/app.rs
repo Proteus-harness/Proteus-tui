@@ -888,7 +888,7 @@ fn install_keys(tui: &Rc<Tui>) {
                 textarea
                     .borrow()
                     .as_ref()
-                    .is_none_or(|textarea| !is_focused(&app, textarea) || textarea.text().is_empty())
+                    .is_none_or(|textarea| !is_focused(&app, textarea) || !crate::prompt::editor::has_text(textarea))
             })
         })
         .bindings(["app.exit"]);

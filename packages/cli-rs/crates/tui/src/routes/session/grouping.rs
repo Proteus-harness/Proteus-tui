@@ -82,7 +82,9 @@ impl Group {
     fn finish(mut self, closed: bool, index: Messages<'_>) -> Spec {
         self.completed = closed
             || (self.kind == Kind::Reasoning
-                && self.children.iter().all(|child| matches!(child, Node::Entry(spec) if reasoning_done(spec, index))));
+                && consecutive_thoughts_done(&self.children, index).unwrap_or_else(|| {
+                    self.children.iter().all(|child| matches!(child, Node::Entry(spec) if reasoning_done(spec, index)))
+                }));
         Spec::Group(self)
     }
 
@@ -104,10 +106,52 @@ impl Group {
     }
 
     fn thoughts_done(&self, index: Messages<'_>) -> bool {
-        self.children.iter().all(|node| match node {
-            Node::Entry(spec) => reasoning_done(spec, index),
-            Node::Group(group) => group.thoughts_done(index),
+        consecutive_thoughts_done(&self.children, index).unwrap_or_else(|| {
+            self.children.iter().all(|node| match node {
+                Node::Entry(spec) => reasoning_done(spec, index),
+                Node::Group(group) => group.thoughts_done(index),
+            })
         })
+    }
+
+    /// Header projection visits an ordered, wide same-message group without
+    /// restarting the content walk for each reasoning ordinal. Prove the
+    /// complete shape before calling the visitor; unusual trees use the old path.
+    fn each_thought<'a>(
+        &self,
+        index: Messages<'a>,
+        each: &mut impl FnMut(&'a SessionMessageAssistant, &'a SessionMessageAssistantReasoning),
+    ) {
+        if self.children.len() >= 128
+            && let Some(Node::Entry(Spec::Part { message, part: Part::Reasoning(_) })) = self.children.first()
+            && let Some(assistant) = index.assistant(*message)
+            && self.children.iter().try_fold(None, |prior, node| match node {
+                Node::Entry(Spec::Part { message: key, part: Part::Reasoning(ordinal) })
+                    if key == message && prior.is_none_or(|p| p < *ordinal) =>
+                {
+                    Some(Some(*ordinal))
+                }
+                _ => None,
+            }).is_some()
+        {
+            let mut parts = assistant.content.iter().filter_map(|item| match item {
+                SessionMessageAssistantContentItem::Reasoning(part) => Some(part),
+                _ => None,
+            });
+            let mut next = 0;
+            for node in &self.children {
+                let Node::Entry(Spec::Part { part: Part::Reasoning(ordinal), .. }) = node else { unreachable!() };
+                let Some(part) = parts.nth(*ordinal - next) else { break };
+                each(assistant, part);
+                next = *ordinal + 1;
+            }
+            return;
+        }
+        self.each_entry(&mut |spec| {
+            if let Some((message, part)) = thought(index, spec) {
+                each(message, part);
+            }
+        });
     }
 
     /// [`Self::entries`] one at a time.
@@ -408,6 +452,43 @@ fn tool<'a>(index: Messages<'a>, message: MessageKey, part: &Part) -> Option<&'a
         SessionMessageAssistantContentItem::Tool(tool) => Some(tool),
         _ => None,
     }
+}
+
+/// One assistant can contain many separate reasoning parts. Their row keys
+/// are ordinals (including blank parts); walk the content once for an ordered
+/// direct group instead of resolving every ordinal from its start.
+fn consecutive_thoughts_done(children: &[Node], index: Messages<'_>) -> Option<bool> {
+    if children.len() < 128 {
+        return None;
+    }
+    let (
+        Some(Node::Entry(Spec::Part { message: first, part: Part::Reasoning(_) })),
+        Some(Node::Entry(Spec::Part { message: last, part: Part::Reasoning(_) })),
+    ) = (children.first(), children.last()) else {
+        return None;
+    };
+    if first != last {
+        return None;
+    }
+    let mut thoughts = index.assistant(*first)?.content.iter().filter_map(|item| match item {
+        SessionMessageAssistantContentItem::Reasoning(part) => Some(part),
+        _ => None,
+    });
+    let mut next = 0;
+    for child in children {
+        let Node::Entry(Spec::Part { message, part: Part::Reasoning(ordinal) }) = child else {
+            return None;
+        };
+        if message != first || *ordinal < next {
+            return None;
+        }
+        let Some(thought) = thoughts.nth(*ordinal - next) else { return Some(false) };
+        if !thought.time.as_ref().is_some_and(|time| time.completed.is_some()) {
+            return Some(false);
+        }
+        next = *ordinal + 1;
+    }
+    Some(true)
 }
 
 fn reasoning_done(spec: &Spec, index: Messages<'_>) -> bool {
@@ -875,8 +956,7 @@ impl GroupView {
         let mut last = None;
         let mut count = 0;
         let mut total = -0.0_f64;
-        group.each_entry(&mut |spec| {
-            let Some((message, part)) = thought(cx.lookup, spec) else { return };
+        group.each_thought(cx.lookup, &mut |message, part| {
             if !reasoning::visible(&part.text) {
                 return;
             }
@@ -1447,6 +1527,75 @@ mod tests {
             "id": "msg_1", "type": "assistant", "agent": "build",
             "model": { "providerID": "p", "id": "m" }, "time": { "created": 1 }, "content": content,
         }]))
+    }
+
+    #[test]
+    fn reasoning_header_visits_ordered_and_irregular_groups_exactly() {
+        let content: Vec<_> = (0..300).flat_map(|n| [
+            json!({"type":"text","text":""}),
+            json!({"type":"reasoning","text":if n % 3 == 0 {"[REDACTED]"} else {"thought"},
+                "time":{"created":n,"completed":if n % 5 == 0 {None} else {Some(n+1)}}}),
+        ]).collect();
+        let list = messages(json!([{
+            "id":"msg_1", "type":"assistant", "agent":"build",
+            "model":{"providerID":"p","id":"m"},"time":{"created":1},"content":content,
+        }]));
+        let index = Messages::of(&list);
+        for ordinals in [
+            (0..320).collect::<Vec<_>>(),
+            (0..300).step_by(2).collect(),
+            (0..300).rev().collect(),
+            (0..300).map(|n| n/2).collect(),
+            (0..30).collect(),
+        ] {
+            let mut group = Group::new(Kind::Reasoning);
+            for ordinal in ordinals {
+                group.push(part(0, Part::Reasoning(ordinal)), &[]);
+            }
+            let mut expected = Vec::new();
+            group.each_entry(&mut |spec| {
+                if let Some((_, part)) = thought(index, spec) {
+                    expected.push(part as *const _);
+                }
+            });
+            let mut actual = Vec::new();
+            group.each_thought(index, &mut |_, part| actual.push(part as *const _));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn long_reasoning_group_walks_ordinals_including_hidden_parts() {
+        let mut content = Vec::new();
+        for ordinal in 0..300 {
+            content.push(json!({"type": "text", "text": ""}));
+            content.push(json!({
+                "type": "reasoning", "text": if ordinal % 2 == 0 { "thought" } else { "" },
+                "time": { "created": 1, "completed": if ordinal == 298 { None } else { Some(2) } },
+            }));
+        }
+        let list = messages(json!([{
+            "id": "msg_1", "type": "assistant", "agent": "build",
+            "model": { "providerID": "p", "id": "m" }, "time": { "created": 1 }, "content": content,
+        }]));
+        let index = Messages::of(&list);
+        for end in [280, 300] {
+            let mut group = Group::new(Kind::Reasoning);
+            for ordinal in (0..end).step_by(2) {
+                group.push(part(0, Part::Reasoning(ordinal)), &[]);
+            }
+            let original = group.children.iter().all(|node| matches!(node, Node::Entry(spec) if reasoning_done(spec, index)));
+            assert_eq!(consecutive_thoughts_done(&group.children, index), Some(original));
+            assert_eq!(group.thoughts_done(index), original);
+            let Spec::Group(group) = group.finish(false, index) else { panic!("group") };
+            assert_eq!(group.completed, original);
+        }
+        let mut group = Group::new(Kind::Reasoning);
+        for ordinal in (0..280).rev().step_by(2) {
+            group.push(part(0, Part::Reasoning(ordinal)), &[]);
+        }
+        assert_eq!(consecutive_thoughts_done(&group.children, index), None);
+        assert!(group.thoughts_done(index));
     }
 
     #[test]

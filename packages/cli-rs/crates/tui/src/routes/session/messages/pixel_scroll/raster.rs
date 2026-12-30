@@ -89,7 +89,7 @@ impl Raster {
         }
         // A scrolling viewport revisits the same lines with a different crop.
         // Compare complete cells, including colours. No hash can alias a row.
-        if let Some(index) = self.rows.iter().rposition(|(row, _)| row.as_ref() == cells) {
+        if let Some(index) = cached_row(&self.rows, cells) {
             return Some(Cow::Borrowed(&self.rows[index].1));
         }
         let padding = trailing_padding_start(cells);
@@ -97,6 +97,15 @@ impl Raster {
         let mut i = 0;
         while i < padding {
             let mut cell = cells[i];
+            if cell.ch == ' ' && let Some(end) = padding_run(cells, i, padding) {
+                let bg = cells[i].bg;
+                let key = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: bg, bg };
+                self.with_tile(key, |tile| {
+                    fill_padding_run(&mut rgb[i * line..], tile, stride, line, (end - i) * line);
+                })?;
+                i = end;
+                continue;
+            }
             cell.wide &= i + 1 < cells.len();
             let span = if cell.wide { 2 } else { 1 };
             let decorated = u32::from(cell.style) & (sys::OT_ATTR_UNDERLINE | sys::OT_ATTR_STRIKETHROUGH) != 0;
@@ -117,7 +126,7 @@ impl Raster {
             let bg = cells[i].bg;
             let key = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: bg, bg };
             self.with_tile(key, |tile| {
-                fill_trailing_padding(&mut rgb[i * line..], tile, stride, line, (cells.len() - i) * line);
+                fill_padding_run(&mut rgb[i * line..], tile, stride, line, (cells.len() - i) * line);
             })?;
         }
         let cost = rgb.len() + std::mem::size_of_val(cells);
@@ -207,6 +216,49 @@ impl Raster {
     }
 }
 
+// A row usually revisits a similar line: keep the recent-row fast path,
+// then reject rows with a different last visible cell before comparing every cell.
+fn cached_row(rows: &VecDeque<(Box<[Cell]>, Box<[u8]>)>, cells: &[Cell]) -> Option<usize> {
+    if rows.len() < 8 || cells.len() < 64 {
+        return rows.iter().rposition(|(row, _)| row.as_ref() == cells);
+    }
+    let mut first = true;
+    let mut probe = None;
+    rows.iter().rposition(|(row, _)| {
+        // Keep the hottest newest-row hit on the original comparison path.
+        if std::mem::take(&mut first) {
+            return row.as_ref() == cells;
+        }
+        // Early differences never need a visible-tail probe.
+        if row.first() != cells.first() {
+            return false;
+        }
+        let at = *probe.get_or_insert_with(|| {
+            cells
+                .iter()
+                .rposition(|cell| cell.ch != ' ' || cell.wide || cell.style != 0)
+                .unwrap_or(cells.len() - 1)
+        });
+        row.get(at) == Some(&cells[at])
+            && row.get(cells.len() / 2) == Some(&cells[cells.len() / 2])
+            && row.as_ref() == cells
+    })
+}
+
+// Interior indentation and gaps use the same tile as trailing padding. A distant
+// witness rejects short runs before inspecting the whole candidate prefix.
+fn padding_run(cells: &[Cell], start: usize, limit: usize) -> Option<usize> {
+    let bg = cells[start].bg;
+    let plain = |cell: &Cell| cell.ch == ' ' && !cell.wide && cell.style == 0 && cell.bg == bg;
+    if limit - start < 8 || !plain(&cells[start]) || !plain(&cells[start + 7]) {
+        return None;
+    }
+    if !cells[start + 1..start + 7].iter().all(plain) {
+        return None;
+    }
+    Some(start + 8 + cells[start + 8..limit].iter().take_while(|cell| plain(cell)).count())
+}
+
 /// Find the common padding run without changing which wide or decorated cells own pixels.
 fn trailing_padding_start(cells: &[Cell]) -> usize {
     let Some(last) = cells.last() else { return 0 };
@@ -219,7 +271,7 @@ fn trailing_padding_start(cells: &[Cell]) -> usize {
 }
 
 #[inline(never)]
-fn fill_trailing_padding(rgb: &mut [u8], tile: &[u8], stride: usize, line: usize, width: usize) {
+fn fill_padding_run(rgb: &mut [u8], tile: &[u8], stride: usize, line: usize, width: usize) {
     for (source, target) in tile.chunks_exact(line).zip(rgb.chunks_mut(stride)) {
         let target = &mut target[..width];
         target[..line].copy_from_slice(source);
@@ -306,20 +358,40 @@ impl Linear {
         })
     }
     fn pixels(&self, mask: &[u8], fg: [u8; 3], bg: [u8; 3], dim: bool) -> Box<[u8]> {
-        let mut data = Vec::with_capacity(mask.len() * 3);
-        for &amount in mask {
-            let amount = if dim { (f32::from(amount) * 0.4).round() as u8 } else { amount };
+        // In a tile the linear foreground and background are fixed.
+        // Factor b*255 + (f-b)*alpha + 127 once per channel. Its sum
+        // stays within 0..=65535*255+127, including negative deltas.
+        let channels: [(i32, i32); 3] = std::array::from_fn(|i| {
+            let f = i32::from(self.light[fg[i] as usize]);
+            let b = i32::from(self.light[bg[i] as usize]);
+            (b * 255 + 127, f - b)
+        });
+        // The exact RGB size is known. Write each pixel into its final slot.
+        let mut data = vec![0; mask.len() * 3];
+        for (&amount, target) in mask.iter().zip(data.chunks_exact_mut(3)) {
+            // round(2 * alpha / 5) has no half-integer ties for an integer alpha.
+            // This integer form is identical to the float rounding for every u8.
+            let amount = if dim { ((u16::from(amount) * 2 + 2) / 5) as u8 } else { amount };
             // Transparent and opaque pixels need no per-channel blend. Write each RGB pixel as one group.
             let rgb = match amount {
                 0 => bg,
                 255 => fg,
-                _ => std::array::from_fn(|i| self.blend(fg[i], bg[i], amount)),
+                _ => std::array::from_fn(|i| {
+                    if fg[i] == bg[i] {
+                        bg[i]
+                    } else {
+                        let (base, delta) = channels[i];
+                        let index = (base + delta * i32::from(amount)) as u32 / 255;
+                        self.encoded[index as usize]
+                    }
+                }),
             };
-            data.extend_from_slice(&rgb);
+            target.copy_from_slice(&rgb);
         }
         data.into_boxed_slice()
     }
 
+    #[cfg(test)]
     fn blend(&self, fg: u8, bg: u8, a: u8) -> u8 {
         if a == 0 || fg == bg {
             return bg;
@@ -432,6 +504,91 @@ mod tests {
             assert_eq!(raster.row(&[wide]).unwrap().len(), row_bytes * 21);
             assert!(raster.tile_bytes <= TILE_BUDGET);
         }
+    }
+
+    #[test]
+    fn cached_row_witness_keeps_the_last_exact_match() {
+        let blank = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: [7, 8, 9], bg: [4, 8, 12] };
+        for width in [0, 1, 24, 63, 64, 120, 256] {
+            for count in [0, 1, 7, 8, 48, 64] {
+                let mut rows = VecDeque::new();
+                let mut queries = Vec::new();
+                for i in 0..count {
+                    let mut row = vec![blank; width];
+                    for (j, cell) in row.iter_mut().enumerate() {
+                        if j % 7 == 0 {
+                            cell.ch = 'a';
+                        }
+                        if j == i % width.max(1) {
+                            cell.fg = [i as u8, 2, 3];
+                            cell.mark = Some('́');
+                        }
+                    }
+                    queries.push(row.clone());
+                    rows.push_back((row.into_boxed_slice(), Box::from([])));
+                }
+                if let Some(first) = queries.first() {
+                    rows.push_back((first.clone().into_boxed_slice(), Box::from([])));
+                }
+                queries.push(vec![blank; width]);
+                queries.push(vec![blank; width + 1]);
+                for mut query in queries {
+                    let old = |query: &[Cell]| rows.iter().rposition(|(row, _)| row.as_ref() == query);
+                    assert_eq!(cached_row(&rows, &query), old(&query));
+                    if let Some(cell) = query.last_mut() {
+                        cell.wide = true;
+                    }
+                    assert_eq!(cached_row(&rows, &query), old(&query));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interior_padding_keeps_wide_cells_and_background_boundaries() {
+        let mut raster = Raster {
+            fonts: [None, None, None, None],
+            fallback: OnceCell::new(),
+            size: 0,
+            baseline: 0,
+            width: 8,
+            height: 16,
+            tiles: HashMap::new(),
+            fifo: VecDeque::new(),
+            tile_bytes: 0,
+            rows: VecDeque::new(),
+            row_bytes: 0,
+        };
+        let plain = Cell { ch: ' ', mark: None, wide: false, style: 0, fg: [7, 8, 9], bg: [4, 8, 12] };
+        let wide = Cell { wide: true, bg: [23, 42, 97], ..plain };
+        let changed = Cell { bg: [99, 0, 77], ..plain };
+        for run in [7, 8, 9, 16, 63] {
+            let cells = [wide, changed].into_iter()
+                .chain(std::iter::repeat_n(plain, run))
+                .chain([changed])
+                .chain(std::iter::repeat_n(plain, run))
+                .chain([wide, changed, changed])
+                .collect::<Vec<_>>();
+            let data = raster.row(&cells).unwrap();
+            for pixels in data.chunks_exact(cells.len() * 8 * 3) {
+                let mut i = 0;
+                while i < cells.len() {
+                    let cell = cells[i];
+                    let span = if cell.wide && i + 1 < cells.len() { 2 } else { 1 };
+                    assert!(pixels[i * 8 * 3..(i + span) * 8 * 3]
+                        .chunks_exact(3).all(|pixel| pixel == cell.bg));
+                    i += span;
+                }
+            }
+        }
+        let cells = vec![plain; 16];
+        assert_eq!(padding_run(&cells, 0, 7), None);
+        assert_eq!(padding_run(&cells, 0, 8), Some(8));
+        let mut cells = cells;
+        cells[3].style = sys::OT_ATTR_UNDERLINE as u8;
+        assert_eq!(padding_run(&cells, 0, 16), None);
+        cells[3] = changed;
+        assert_eq!(padding_run(&cells, 0, 16), None);
     }
 
     #[test]

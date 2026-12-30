@@ -110,38 +110,46 @@ impl Layer {
                 (!self.rows.get(&row).is_some_and(|old| old.cells == cells)).then_some((row, cells))
             })
             .collect();
-        let mut dirty = dirty.into_iter().peekable();
-        if dirty.peek().is_none() {
+        let mut dirty = dirty.into_iter();
+        if dirty.as_slice().is_empty() {
             return Some(());
         }
         self.images_changed = true;
         let mut encoder = StripEncoder::default();
         let mut allocated: usize = self.images.values().sum();
-        let mut rgb = Vec::new();
         let bytes_per_row = self.grid.width() as usize * self.grid.h as usize * 3;
         let strip_limit = (768 * 1024 / bytes_per_row).clamp(1, MAX_STRIP);
-        while let Some(&(first, _)) = dirty.peek() {
+        while let Some(&(first, _)) = dirty.as_slice().first() {
             let id = rand::random::<u32>() | 0x8000_0000;
             if self.images.contains_key(&id) {
                 return None;
             }
-            let mut n = 0;
-            rgb.clear();
-            while n < strip_limit
-                && let Some((row, cells)) = dirty.next_if(|(row, _)| *row == first + n as i32)
-            {
-                rgb.extend_from_slice(&raster.row(&cells)?);
-                self.rows.insert(row, Row { cells, image: id, source: n as u32 });
-                n += 1;
-            }
+            let n = dirty
+                .as_slice()
+                .iter()
+                .take(strip_limit)
+                .enumerate()
+                .take_while(|(offset, (row, _))| *row == first + *offset as i32)
+                .count();
             // Count complete textures, including hidden portions of a strip
             // kept alive by only one row. A fragmented page falls back to text.
             allocated += n;
-            if allocated > self.grid.rows as usize * 3 {
+            let fits = allocated <= self.grid.rows as usize * 3;
+            let mut upload = fits.then(|| encoder.begin(self.queue.len())).flatten();
+            for i in 0..n {
+                let (row, cells) = dirty.next()?;
+                let pixels = raster.row(&cells)?;
+                // Borrow raster storage directly. On an upload failure, still retain the same raster rows
+                // before discarding the layer as the old aggregate path did.
+                upload = upload.filter(|&limit| encoder.feed(&pixels, limit, i + 1 == n));
+                self.rows.insert(row, Row { cells, image: id, source: i as u32 });
+            }
+            if !fits {
                 return None;
             }
             self.images.insert(id, n);
-            encoder.upload(&mut self.queue, id, &rgb, self.grid.width(), n as u32 * self.grid.h)?;
+            upload?;
+            encoder.finish(&mut self.queue, id, self.grid.width(), n as u32 * self.grid.h)?;
         }
         Some(())
     }
@@ -223,38 +231,54 @@ struct StripEncoder {
 }
 
 impl StripEncoder {
-    fn upload(&mut self, out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) -> Option<()> {
+    fn begin(&mut self, out_len: usize) -> Option<usize> {
         // Even ignoring the first packet's image metadata, each upload needs framing and a nonempty payload.
         // Abort as soon as the compressed stream cannot fit the remaining Base64 payload budget.
         const MIN_FRAMING: usize = "\x1b_Gq=2,m=0;\x1b\\".len();
-        let remaining = MAX_UPLOAD.checked_sub(out.len())?.checked_sub(MIN_FRAMING)?;
+        let remaining = MAX_UPLOAD.checked_sub(out_len)?.checked_sub(MIN_FRAMING)?;
         let limit = (remaining / 4) * 3;
         if limit == 0 {
             return None;
         }
-        let compressor = match &mut self.compressor {
+        match &mut self.compressor {
             Some(compressor) => {
                 // Each image still has an independent zlib stream.
                 compressor.reset();
-                compressor
             }
-            slot => slot.insert(CompressorOxide::new(create_comp_flags_from_zip_params(1, 1, 0))),
-        };
+            slot => {
+                *slot = Some(CompressorOxide::new(create_comp_flags_from_zip_params(1, 1, 0)));
+            }
+        }
+        self.compressed.clear();
+        Some(limit)
+    }
+
+    fn feed(&mut self, rgb: &[u8], limit: usize, last: bool) -> bool {
+        let Some(compressor) = &mut self.compressor else { return false };
         let compressed = &mut self.compressed;
-        compressed.clear();
-        let (status, consumed) = compress_to_output(compressor, rgb, TDEFLFlush::Finish, |block| {
+        let flush = if last { TDEFLFlush::Finish } else { TDEFLFlush::None };
+        let (status, consumed) = compress_to_output(compressor, rgb, flush, |block| {
             if block.len() > limit - compressed.len() {
                 return false;
             }
             compressed.extend_from_slice(block);
             true
         });
-        if status != TDEFLStatus::Done || consumed != rgb.len() {
-            return None;
-        }
-        packet(out, id, compressed, w, h);
+        consumed == rgb.len() && status == if last { TDEFLStatus::Done } else { TDEFLStatus::Okay }
+    }
+
+    fn finish(&self, out: &mut String, id: u32, w: u32, h: u32) -> Option<()> {
+        packet(out, id, &self.compressed, w, h);
         (out.len() <= MAX_UPLOAD).then_some(())
     }
+
+    #[cfg(test)]
+    fn upload(&mut self, out: &mut String, id: u32, rgb: &[u8], w: u32, h: u32) -> Option<()> {
+        let limit = self.begin(out.len())?;
+        self.feed(rgb, limit, true).then_some(())?;
+        self.finish(out, id, w, h)
+    }
+
 }
 
 fn packet(out: &mut String, id: u32, compressed: &[u8], w: u32, h: u32) {
@@ -329,6 +353,105 @@ mod tests {
         }
         rows.remove(&3);
         assert!(placements(&rows, grid, 0).is_none());
+    }
+
+    #[test]
+    fn layer_uploads_cached_and_new_rows_in_identical_strips() {
+        let app = opentui::testing::TestApp::new(60, 10);
+        let grid = Grid { x: 0, y: 0, cols: 60, rows: 8, w: 10, h: 21 };
+        let Some(mut raster) = Raster::new(10, 21) else { return };
+        let mut layer = Layer::new(app.app().session(), grid);
+        let row = |color: u8| {
+            vec![Cell {
+                ch: ' ', mark: None, wide: false, style: 0,
+                fg: [color; 3], bg: [color; 3],
+            }; grid.cols as usize]
+        };
+        let mut lines: Vec<_> = (0..grid.rows).map(|i| row(i as u8)).collect();
+        let cached: Vec<_> = lines.iter().map(|cells| raster.row(cells).unwrap().as_ptr()).collect();
+        layer.extend(0, 0, lines.clone(), &mut raster).unwrap();
+        for (cells, cached) in lines.iter().zip(cached) {
+            assert_eq!(raster.row(cells).unwrap().as_ptr(), cached);
+        }
+        let mut expected = String::new();
+        let mut rgb = Vec::new();
+        let mut encoder = StripEncoder::default();
+        let id = layer.rows[&0].image;
+        for (i, cells) in lines.iter().enumerate() {
+            let current = &layer.rows[&(i as i32)];
+            assert_eq!(current.image, id);
+            assert_eq!(current.source, i as u32);
+            rgb.extend_from_slice(&raster.row(cells).unwrap());
+        }
+        encoder.upload(&mut expected, id, &rgb, grid.width(), grid.height()).unwrap();
+        assert_eq!(layer.queue, expected);
+        layer.queue.clear();
+
+        lines[3] = row(100);
+        layer.extend(0, 0, lines.clone(), &mut raster).unwrap();
+        let changed = &layer.rows[&3];
+        assert_ne!(changed.image, id);
+        assert_eq!(changed.source, 0);
+        expected.clear();
+        encoder.upload(
+            &mut expected, changed.image, &raster.row(&lines[3]).unwrap(), grid.width(), grid.h,
+        ).unwrap();
+        assert_eq!(layer.queue, expected);
+
+        // A failed packet keeps the image ID registered for Layer::drop, with no queued new bytes.
+        layer.queue = "x".repeat(MAX_UPLOAD - 4);
+        lines[4] = row(101);
+        assert!(layer.extend(0, 0, lines.clone(), &mut raster).is_none());
+        let rejected = layer.rows[&4].image;
+        assert_eq!(layer.images.get(&rejected), Some(&1));
+        assert_eq!(layer.rows[&4].cells, lines[4]);
+        assert_eq!(layer.queue, "x".repeat(MAX_UPLOAD - 4));
+
+        // A retained-texture cap rejection still records the raster row but does not register an unsent texture.
+        layer.queue.clear();
+        layer.images.insert(id, grid.rows as usize * 3);
+        lines[5] = row(102);
+        assert!(layer.extend(0, 0, lines.clone(), &mut raster).is_none());
+        let oversized = layer.rows[&5].image;
+        assert!(!layer.images.contains_key(&oversized));
+        assert_eq!(layer.rows[&5].cells, lines[5]);
+        assert!(layer.queue.is_empty());
+    }
+
+    #[test]
+    fn row_chunks_preserve_packets_and_budget_decisions() {
+        let mut one = StripEncoder::default();
+        let mut rows = StripEncoder::default();
+        for len in [3, 97, 8192, 65536, 75600, 786432] {
+            for kind in 0..4 {
+                let rgb: Vec<_> = (0..len as u32)
+                    .map(|i| match kind {
+                        0 => 0,
+                        1 => (i % 97) as u8,
+                        2 => i.wrapping_mul(23).rotate_left(i % 31) as u8,
+                        _ => (i.wrapping_mul(0x9e3779b9) ^ (i >> 7)) as u8,
+                    })
+                    .collect();
+                for chunk in [3, 7, 64, 4096, 16384, 75600] {
+                    for prefix in [0, MAX_UPLOAD - 100, MAX_UPLOAD - 4] {
+                        let mut expected = "x".repeat(prefix);
+                        let mut actual = expected.clone();
+                        let expected_ok = one.upload(&mut expected, 42, &rgb, 200, 200).is_some();
+                        let actual_ok = rows.begin(actual.len()).is_some_and(|limit| {
+                            let mut chunks = rgb.chunks(chunk).peekable();
+                            while let Some(row) = chunks.next() {
+                                if !rows.feed(row, limit, chunks.peek().is_none()) {
+                                    return false;
+                                }
+                            }
+                            rows.finish(&mut actual, 42, 200, 200).is_some()
+                        });
+                        assert_eq!(actual_ok, expected_ok);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

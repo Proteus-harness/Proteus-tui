@@ -181,6 +181,19 @@ fn choices(field: Option<&FormField>) -> &[FormOption] {
     }
 }
 
+/// Number of configured rows, without constructing their display strings.
+pub fn configured_row_count(field: Option<&FormField>) -> usize {
+    if matches!(field, Some(FormField::Boolean(_))) { BOOLEAN_LABELS.len() } else { choices(field).len() }
+}
+
+/// Only the selected answer, not the label or descriptions of its neighbors.
+pub fn configured_row_value(field: Option<&FormField>, index: usize) -> Option<FormValue> {
+    if matches!(field, Some(FormField::Boolean(_))) {
+        return (index < BOOLEAN_LABELS.len()).then_some(FormValue::Bool(index == 0));
+    }
+    choices(field).get(index).map(|option| FormValue::String(option.value.clone()))
+}
+
 pub fn rows(field: Option<&FormField>) -> Vec<Row> {
     if matches!(field, Some(FormField::Boolean(_))) {
         return BOOLEAN_LABELS

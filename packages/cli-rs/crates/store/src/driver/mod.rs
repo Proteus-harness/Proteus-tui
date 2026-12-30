@@ -26,6 +26,36 @@ use crate::payload::{Kind, Payload, Wanted};
 use crate::reads::{Read, Start};
 use crate::state::{Error, MESSAGE_PAGE, Options, State, is_tag, session_not_found};
 
+/// An adjacent call in this same locked batch replaces the whole Streaming
+/// tool state, so its final input text does not need a transient owned copy.
+fn supersedes_tool_input(batch: &[Payload], at: usize) -> bool {
+    // Decoded JSON text cannot exceed its source byte length; zero means an in-process event.
+    let bytes = batch[at].1;
+    if bytes != 0 && bytes < 64 * 1024 {
+        return false;
+    }
+    let Kind::Event(V2Event::SessionToolInputEnded(ended)) = &batch[at].0 else { return false };
+    if ended.data.text.len() < 64 * 1024 {
+        return false;
+    }
+    let Some(Payload(Kind::Event(V2Event::SessionToolCalled(called)), _)) = batch.get(at + 1) else { return false };
+    ended.data.session_id == called.data.session_id
+        && ended.data.assistant_message_id == called.data.assistant_message_id
+        && ended.data.id == called.data.id
+}
+
+#[cold]
+fn apply_superseded_tool_input(state: &mut State, payload: &mut Payload) {
+    let event = payload.event().expect("known decoded tool input");
+    if let Some(edits) = state.edit_log(event) {
+        let event = payload.share_edit();
+        edits.push(Arc::clone(event));
+        state.apply_superseded_tool_input(event);
+    } else {
+        state.apply_superseded_tool_input(event);
+    }
+}
+
 mod requests;
 
 use requests::Fetch;
@@ -76,8 +106,6 @@ struct Inner {
     deltas: Deltas,
     /// False while the event connection is not connected; follow-up reads are skipped then.
     online: Cell<bool>,
-    /// The buffer adjacent deltas that came as JSON join in, kept between batches.
-    joined: Cell<String>,
     disposed: Cell<bool>,
     on_error: RefCell<Option<ErrorHandler>>,
     /// The drained mail's buffer, kept between drains.
@@ -125,7 +153,6 @@ impl Data {
                 signals: RefCell::default(),
                 deltas: Deltas::default(),
                 online: Cell::new(true),
-                joined: Cell::default(),
                 disposed: Cell::new(false),
                 on_error: RefCell::new(None),
                 drained: Cell::default(),
@@ -481,7 +508,6 @@ impl Data {
 
     /// [`Data::apply`] on a batch as the connection sends it, which it empties.
     pub fn apply_payloads(&self, batch: &mut Vec<Payload>) {
-        let mut text = self.inner.joined.take();
         self.write_effects(|store, effects| {
             let mut at = 0;
             while at < batch.len() {
@@ -491,8 +517,13 @@ impl Data {
                 {
                     let run = batch[at..].iter().take_while(|next| matches!(next.0, Kind::Hot(next, _) if next == hot));
                     let end = at + run.count();
-                    store.state.apply_borrowed(hot, &batch[at..end], &mut text);
+                    store.state.apply_borrowed(hot, &batch[at..end]);
                     at = end;
+                    continue;
+                }
+                if supersedes_tool_input(batch, at) {
+                    apply_superseded_tool_input(&mut store.state, &mut batch[at]);
+                    at += 1;
                     continue;
                 }
                 let payload = &mut batch[at];
@@ -508,7 +539,6 @@ impl Data {
                 at += 1;
             }
         });
-        self.inner.joined.set(text);
         let mut told = false;
         for Payload(kind, _) in batch.drain(..) {
             let signal = match kind {
@@ -901,6 +931,124 @@ mod tests {
         let client = Client::new("http://opencode.local").unwrap();
         let data = Data::new(client, Options::default(), runtime.handle().clone(), || Ok(()));
         (runtime, data)
+    }
+
+    #[test]
+    fn raw_tool_input_size_gate_preserves_decoded_threshold() {
+        use serde_json::json;
+        let wanted = Wanted::default();
+        let called = json!({"id":"evt_call","created":4,"type":"session.tool.called",
+            "durable":{"aggregateID":"ses_one","seq":4,"version":1},
+            "data":{"sessionID":"ses_one","assistantMessageID":"msg_one","id":"call_one",
+                "input":{},"executed":true}}).to_string();
+        for (piece, escaped) in [("x", false), ("\n", false), ("é", false), ("😀", false), ("😀", true), ("\u{0000}", false)] {
+            for n in [1, 8192, 16384, 32768, 65535, 65536] {
+                let text = piece.repeat(n);
+                let raw = json!({"id":"evt_end","created":3,"type":"session.tool.input.ended",
+                    "durable":{"aggregateID":"ses_one","seq":3,"version":1},
+                    "data":{"sessionID":"ses_one","assistantMessageID":"msg_one","id":"call_one","text":text}}).to_string();
+                let raw = if escaped { raw.replace('😀', "\\ud83d\\ude00") } else { raw };
+                assert!(text.len() <= raw.len());
+                let len = raw.len();
+                let batch = [Payload::read(raw, &wanted).unwrap(), Payload::read(called.clone(), &wanted).unwrap()];
+                assert_eq!(batch[0].1, len);
+                let Kind::Event(V2Event::SessionToolInputEnded(ended)) = &batch[0].0 else { panic!("decoded tool") };
+                assert_eq!(ended.data.text, text);
+                assert_eq!(supersedes_tool_input(&batch, 0), text.len() >= 64 * 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_large_final_tool_inputs_preserve_state_and_original_signals() {
+        use opencode_api::generated::{SessionID, SessionInfo, SessionMessageInfo, SessionMessageAssistantContentItem,
+            SessionMessageAssistantToolState};
+        use serde_json::{Value, json};
+        let (_runtime, paired) = data();
+        let (_runtime2, split) = data();
+        let session = SessionID("ses_one".into());
+        let payload = |kind: &str, seq: i64, extra: Value| {
+            let mut part = json!({"sessionID":"ses_one","assistantMessageID":"msg_one"});
+            part.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<V2Event>(json!({"id":format!("evt_{seq}"),"created":seq,"type":kind,
+                "durable":{"aggregateID":"ses_one","seq":seq,"version":1},"data":part})).unwrap()
+        };
+        for data in [&paired,&split] {
+            data.remember(SessionInfo {id:session.clone(),..Default::default()});
+            data.apply([
+                payload("session.step.started",1,json!({"agent":"build","model":{"providerID":"p","id":"m"},"started":1})),
+                payload("session.tool.input.started",2,json!({"id":"call_one","name":"write_file"})),
+            ]);
+        }
+        let _paired=paired.listen([EventKind::SessionToolInputEnded,EventKind::SessionToolCalled]);
+        let _split=split.listen([EventKind::SessionToolInputEnded,EventKind::SessionToolCalled]);
+        let wide="x".repeat(1024*1024);
+        let end=payload("session.tool.input.ended",3,json!({"id":"call_one","text":wide}));
+        let called=payload("session.tool.called",4,json!({"id":"call_one","input":{"text":wide},"executed":true}));
+        paired.apply([end.clone(),called.clone()]);
+        split.apply([end.clone()]);
+        split.read(|state| {
+            let SessionMessageInfo::Assistant(msg)=&state.messages(&session)[0] else {panic!("assistant")};
+            let SessionMessageAssistantContentItem::Tool(tool)=&msg.content[0] else {panic!("tool")};
+            let SessionMessageAssistantToolState::Streaming(input)=&tool.state else {panic!("streaming")};
+            assert_eq!(input.input,wide);
+        });
+        split.apply([called.clone()]);
+        assert_eq!(paired.read(|state|state.messages(&session).to_vec()),split.read(|state|state.messages(&session).to_vec()));
+        let expected=vec![end,called];
+        for data in [&paired,&split] {
+            let mut signals=Vec::new();
+            data.take_signals(&mut signals);
+            assert_eq!(signals,expected);
+        }
+    }
+
+    #[test]
+    fn borrowed_runs_append_once_to_their_parts_and_drain_missing_targets() {
+        use opencode_api::generated::{
+            SessionID, SessionInfo, SessionMessageAssistantContentItem, SessionMessageAssistantToolState, SessionMessageInfo,
+        };
+        use serde_json::{Value, json};
+        let (_runtime, data) = data();
+        let session = SessionID("ses_one".into());
+        data.remember(SessionInfo { id: session.clone(), ..Default::default() });
+        let wanted = data.remote().wanted();
+        let payload = |kind: &str, message: &str, extra: Value| {
+            let mut part = json!({"sessionID": "ses_one", "assistantMessageID": message});
+            part.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Payload::read(json!({"id": "evt_one", "created": 1, "type": kind,
+                "durable":{"aggregateID":"ses_one","seq":1,"version":1}, "data": part}).to_string(), &wanted).unwrap()
+        };
+        data.apply([
+            payload("session.step.started", "msg_one", json!({"agent":"build","model":{"providerID":"p","id":"m"},"started":1})),
+            payload("session.text.started", "msg_one", json!({"ordinal":0})),
+            payload("session.reasoning.started", "msg_one", json!({"ordinal":0})),
+            payload("session.tool.input.started", "msg_one", json!({"id":"call_one","name":"bash"})),
+        ]);
+        let wide = "x".repeat(1024 * 1024);
+        let text = |message, delta: &str| payload("session.text.delta", message, json!({"ordinal":0,"delta":delta}));
+        let reason = |delta: &str| payload("session.reasoning.delta", "msg_one", json!({"ordinal":0,"delta":delta}));
+        let tool = |delta: &str| payload("session.tool.input.delta", "msg_one", json!({"id":"call_one","delta":delta}));
+        let mut batch = [
+            text("msg_missing", "discard"), text("msg_missing", " again"),
+            text("msg_one", &wide), text("msg_one", "tail"),
+            reason("think"), reason("ing"),
+            tool("{"), tool("}"),
+            text("msg_one", "!")
+        ].into_iter().collect::<Vec<_>>();
+        assert!(batch.iter().all(|payload| matches!(payload.0, Kind::Hot(..))));
+        data.apply_payloads(&mut batch);
+        assert!(batch.is_empty());
+        data.read(|state| {
+            let Some(SessionMessageInfo::Assistant(message)) = state.message(&session, "msg_one") else {
+                panic!("assistant row missing")
+            };
+            let expected = wide.clone() + "tail!";
+            assert!(message.content.iter().any(|part| matches!(part, SessionMessageAssistantContentItem::Text(text) if text.text == expected)));
+            assert!(message.content.iter().any(|part| matches!(part, SessionMessageAssistantContentItem::Reasoning(text) if text.text == "thinking")));
+            assert!(message.content.iter().any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if matches!(&tool.state, SessionMessageAssistantToolState::Streaming(state) if state.input == "{}"))));
+            assert!(state.message(&session, "msg_missing").is_none());
+        });
     }
 
     #[test]

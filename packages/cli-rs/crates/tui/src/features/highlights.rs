@@ -77,7 +77,8 @@ pub fn startup(tui: &Tui, release: &Release, continue_: bool) {
 
 // Claiming the version uses a background worker. Only an idle home can show it when that worker returns.
 fn idle_home(tui: &Tui) -> bool {
-    tui.settings.info().highlights.unwrap_or(true)
+    let highlights = tui.config().info.highlights.unwrap_or(true);
+    highlights
         && *tui.route() == Route::Home
         && !tui.dialogs.is_open()
         && tui.textarea.borrow().as_ref().is_none_or(|textarea| textarea.text().is_empty())

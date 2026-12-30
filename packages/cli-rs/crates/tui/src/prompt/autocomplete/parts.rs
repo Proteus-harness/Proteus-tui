@@ -205,10 +205,11 @@ pub fn sync(prompt: &Inner) {
         tracked.clone()
     };
     let gone = mapped.iter().filter(|(id, _, _)| !marks.iter().any(|mark| mark.id == *id));
-    dropped.extend(gone.filter_map(|&(id, kind, index)| {
-        let part = info[kind.key()].get(index)?.clone();
-        Some(Dropped { id, kind, label: part[kind.range()]["text"].as_str()?.to_owned(), part })
-    }));
+    if marks.is_empty() {
+        dropped.extend(gone.filter_map(|&binding| removed_unmarked_part(&mut info, &mapped, binding)));
+    } else {
+        dropped.extend(gone.filter_map(|&binding| removed_part(&mut info, &mapped, binding)));
+    }
     // Undo and redo bring back a removed chip's mark with its id; it is the chip again while its text is there
     // (`rebindChip`). A file attached again since keeps its own part: the restored chip moves no mention.
     for mark in &marks {
@@ -277,6 +278,59 @@ pub fn sync(prompt: &Inner) {
         }
     }
     *prompt.parts.marks.borrow_mut() = next;
+}
+
+/// A removed paste with a unique slot belongs to undo, not to the rebuilt live list.
+fn removed_part(info: &mut Value, mapped: &[Binding], binding @ (id, kind, index): Binding) -> Option<Dropped> {
+    let part = info[kind.key()].get(index)?;
+    if kind == Kind::Pasted && part["text"].as_str().is_some_and(|text| text.len() >= 64 * 1024) {
+        return removed_wide_paste(info, mapped, binding);
+    }
+    let part = part.clone();
+    Some(Dropped { id, kind, label: part[kind.range()]["text"].as_str()?.to_owned(), part })
+}
+
+#[cold]
+fn removed_wide_paste(info: &mut Value, mapped: &[Binding], (id, kind, index): Binding) -> Option<Dropped> {
+    let part = info.get_mut(kind.key())?.get_mut(index)?;
+    if mapped.iter().filter(|(_, bound, slot)| (*bound, *slot) == (kind, index)).take(2).count() == 1 {
+        let label = part[kind.range()]["text"].as_str()?.to_owned();
+        // Keep the slot's index until normalization. Rebinding checks attachment URIs
+        // only in the file list; no live mark can read this unique, removed paste.
+        return Some(Dropped { id, kind, label, part: part.take() });
+    }
+    let part = part.clone();
+    Some(Dropped { id, kind, label: part[kind.range()]["text"].as_str()?.to_owned(), part })
+}
+
+/// No live extmark can rebind or inspect an attachment in this pass.
+fn removed_unmarked_part(info: &mut Value, mapped: &[Binding], binding @ (id, kind, index): Binding) -> Option<Dropped> {
+    if kind != Kind::File {
+        return removed_part(info, mapped, binding);
+    }
+    let part = info[kind.key()].get(index)?;
+    if part["uri"].as_str().is_some_and(|uri| uri.len() >= 64 * 1024) {
+        return removed_wide_file(info, mapped, binding);
+    }
+    let part = part.clone();
+    Some(Dropped { id, kind, label: part[kind.range()]["text"].as_str()?.to_owned(), part })
+}
+
+/// Keep the nonempty mention until compaction, and donate only the large URI.
+#[cold]
+fn removed_wide_file(info: &mut Value, mapped: &[Binding], (id, kind, index): Binding) -> Option<Dropped> {
+    let part = info.get_mut(kind.key())?.get_mut(index)?;
+    if mapped.iter().filter(|(_, bound, slot)| (*bound, *slot) == (kind, index)).take(2).count() == 1
+        && let Some(label) = part[kind.range()]["text"].as_str().filter(|label| !label.is_empty())
+    {
+        let label = label.to_owned();
+        let uri = part["uri"].take();
+        let mut undo = part.clone();
+        undo["uri"] = uri;
+        return Some(Dropped { id, kind, label, part: undo });
+    }
+    let part = part.clone();
+    Some(Dropped { id, kind, label: part[kind.range()]["text"].as_str()?.to_owned(), part })
 }
 
 /// Plain editing shifts live ranges but leaves the list and its chip order alone.
@@ -394,6 +448,90 @@ pub(crate) fn styled(prompt: &Inner, scope: &str) -> ExtmarkOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_wide_file_donates_uri_only_without_live_marks_and_with_one_binding() {
+        let app = opentui::testing::TestApp::new(30, 6);
+        let textarea = Textarea::new(app.app());
+        app.root().add(&textarea);
+        textarea.set_text("one two");
+        let first = textarea.add_extmark(0..3, ExtmarkOptions::default());
+        let second = textarea.add_extmark(4..7, ExtmarkOptions::default());
+        let binding = (first, Kind::File, 0);
+        let make = || json!({"files": [
+            {"uri": format!("data:image/png;base64,{}", "a".repeat(64 * 1024)),
+             "name":"image.png", "mention":{"text":"one","start":0,"end":3}},
+            {"uri":"file:///kept"}
+        ]});
+        let mut info = make();
+        let original = info["files"][0]["uri"].as_str().unwrap().as_ptr();
+        let chip = removed_unmarked_part(&mut info, &[binding], binding).unwrap();
+        assert_eq!(chip.part, make()["files"][0]);
+        assert_eq!(chip.part["uri"].as_str().unwrap().as_ptr(), original);
+        assert!(info["files"][0]["uri"].is_null());
+        assert!(!mentionless_file(&info["files"][0]));
+        assert!(mentionless_file(&info["files"][1]));
+
+        for (no_live_marks, bindings) in [
+            (true, vec![binding, (second, Kind::File, 0)]),
+            (false, vec![binding]),
+        ] {
+            let mut info = make();
+            let before = info.clone();
+            let chip = if no_live_marks {
+                removed_unmarked_part(&mut info, &bindings, binding)
+            } else {
+                removed_part(&mut info, &bindings, binding)
+            }.unwrap();
+            assert_eq!(chip.part, before["files"][0]);
+            assert_eq!(info, before);
+        }
+        let mut info = make();
+        info["files"][0]["mention"]["text"] = Value::Null;
+        let before = info.clone();
+        assert!(removed_unmarked_part(&mut info, &[binding], binding).is_none());
+        assert_eq!(info, before);
+        info["files"][0]["mention"]["text"] = json!("");
+        let before = info.clone();
+        let chip = removed_unmarked_part(&mut info, &[binding], binding).unwrap();
+        assert_eq!(chip.part, before["files"][0]);
+        assert_eq!(info, before);
+    }
+
+    #[test]
+    fn removed_wide_paste_donates_only_a_unique_slot_to_undo() {
+        let app = opentui::testing::TestApp::new(30, 6);
+        let textarea = Textarea::new(app.app());
+        app.root().add(&textarea);
+        textarea.set_text("one two");
+        let first = textarea.add_extmark(0..3, ExtmarkOptions::default());
+        let second = textarea.add_extmark(4..7, ExtmarkOptions::default());
+        let make = || json!({"pasted":[
+            {"text":"α".repeat(128 * 1024),"source":{"start":0,"end":3,"text":"one"}},
+            {"text":"ordinary","source":{"start":4,"end":7,"text":"two"}}
+        ]});
+        let mut info = make();
+        let pointer = info["pasted"][0]["text"].as_str().unwrap().as_ptr();
+        let binding = (first, Kind::Pasted, 0);
+        let next = (second, Kind::Pasted, 1);
+        let undo = removed_part(&mut info, &[binding, next], binding).unwrap();
+        assert_eq!(undo.part["text"].as_str().unwrap().as_ptr(), pointer);
+        assert_eq!(undo.label, "one");
+        assert!(info["pasted"][0].is_null());
+        assert_eq!(info["pasted"][1]["text"], "ordinary");
+        assert_eq!(undo.part, make()["pasted"][0]);
+
+        let mut info = make();
+        let before = info.clone();
+        let undo = removed_part(&mut info, &[binding, (second, Kind::Pasted, 0)], binding).unwrap();
+        assert_eq!(undo.part, before["pasted"][0]);
+        assert_eq!(info, before, "a second binding must keep the original slot");
+
+        info["pasted"][0]["source"]["text"] = Value::Null;
+        let before = info.clone();
+        assert!(removed_part(&mut info, &[binding], binding).is_none());
+        assert_eq!(info, before, "a malformed label stays on the old normalization path");
+    }
 
     #[test]
     fn stable_ranges_leave_part_vectors_and_untagged_files_in_place() {

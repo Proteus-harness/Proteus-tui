@@ -3,7 +3,31 @@
 use ring::digest;
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    digest::digest(&digest::SHA256, data).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+    hex(digest::digest(&digest::SHA256, data))
+}
+
+fn hex(value: digest::Digest) -> String {
+    value.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Incremental SHA-256 for data whose contiguous representation would
+/// otherwise be materialized only to hash it.
+pub struct Sha256(digest::Context);
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self(digest::Context::new(&digest::SHA256))
+    }
+}
+
+impl Sha256 {
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finish(self) -> String {
+        hex(self.0.finish())
+    }
 }
 
 #[cfg(test)]

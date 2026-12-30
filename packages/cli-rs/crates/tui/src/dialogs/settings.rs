@@ -2,7 +2,7 @@
 
 use std::cell::Ref;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use opencode_api::js::number_to_string;
 use opencode_local::cli_config::{CliConfig, Info, Permissions, Resolved, merge};
@@ -482,6 +482,20 @@ enum Loaded {
     Reloaded(Info),
 }
 
+/// The serial worker retries a full proxy queue with the same message. Only the settings receiver takes its result.
+#[derive(Clone)]
+struct LoadMessage(Arc<Mutex<Option<Loaded>>>);
+
+impl LoadMessage {
+    fn new(loaded: Loaded) -> Self {
+        Self(Arc::new(Mutex::new(Some(loaded))))
+    }
+
+    fn take(&self) -> Option<Loaded> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 impl Live {
     /// `config` is `None` without real roots: changes then stay in memory.
     pub fn new(mut resolved: Resolved, auto: bool, config: Option<CliConfig>) -> Self {
@@ -571,7 +585,7 @@ pub(super) fn write(tui: &Tui, change: impl FnOnce(&mut Value) + Send + 'static,
 fn deliver(proxy: &opentui::app::AppProxy, loaded: Loaded) {
     // The proxy consumes each attempt, including a full-queue rejection.
     // Keep one payload across retries instead of cloning the decoded configuration.
-    let loaded = Arc::new(loaded);
+    let loaded = LoadMessage::new(loaded);
     let mut wait = std::time::Duration::from_millis(1);
     while let Err(opentui::app::ProxyError::Full) = proxy.send(loaded.clone()) {
         std::thread::sleep(wait);
@@ -653,6 +667,46 @@ pub fn value(tui: &Tui, setting: &Setting) -> Value {
     value_in(tui, setting, None)
 }
 
+/// Serialize just the configuration roots displayed by these settings. The root's
+/// existing typed serialization still determines the names and values within it.
+fn display_config<'a>(info: &Info, paths: impl IntoIterator<Item = &'a [&'a str]>) -> Value {
+    if info.plugins.is_none() && info.keybinds.is_none() && info.experimental.is_none() {
+        return info.to_value();
+    }
+
+    let mut map = Map::new();
+    for path in paths {
+        let Some(root) = path.first().copied() else {
+            return info.to_value();
+        };
+        if map.contains_key(root) {
+            continue;
+        }
+        let value = match root {
+            "theme" => serde_json::to_value(&info.theme),
+            "animations" => serde_json::to_value(&info.animations),
+            "session" => serde_json::to_value(&info.session),
+            "tabs" => serde_json::to_value(&info.tabs),
+            "diffs" => serde_json::to_value(&info.diffs),
+            "scroll" => serde_json::to_value(&info.scroll),
+            "mouse" => serde_json::to_value(&info.mouse),
+            "prompt" => serde_json::to_value(&info.prompt),
+            "leader" => serde_json::to_value(&info.leader),
+            "attention" => serde_json::to_value(&info.attention),
+            "terminal" => serde_json::to_value(&info.terminal),
+            "debug" => serde_json::to_value(&info.debug),
+            _ => return info.to_value(),
+        };
+        let Ok(value) = value else {
+            return info.to_value();
+        };
+        map.insert(root.to_owned(), value);
+    }
+    // The typed Info omits absent optional fields.
+    map.retain(|_, value| !value.is_null());
+    Value::Object(map)
+}
+
 fn value_in(tui: &Tui, setting: &Setting, config: Option<&Value>) -> Value {
     // The theme state resolves aliases and missing themes, so it names what is actually shown.
     if setting.is_theme() {
@@ -662,7 +716,7 @@ fn value_in(tui: &Tui, setting: &Setting, config: Option<&Value>) -> Value {
     let config = match config {
         Some(config) => config,
         None => {
-            owned = tui.settings.config().info.to_value();
+            owned = display_config(&tui.settings.config().info, [setting.path]);
             &owned
         }
     };
@@ -736,7 +790,7 @@ fn change(tui: &Tui, saving: &Rc<Cell<bool>>, index: usize, direction: i32) {
 }
 
 fn options(tui: &Tui) -> Vec<SelectOption<usize>> {
-    let config = tui.settings.config().info.to_value();
+    let config = display_config(&tui.settings.config().info, SETTINGS.iter().map(|setting| setting.path));
     SETTINGS
         .iter()
         .enumerate()
@@ -854,19 +908,20 @@ pub fn install(tui: &Rc<Tui>) {
 /// Applies what the serial worker finished, and reloads `cli.json` after its directory changed, as
 /// `ConfigProvider`'s watch does. A reload runs on the same worker as the writes, so it never lands out of order.
 fn install_reload(tui: &Rc<Tui>) {
-    tui.app.on_message(bind!(tui, |tui, _, loaded: &Arc<Loaded>| {
-        match loaded.as_ref() {
+    tui.app.on_message(bind!(tui, |tui, _, loaded: &LoadMessage| {
+        let Some(loaded) = loaded.take() else { return };
+        match loaded {
             Loaded::Written(result) => {
                 match result {
-                    Ok(info) => apply(&tui, info.clone()),
-                    Err(error) => tui.toasts.error(error.clone()),
+                    Ok(info) => apply(&tui, info),
+                    Err(error) => tui.toasts.error(error),
                 }
                 let done = tui.settings.done.borrow_mut().pop_front();
                 if let Some(done) = done {
                     done(&tui);
                 }
             }
-            Loaded::Reloaded(info) => apply(&tui, info.clone()),
+            Loaded::Reloaded(info) => apply(&tui, info),
         }
     }));
     let live = &tui.settings;
@@ -898,5 +953,55 @@ fn js_string(value: &Value) -> String {
         Value::Null => "undefined".to_owned(),
         Value::Number(number) => number.as_f64().map_or_else(|| number.to_string(), number_to_string),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+    use opencode_local::cli_config::Plugin;
+
+    #[test]
+    fn proxy_retries_share_one_owned_configuration_result() {
+        let info = opencode_local::cli_config::decode_text(&format!(
+            r#"{{"plugins":[{{"package":"p","options":{{"payload":"{}"}}}}]}}"#,
+            "x".repeat(256 * 1024),
+        )).unwrap();
+        let payload = |info: &Info| match &info.plugins.as_ref().unwrap()[0] {
+            Plugin::Package { options: Some(options), .. } => options["payload"].as_str().unwrap().as_ptr(),
+            _ => panic!("expected package"),
+        };
+        let backing = payload(&info);
+        let message = LoadMessage::new(Loaded::Written(Ok(info)));
+        let retry = message.clone();
+        let Some(Loaded::Written(Ok(info))) = retry.take() else { panic!("expected write") };
+        assert_eq!(payload(&info), backing);
+        assert!(message.take().is_none());
+        assert!(retry.take().is_none());
+    }
+}
+
+#[cfg(test)]
+mod display_config_tests {
+    use super::*;
+
+    #[test]
+    fn setting_projection_keeps_values_and_absence() {
+        let info = opencode_local::cli_config::decode_text(&format!(
+            r#"{{"theme":{{"name":"dark","mode":"light"}},"plugins":[{{"package":"p","options":{{"payload":"{}"}}}}],"session":{{"scrollbar":false}},"prompt":{{}},"scroll":{{"speed":0.375}},"debug":{{"devtools":true}}}}"#,
+            "x".repeat(256 * 1024),
+        )).unwrap();
+        let full = info.to_value();
+        let projected = display_config(&info, SETTINGS.iter().map(|setting| setting.path));
+        assert!(projected.get("plugins").is_none());
+        for setting in SETTINGS {
+            let root = setting.path[0];
+            assert_eq!(projected.get(root), full.get(root), "root {root}");
+            let single = display_config(&info, [setting.path]);
+            assert_eq!(single.get(root), full.get(root), "{}", setting.id());
+        }
+        assert_eq!(display_config(&info, [&["plugins"][..]]), full);
+        assert_eq!(display_config(&info, [&[][..]]), full);
+        assert_eq!(display_config(&info, [&["future_setting"][..]]), full);
     }
 }

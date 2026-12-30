@@ -728,7 +728,7 @@ fn presentation_body(tui: &Tui, theme: &Theme, request: &PermissionRequest, curr
 fn edit_body(tui: &Tui, theme: &Theme, current: &Presentation) -> View {
     let app = &tui.app;
     let syntax = opencode_ui::code::syntax_theme(theme);
-    let config = crate::dialogs::scroll_config(&tui.settings.info());
+    let config = crate::dialogs::scroll_config(&tui.config().info);
     let scroll = || {
         let scroll = ScrollBox::new(app).height(Length::percent(100.0));
         opencode_ui::scroll::apply(&scroll, config);
@@ -802,4 +802,56 @@ fn source_fields(state: &SessionMessageAssistantToolState) -> (Value, Value) {
         )
     };
     (object(input), metadata.map(object).unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+#[test]
+fn permission_source_projects_only_the_original_input_and_metadata() {
+    use opencode_api::generated::{
+        SessionMessageToolStateCompleted, SessionMessageToolStateError, SessionMessageToolStateRunning,
+        SessionMessageToolStateStreaming, ToolContent, ToolTextContent,
+    };
+    use serde_json::json;
+
+    let input = indexmap::IndexMap::from([
+        ("z".to_owned(), json!("x".repeat(1024 * 1024))),
+        ("a".to_owned(), json!({"nested": [1, null, "Ж🧭"]})),
+    ]);
+    let metadata = indexmap::IndexMap::from([("patch".to_owned(), json!("diff")), ("a".to_owned(), json!(17))]);
+    let content = vec![ToolContent::Text(ToolTextContent { text: "unused".repeat(128 * 1024), ..Default::default() })];
+    let states = [
+        SessionMessageAssistantToolState::Streaming(SessionMessageToolStateStreaming {
+            input: "stream".repeat(128 * 1024), ..Default::default()
+        }),
+        SessionMessageAssistantToolState::Running(SessionMessageToolStateRunning {
+            input: input.clone(), metadata: metadata.clone(), data: Some(json!("progress".repeat(128 * 1024))),
+            ..Default::default()
+        }),
+        SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
+            input: input.clone(), content: content.clone(), metadata: Some(metadata.clone()), ..Default::default()
+        }),
+        SessionMessageAssistantToolState::Completed(SessionMessageToolStateCompleted {
+            input: input.clone(), content: content.clone(), metadata: None, ..Default::default()
+        }),
+        SessionMessageAssistantToolState::Error(SessionMessageToolStateError {
+            input: input.clone(), content: Some(content), metadata: Some(metadata), ..Default::default()
+        }),
+        SessionMessageAssistantToolState::Error(SessionMessageToolStateError { input, ..Default::default() }),
+        SessionMessageAssistantToolState::Unknown(json!({"status": "other", "input": [1, 2], "metadata": {"x": "y"}})),
+        SessionMessageAssistantToolState::Unknown(json!({"status": "streaming", "input": "ignored", "metadata": "ignored"})),
+        SessionMessageAssistantToolState::Unknown(json!({"input": "literal", "metadata": null})),
+        SessionMessageAssistantToolState::Unknown(json!({"status": 42, "metadata": "text"})),
+        SessionMessageAssistantToolState::Unknown(json!([1, 2, 3])),
+    ];
+    for state in states {
+        let old = serde_json::to_value(&state).unwrap();
+        let expected = if old.get("status").and_then(Value::as_str) == Some("streaming") {
+            (Value::Null, Value::Null)
+        } else {
+            (old.get("input").cloned().unwrap_or(Value::Null), old.get("metadata").cloned().unwrap_or(Value::Null))
+        };
+        let actual = source_fields(&state);
+        assert_eq!(actual, expected);
+        assert_eq!(serde_json::to_string(&actual).unwrap(), serde_json::to_string(&expected).unwrap());
+    }
 }

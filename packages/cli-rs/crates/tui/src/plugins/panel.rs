@@ -85,8 +85,7 @@ pub fn show(tui: &Tui, id: &str, generation: u64, dialog: abi::Dialog) {
                 .images
                 .into_iter()
                 .filter(|image| {
-                    let decodes = abi::base64::decode(&image.data)
-                        .is_some_and(|bytes| opencode_plugin::surface::within_bounds(&bytes));
+                    let decodes = preview_image_within_bounds(&image.data);
                     if !decodes {
                         log::warn!("plugin {id}: an image of its preview is not one the host decodes");
                     }
@@ -102,6 +101,18 @@ pub fn show(tui: &Tui, id: &str, generation: u64, dialog: abi::Dialog) {
             }
         }
     }
+}
+
+/// A padded base64 group yields three bytes, except for at most two padding bytes at the end.
+fn preview_image_within_bounds(data: &str) -> bool {
+    // Avoid allocating the decoded bytes of a large image that the host cannot admit.
+    // Invalid base64 would be refused too; all remaining inputs use the original validation.
+    if data.len() >= 64 * 1024
+        && (data.len() / 4 * 3).saturating_sub(2) as u64 > opencode_plugin::limits::get().image_bytes
+    {
+        return false;
+    }
+    abi::base64::decode(data).is_some_and(|bytes| opencode_plugin::surface::within_bounds(&bytes))
 }
 
 /// Plugin `id`'s `dialog`, which the host did not open: a [`abi::Dialog::Dismissable`] runs its `dismissed` as one that

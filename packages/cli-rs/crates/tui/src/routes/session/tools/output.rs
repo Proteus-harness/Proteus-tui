@@ -20,7 +20,7 @@ fn command_width(width: usize, background: bool) -> usize {
 
 /// Keep enough raw command text for both title previews. This is only used for the title,
 /// not command execution or the separate result copied from the panel.
-pub(super) fn visible_command_suffix<'a>(prefix: &str, command: &'a str, width: usize, background: bool) -> &'a str {
+pub(crate) fn visible_command_suffix<'a>(prefix: &str, command: &'a str, width: usize, background: bool) -> &'a str {
     if command.len() < 8 * 1024 {
         return command;
     }
@@ -288,7 +288,7 @@ impl Panel {
             .borrow()
             .first()
             .filter(|block| {
-                block.key == *key && matches!(block.part, "result" | "Вывод") && props.joined_output_is(&block.text)
+                block.key == *key && matches!(block.part, "result" | "Вывод") && props.joined_output_is(block.text.as_str())
             })
             .cloned();
         // If the exact raw bytes already match the block, they can go through the same cleaning and section
@@ -307,6 +307,19 @@ impl Panel {
         error: Option<&str>,
         failed: bool,
         code: Option<&str>,
+    ) {
+        self.show_shared(key, width, result, error, failed, code, None);
+    }
+
+    fn show_shared(
+        &self,
+        key: &str,
+        width: usize,
+        result: Cow<'_, str>,
+        error: Option<&str>,
+        failed: bool,
+        code: Option<&str>,
+        shared: Option<&Rc<String>>,
     ) {
         let Some(tui) = self.tui.upgrade() else { return };
         let result = strip_ansi(result);
@@ -346,7 +359,8 @@ impl Panel {
             .enumerate()
             .map(|(index, (part, text, failed, block))| {
                 block.unwrap_or_else(|| {
-                    let block = Block::new(&tui, key.to_owned(), width, part, compact_section(text), failed, self);
+                    let text = ResultText::section(text, shared);
+                    let block = Block::new(&tui, key.to_owned(), width, part, text, failed, self);
                     self.root.insert(index, &block.root);
                     block
                 })
@@ -383,11 +397,60 @@ fn compact_section(text: Cow<'_, str>) -> String {
     text.into_owned().into_boxed_str().into_string()
 }
 
+/// Large shell snapshots can also supply an expanded result's Copy bytes.
+pub(super) enum ResultText {
+    Owned(String),
+    Shared(Rc<String>),
+}
+
+impl std::ops::Deref for ResultText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl ResultText {
+    pub(super) fn printed(text: String) -> Self {
+        if text.len() >= 64 * 1024 {
+            Self::Shared(Rc::new(text))
+        } else {
+            Self::Owned(text)
+        }
+    }
+
+    pub(super) fn shared(&self) -> Option<&Rc<String>> {
+        match self {
+            Self::Shared(text) => Some(text),
+            Self::Owned(_) => None,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Shared(text) => text.as_str(),
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+
+    fn section(text: Cow<'_, str>, shared: Option<&Rc<String>>) -> Self {
+        // Only the exact borrowed snapshot can share its allocation. Cleaned ANSI output,
+        // clipped pages, unrelated results and other sections retain their own text.
+        if let (Some(shared), Cow::Borrowed(text)) = (shared, &text)
+            && std::ptr::eq::<str>(*text, shared.as_str())
+        {
+            return Self::Shared(Rc::clone(shared));
+        }
+        Self::Owned(compact_section(text))
+    }
+}
+
 struct Block {
     key: String,
     width: usize,
     part: &'static str,
-    text: String,
+    text: ResultText,
     failed: bool,
     full: Switch,
     theme: Live,
@@ -404,7 +467,7 @@ impl Block {
         key: String,
         width: usize,
         part: &'static str,
-        text: String,
+        text: ResultText,
         failed: bool,
         panel: &Panel,
     ) -> Rc<Self> {
@@ -456,7 +519,7 @@ impl Block {
         block.copy.on_click(bind!(block, |block, cx, _| {
             cx.stop_propagation();
             if let Some(tui) = weak.upgrade() {
-                crate::features::selection::copy(&tui, &block.text, "Текст скопирован");
+                crate::features::selection::copy(&tui, block.text.as_str(), "Текст скопирован");
             }
         }));
         for (button, more) in [(&block.more, true), (&block.copy, false)] {
@@ -528,6 +591,8 @@ pub(crate) struct Command<'a> {
     pub has_pages: bool,
     // Clipped pages already own the note and text; transfer that buffer to the panel.
     pub output: Cow<'a, str>,
+    /// Present only for a shell tool with a large retained printed snapshot.
+    pub(crate) shared_output: Option<&'a Rc<String>>,
     pub error: Option<&'a str>,
 }
 
@@ -566,7 +631,7 @@ impl CommandRow {
             .blocks
             .borrow()
             .first()
-            .is_some_and(|block| block.key == key && block.part == "result" && block.text == text)
+            .is_some_and(|block| block.key == key && block.part == "result" && block.text.as_str() == text)
     }
 
     pub(crate) fn paint(&self, cmd: Command<'_>) {
@@ -607,13 +672,64 @@ impl CommandRow {
             self.panel.clear();
             return;
         }
-        self.panel.show(cmd.id, cmd.width, cmd.output, cmd.error, failed);
+        self.panel.show_shared(cmd.id, cmd.width, cmd.output, cmd.error, failed, None, cmd.shared_output);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_result_shares_only_the_exact_clean_printed_snapshot() {
+        let printed = ResultText::printed(format!("{}\n\t🧭", "x".repeat(64 * 1024)));
+        let source = printed.as_str();
+        let owner = printed.shared().unwrap();
+        let collapsed = || ResultText::section(strip_ansi(source), Some(owner));
+        let first = collapsed();
+        assert_eq!(first.as_ptr(), source.as_ptr());
+        assert_eq!(Rc::strong_count(owner), 2);
+        drop(first);
+        assert_eq!(Rc::strong_count(owner), 1);
+
+        // A live page, prefix note, equal but independently allocated text, or substring
+        // cannot be mistaken for the complete printed snapshot.
+        let distinct = source.to_owned();
+        for page in [
+            Cow::Borrowed("live page"),
+            Cow::Borrowed(&source[1..]),
+            Cow::Borrowed(distinct.as_str()),
+            Cow::Owned(format!("[Начало вывода пропущено]\n{source}")),
+        ] {
+            let expected = page.to_string();
+            let block = ResultText::section(strip_ansi(page), Some(owner));
+            assert_eq!(block.as_str(), expected);
+            assert!(matches!(block, ResultText::Owned(_)));
+        }
+
+        // The result continues to own the correct Copy bytes after a later update
+        // replaces or drops the shell's raw snapshot.
+        let survivor = collapsed();
+        let expected = source.to_owned();
+        drop(printed);
+        assert_eq!(survivor.as_str(), expected);
+
+        for size in [0, 128, 64 * 1024 - 1] {
+            let small = ResultText::printed("x".repeat(size));
+            assert!(small.shared().is_none());
+            let block = ResultText::section(strip_ansi(small.as_str()), small.shared());
+            assert_eq!(block.as_str(), small.as_str());
+            assert!(matches!(block, ResultText::Owned(_)));
+        }
+
+        for ansi in ["\x1b[31mred\x1b[0m", "\u{9b}1mbold", "\x1b]title\x07"] {
+            let raw = ResultText::printed(format!("{}{ansi}", "x".repeat(64 * 1024)));
+            let expected = strip_ansi(raw.as_str()).into_owned();
+            let block = ResultText::section(strip_ansi(raw.as_str()), raw.shared());
+            assert_eq!(block.as_str(), expected);
+            assert!(matches!(block, ResultText::Owned(_)));
+        }
+    }
 
     #[test]
     fn bounded_command_labels_have_the_same_visible_title_and_disclosure() {

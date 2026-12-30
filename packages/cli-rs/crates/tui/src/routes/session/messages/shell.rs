@@ -8,7 +8,7 @@ use opencode_store::{Data, MessageKey};
 use super::list::Context;
 use crate::routes::session::shell_output::Output;
 pub use crate::routes::session::shell_output::{Collapsed, collapse_shell_output};
-use crate::routes::session::tools::output::{Command, CommandRow};
+use crate::routes::session::tools::output::{Command, CommandRow, visible_command_suffix};
 
 use crate::prelude::*;
 
@@ -31,7 +31,7 @@ struct Inner {
 struct Props {
     id: String,
     shell: ShellID,
-    command: String,
+    title_command: String,
     running: bool,
     error: Option<String>,
     background: bool,
@@ -94,16 +94,23 @@ impl Shell {
         };
         let shell = cx.state.shell(&message.shell_id);
         let printed = message.output.as_ref().map(|output| output.output.as_str());
+        let running = message.status == SessionMessageShellStatus::Running;
+        let background = shell.is_some();
+        let width = cx.content_width();
+        // The stored command remains authoritative for future width/status
+        // changes; this row only owns what both title previews can show.
+        let prefix = if running || background { "" } else { "$ " };
+        let title_command = visible_command_suffix(prefix, &message.command, width, background).to_owned();
         let props = Props {
             id: message.id.0.clone(),
             shell: message.shell_id.clone(),
-            command: message.command.clone(),
-            running: message.status == SessionMessageShellStatus::Running,
+            title_command,
+            running,
             error,
-            background: shell.is_some(),
+            background,
             // A session can move while its shell still runs in the original location.
             location: shell.map(|shell| shell.location.directory.clone()).or_else(|| cx.directory.map(str::to_owned)),
-            width: cx.content_width(),
+            width,
             printed: printed.is_some(),
             printed_has_text: printed.is_some_and(|text| !text.trim().is_empty()),
         };
@@ -216,7 +223,7 @@ impl Inner {
         let read = self.read.borrow();
         let use_page = props.running || printed.is_none();
         let output = read.output.display(printed, use_page, || self.row.expanded.get());
-        let command = format!("{}{}", if running { "" } else { "$ " }, props.command);
+        let command = format!("{}{}", if running { "" } else { "$ " }, props.title_command);
         self.row.paint(Command {
             id: &props.id,
             text: &command,
@@ -226,6 +233,7 @@ impl Inner {
             permission: false,
             has_pages: printed.is_none(),
             output,
+            shared_output: None,
             error: props.error.as_deref(),
         });
         // For finished plain output, Copy already owns every byte. Keep a separate raw snapshot only if

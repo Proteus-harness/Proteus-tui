@@ -97,12 +97,24 @@ fn exit_reason(status: &std::process::ExitStatus) -> String {
 
 /// Drops the trailing line break that editors add to a one-line text (`normalizePromptContent`).
 pub fn normalize(content: &str) -> String {
+    normalized(content).to_owned()
+}
+
+/// The editor's already-owned file content can keep its allocation.
+pub fn normalize_owned(mut content: String) -> String {
+    content.truncate(normalized(&content).len());
+    // A file changed while it was being read can leave spare storage. Keep
+    // the same tight result as the borrowed normalizer, even in that case.
+    content.into_boxed_str().into_string()
+}
+
+fn normalized(content: &str) -> &str {
     for ending in ["\r\n", "\n"] {
         if let Some(body) = content.strip_suffix(ending) {
-            return if body.contains(['\n', '\r']) { content.to_owned() } else { body.to_owned() };
+            return if body.contains(['\n', '\r']) { content } else { body };
         }
     }
-    content.to_owned()
+    content
 }
 
 /// A mention's range: offsets as the cursor counts them, and its text.
@@ -259,6 +271,25 @@ fn assign(mut items: Vec<(usize, &Mention)>, candidates: &[Candidate]) -> Vec<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_normalization_preserves_exact_text_and_tight_storage() {
+        for content in ["", "\n", "\r\n", "\r", "a\n", "a\r\n", "a\rb\n", "a\nb\r\n", "雪🧪\n", "\n\n"] {
+            let expected = normalize(content);
+            assert_eq!(normalize_owned(content.to_owned()), expected);
+            let mut spare = String::with_capacity(content.len() + 4096);
+            spare.push_str(content);
+            let owned = normalize_owned(spare);
+            assert_eq!(owned, expected);
+            assert_eq!(owned.capacity(), owned.len());
+        }
+        let content = "large document\r\n".repeat(64 * 1024).into_boxed_str().into_string();
+        let pointer = content.as_ptr();
+        let expected = normalize(&content);
+        let owned = normalize_owned(content);
+        assert_eq!(owned, expected);
+        assert_eq!(owned.as_ptr(), pointer);
+    }
 
     #[test]
     fn rejected_occurrences_still_block_later_mentions_but_need_no_offsets() {

@@ -558,9 +558,15 @@ impl FindInner {
         };
         let renderers = self.transcript.renderers();
         let syntax = self.transcript.syntax();
-        parser.parse(&tui.app, source, renderers, conceal, &syntax, |spans, icx| {
-            session_links::transform_readonly(tui, spans, icx)
-        })
+        if source.len() < 128 * 1024 {
+            parser.parse(&tui.app, source, renderers, conceal, &syntax, |spans, icx| {
+                session_links::transform_readonly(tui, spans, icx)
+            })
+        } else {
+            parser.parse_spans(&tui.app, source, renderers, conceal, &syntax, |spans, table_cell| {
+                session_links::transform_readonly_spans(tui, spans, conceal, &syntax, table_cell)
+            })
+        }
     }
 
     fn cached_count(
@@ -949,6 +955,38 @@ fn code_locator_text(code: &str, offset: usize) -> String {
     code.to_owned()
 }
 
+/// A deferred prose location only needs the complete token containing the match.
+/// Wrapping that token may depend on its remaining width, but never on later tokens.
+#[inline]
+fn prose_locator_text(text: Cow<'_, str>, offset: usize) -> String {
+    const SEARCH: usize = 4 * 1024;
+    const SAVING: usize = 64 * 1024;
+    if text.len().saturating_sub(offset) >= SEARCH + SAVING
+        && (matches!(&text, Cow::Borrowed(_)) || offset <= text.len() / 2)
+    {
+        return long_prose_locator_text(text, offset);
+    }
+    text.into_owned()
+}
+
+#[inline(never)]
+fn long_prose_locator_text(text: Cow<'_, str>, offset: usize) -> String {
+    let search = &text.as_bytes()[offset..offset + 4 * 1024];
+    let end = match search[0] {
+        b'\n' => Some(0),
+        b' ' | b'\t' => search.iter().position(|b| !matches!(b, b' ' | b'\t')),
+        _ => memchr::memchr3(b' ', b'\t', b'\n', search),
+    };
+    if let Some(end) = end {
+        let end = offset + end;
+        // An already-owned near-tail hit need not duplicate its large retained prefix.
+        if matches!(&text, Cow::Borrowed(_)) || end <= text.len() / 2 {
+            return text[..end].to_owned();
+        }
+    }
+    text.into_owned()
+}
+
 #[derive(Clone)]
 struct CodeSlot {
     drawn: bool,
@@ -1317,7 +1355,7 @@ impl FindMarkdown {
                             let range = ranges[occ - first];
                             inner.current_loc = Some(MatchLoc::Prose {
                                 top_index,
-                                shown: joined.into_owned(),
+                                shown: prose_locator_text(joined, range.start),
                                 byte_offset: range.start,
                             });
                         }
@@ -1580,6 +1618,30 @@ mod cache_tests {
         }
         let long_word = "a".repeat(100_000);
         assert_eq!(code_locator_text(&long_word, 3), long_word);
+    }
+
+
+    #[test]
+    fn deferred_prose_location_keeps_the_hit_token_and_exact_wrapping() {
+        let suffix = " very long remainder that never precedes the hit".repeat(3000);
+        for prefix in ["alpha needle-tail", "α 🧭 before needle-tail", "first\n\tneedle-tail", "needle-tail\t", "word  \tneedle-tail"] {
+            let text = format!("{prefix}{suffix}");
+            for at in prefix.char_indices().map(|(at, _)| at).chain([prefix.len()]) {
+                let borrowed = prose_locator_text(Cow::Borrowed(&text), at);
+                let owned = prose_locator_text(Cow::Owned(text.clone()), at);
+                assert_eq!(borrowed, owned);
+                assert!(borrowed.len() < 100);
+                assert!(owned.capacity() < 100);
+                for width in [0, 1, 2, 12, 24, 80, u16::MAX] {
+                    assert_eq!(wrapped_row(&borrowed, at, width), wrapped_row(&text, at, width));
+                }
+            }
+        }
+        let unbroken = "a".repeat(100_000);
+        let ptr = unbroken.as_ptr();
+        let unbroken = prose_locator_text(Cow::Owned(unbroken), 3);
+        assert_eq!(unbroken.as_ptr(), ptr);
+        assert_eq!(unbroken.len(), 100_000);
     }
 
     #[test]

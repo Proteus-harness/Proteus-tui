@@ -54,10 +54,11 @@ pub fn resolve(text: &str, windows: bool, video: bool) -> Option<Vec<Resolved>> 
             if paths.len() <= 1 {
                 return None;
             }
+            let stream = can_stream_batch(&paths, video);
             let mut remaining = MAX_LOCAL_ATTACHMENT_BYTES;
             let mut attachments = Vec::new();
             for path in paths {
-                let next = read_pasted(&path, remaining, video, false)?;
+                let next = read_pasted(&path, remaining, video, stream)?;
                 remaining -= next.len() as u64;
                 attachments.push((path, next));
             }
@@ -101,13 +102,21 @@ pub fn inline_data_uri(mime: &str, bytes: &[u8]) -> String {
     uri
 }
 
+/// The original data payload and whether it needs standard base64
+/// decoding. Raw payloads are deliberately not trimmed or percent-decoded.
+pub fn data_uri_payload(uri: &str) -> Option<(&str, bool)> {
+    let (meta, payload) = uri.strip_prefix("data:")?.split_once(',')?;
+    let encoded = meta.ends_with(";base64");
+    Some((if encoded { payload.trim() } else { payload }, encoded))
+}
+
 /// The bytes of a `data:` URI.
 pub fn data_uri(uri: &str) -> Option<Vec<u8>> {
-    let (meta, payload) = uri.strip_prefix("data:")?.split_once(',')?;
-    if !meta.ends_with(";base64") {
+    let (payload, encoded) = data_uri_payload(uri)?;
+    if !encoded {
         return Some(payload.as_bytes().to_vec());
     }
-    base64::engine::general_purpose::STANDARD.decode(payload.trim()).ok()
+    base64::engine::general_purpose::STANDARD.decode(payload).ok()
 }
 
 /// `promptFilesForServer`: the files a submit sends. The captured bytes go either way, since a server may not
@@ -240,6 +249,30 @@ impl Local {
     }
 }
 
+/// Avoid encoding earlier large files in an obviously rejected batch. This
+/// metadata-only probe does not authorize a read: each file is checked again
+/// by the existing bounded reader, and no result escapes before all succeed.
+/// Keep the ordinary small or SVG-first batch on its existing path.
+fn can_stream_batch(paths: &[String], video: bool) -> bool {
+    let mut total = 0u64;
+    for (index, path) in paths.iter().enumerate() {
+        let mime = if video { video_mime(path).or_else(|| mime(path)) } else { mime(path) };
+        let Some(mime) = mime else { return false };
+        if mime == "image/svg+xml" {
+            return false;
+        }
+        let Ok(metadata) = std::fs::metadata(path) else { return false };
+        if !metadata.is_file() || (index == 0 && metadata.len() < 1024 * 1024) {
+            return false;
+        }
+        total = total.saturating_add(metadata.len());
+        if total > MAX_LOCAL_ATTACHMENT_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reads an image, PDF or (with `video`) a video on the paste worker. Keep SVGs as text.
 fn read_pasted(path: &str, max: u64, video: bool, stream: bool) -> Option<Local> {
     let mime = if video { video_mime(path).or_else(|| mime(path)) } else { mime(path) }?;
@@ -247,8 +280,8 @@ fn read_pasted(path: &str, max: u64, video: bool, stream: bool) -> Option<Local>
     if !metadata.is_file() || metadata.len() > max {
         return None;
     }
-    // Only the single-path attempt encodes while reading. A multi-file paste
-    // still validates all members before encoding any of them.
+    // Single paths and admitted binary batches can encode as they read.
+    // A failed batch still publishes no files.
     if stream && mime != "image/svg+xml" && metadata.len() >= 256 * 1024 {
         let file = std::fs::File::open(path).ok()?;
         let (uri, bytes) = encode_pasted(file, mime, metadata.len() as usize, max as usize)?;
@@ -529,6 +562,45 @@ mod tests {
             assert_eq!(uri, expected);
             assert_eq!(data_uri(&uri).as_deref(), Some(bytes));
         }
+    }
+
+    #[test]
+    fn large_binary_batch_preserves_order_and_rejects_the_whole_invalid_paste() {
+        let directory = std::env::temp_dir().join(format!(
+            "opencode-paste-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let big = directory.join("large image.png");
+        let small = directory.join("other.pdf");
+        let svg = directory.join("other.svg");
+        let missing = directory.join("missing.png");
+        let large: Vec<u8> = (0..1024 * 1024 + 2).map(|i| (i * 17) as u8).collect();
+        let compact = [0, 2, 30, 255, 1];
+        std::fs::write(&big, &large).unwrap();
+        std::fs::write(&small, compact).unwrap();
+        std::fs::write(&svg, "<svg/>").unwrap();
+        let text = |second: &Path| format!("\"{}\" \"{}\"", big.display(), second.display());
+        let paths = vec![big.to_string_lossy().into_owned(), small.to_string_lossy().into_owned()];
+        assert!(can_stream_batch(&paths, false));
+        let actual = resolve(&text(&small), cfg!(windows), false).unwrap();
+        assert_eq!(actual, vec![
+            Resolved::File {
+                uri: inline_data_uri("image/png", &large),
+                filename: "large image.png".to_owned(),
+                path: big.to_string_lossy().into_owned(),
+            },
+            Resolved::File {
+                uri: inline_data_uri("application/pdf", &compact),
+                filename: "other.pdf".to_owned(),
+                path: small.to_string_lossy().into_owned(),
+            },
+        ]);
+        assert!(resolve(&text(&missing), cfg!(windows), false).is_none());
+        assert!(!can_stream_batch(&[paths[0].clone(), svg.to_string_lossy().into_owned()], false));
+        assert_eq!(resolve(&text(&svg), cfg!(windows), false).unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     // Windows paste shapes, which no test on another system reaches: drive and UNC file URLs, and `\` as a separator.

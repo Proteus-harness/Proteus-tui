@@ -6,15 +6,26 @@ use crate::prelude::*;
 use crate::routes::session::queued::{self, Action};
 
 pub(crate) fn show(tui: &Tui, view: &Rc<queued::Inner>) {
-    let list = Rc::new(List { tui: tui.weak(), view: Rc::downgrade(view), select: RefCell::default() });
+    // A large picker benefits from sharing its full titles across filters.
+    // Keep the ordinary owned path for small queues.
+    let shared = tui.data.read(|state| {
+        queued::users(state, &view.session).map(|user| user.payload.text.len()).sum::<usize>() >= 128 * 1024
+    });
+    let list = Rc::new(List {
+        tui: tui.weak(),
+        view: Rc::downgrade(view),
+        select: RefCell::default(),
+        options: RefCell::default(),
+    });
     let this = list.clone();
     tui.dialogs.replace(
         move |cx| {
             // Filtering asks the provider again; do not let it resurrect the opening snapshot.
             let weak = Rc::downgrade(&this);
+            let owned = weak.clone();
             let mut props = SelectProps::dynamic(
                 "Queued prompts",
-                Rc::new(move |_| weak.upgrade().map_or_else(Vec::new, |list| list.options())),
+                Rc::new(move |_| owned.upgrade().map_or_else(Vec::new, |list| list.options())),
             );
             props.search_in_title = true;
             props.title_placeholder = Some("Search queued prompts".to_owned());
@@ -33,7 +44,15 @@ pub(crate) fn show(tui: &Tui, view: &Rc<queued::Inner>) {
             ];
             props.footer_hints =
                 vec![FooterHint { title: "steer".to_owned(), label: "enter".to_owned(), group: Some(Group::Primary) }];
-            let (view, handle) = select::select(cx, props);
+            let (view, handle) = if shared {
+                select::select_shared_dynamic(
+                    cx,
+                    props,
+                    Rc::new(move |_| weak.upgrade().map_or_else(Rc::default, |list| list.shared_options())),
+                )
+            } else {
+                select::select(cx, props)
+            };
             *this.select.borrow_mut() = Some(handle);
             // The dialog owns the list; handlers hold weak references.
             let list = this.clone();
@@ -54,6 +73,7 @@ struct List {
     tui: Weak<Tui>,
     view: Weak<queued::Inner>,
     select: RefCell<Option<Select<String>>>,
+    options: RefCell<Option<(Option<u64>, Weak<Vec<SelectOption<String>>>)>>,
 }
 
 impl List {
@@ -66,6 +86,37 @@ impl List {
             options.extend(users.enumerate().map(|(index, user)| {
                 SelectOption::new(user.payload.text.clone(), user.id.0.clone()).footer(format!("{} of {count}", index + 1))
             }));
+            options
+        })
+    }
+
+    fn shared_options(&self) -> Rc<Vec<SelectOption<String>>> {
+        let (Some(tui), Some(view)) = (self.tui.upgrade(), self.view.upgrade()) else { return Rc::default() };
+        let revision = tui.data.flushed_revision();
+        let mut cache = self.options.borrow_mut();
+        if let Some((Some(previous), options)) = cache.as_ref()
+            && revision == Some(*previous)
+            && let Some(options) = options.upgrade()
+        {
+            return options;
+        }
+        tui.data.read(|state| {
+            let users = queued::users(state, &view.session);
+            let count = users.clone().count();
+            if let Some((previous, options)) = cache.as_mut()
+                && let Some(options) = options.upgrade()
+                && count == options.len()
+                && users.clone().zip(options.iter()).all(|(user, option)| {
+                    user.id.0 == option.value && user.payload.text == option.title
+                })
+            {
+                *previous = revision;
+                return options;
+            }
+            let options: Rc<Vec<_>> = Rc::new(users.enumerate().map(|(index, user)| {
+                SelectOption::new(user.payload.text.clone(), user.id.0.clone()).footer(format!("{} of {count}", index + 1))
+            }).collect());
+            *cache = Some((revision, Rc::downgrade(&options)));
             options
         })
     }

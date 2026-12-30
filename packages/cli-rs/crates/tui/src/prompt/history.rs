@@ -11,7 +11,7 @@ use opentui::prelude::*;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 
-use super::editor::Inner;
+use super::editor::{Inner, StartupPrune};
 
 /// The app's prompt history. Without a state directory it lives in memory only.
 #[derive(Clone, Default)]
@@ -22,7 +22,11 @@ pub struct History {
 
 impl History {
     /// Load history on the worker and preserve entries added during the read.
-    pub fn load(_app: &App, state: Option<PathBuf>) -> Self {
+    pub fn load(app: &App, state: Option<PathBuf>) -> Self {
+        Self::load_with_prune(app, state, StartupPrune::default())
+    }
+
+    pub(super) fn load_with_prune(_app: &App, state: Option<PathBuf>, prune: StartupPrune) -> Self {
         let Some(state) = state else { return Self::default() };
         let memory = Arc::new(Mutex::new(jsonl::History::default()));
         let writer = Serial::new("prompt-history.jsonl");
@@ -30,8 +34,7 @@ impl History {
         let file = state.clone();
         writer.run(move || {
             let history = jsonl::History::load(&file);
-            // The kept videos no entry names go once both files are read and rewritten.
-            super::media::prune_prompt_media(&file, std::time::SystemTime::now());
+            prune.loaded(&file);
             let Ok(mut memory) = slot.lock() else { return };
             memory.finish_load(history);
         });

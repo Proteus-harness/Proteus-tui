@@ -74,6 +74,11 @@ async fn lists_a_trees_running_jobs_and_follows_job_events() {
     update(&data, job("job_grandchild", "completed", "ses_grandchild"));
     update(&data, job("job_listed", "cancelled", "ses_root"));
     assert_eq!(ids(&data), ["job_live"]);
+    data.read(|state| {
+        let counts = state.running_job_counts(&root());
+        assert_eq!(counts.scripts(), 1);
+        assert_eq!(counts.owned("ses_root"), 1);
+    });
 }
 
 /// A subagent job belongs to the session that started it, that session's ancestors, and the child it runs, also while
@@ -104,6 +109,14 @@ async fn a_subagent_job_is_owned_up_its_tree_and_by_the_child_it_runs() {
     assert_eq!(owned("ses_child"), ["job_subagent"]);
     assert_eq!(owned("ses_root"), ["job_subagent"]);
     assert_eq!(owned("ses_grandchild"), ["job_grandchild", "job_subagent"]);
+    data.read(|state| {
+        let counts = state.running_job_counts(&root());
+        assert_eq!(counts.owned("ses_child"), 1);
+        assert_eq!(counts.owned("ses_root"), 1);
+        assert_eq!(counts.owned("ses_grandchild"), 2);
+        assert_eq!(counts.owned("missing"), 0);
+        assert_eq!(counts.scripts(), 0);
+    });
 }
 
 #[tokio::test(flavor = "local")]

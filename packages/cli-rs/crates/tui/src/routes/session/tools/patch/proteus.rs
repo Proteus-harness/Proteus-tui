@@ -2,6 +2,7 @@
 //! Use only data recorded with the call. The checkout may have changed since.
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::ops::Range;
 
 use opencode_api::generated::SessionMessageAssistantToolState;
 
@@ -217,6 +218,38 @@ fn parse_git(raw: &str, open: bool) -> Vec<Change> {
     files
 }
 
+fn parse_git_preview(raw: &str, open: bool) -> (Vec<Change>, Vec<Option<Range<usize>>>) {
+    if open && raw.len() >= 64 * 1024 && raw.ends_with('\n') && memchr::memchr(b'\r', raw.as_bytes()).is_none() {
+        // Reuse the original count-only parser; only wide open diffs need the
+        // offsets, found by searching the two line-start markers without another line walk.
+        let files = parse_git(raw, false);
+        let ranges = git_hunk_ranges(raw, files.len());
+        (files, ranges)
+    } else {
+        (parse_git(raw, open), Vec::new())
+    }
+}
+
+/// A file's hunk body starts at its first hunk header and extends to the next file or EOF.
+/// Only called for LF-terminated text without CR, so the old lines()+LF copy is identical.
+#[cold]
+fn git_hunk_ranges(raw: &str, files: usize) -> Vec<Option<Range<usize>>> {
+    use memchr::memmem;
+    let mut starts = raw
+        .starts_with("diff --git ")
+        .then_some(0)
+        .into_iter()
+        .chain(memmem::find_iter(raw.as_bytes(), b"\ndiff --git ").map(|at| at + 1))
+        .peekable();
+    let mut ranges = Vec::with_capacity(files);
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(raw.len());
+        ranges.push(memmem::find(&raw.as_bytes()[start..end], b"\n@@ -").map(|at| start + at + 1..end));
+    }
+    debug_assert_eq!(ranges.len(), files);
+    ranges
+}
+
 /// A stat-only call has no hunks. The histogram scales to the terminal
 /// width, so only the summary's explicit (+) / (-) values are exact.
 #[derive(Debug, PartialEq)]
@@ -263,6 +296,7 @@ pub(super) struct Preview {
     pub counts: (usize, usize),
     pub clickable: bool,
     pub files: Vec<Change>,
+    pub raw_ranges: Vec<Option<Range<usize>>>,
 }
 
 impl<'a> Source<'a> {
@@ -297,26 +331,29 @@ impl<'a> Source<'a> {
     }
 
     pub(super) fn preview(&self, cx: &Context<'_>, props: &Props<'_>, open: bool) -> Preview {
-        let mut files = if !self.files.is_empty() {
-            self.files
-                .iter()
-                .map(|file| {
-                    let has_diff = file.patch.lines().any(|line| line.starts_with("@@ -"));
-                    Change {
-                        operation: operation(file.kind),
-                        path: file.relative_path.to_owned(),
-                        added: file.additions.unwrap_or_default() as usize,
-                        removed: file.deletions.unwrap_or_default() as usize,
-                        has_diff,
-                        text: if open && has_diff { file.patch.to_owned() } else { String::new() },
-                        ..Default::default()
-                    }
-                })
-                .collect()
+        let (mut files, raw_ranges) = if !self.files.is_empty() {
+            (
+                self.files
+                    .iter()
+                    .map(|file| {
+                        let has_diff = file.patch.lines().any(|line| line.starts_with("@@ -"));
+                        Change {
+                            operation: operation(file.kind),
+                            path: file.relative_path.to_owned(),
+                            added: file.additions.unwrap_or_default() as usize,
+                            removed: file.deletions.unwrap_or_default() as usize,
+                            has_diff,
+                            text: if open && has_diff { file.patch.to_owned() } else { String::new() },
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+                Vec::new(),
+            )
         } else if self.git {
-            parse_git(&self.raw, open)
+            parse_git_preview(&self.raw, open)
         } else {
-            parse_patch(&self.raw, open)
+            (parse_patch(&self.raw, open), Vec::new())
         };
         if files.is_empty() {
             files.extend(self.applied.iter().map(|&(kind, path)| Change {
@@ -366,7 +403,7 @@ impl<'a> Source<'a> {
                 [file] => file.has_diff || self.has_copy_source(),
                 _ => true,
             };
-        Preview { title: one_line(&title, width), counts, clickable, files }
+        Preview { title: one_line(&title, width), counts, clickable, files, raw_ranges }
     }
 
     /// An input with only a preamble is not a patch. Some older calls
@@ -402,6 +439,7 @@ impl<'a> Source<'a> {
         cx: &Context<'_>,
         shown: &Shown,
         files: Vec<Change>,
+        raw_ranges: Vec<Option<Range<usize>>>,
         error: Option<&str>,
         body: &View,
         paints: &Paints,
@@ -413,29 +451,69 @@ impl<'a> Source<'a> {
                 text.fg(theme.text.feedback.error.base);
             });
         }
+        // A range is produced only from raw Git output with a file header;
+        // into_copy therefore returns that same raw snapshot.
+        let shares_patch = raw_ranges.iter().any(Option::is_some);
+        let mut ranges = raw_ranges.into_iter();
         let copy = self.into_copy();
+        let copy = if shares_patch { CopyText::Shared(Rc::new(copy)) } else { CopyText::Owned(copy) };
         let single = files.len() == 1;
         for (index, file) in files.into_iter().enumerate() {
+            let range = ranges.next().flatten();
             if single {
-                add_diff(cx.app, cx.theme, body, &file, shown.wrap, paints);
+                add_diff(
+                    cx.app,
+                    cx.theme,
+                    body,
+                    &file,
+                    patch_body(&file, range.as_ref(), copy.as_str()),
+                    shown.wrap,
+                    paints,
+                );
             } else {
-                add_file(cx, body, shown, index, file, paints);
+                let raw = range.as_ref().and_then(|_| copy.shared());
+                add_file(cx, body, shown, index, file, raw, range, paints);
             }
         }
-        if !copy.is_empty() {
+        if !copy.as_str().is_empty() {
             let button =
                 Text::new(cx.app, "Копировать").shrink(0.0).mouse_pointer(MousePointer::POINTER).selectable(false);
             let weak = cx.tui.weak();
             button.on_click(move |event, _| {
                 event.stop_propagation();
                 if let Some(tui) = weak.upgrade() {
-                    crate::features::selection::copy(&tui, &copy, "Дифф скопирован");
+                    crate::features::selection::copy(&tui, copy.as_str(), "Дифф скопирован");
                 }
             });
             body.add(&View::new(cx.app).row().justify(Justify::End).child(&button));
             paints.add(cx.theme, move |theme| {
                 button.fg(theme.text.muted);
             });
+        }
+    }
+}
+
+fn patch_body<'a>(file: &'a Change, range: Option<&Range<usize>>, raw: &'a str) -> &'a str {
+    range.map_or(file.text.as_str(), |range| &raw[range.clone()])
+}
+
+enum CopyText {
+    Owned(String),
+    Shared(Rc<String>),
+}
+
+impl CopyText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(copy) => copy,
+            Self::Shared(copy) => copy.as_str(),
+        }
+    }
+
+    fn shared(&self) -> Option<Rc<String>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(copy) => Some(copy.clone()),
         }
     }
 }
@@ -448,8 +526,8 @@ fn operation(kind: &str) -> &'static str {
     }
 }
 
-fn add_diff(app: &App, theme: &Theme, body: &View, file: &Change, wrap: WrapMode, paints: &Paints) {
-    if file.text.is_empty() {
+fn add_diff(app: &App, theme: &Theme, body: &View, file: &Change, text: &str, wrap: WrapMode, paints: &Paints) {
+    if text.is_empty() {
         return;
     }
     if file.relative {
@@ -463,7 +541,7 @@ fn add_diff(app: &App, theme: &Theme, body: &View, file: &Change, wrap: WrapMode
         app,
         theme,
         &opencode_ui::code::syntax_theme(theme),
-        &file.text,
+        text,
         DiffView::Unified,
         opentui::syntax::filetype_for_path(&file.path),
         wrap,
@@ -472,7 +550,16 @@ fn add_diff(app: &App, theme: &Theme, body: &View, file: &Change, wrap: WrapMode
     ));
 }
 
-fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: Change, paints: &Paints) {
+fn add_file(
+    cx: &Context<'_>,
+    parent: &View,
+    shown: &Shown,
+    index: usize,
+    file: Change,
+    raw: Option<Rc<String>>,
+    range: Option<Range<usize>>,
+    paints: &Paints,
+) {
     let toggle = cx.toggles.switch();
     toggle.key(format!("{} {index} {}", shown.id, file.path));
     let arrow = Text::new(cx.app, "").width(1).selectable(false);
@@ -495,7 +582,7 @@ fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: 
         removed.fg(theme.diff.text.removed);
         child_colors.restyle(theme);
     });
-    if file.text.is_empty() {
+    if patch_body(&file, range.as_ref(), raw.as_ref().map_or("", |raw| raw.as_str())).is_empty() {
         return;
     }
     let body = View::new(cx.app).column().shrink(0.);
@@ -510,7 +597,15 @@ fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: 
         body.visible(open);
         arrow.set_text(opencode_ui::disclosure(open));
         if open {
-            add_diff(&app, &theme.get(), &body, &file, wrap, &colors);
+            add_diff(
+                &app,
+                &theme.get(),
+                &body,
+                &file,
+                patch_body(&file, range.as_ref(), raw.as_ref().map_or("", |raw| raw.as_str())),
+                wrap,
+                &colors,
+            );
         }
     };
     show(toggle.get());
@@ -528,6 +623,83 @@ fn add_file(cx: &Context<'_>, parent: &View, shown: &Shown, index: usize, file: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_git_hunks_share_the_exact_copy_snapshot() {
+        let line = format!("+{}\n", "雪abc ".repeat(100));
+        let raw = format!(
+            "prefix\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-old\n{}\ndiff --git a/b b/b\nnew file mode 100644\n@@ -0,0 +1,1 @@\n+end\n@@ -2,1 +2,1 @@\n context\n\ndiff --git a/c b/c\nrename from c\nrename to d\n",
+            line.repeat(200)
+        );
+        for (raw, share, open) in [
+            (raw.clone(), true, true),
+            (raw.clone(), false, false),
+            (raw.replace('\n', "\r\n"), false, true),
+            (raw.trim_end_matches('\n').to_owned(), false, true),
+            ("diff --git a/a b/a\n@@ -0,0 +1,1 @@\n+x\n".to_owned(), false, true),
+        ] {
+            let old = parse_git(&raw, open);
+            let (new, ranges) = parse_git_preview(&raw, open);
+            let copy = CopyText::Shared(Rc::new(raw.clone()));
+            assert_eq!(old.len(), new.len());
+            for (index, (old, new)) in old.iter().zip(&new).enumerate() {
+                let range = ranges.get(index).and_then(Option::as_ref);
+                assert_eq!(
+                    (&old.path, old.operation, old.added, old.removed, old.relative, old.has_diff),
+                    (&new.path, new.operation, new.added, new.removed, new.relative, new.has_diff)
+                );
+                assert_eq!(old.text, patch_body(new, range, copy.as_str()));
+                assert_eq!(range.is_some(), share && !old.text.is_empty());
+                if let Some(range) = range {
+                    let retained = copy.shared().unwrap();
+                    assert_eq!(new.text.capacity(), 0);
+                    assert!(std::ptr::eq(patch_body(new, Some(range), retained.as_str()), &retained[range.clone()]));
+                }
+            }
+            assert_eq!(copy.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn git_range_headers_match_the_legacy_line_parser() {
+        let lines = [
+            "diff --git a/a b/b",
+            "diff --git malformed",
+            "new file mode 100644",
+            "rename from x",
+            "rename to y",
+            "+++ b/z",
+            "@@ -1,2 +2,3 @@",
+            "+diff --git disguised",
+            " @@ -hidden",
+            "@@ -",
+            "",
+            "-old",
+            "+雪",
+            "context",
+        ];
+        let mut state = 0x12345678_u32;
+        for _ in 0..400 {
+            let mut raw = String::new();
+            for _ in 0..100 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                raw.push_str(lines[((state >> 16) as usize) % lines.len()]);
+                raw.push('\n');
+            }
+            let old = parse_git(&raw, true);
+            let new = parse_git(&raw, false);
+            let ranges = git_hunk_ranges(&raw, new.len());
+            assert_eq!(old.len(), new.len());
+            for ((old, new), range) in old.iter().zip(&new).zip(&ranges) {
+                assert_eq!(
+                    (&old.path, old.operation, old.added, old.removed, old.relative, old.has_diff),
+                    (&new.path, new.operation, new.added, new.removed, new.relative, new.has_diff)
+                );
+                assert_eq!(old.text, patch_body(new, range.as_ref(), &raw));
+            }
+        }
+    }
+
     #[test]
     fn raw_patch_fragments_keep_context_and_counts() {
         let items = parse_patch(

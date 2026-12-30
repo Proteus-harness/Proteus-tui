@@ -160,6 +160,23 @@ pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&
     })
 }
 
+/// The prompt uses just the tightest balance and whether any matching limit
+/// is reached. Borrow the budget's covered-model list instead of cloning it.
+pub(crate) fn prompt_limit_label(
+    info: &UsageLimitsInfo,
+    model: &ModelInfo,
+    provider: Option<&ProviderInfo>,
+) -> Option<(String, bool)> {
+    let usage = matching_limits(info, model, provider)
+        .map(|item| Summary::of(item.budget, item.spent))
+        .reduce(Summary::merge)?;
+    match usage_level(usage.left, usage.reached, model) {
+        Level::Plenty => None,
+        Level::Reached => Some(("Limit reached".to_owned(), true)),
+        level => Some((format!("{} left", format_dollars(usage.left)), level == Level::Out)),
+    }
+}
+
 pub fn level(usage: &ModelUsage, model: &ModelInfo) -> Level {
     usage_level(usage.left, usage.reached, model)
 }
@@ -464,4 +481,70 @@ pub(crate) fn message(cx: &DialogCx, title: &str, text: &str, wrap: bool) -> Vie
         body.wrap(WrapMode::Word);
     }
     layout(cx, &head, &body, None)
+}
+
+#[cfg(test)]
+mod prompt_label_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model() -> ModelInfo {
+        serde_json::from_value(json!({
+            "id":"chat","modelID":"chat","providerID":"opencode","name":"Chat","enabled":true,
+            "status":"active","capabilities":{"tools":true,"input":["text"],"output":["text"]},
+            "cost":[{"input":10.0,"output":30.0,"cache":{"read":0,"write":0}}],
+            "limit":{"context":200000,"output":32000},"time":{"released":0},"variants":[],
+        })).unwrap()
+    }
+
+    fn provider(id: &str) -> ProviderInfo {
+        serde_json::from_value(json!({
+            "id":id,"name":"Provider","integrationID":"opencode","activation":"auto","package":"@test",
+        })).unwrap()
+    }
+
+    fn limits() -> UsageLimitsInfo {
+        serde_json::from_value(json!({
+            "workspace":{"id":"workspace","usageURL":"https://example.invalid"},
+            "budgets":[
+                {"id":"all","limit":10,"spent":1,"scope":"each","per":"set","coverage":"all",
+                    "models":[],"vendors":[],"picked":false,"shared":false,"resetsAt":1},
+                {"id":"model","limit":10,"spent":2,"scope":"each","per":"model","coverage":"models",
+                    "models":[{"providerID":"opencode","modelID":"chat","name":"Chat","spent":3},
+                              {"providerID":"opencode","modelID":"chat","name":"Duplicate","spent":99}],
+                    "vendors":[],"picked":false,"shared":false,"resetsAt":2},
+            ],
+        })).unwrap()
+    }
+
+    fn detailed_label(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&ProviderInfo>) -> Option<(String,bool)> {
+        let usage = model_usage(info, model, provider)?;
+        match level(&usage, model) {
+            Level::Plenty => None,
+            Level::Reached => Some(("Limit reached".to_owned(),true)),
+            level => Some((format!("{} left", format_dollars(usage.left)),level == Level::Out)),
+        }
+    }
+
+    #[test]
+    fn prompt_label_matches_the_complete_detailed_limits() {
+        let (console,go) = (provider("opencode"),provider("opencode-go"));
+        let mut model=model();
+        for cost in [0.0,1.0,10.0,f64::NAN] {
+            model.cost[0].input=cost;
+            for spent in [-0.0,0.0,4.0,8.0,8.01,9.999,10.0,11.0,f64::NAN,f64::INFINITY,f64::NEG_INFINITY] {
+                for shared in [false,true] {
+                    let mut info=limits();
+                    info.budgets[0].spent=spent;
+                    info.budgets[1].models[0].spent=Some(spent);
+                    if shared {info.budgets[1].per=UsageLimitsBudgetPer::Set;info.budgets[1].spent=spent;}
+                    for provider in [None,Some(&console),Some(&go)] {
+                        assert_eq!(prompt_limit_label(&info,&model,provider),detailed_label(&info,&model,provider));
+                    }
+                    info.budgets.clear();
+                    assert_eq!(prompt_limit_label(&info,&model,Some(&console)),None);
+                }
+            }
+        }
+    }
 }

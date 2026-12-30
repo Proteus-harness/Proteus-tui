@@ -378,6 +378,14 @@ impl State {
 }
 
 impl State {
+    /// Applies the final tool input whose complete replacement follows immediately in the same locked batch.
+    pub(crate) fn apply_superseded_tool_input(&mut self, event: &V2Event) {
+        let V2Event::SessionToolInputEnded(ended) = event else { unreachable!("expected final tool input") };
+        self.event_seq = event.durable_seq();
+        let data = &ended.data;
+        self.edit_assistant(&data.session_id, &data.assistant_message_id, |_| {});
+    }
+
     /// Applies one event (newly captured by the driver, or replayed from a completed head read).
     pub(crate) fn apply(&mut self, event: &V2Event, effects: &mut Vec<Effect>) {
         if let V2Event::Unknown(raw) = event

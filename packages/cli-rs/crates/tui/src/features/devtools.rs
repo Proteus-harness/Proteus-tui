@@ -4,7 +4,7 @@ use opencode_api::events::{State, Status};
 use opencode_api::generated::ExperimentalSessionLogInput;
 use opencode_api::generated::ServerInfo;
 use opencode_api::transport::SseResponse;
-use opencode_local::cli_config::{Info, TurnTokens};
+use opencode_local::cli_config::{Debug as DebugConfig, Info, TurnTokens};
 use opencode_ui::theme::ThemeMode;
 use std::time::Instant;
 
@@ -114,14 +114,17 @@ pub fn braille_graph(values: &[f64], width: usize) -> String {
 }
 
 pub fn enabled(info: &Info) -> bool {
-    info.debug
-        .as_ref()
+    enabled_debug(info.debug.as_ref())
+}
+
+fn enabled_debug(debug: Option<&DebugConfig>) -> bool {
+    debug
         .and_then(|debug| debug.devtools)
         .unwrap_or_else(|| opencode_local::channel::Channels::from_env().channel == "local")
 }
 
-fn shown(tui: &Tui, info: &Info) -> bool {
-    enabled(info) && !matches!(&*tui.route(), Route::Plugin { id, .. } if id == "opencode.stats")
+fn shown(tui: &Tui, enabled: bool) -> bool {
+    enabled && !matches!(&*tui.route(), Route::Plugin { id, .. } if id == "opencode.stats")
 }
 
 thread_local! {
@@ -233,7 +236,10 @@ fn install_samples(tui: &Rc<Tui>, bar: &Rc<Bar>) {
     let last = Cell::new((tui.app.now(), 0.0, false));
     let sample = bind!(bar, |bar, now: Instant| {
         let Some(tui) = bar.tui.upgrade() else { return };
-        if !shown(&tui, &tui.settings.info()) {
+        // The interval runs even when the bar is hidden. Do not clone the
+        // entire configuration merely to read its visibility flag.
+        let enabled = enabled(&tui.settings.config().info);
+        if !shown(&tui, enabled) {
             bar.samples.borrow_mut().clear();
             last.set((now, 0.0, false));
             return;
@@ -298,12 +304,13 @@ impl Bar {
     }
 
     fn render(self: &Rc<Self>, tui: &Tui) {
-        let info = tui.settings.info();
+        // Keep a small owned snapshot, not a RefCell borrow across widget work.
+        let debug = tui.settings.config().info.debug.clone().unwrap_or_default();
         let app = &tui.app;
         let theme = tui.page();
         self.root.clear();
         self.shown.take();
-        let shown = shown(tui, &info);
+        let shown = shown(tui, enabled_debug(Some(&debug)));
         self.root.visible(shown);
         if !shown {
             if self.panel.take().is_some() {
@@ -381,14 +388,14 @@ impl Bar {
         let item = self.item(tui, tools_open, Some(Panel::Tools));
         item.add(&Text::new(app, "Tools").fg(if tools_open { focused } else { theme.text.muted }));
         if tools_open {
-            item.add(&self.tools_panel(tui, &theme, &info));
+            item.add(&self.tools_panel(tui, &theme, &debug));
         }
 
         let item = self.item(tui, false, None);
         item.add(&Text::new(app, "Experiments").fg(theme.text.muted));
 
         let rest = View::new(app).grow(1.0).basis(Length::Auto).min_width(0);
-        if info.debug.as_ref().and_then(|debug| debug.timing).unwrap_or(false) {
+        if debug.timing.unwrap_or(false) {
             let ms = *self.first_draw.get().get_or_insert_with(process_age_ms);
             self.first_draw.set(Some(ms));
             rest.add(
@@ -535,7 +542,7 @@ impl Bar {
         panel
     }
 
-    fn tools_panel(self: &Rc<Self>, tui: &Tui, theme: &Theme, info: &Info) -> View {
+    fn tools_panel(self: &Rc<Self>, tui: &Tui, theme: &Theme, debug: &DebugConfig) -> View {
         let app = &tui.app;
         let panel = panel_box(app, theme, "Tools");
         let dumping = self.dumping.get();
@@ -554,7 +561,6 @@ impl Bar {
             }
             None => {}
         }
-        let debug = info.debug.clone().unwrap_or_default();
         let timing = debug.timing.unwrap_or(false);
         let tokens = debug.turn_tokens.unwrap_or(TurnTokens::Enabled(false));
         let render = View::new(app).margin_edge(Edge::Top, 1);
@@ -835,6 +841,21 @@ fn process_age_ms() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_projection_keeps_the_visibility_default_and_explicit_preferences() {
+        for debug in [
+            None,
+            Some(DebugConfig::default()),
+            Some(DebugConfig { devtools: Some(false), timing: Some(true), ..Default::default() }),
+            Some(DebugConfig { devtools: Some(true), turn_tokens: Some(TurnTokens::Verbose), ..Default::default() }),
+        ] {
+            let info = Info { debug, ..Default::default() };
+            let projected = info.debug.clone().unwrap_or_default();
+            assert_eq!(enabled(&info), enabled_debug(Some(&projected)));
+            assert_eq!(projected.timing.unwrap_or(false), info.debug.as_ref().and_then(|d| d.timing).unwrap_or(false));
+        }
+    }
 
     // The graph and the status read live process samples, which no test can hold still.
     #[test]

@@ -615,15 +615,13 @@ fn pick(tabs: &[Tab], active: Tab, requested: Option<Tab>, reopened: bool, chose
 /// What a session has running (TS `busyCounts`): its own scripts, the subagents in its family that run or own
 /// running jobs, and its shells.
 pub(crate) fn busy(state: &opencode_store::State, session: &SessionID) -> (usize, usize, usize) {
-    let jobs = state.jobs(session);
-    let scripts = jobs.iter().filter(|job| crate::plugins::host::is_script(job, session)).count();
-    let owned = state.owned_jobs(&jobs);
+    let jobs = state.running_job_counts(session);
     let subagents = state
         .family(session)
         .iter()
-        .filter(|id| *id != session && (state.status(id) == SessionStatus::Running || owned.contains_key(id.as_str())))
+        .filter(|id| *id != session && (state.status(id) == SessionStatus::Running || jobs.owned(id.as_str()) != 0))
         .count();
-    (scripts, subagents, state.session_shells(session).len())
+    (jobs.scripts(), subagents, state.session_shells(session).len())
 }
 
 /// The tab the picker opens on when nothing asks for one (TS `busyTab`): Subagents while one runs, even under the

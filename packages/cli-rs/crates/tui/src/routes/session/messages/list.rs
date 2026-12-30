@@ -135,6 +135,7 @@ impl Drop for Inner {
             for id in [hooks.resize.take(), hooks.layout.take()].into_iter().flatten() {
                 tui.app.remove_handler(id);
             }
+            tui.media.forget_scroll(self.scroll.id());
             let dropped = self.rows.get_mut().len() + self.find_pinned.get_mut().len();
             self.find_pinned.get_mut().clear();
             crate::features::release::dropped(&tui.app, dropped);
@@ -474,7 +475,10 @@ impl Transcript {
             this: this.clone(),
             renderers: crate::plugins::host::code_blocks(tui),
             claims: crate::plugins::host::tool_claims(tui),
-            groups: grouping::Settings::new(&tui.settings.info()),
+            groups: {
+                let resolved = tui.config();
+                grouping::Settings::new(&resolved.info)
+            },
             toggles: Toggles::default(),
             model: RefCell::new(Model {
                 settings: RowSettings::read(&tui.config(), tui.rich_media()),
@@ -1562,7 +1566,7 @@ impl Inner {
         let settings = tui.settings.subscribe(bind!(weak, |inner, tui| {
             let view = RowSettings::read(&tui.config(), tui.rich_media());
             let before = std::mem::replace(&mut inner.model.borrow_mut().settings, view);
-            let groups = inner.groups.read(&tui.settings.info());
+            let groups = inner.groups.read(&tui.config().info);
             if before.hide_thinking != view.hide_thinking {
                 let layer = inner.hooks.borrow_mut().layer.take();
                 dispose(tui, layer);

@@ -162,12 +162,19 @@ fn layout_row(nodes: &[Node], context: &Context) -> Block {
     let mut blocks = Vec::new();
     let mut previous: Option<Role> = None;
     for (index, node) in nodes.iter().enumerate() {
-        let role = normalize_binary(node_role(node), previous, next_significant_role(&nodes[index + 1..]));
+        // Explicit spaces neither carry a role nor change the previous significant one. Avoid looking ahead
+        // from every space in a long run, while leaving the original normalization for non-space atoms.
+        let explicit_space = matches!(node, Node::Space(_));
+        let role = if explicit_space {
+            None
+        } else {
+            normalize_binary(node_role(node), previous, next_significant_role(&nodes[index + 1..]))
+        };
         if needs_space(previous, role, blocks.len()) {
             blocks.push(blank(1, 1, 0));
         }
         blocks.push(layout_node(node, context));
-        if !matches!(node, Node::Space(_)) {
+        if !explicit_space {
             previous = Some(role.unwrap_or(Role::Ordinary));
         }
     }
@@ -780,6 +787,20 @@ const FRAKTUR: &[(char, char)] = &[('C', 'ℭ'), ('H', 'ℌ'), ('I', 'ℑ'), ('R
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[test]
+    fn a_maximum_length_explicit_space_run_preserves_binary_spacing() {
+        let spaces = 4093;
+        let source = format!("x+{}y", "~".repeat(spaces));
+        assert_eq!(source.len(), 4096);
+        let node = crate::parse::parse(&source).unwrap();
+        let Node::Row(items) = &node else { panic!("expected a row") };
+        assert_eq!(items.iter().filter(|item| matches!(item, Node::Space(1))).count(), spaces);
+        let layout = layout(&node, &Options::default()).unwrap();
+        assert_eq!(layout.width, spaces * 2 + 5);
+        assert_eq!(layout.height, 1);
+        assert_eq!(layout.to_string(), format!("x +{}y", " ".repeat(spaces * 2 + 1)));
+    }
 
     #[test]
     fn overlay_transfers_cells_and_keeps_transparent_and_clipped_positions() {

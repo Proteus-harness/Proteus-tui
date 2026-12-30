@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::LazyLock;
 
-use opencode_local::cli_config::{AttentionSoundName, Info};
+use opencode_local::cli_config::{Attention as AttentionConfig, AttentionSoundName, AttentionSounds};
 use regex::Regex;
 
 use super::focus::{self, Focus, Skip, When};
@@ -55,31 +55,31 @@ pub fn install(tui: &Tui) {
 
 pub fn notify(tui: &Tui, request: &Request) -> Outcome {
     let destroyed = tui.app.is_quitting();
-    let info = tui.settings.info();
-    let overrides = info.attention.as_ref().and_then(|attention| attention.sounds.clone()).unwrap_or_default();
+    let config = tui.config().info.attention.clone();
+    let empty = AttentionSounds::default();
+    let overrides = config.as_ref().and_then(|attention| attention.sounds.as_ref()).unwrap_or(&empty);
     decide(
-        &info,
+        config.as_ref(),
         tui.attention.focus(),
         destroyed,
         request,
         |message, title| tui.app.notify(message, Some(title)),
-        |name, volume| tui.attention.sound.play(tui.app.session().context(), name, &overrides, volume),
+        |name, volume| tui.attention.sound.play(tui.app.session().context(), name, overrides, volume),
     )
 }
 
 /// `notify` without the terminal: `trigger` sends the notification and says whether the terminal took it; `play`
 /// plays a sound at a volume and says whether it plays.
 fn decide(
-    info: &Info,
+    config: Option<&AttentionConfig>,
     focus: Focus,
     destroyed: bool,
     request: &Request,
     trigger: impl FnOnce(&str, &str) -> bool,
     play: impl FnOnce(AttentionSoundName, f32) -> bool,
 ) -> Outcome {
-    let config = info.attention.clone().unwrap_or_default();
-    let notifications = config.notifications.unwrap_or(false);
-    let sounds = config.sound.unwrap_or(false);
+    let notifications = config.and_then(|config| config.notifications).unwrap_or(false);
+    let sounds = config.and_then(|config| config.sound).unwrap_or(false);
     if !notifications && !sounds {
         return skipped(Skip::AttentionDisabled);
     }
@@ -98,7 +98,7 @@ fn decide(
         && trigger(&message, &normalize_text(Some(&display_title(request.title.as_deref())), APP_NAME, TITLE_LIMIT));
     let requested_sound = request.sound.as_ref().filter(|_| sounds);
     let sound_skip = requested_sound.and_then(|sound| focus::skip(sound.when, focus));
-    let volume = config.volume.map_or(0.4, |volume| volume.0);
+    let volume = config.and_then(|config| config.volume).map_or(0.4, |volume| volume.0);
     let sound = sound_skip.is_none()
         && requested_sound
             .is_some_and(|sound| play(sound.name, super::sound::clamp_volume(sound.volume.unwrap_or(volume))));
@@ -142,6 +142,7 @@ fn normalize_text(input: Option<&str>, fallback: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencode_local::cli_config::Info;
 
     fn info(notifications: bool, sound: bool) -> Info {
         Info {
@@ -176,7 +177,7 @@ mod tests {
     ) -> (Outcome, Option<(String, String)>, Option<(AttentionSoundName, f32)>) {
         let (mut sent, mut played) = (None, None);
         let outcome = decide(
-            info,
+            info.attention.as_ref(),
             focus,
             false,
             request,
@@ -226,10 +227,23 @@ mod tests {
         let mut empty = request(Some(When::Always), None);
         empty.message = " \x1b[31m\n ".to_owned();
         assert_eq!(run(&on, Focus::Focused, &empty).0, skipped(Skip::EmptyMessage));
-        let destroyed = decide(&on, Focus::Blurred, true, &request(Some(When::Always), None), |_, _| true, |_, _| true);
+        let destroyed = decide(
+            on.attention.as_ref(),
+            Focus::Blurred,
+            true,
+            &request(Some(When::Always), None),
+            |_, _| true,
+            |_, _| true,
+        );
         assert_eq!(destroyed, skipped(Skip::RendererDestroyed));
-        let refused =
-            decide(&on, Focus::Blurred, false, &request(Some(When::Blurred), None), |_, _| false, |_, _| true);
+        let refused = decide(
+            on.attention.as_ref(),
+            Focus::Blurred,
+            false,
+            &request(Some(When::Blurred), None),
+            |_, _| false,
+            |_, _| true,
+        );
         assert_eq!(refused, Outcome::default(), "a terminal without notifications");
     }
 
@@ -257,7 +271,7 @@ mod tests {
         let played = run_with_sound(&volume, Focus::Focused, &sound(AttentionSoundName::Done, When::Always, None)).2;
         assert_eq!(played, Some((AttentionSoundName::Done, 0.7)), "attention.volume");
         let failed = decide(
-            &on,
+            on.attention.as_ref(),
             Focus::Focused,
             false,
             &sound(AttentionSoundName::Done, When::Always, None),

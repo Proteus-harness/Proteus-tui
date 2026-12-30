@@ -3,6 +3,7 @@
 //! events keep it current until the connection drops.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use indexmap::IndexSet;
 use opencode_api::generated::*;
@@ -46,13 +47,36 @@ impl Ask for FormInfo {
     }
 }
 
+/// One read owns its snapshot directly; concurrent reads share one payload.
+#[derive(Debug, Clone)]
+pub(crate) enum WaitingSnapshot<T> {
+    Owned(Waiting<T>),
+    Shared(Arc<Waiting<T>>),
+}
+
+impl<T: Clone> WaitingSnapshot<T> {
+    fn waiting(&self) -> &Waiting<T> {
+        match self {
+            Self::Owned(item) => item,
+            Self::Shared(item) => item,
+        }
+    }
+
+    fn into_waiting(self) -> Waiting<T> {
+        match self {
+            Self::Owned(item) => item,
+            Self::Shared(item) => Arc::unwrap_or_clone(item),
+        }
+    }
+}
+
 /// Every waiting request of one kind: a handful, however many sessions there are. A request is known by its location
 /// and ID: callers choose IDs, so two worktrees may each hold one under the same ID.
 pub(crate) struct Pending<T> {
     list: Vec<Waiting<T>>,
     /// The read in flight per location, with what was asked and answered anywhere since it began, by [`key`]: a read
     /// names its location as the caller spells it, and only its answer says which events are about it.
-    reads: HashMap<LocationKey, Overlay<Waiting<T>>>,
+    reads: HashMap<LocationKey, Overlay<WaitingSnapshot<T>>>,
 }
 
 /// How an overlay names a request: its location and ID.
@@ -82,8 +106,20 @@ impl<T: Ask> Pending<T> {
 
     /// Adds what an event asked; false when it waits already.
     pub(crate) fn add(&mut self, item: Waiting<T>) -> bool {
-        for read in self.reads.values_mut() {
-            read.record(&key(&item.location, item.info.id()), Some(item.clone()));
+        let mut reads = self.reads.values_mut().filter(|read| read.retains_changes());
+        if let Some(first) = reads.next() {
+            let id = key(&item.location, item.info.id());
+            if let Some(second) = reads.next() {
+                // A single event can overtake many caller-spelled locations.
+                let shared = Arc::new(item.clone());
+                first.record(&id, Some(WaitingSnapshot::Shared(shared.clone())));
+                for read in reads {
+                    read.record(&id, Some(WaitingSnapshot::Shared(shared.clone())));
+                }
+                second.record(&id, Some(WaitingSnapshot::Shared(shared)));
+            } else {
+                first.record(&id, Some(WaitingSnapshot::Owned(item.clone())));
+            }
         }
         let known = self.list.iter().any(|old| is(old, &item.location, item.info.id()));
         if !known {
@@ -94,8 +130,12 @@ impl<T: Ask> Pending<T> {
 
     /// Drops an answered request; false when it did not wait.
     pub(crate) fn remove(&mut self, location: &Location, id: &str) -> bool {
-        for read in self.reads.values_mut() {
-            read.record(&key(location, id), None);
+        let mut reads = self.reads.values_mut().filter(|read| read.retains_changes());
+        if let Some(first) = reads.next() {
+            let id = key(location, id);
+            for read in std::iter::once(first).chain(reads) {
+                read.record(&id, None);
+            }
         }
         let before = self.list.len();
         self.list.retain(|item| !is(item, location, id));
@@ -132,7 +172,7 @@ impl<T: Ask> Pending<T> {
     }
 
     /// Ends the read `ticket` of `at`: what overtook it, while that read is still the current one.
-    pub(crate) fn end(&mut self, at: LocationKey, ticket: u64) -> Option<Overlay<Waiting<T>>> {
+    pub(crate) fn end(&mut self, at: LocationKey, ticket: u64) -> Option<Overlay<WaitingSnapshot<T>>> {
         Overlay::take(&mut self.reads, &at, ticket)
     }
 
@@ -140,13 +180,31 @@ impl<T: Ask> Pending<T> {
     /// `gone`. The owners of what waited and waits there; `None` when the overlay overflowed.
     pub(crate) fn publish(
         &mut self,
-        overtook: Overlay<Waiting<T>>,
+        overtook: Overlay<WaitingSnapshot<T>>,
         location: &Location,
         answer: Vec<T>,
         gone: impl Fn(&str) -> bool,
     ) -> Option<IndexSet<String>> {
-        let answer = answer.into_iter().map(|info| Waiting { info, location: location.clone() }).collect();
-        let mut answer = overtook.apply(answer, |item| key(&item.location, item.info.id()))?;
+        let changes = overtook.into_changes()?;
+        let mut answer: Vec<_> = answer.into_iter().map(|info| Waiting { info, location: location.clone() }).collect();
+        let at = std::cell::OnceCell::new();
+        for (key, change) in changes {
+            match change {
+                Some(item) => {
+                    let waiting = item.waiting();
+                    if waiting.location == *location && answer.iter().all(|old| old.info.id() != waiting.info.id()) {
+                        answer.push(item.into_waiting());
+                    }
+                }
+                None => {
+                    // The canonical JSON array of a location is self-delimiting.
+                    // No other location's key can have it as a prefix; the rest is the ID.
+                    if let Some(id) = key.strip_prefix(at.get_or_init(|| location.key()).as_str()) {
+                        answer.retain(|old| old.info.id() != id);
+                    }
+                }
+            }
+        }
         answer.retain(|item| item.location == *location && !gone(item.info.owner()));
         let here = self.list.iter().filter(|item| item.location == *location);
         let owners = here.chain(&answer).map(|item| item.info.owner().to_owned()).collect();
@@ -217,5 +275,52 @@ mod tests {
         assert!(pending.remove(&Location::new("/a"), "per") && pending.of("ses_b").count() == 1);
         pending.relocate("ses_b", "/c");
         assert_eq!(pending.of("ses_b").count(), 0);
+    }
+
+    #[test]
+    fn shared_overlays_keep_aliases_snapshot_wins_and_tombstones() {
+        let mut state = State::default();
+        let a = Location { directory: "/a\\\"\n雪]".into(), workspace_id: Some("x]null[".into()) };
+        let b = Location::new("/other");
+        let first = state.intern(&a);
+        let second = state.intern(&b);
+        let ask = |at: &Location, id: &str, owner: &str, title: &str| Waiting {
+            location: at.clone(),
+            info: FormInfo { id: FormID(id.into()), session_id: owner.into(), title: title.into(), ..Default::default() },
+        };
+        let mut pending = Pending::default();
+        pending.begin(first, 1);
+        pending.begin(second, 2);
+        let wide = "雪x".repeat(64 * 1024);
+        pending.add(ask(&a, "x]\\", "owner", &wide));
+        pending.add(ask(&b, "x]\\", "foreign", "foreign"));
+        let first_read = pending.end(first, 1).unwrap();
+        let second_read = pending.end(second, 2).unwrap();
+        let one = first_read.into_changes().unwrap();
+        let two = second_read.into_changes().unwrap();
+        let key = key(&a, "x]\\");
+        let Some(WaitingSnapshot::Shared(one)) = &one[&key] else { panic!("expected shared snapshot") };
+        let Some(WaitingSnapshot::Shared(two)) = &two[&key] else { panic!("expected shared snapshot") };
+        assert!(Arc::ptr_eq(one, two));
+        // Reopen using caller-spelled location b; the reply may resolve to a.
+        pending.begin(second, 3);
+        assert!(!pending.add(ask(&a, "x]\\", "event", "new event")));
+        pending.add(ask(&a, "gone", "gone", "gone"));
+        pending.add(ask(&a, "deleted", "deleted", "deleted"));
+        pending.remove(&a, "deleted");
+        let overtook = pending.end(second, 3).unwrap();
+        let snapshot = vec![
+            ask(&a, "x]\\", "snapshot", "snapshot").info,
+            ask(&a, "x]\\", "duplicate", "duplicate").info,
+            ask(&a, "deleted", "deleted", "old deleted").info,
+        ];
+        let owners = pending.publish(overtook, &a, snapshot, |owner| owner == "gone").unwrap();
+        assert!(owners.contains("owner") && owners.contains("snapshot") && owners.contains("duplicate"));
+        assert_eq!(pending.of("snapshot").next().unwrap().info.title, "snapshot");
+        assert_eq!(pending.of("duplicate").count(), 1);
+        assert_eq!(pending.of("event").count(), 0);
+        assert_eq!(pending.of("foreign").count(), 1);
+        assert_eq!(pending.of("gone").count(), 0);
+        assert_eq!(pending.of("deleted").count(), 0);
     }
 }

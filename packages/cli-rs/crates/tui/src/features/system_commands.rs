@@ -9,7 +9,11 @@ use crate::prelude::*;
 const DOCS: &str = "https://opencode.ai/docs";
 
 pub fn install(tui: &Rc<Tui>) -> Vec<Disposer> {
-    let info = tui.settings.info();
+    let (title, animations, context, wrap, paste) = {
+        let resolved = tui.config();
+        let info = &resolved.info;
+        (title_enabled(info), info.animations.unwrap_or(true), file_context(info), diff_wrap(info), paste_summary(info))
+    };
     let command = |id: &str, title: &str, run: fn(&Tui)| {
         TuiCommand::new(id, bind!(tui, |tui, _, _| run(&tui))).bind(Bind::Off).title(title).group("System")
     };
@@ -34,27 +38,27 @@ pub fn install(tui: &Rc<Tui>) -> Vec<Disposer> {
             tui.app.suspend();
         })
         .enabled(if cfg!(windows) { Condition::Never } else { Condition::Always }),
-        command("terminal.title.toggle", &toggle_title(title_enabled(&info), "terminal title"), |tui| {
-            let next = !title_enabled(&tui.settings.info());
+        command("terminal.title.toggle", &toggle_title(title, "terminal title"), |tui| {
+            let next = !title_enabled(&tui.config().info);
             if !next {
                 crate::features::title::clear(tui);
             }
             write(tui, &["terminal", "title"], Value::Bool(next));
         }),
-        command("app.toggle.animations", &toggle_title(info.animations.unwrap_or(true), "animations"), |tui| {
-            let next = !tui.settings.info().animations.unwrap_or(true);
+        command("app.toggle.animations", &toggle_title(animations, "animations"), |tui| {
+            let next = !tui.config().info.animations.unwrap_or(true);
             write(tui, &["animations"], Value::Bool(next));
         }),
-        command("app.toggle.file_context", &toggle_title(file_context(&info), "file context"), |tui| {
-            let next = !file_context(&tui.settings.info());
+        command("app.toggle.file_context", &toggle_title(context, "file context"), |tui| {
+            let next = !file_context(&tui.config().info);
             write(tui, &["prompt", "editor"], Value::Bool(next));
         }),
-        command("app.toggle.diffwrap", &toggle_title(diff_wrap(&info), "diff wrapping"), |tui| {
-            let next = if diff_wrap(&tui.settings.info()) { "none" } else { "word" };
+        command("app.toggle.diffwrap", &toggle_title(wrap, "diff wrapping"), |tui| {
+            let next = if diff_wrap(&tui.config().info) { "none" } else { "word" };
             write(tui, &["diffs", "wrap"], Value::from(next));
         }),
-        command("app.toggle.paste_summary", &toggle_title(paste_summary(&info), "paste summary"), |tui| {
-            let next = if paste_summary(&tui.settings.info()) { "full" } else { "compact" };
+        command("app.toggle.paste_summary", &toggle_title(paste, "paste summary"), |tui| {
+            let next = if paste_summary(&tui.config().info) { "full" } else { "compact" };
             write(tui, &["prompt", "paste"], Value::from(next));
         }),
     ];
@@ -94,8 +98,11 @@ fn install_effects(tui: &Rc<Tui>) {
     // Live tool events carry screenshots as inline base64, so the store keeps them only while the transcript shows them.
     let preview = Rc::new(Cell::new(tui.transcript_media()));
     tui.settings.on_change(move |tui| {
-        let info = tui.settings.info();
-        if !title.replace(title_enabled(&info)) && title.get() {
+        let (next_title, next_mouse) = {
+            let resolved = tui.config();
+            (title_enabled(&resolved.info), resolved.info.mouse.unwrap_or(true))
+        };
+        if !title.replace(next_title) && title.get() {
             crate::features::title::route_changed(tui);
         }
         crate::media::sync_transport(tui);
@@ -114,7 +121,7 @@ fn install_effects(tui: &Rc<Tui>) {
                 tui.data.restore_files();
             }
         }
-        let next = info.mouse.unwrap_or(true);
+        let next = next_mouse;
         if mouse.replace(next) == next {
             return;
         }

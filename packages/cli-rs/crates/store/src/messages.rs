@@ -961,11 +961,20 @@ impl State {
         self.touch_key(key, Touched::SHAPE);
     }
 
+    /// This client's own submissions show wherever they go.
+    pub(crate) fn can_upsert_message(&self, session: &SessionID, id: &str) -> bool {
+        self.outbox.contains(id) || self.follows(session)
+    }
+
     pub(crate) fn upsert_message(&mut self, session: &SessionID, item: SessionMessageInfo) {
-        // This client's own submissions show wherever they go.
-        if !self.outbox.contains(item.id()) && !self.follows(session) {
+        if !self.can_upsert_message(session, item.id()) {
             return;
         }
+        self.upsert_message_allowed(session, item);
+    }
+
+    /// Apply an upsert once its eligibility has been checked, without repeating that check.
+    pub(crate) fn upsert_message_allowed(&mut self, session: &SessionID, item: SessionMessageInfo) {
         let id = SessionMessageID(item.id().to_owned());
         // Not even this client's own submission: it would sit after the page the reader looks at.
         let beyond = self.beyond_tail(session);
@@ -1224,10 +1233,15 @@ impl State {
             transcript.replace(messages);
             self.touch_key(key, Touched::SHAPE);
         }
+        // The plan no longer needs unused refreshed rows or its sequence index.
+        drop(refreshed);
+        drop(created);
         // A replayed edit already asked for what it reads when it arrived.
+        // Release each payload after applying it, rather than holding all
+        // overtaking events alongside the newly restored transcript.
         let mut ignored = Vec::new();
-        for event in &read.edits {
-            self.apply(event, &mut ignored);
+        for event in read.edits {
+            self.apply(&event, &mut ignored);
         }
         // Even a replayed start may precede the snapshot: the empty part it left has no known prefix.
         self.transcript_mut(session).streaming.clear();
@@ -1396,7 +1410,7 @@ impl State {
         self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
             streaming.remove(&(key, StreamPart::Text(data.ordinal)));
             if let Some(part) = last_text(assistant) {
-                part.text.clone_from(&data.text);
+                settle_text(&mut part.text, &data.text);
             }
         });
     }
@@ -1427,7 +1441,7 @@ impl State {
         self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
             streaming.remove(&(key, StreamPart::Reasoning(data.ordinal)));
             let Some(reasoning) = last_reasoning(assistant) else { return };
-            reasoning.text.clone_from(&data.text);
+            settle_text(&mut reasoning.text, &data.text);
             reasoning.time = Some(SessionMessageShellTime {
                 created: reasoning.time.as_ref().map_or(event.created, |time| time.created),
                 completed: Some(event.created),
@@ -1666,9 +1680,18 @@ impl State {
 
     /// Applies a streaming delta: it appends to the part it names.
     pub(crate) fn apply_delta(&mut self, delta: Delta<'_>) {
+        let text = match delta {
+            Delta::Fragment { delta, .. } | Delta::ToolInput { delta, .. } => delta,
+            Delta::Compaction { text, .. } => text,
+        };
+        self.apply_delta_with(delta, |target| target.push_str(text));
+    }
+
+    /// One edit for a delta or a consecutive run. The append runs only for an eligible part.
+    pub(crate) fn apply_delta_with(&mut self, delta: Delta<'_>, append: impl FnOnce(&mut String)) {
         self.event_seq = None;
         match delta {
-            Delta::Fragment { session, message, part, delta } => {
+            Delta::Fragment { session, message, part, .. } => {
                 self.edit_parts(session, message, |assistant, key, streaming| {
                     let text = match part {
                         StreamPart::Text(_) => last_text(assistant).map(|p| &mut p.text),
@@ -1677,20 +1700,20 @@ impl State {
                     if let Some(text) = text
                         && (!text.is_empty() || streaming.contains(&(key, part)))
                     {
-                        text.push_str(delta);
+                        append(text);
                     }
                 });
             }
-            Delta::ToolInput { session, message, tool, delta } => self.edit_tool(session, message, tool, |tool| {
+            Delta::ToolInput { session, message, tool, .. } => self.edit_tool(session, message, tool, |tool| {
                 if let SessionMessageAssistantToolState::Streaming(state) = &mut tool.state {
-                    state.input.push_str(delta);
+                    append(&mut state.input);
                 }
             }),
-            Delta::Compaction { session, text } => self.on_compaction_delta(session, text),
+            Delta::Compaction { session, .. } => self.on_compaction_delta(session, append),
         }
     }
 
-    fn on_compaction_delta(&mut self, session: &str, text: &str) {
+    fn on_compaction_delta(&mut self, session: &str, append: impl FnOnce(&mut String)) {
         let Some(transcript) = self.sessions.get_mut(session).and_then(|session| session.transcript.as_mut()) else {
             return;
         };
@@ -1700,7 +1723,7 @@ impl State {
         else {
             return;
         };
-        current.summary.push_str(text);
+        append(&mut current.summary);
         let id = current.id.clone();
         self.message_changed(session, &id);
     }
@@ -1786,6 +1809,41 @@ fn running_compaction(transcript: &Transcript) -> Option<usize> {
         .items()
         .iter()
         .rposition(|item| matches!(item, SessionMessageInfo::Compaction(SessionMessageCompaction::Running(_))))
+}
+
+/// An authoritative completion can replace a much longer streamed fragment.
+/// Drop committed pages from that obsolete body instead of retaining them
+/// for the rest of the loaded transcript. Normal append/equal completions
+/// retain the existing allocation as before.
+fn settle_text(current: &mut String, next: &String) {
+    if current.len() >= 1024 * 1024 && next.len() <= current.len() / 16 {
+        settle_shorter(current, next);
+    } else {
+        current.clone_from(next);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn settle_shorter(current: &mut String, next: &String) {
+    current.clone_from(next);
+    current.shrink_to_fit();
+}
+
+#[cfg(test)]
+#[test]
+fn authoritative_shorter_completion_releases_the_obsolete_body() {
+    let mut streamed = "x".repeat(4 * 1024 * 1024);
+    let final_text = "corrected 🙂".to_owned();
+    settle_text(&mut streamed, &final_text);
+    assert_eq!(streamed, final_text);
+    assert!(streamed.capacity() < 1024);
+    let mut ordinary = String::with_capacity(8192);
+    ordinary.push_str("small");
+    let capacity = ordinary.capacity();
+    settle_text(&mut ordinary, &"same size".to_owned());
+    assert_eq!(ordinary, "same size");
+    assert_eq!(ordinary.capacity(), capacity);
 }
 
 fn last_text(assistant: &mut SessionMessageAssistant) -> Option<&mut SessionMessageAssistantText> {

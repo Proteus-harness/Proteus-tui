@@ -121,17 +121,9 @@ impl<V> Overlay<V> {
         }
     }
 
-    /// Applies the changes over the snapshot `list`, keeping its order and appending new items in
-    /// arrival order. `None` when the overlay overflowed.
-    pub(crate) fn apply(self, mut list: Vec<V>, id: impl Fn(&V) -> String) -> Option<Vec<V>> {
-        for (key, change) in self.changes? {
-            match change {
-                Some(item) if list.iter().all(|old| id(old) != key) => list.push(item),
-                Some(_) => {}
-                None => list.retain(|old| id(old) != key),
-            }
-        }
-        Some(list)
+    /// Whether the overlay still retains changes rather than forcing a retry.
+    pub(crate) fn retains_changes(&self) -> bool {
+        self.changes.is_some()
     }
 
     /// The changes by ID in arrival order, for a caller that applies them itself. `None` when the

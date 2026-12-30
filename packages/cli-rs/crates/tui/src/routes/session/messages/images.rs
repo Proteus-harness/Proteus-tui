@@ -3,14 +3,17 @@
 use bytes::Bytes;
 use opencode_api::generated::{
     ExperimentalMediaGetInput, MediaHash, PromptFileAttachment, SessionMessageAssistantTool,
-    SessionMessageAssistantToolState, ToolContent,
+    SessionMessageAssistantToolState, SessionMessageUser, ToolContent,
 };
 use opencode_store::Data;
 use opencode_ui::prompt_input::attach::data_uri;
 
 use super::list::Context;
 
-use crate::media::model::{AttachmentDisplay, attachment_uri, media_hash, tool_media_reusing};
+use crate::media::model::{
+    AttachmentDisplay, attachment_uri, matches_attachment_uri, media_hash, tool_media_reusing, user_media,
+    user_media_reusing,
+};
 use crate::media::preview::{self, Gallery};
 use crate::prelude::*;
 
@@ -105,6 +108,19 @@ impl Images {
             height,
             Rc::new(move |tui, index| crate::media::open_gallery(tui, &session, shown.get(index))),
         );
+    }
+
+    pub(super) fn update_user_media(&self, cx: &Context<'_>, message: &SessionMessageUser, same_inputs: bool) {
+        self.update_media(cx, || {
+            if !same_inputs {
+                return user_media(message);
+            }
+            let strip = self.strip.borrow();
+            match strip.as_ref() {
+                Some(strip) => strip.with_items(|prior| user_media_reusing(message, prior)),
+                None => user_media(message),
+            }
+        });
     }
 
     pub(crate) fn update_tool(&self, cx: &Context<'_>, message: &str, tool: &SessionMessageAssistantTool) {
@@ -245,17 +261,6 @@ fn place(app: &App, cell: &View, bytes: Option<&[u8]>, texts: &RefCell<Vec<Text>
 /// The images of a user message's attachments, each once (`deduplicateVisibleImages`).
 pub fn user_images(files: &[PromptFileAttachment]) -> Vec<String> {
     AttachmentDisplay::Images.files(files).map(|(_, file)| attachment_uri(file)).collect()
-}
-
-fn matches_attachment_uri(uri: &str, file: &PromptFileAttachment) -> bool {
-    let data = file.data.0.as_str();
-    if media_hash(data).is_some() {
-        return uri == data;
-    }
-    uri.strip_prefix("data:")
-        .and_then(|rest| rest.strip_prefix(file.mime.as_str()))
-        .and_then(|rest| rest.strip_prefix(";base64,"))
-        .is_some_and(|payload| payload == data)
 }
 
 fn tool_images(tool: &SessionMessageAssistantTool) -> impl Iterator<Item = &str> {

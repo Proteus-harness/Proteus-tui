@@ -171,34 +171,33 @@ impl Hot {
 
 impl State {
     /// Applies adjacent JSON of `hot` through views that borrow their strings. Adjacent
-    /// deltas of one part join in `text` first, as the connection joins decoded ones.
-    pub(crate) fn apply_borrowed(&mut self, hot: Hot, payloads: &[Payload], text: &mut String) {
+    /// deltas of one part append in one store edit, as the connection joins decoded ones.
+    pub(crate) fn apply_borrowed(&mut self, hot: Hot, payloads: &[Payload]) {
         match hot {
             Hot::Text => self.apply_fragments(
                 views::<SessionTextDeltaView>(payloads).map(|view| view.map(|view| view.data)),
-                text,
                 StreamPart::Text,
             ),
             Hot::Reasoning => self.apply_fragments(
                 views::<SessionReasoningDeltaView>(payloads).map(|view| view.map(|view| view.data)),
-                text,
                 StreamPart::Reasoning,
             ),
             Hot::ToolInput => apply_runs(
                 views::<SessionToolInputDeltaView>(payloads).map(|view| view.map(|view| view.data)),
-                text,
                 |first, next| {
                     (&next.session_id, &next.assistant_message_id, &next.id)
                         == (&first.session_id, &first.assistant_message_id, &first.id)
                 },
-                |view| &view.delta,
-                |first, delta| {
-                    self.apply_delta(Delta::ToolInput {
-                        session: &first.session_id,
-                        message: &first.assistant_message_id,
-                        tool: &first.id,
-                        delta,
-                    });
+                |first, rest| {
+                    self.apply_delta_with(
+                        Delta::ToolInput {
+                            session: &first.session_id,
+                            message: &first.assistant_message_id,
+                            tool: &first.id,
+                            delta: &first.delta,
+                        },
+                        |target| append_run(target, &first.delta, rest, |next| &next.delta),
+                    );
                 },
             ),
             Hot::Compaction => {
@@ -212,23 +211,19 @@ impl State {
     fn apply_fragments<'a>(
         &mut self,
         views: impl Iterator<Item = Option<SessionTextDeltaDataView<'a>>>,
-        text: &mut String,
         part: impl Fn(i64) -> StreamPart,
     ) {
-        apply_runs(
-            views,
-            text,
-            same_text,
-            |view| &view.delta,
-            |first, delta| {
-                self.apply_delta(Delta::Fragment {
+        apply_runs(views, same_text, |first, rest| {
+            self.apply_delta_with(
+                Delta::Fragment {
                     session: &first.session_id,
                     message: &first.assistant_message_id,
                     part: part(first.ordinal),
-                    delta,
-                });
-            },
-        );
+                    delta: &first.delta,
+                },
+                |target| append_run(target, &first.delta, rest, |next| &next.delta),
+            );
+        });
     }
 }
 
@@ -246,27 +241,75 @@ fn same_text(first: &SessionTextDeltaDataView, next: &SessionTextDeltaDataView) 
         == (&first.session_id, &first.assistant_message_id, first.ordinal)
 }
 
-/// Join consecutive views of the same part, leaving the next run's first view decoded.
-fn apply_runs<V>(
-    views: impl Iterator<Item = Option<V>>,
-    text: &mut String,
-    same: impl Fn(&V, &V) -> bool,
+/// Reserve the common two-fragment run as a unit, without making a second string of the joined bytes.
+fn append_run<V>(
+    target: &mut String,
+    first: &str,
+    mut rest: impl Iterator<Item = V>,
     fragment: impl Fn(&V) -> &str,
-    mut apply: impl FnMut(&V, &str),
+) {
+    let Some(second) = rest.next() else {
+        target.push_str(first);
+        return;
+    };
+    let second = fragment(&second);
+    target.reserve(first.len() + second.len());
+    target.push_str(first);
+    target.push_str(second);
+    for next in rest {
+        target.push_str(fragment(&next));
+    }
+}
+
+/// Remaining views of one run. Peeking does not consume the first view of the next run.
+struct Rest<'a, V, I: Iterator<Item = Option<V>>, S> {
+    views: &'a mut std::iter::Peekable<I>,
+    first: &'a V,
+    same: &'a S,
+}
+
+impl<V, I: Iterator<Item = Option<V>>, S: Fn(&V, &V) -> bool> Iterator for Rest<'_, V, I, S> {
+    type Item = V;
+
+    fn next(&mut self) -> Option<V> {
+        self.views.next_if(|next| next.as_ref().is_some_and(|next| (self.same)(self.first, next))).flatten()
+    }
+}
+
+/// Apply consecutive views of the same part in one edit, leaving the next run's first view decoded.
+fn apply_runs<V, I: Iterator<Item = Option<V>>, S: Fn(&V, &V) -> bool>(
+    views: I,
+    same: S,
+    mut apply: impl FnMut(&V, &mut Rest<'_, V, I, S>),
 ) {
     let mut views = views.peekable();
     while let Some(view) = views.next() {
         let Some(first) = view else { continue };
-        text.clear();
-        let first_text = fragment(&first);
-        let mut joined = false;
-        while let Some(next) = views.next_if(|next| next.as_ref().is_some_and(|next| same(&first, next))).flatten() {
-            if !joined {
-                text.push_str(first_text);
-                joined = true;
+        let mut rest = Rest { views: &mut views, first: &first, same: &same };
+        apply(&first, &mut rest);
+        // Missing or settled parts do not call the append closure. Consume their remaining views
+        // without copying bytes and preserve the boundary to the next run.
+        rest.for_each(drop);
+    }
+}
+
+#[cfg(test)]
+mod joined_tests {
+    use super::apply_runs;
+
+    #[test]
+    fn an_unreadable_slot_and_a_skipped_run_do_not_merge_following_runs() {
+        let views = [Some((1, "first")), Some((1, "discard")), Some((2, "a")), Some((2, "b")),
+            None, Some((2, "c")), Some((3, "d"))].into_iter();
+        let mut seen = Vec::new();
+        apply_runs(views, |a, b| a.0 == b.0, |first, rest| {
+            if first.0 == 1 { return; }
+            let mut text = first.1.to_owned();
+            for next in rest {
+                text.push_str(next.1);
             }
-            text.push_str(fragment(&next));
-        }
-        apply(&first, if joined { text.as_str() } else { first_text });
+            seen.push((first.0, text));
+        });
+        assert_eq!(seen, [(2, "ab".into()), (2, "c".into()), (3, "d".into())]);
     }
 }

@@ -9,7 +9,6 @@ use opencode_api::generated::{
     LocationRef, PromptFileAttachment, PromptFileSource, SessionInboxInfo, SessionMessageAssistantContentItem,
     SessionMessageAssistantTool, SessionMessageInfo, SessionMessageUser, ToolContent, ToolFileContent,
 };
-use opencode_ui::prompt_input::attach::data_uri;
 use opencode_ui::tool_info::tool_display_content;
 use opencode_util::path::Flavor;
 
@@ -135,7 +134,7 @@ fn project_message_media(
     archive: Option<&str>,
 ) -> Vec<MediaItem> {
     match message {
-        SessionMessageInfo::User(user) => user_files(&user.id.0, user.files.as_deref(), archive),
+        SessionMessageInfo::User(user) => user_files::<false>(&user.id.0, user.files.as_deref(), archive, &[]),
         SessionMessageInfo::Assistant(assistant) => assistant
             .content
             .iter()
@@ -164,7 +163,7 @@ pub(super) fn pending_media(
     local_server: bool,
 ) -> Option<Vec<MediaItem>> {
     Some(match item {
-        SessionInboxInfo::User(user) => user_files(&user.id.0, user.payload.files.as_deref(), None),
+        SessionInboxInfo::User(user) => user_files::<false>(&user.id.0, user.payload.files.as_deref(), None, &[]),
         SessionInboxInfo::Synthetic(synthetic) => generated(
             &synthetic.id.0,
             &synthetic.payload.text,
@@ -180,10 +179,22 @@ pub(super) fn pending_media(
 
 /// A user message's attachments, each visible image once.
 pub fn user_media(user: &SessionMessageUser) -> Vec<MediaItem> {
-    user_files(&user.id.0, user.files.as_deref(), None)
+    user_files::<false>(&user.id.0, user.files.as_deref(), None, &[])
 }
 
-fn user_files(id: &str, files: Option<&[PromptFileAttachment]>, archive: Option<&str>) -> Vec<MediaItem> {
+/// Share only exactly unchanged attachment bytes; metadata and item IDs
+/// come from the current message, not from an old strip.
+pub(crate) fn user_media_reusing(user: &SessionMessageUser, prior: &[MediaItem]) -> Vec<MediaItem> {
+    user_files::<true>(&user.id.0, user.files.as_deref(), None, prior)
+}
+
+fn user_files<const REUSE: bool>(
+    id: &str,
+    files: Option<&[PromptFileAttachment]>,
+    archive: Option<&str>,
+    prior: &[MediaItem],
+) -> Vec<MediaItem> {
+    let mut prior = prior.iter();
     visible_files(files.unwrap_or_default())
         .filter_map(|(index, file)| {
             item(&file.mime, file.name.as_deref(), || {
@@ -191,8 +202,16 @@ fn user_files(id: &str, files: Option<&[PromptFileAttachment]>, archive: Option<
                     PromptFileSource::Uri(source) if has_file_scheme(&source.uri) => Some(source.uri.clone()),
                     _ => None,
                 };
-                let uri = attachment_uri(file);
-                let uri = archive.and_then(|session| archived_uri(session, &uri)).unwrap_or_else(|| uri.into());
+                let uri = if REUSE
+                    && let Some(previous) = prior.next()
+                    && archive.is_none()
+                    && matches_attachment_uri(&previous.uri, file)
+                {
+                    Arc::clone(&previous.uri)
+                } else {
+                    let uri = attachment_uri(file);
+                    archive.and_then(|session| archived_uri(session, &uri)).unwrap_or_else(|| uri.into())
+                };
                 (format!("{id}:file:{index}"), uri, source)
             })
         })
@@ -242,8 +261,7 @@ fn project_tool_media(
 
 /// Decode directly from the source, before creating an owned display URI.
 pub(super) fn archived_uri(session: &str, uri: &str) -> Option<Arc<str>> {
-    let bytes = data_uri(uri)?;
-    Some(lazy_uri(session, &bytes).into())
+    Some(format!("lazy:{session}:{}", data_uri_sha256(uri)?).into())
 }
 
 /// Both the gallery and inline file recovery exclude placeholders whose payload was dropped.
@@ -310,6 +328,19 @@ pub(crate) fn attachment_uri(file: &PromptFileAttachment) -> String {
         Some(_) => file.data.0.clone(),
         None => format!("data:{};base64,{}", file.mime, file.data.0),
     }
+}
+
+/// Compare the same URI that attachment_uri would build, without copying
+/// its potentially large inline payload.
+pub(crate) fn matches_attachment_uri(uri: &str, file: &PromptFileAttachment) -> bool {
+    let data = file.data.0.as_str();
+    if media_hash(data).is_some() {
+        return uri == data;
+    }
+    uri.strip_prefix("data:")
+        .and_then(|rest| rest.strip_prefix(file.mime.as_str()))
+        .and_then(|rest| rest.strip_prefix(";base64,"))
+        .is_some_and(|payload| payload == data)
 }
 
 /// `deduplicateVisibleImages` over a user message's files, with each file's original index.
@@ -823,8 +854,7 @@ pub fn content_key(item: &MediaItem) -> Option<std::sync::Arc<str>> {
     if let Some(key) = KEYS.with_borrow(|keys| keys.get(&memo).cloned()) {
         return Some(key);
     }
-    let bytes = opencode_ui::prompt_input::attach::data_uri(&item.uri)?;
-    let key: std::sync::Arc<str> = format!("sha256:{}", opencode_util::hash::sha256_hex(&bytes)).into();
+    let key: std::sync::Arc<str> = format!("sha256:{}", data_uri_sha256(&item.uri)?).into();
     KEYS.with_borrow_mut(|keys| {
         if keys.len() >= 1024 {
             keys.clear();
@@ -832,6 +862,56 @@ pub fn content_key(item: &MediaItem) -> Option<std::sync::Arc<str>> {
         keys.insert(memo, key.clone());
     });
     Some(key)
+}
+
+// A multiple of four base64 bytes, and 48 KiB of decoded scratch.
+const HASH_CHUNK: usize = 64 * 1024;
+
+/// Hash the bytes denoted by data_uri, without owning large decoded data
+/// just for its digest. Ordinary small payloads keep the fast one-shot path.
+fn data_uri_sha256(uri: &str) -> Option<String> {
+    use base64::Engine;
+    use opencode_util::hash::sha256_hex;
+
+    if uri.len() <= 1024 * 1024 {
+        return Some(sha256_hex(&opencode_ui::prompt_input::attach::data_uri(uri)?));
+    }
+    let (payload, encoded) = opencode_ui::prompt_input::attach::data_uri_payload(uri)?;
+    if !encoded {
+        return Some(sha256_hex(payload.as_bytes()));
+    }
+    if payload.len() <= 1024 * 1024 {
+        return Some(sha256_hex(&base64::engine::general_purpose::STANDARD.decode(payload).ok()?));
+    }
+    hash_base64(payload.as_bytes())
+}
+
+#[inline(never)]
+fn hash_base64(payload: &[u8]) -> Option<String> {
+    use base64::Engine;
+    use opencode_util::hash::Sha256;
+
+    // Reject an invalid final chunk (including padding/trailing bits) before
+    // hashing the prefix. The same scratch is reused in the ordered pass.
+    if payload.len() % 4 != 0 {
+        return None;
+    }
+    let final_start = (payload.len().checked_sub(1)? / HASH_CHUNK) * HASH_CHUNK;
+    let mut decoded = [0; HASH_CHUNK / 4 * 3];
+    base64::engine::general_purpose::STANDARD
+        .decode_slice(&payload[final_start..], &mut decoded)
+        .ok()?;
+    let mut hash = Sha256::default();
+    let mut chunks = payload.chunks(HASH_CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        let count = base64::engine::general_purpose::STANDARD.decode_slice(chunk, &mut decoded).ok()?;
+        // Padding is legal only in the final chunk of the entire payload.
+        if chunks.peek().is_some() && count != decoded.len() {
+            return None;
+        }
+        hash.update(&decoded[..count]);
+    }
+    Some(hash.finish())
 }
 
 /// The blob hash of a `media:<hash>` ref.
@@ -983,6 +1063,46 @@ mod pending_tests {
     use serde_json::json;
 
     #[test]
+    fn streaming_data_uri_digest_matches_the_existing_decoder() {
+        use base64::Engine;
+        use opencode_ui::prompt_input::attach::data_uri;
+        let check = |uri: &str| {
+            assert_eq!(
+                data_uri_sha256(uri),
+                data_uri(uri).map(|bytes| opencode_util::hash::sha256_hex(&bytes))
+            );
+        };
+        for uri in [
+            "data:,a%20😀", "data:;base64,", "data:;base64, Qg==\u{2003}", "data:;base64,QR==",
+            "data:;base64,QQ=", "data:;base64,Q Q==", "data:no-comma", "invalid"
+        ] {
+            check(uri);
+        }
+        for size in [49151, 49152, 49153, 49154, 147457, 786432, 786433, 1048577] {
+            let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+            let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+            check(&format!("data:;base64,\u{2003}{payload}\n"));
+            for pos in [0, HASH_CHUNK - 2, HASH_CHUNK - 1, HASH_CHUNK, payload.len() - 1] {
+                if pos >= payload.len() {
+                    continue;
+                }
+                for bad in ['!', ' ', '='] {
+                    let mut altered = payload.clone();
+                    altered.replace_range(pos..pos + 1, &bad.to_string());
+                    check(&format!("data:;base64,{altered}"));
+                }
+            }
+        }
+        // A complete block of valid padded base64 is not valid in the
+        // middle of a larger base64 payload.
+        let padded = base64::engine::general_purpose::STANDARD.encode(vec![1; 49151]);
+        assert_eq!(padded.len(), HASH_CHUNK);
+        let uri = format!("data:;base64,{padded}{}AAAA", "AAAA".repeat(262144));
+        assert!(data_uri_sha256(&uri).is_none());
+        check(&uri);
+    }
+
+    #[test]
     fn a_tool_strip_shares_only_matching_uri_bytes_and_refreshes_its_metadata() {
         use std::sync::Arc;
 
@@ -1031,7 +1151,7 @@ mod pending_tests {
             }
         ]))
         .unwrap();
-        let items = user_files("msg", Some(&files), None);
+        let items = user_files::<false>("msg", Some(&files), None, &[]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "msg:file:1");
         assert_eq!(items[0].kind, MediaKind::Video);
@@ -1099,5 +1219,53 @@ mod pending_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod user_media_reuse_tests {
+    use super::*;
+    use opencode_api::generated::{PromptBase64, PromptFileSource, PromptMention};
+
+    fn image(data: String, name: &str) -> PromptFileAttachment {
+        PromptFileAttachment {
+            data: PromptBase64(data),
+            mime: "image/png".to_owned(),
+            source: PromptFileSource::Inline(Default::default()),
+            name: Some(name.to_owned()),
+            description: None,
+            mention: Some(PromptMention { text: "@image".to_owned(), ..Default::default() }),
+        }
+    }
+
+    #[test]
+    fn user_media_reuses_only_exact_uri_bytes_and_refreshes_metadata() {
+        let mut a = image("QQ==".repeat(256 * 1024), "old");
+        let mut b = image(format!("media:{}", "a".repeat(64)), "reference");
+        let mut other = image("bad payload".to_owned(), "file.txt");
+        other.mime = "text/plain".to_owned();
+        let first = user_files::<false>("old", Some(&[other.clone(), a.clone(), b.clone(), b.clone()]), None, &[]);
+        assert_eq!(first.len(), 2);
+        a.name = Some("new".to_owned());
+        let next_files = [other, a.clone(), b.clone(), b.clone()];
+        let next = user_files::<true>("new", Some(&next_files), None, &first);
+        assert_eq!(next, user_files::<false>("new", Some(&next_files), None, &[]));
+        assert!(Arc::ptr_eq(&next[0].uri, &first[0].uri));
+        assert!(Arc::ptr_eq(&next[1].uri, &first[1].uri));
+        assert_eq!(next[0].name.as_deref(), Some("new"));
+        assert_eq!(next[0].id, "new:file:1");
+
+        a.data.0.push('x');
+        b.mime = "video/mp4".to_owned();
+        let changed = [a, b];
+        let fresh = user_files::<true>("new", Some(&changed), None, &next);
+        assert_eq!(fresh, user_files::<false>("new", Some(&changed), None, &[]));
+        assert!(!Arc::ptr_eq(&fresh[0].uri, &next[0].uri));
+        assert!(Arc::ptr_eq(&fresh[1].uri, &next[1].uri));
+        assert_eq!(fresh[1].kind, MediaKind::Video);
+        let reversed = [changed[1].clone(), changed[0].clone()];
+        let reordered = user_files::<true>("new", Some(&reversed), None, &fresh);
+        assert_eq!(reordered, user_files::<false>("new", Some(&reversed), None, &[]));
+        assert!(user_files::<true>("new", None, None, &fresh).is_empty());
     }
 }

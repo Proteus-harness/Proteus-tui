@@ -10,7 +10,7 @@ use opencode_local::serial::Serial;
 use opencode_ui::dialog::FocusId;
 use tokio::sync::oneshot;
 
-use super::editor::{Inner, Mode};
+use super::editor::{Inner, Mode, StartupPrune, has_text};
 
 use crate::prelude::*;
 
@@ -56,14 +56,17 @@ impl Entry {
 impl Stash {
     /// Load the stash on a worker. Keep entries added during the read after the entries from disk.
     pub fn load(app: &App, state: Option<PathBuf>) -> Self {
+        Self::load_with_prune(app, state, StartupPrune::default())
+    }
+
+    pub(super) fn load_with_prune(app: &App, state: Option<PathBuf>, prune: StartupPrune) -> Self {
         let Some(state) = state else { return Self::default() };
         let writer = Serial::new("prompt-stash.jsonl");
         let (send, receive) = oneshot::channel();
         let file = state.clone();
         writer.run(move || {
             let entries = jsonl::Stash::load(&file).into_entries();
-            // The kept videos no entry names go once both files are read and rewritten.
-            super::media::prune_prompt_media(&file, std::time::SystemTime::now());
+            prune.loaded(&file);
             let _ = send.send(entries);
         });
         let stash = Self { entries: Rc::default(), file: Some((state, writer)) };
@@ -211,10 +214,6 @@ pub fn layer(inner: &Rc<Inner>) -> KeymapLayer<FocusId> {
     ])
 }
 
-fn has_text(textarea: &Textarea) -> bool {
-    textarea.buffer().info().map_or_else(|_| !textarea.text().is_empty(), |info| info.byte_count != 0)
-}
-
 fn stash(prompt: &Inner, tui: &Tui) {
     let text = prompt.textarea.text();
     if text.is_empty() {
@@ -251,6 +250,49 @@ mod tests {
         for text in ["", " ", "\n", "\r\n", "\u{301}", "\u{200b}", "🙂", "\u{0}", "a\nb"] {
             textarea.set_text(text);
             assert_eq!(has_text(&textarea), !textarea.text().is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn clear_gate_preserves_keymap_results_on_unrelated_and_bound_keys() {
+        use opentui::input::KeyEvent;
+        use opentui::keymap::{Binding, Command, Condition, Keymap, Layer};
+        use std::{cell::Cell, rc::Rc};
+
+        let app = TestApp::new(50, 10);
+        let textarea = Textarea::new(app.app());
+        app.root().add(&textarea);
+        let create = |read: fn(&Textarea) -> bool| {
+            let map = Keymap::<u32>::new();
+            let calls = Rc::new(Cell::new(0));
+            let seen = calls.clone();
+            map.register_layer(Layer::new().command(Command::new("prompt.clear", move |_| {
+                seen.set(seen.get() + 1);
+            }))).forget();
+            let checks = Rc::new(Cell::new(0));
+            let count = checks.clone();
+            let input = textarea.clone();
+            map.register_layer(
+                Layer::new().target(1).enabled(Condition::when(move || {
+                    count.set(count.get() + 1);
+                    read(&input)
+                })).binding(Binding::new("ctrl+l").cmd("prompt.clear")),
+            ).forget();
+            map.set_focus(vec![1]);
+            (map, calls, checks)
+        };
+        let (old, old_calls, old_checks) = create(|textarea| !textarea.text().is_empty());
+        let (new, new_calls, new_checks) = create(has_text);
+        for text in ["", " ", "\n", "\r\n", "\u{301}", "\u{200b}", "🙂", "\u{0}", "a\nb", &"long text\n".repeat(24_000)] {
+            textarea.set_text(text);
+            let before = new_checks.get();
+            assert!(!new.handle_key(&KeyEvent::from_shortcut("x").unwrap()).handled);
+            assert!(!old.handle_key(&KeyEvent::from_shortcut("x").unwrap()).handled);
+            assert!(new_checks.get() > before, "unrelated key reads the clear gate");
+            let key = KeyEvent::from_shortcut("ctrl+l").unwrap();
+            assert_eq!(old.handle_key(&key).handled, new.handle_key(&key).handled);
+            assert_eq!(old_calls.get(), new_calls.get());
+            assert_eq!(old_checks.get(), new_checks.get());
         }
     }
 }

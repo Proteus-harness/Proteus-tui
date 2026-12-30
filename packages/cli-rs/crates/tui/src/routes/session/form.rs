@@ -193,6 +193,23 @@ struct Draft {
     error: String,
 }
 
+// Unconfigured multiselect answers remain in admission order, including
+// duplicates, except the currently edited custom value. Read the schema and
+// answers directly instead of materializing every option to compare values.
+fn extra_rows<'a>(field: Option<&'a FormField>, draft: &'a Draft) -> impl Iterator<Item = &'a String> {
+    let (items, options, custom) = match field {
+        Some(FormField::Multiselect(field)) => {
+            let items = match draft.answers.get(&field.key) {
+                Some(FormValue::Array(items)) => items.as_slice(),
+                _ => &[],
+            };
+            (items, field.options.as_slice(), draft.custom.get(&field.key))
+        }
+        _ => (&[][..], &[][..], None),
+    };
+    items.iter().filter(move |item| Some(*item) != custom && !options.iter().any(|option| option.value == **item))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Editor {
     Answer(String),
@@ -339,27 +356,30 @@ impl Inner {
     }
 
     fn rows(&self) -> Vec<Row> {
-        let Some(field) = self.answer_field() else { return Vec::new() };
-        let mut configured = rows(Some(field));
+        let field = self.answer_field();
+        let mut configured = rows(field);
         let draft = self.draft.borrow();
-        if let (FormField::Multiselect(_), Some(FormValue::Array(items))) = (field, draft.answers.get(key(field))) {
-            let custom = draft.custom.get(key(field));
-            let extra: Vec<_> = items
-                .iter()
-                .filter(|item| {
-                    Some(*item) != custom
-                        && !configured
-                            .iter()
-                            .any(|row| matches!(&row.value, FormValue::String(value) if value == *item))
-                })
-                .collect();
-            configured.extend(extra.into_iter().map(|item| Row {
-                value: FormValue::String(item.clone()),
-                label: item.clone(),
-                description: None,
-            }));
-        }
+        configured.extend(extra_rows(field, &draft).map(|item| Row {
+            value: FormValue::String(item.clone()),
+            label: item.clone(),
+            description: None,
+        }));
         configured
+    }
+
+    fn row_count(&self) -> usize {
+        let field = self.answer_field();
+        configured_row_count(field) + extra_rows(field, &self.draft.borrow()).count()
+    }
+
+    fn row_value(&self, index: usize) -> Option<FormValue> {
+        let field = self.answer_field();
+        let count = configured_row_count(field);
+        if index < count {
+            configured_row_value(field, index)
+        } else {
+            extra_rows(field, &self.draft.borrow()).nth(index - count).cloned().map(FormValue::String)
+        }
     }
 
     fn is_textual(&self) -> bool {
@@ -375,7 +395,7 @@ impl Inner {
     }
 
     fn other(&self) -> bool {
-        self.has_custom() && self.draft.borrow().selected == self.rows().len()
+        self.has_custom() && self.draft.borrow().selected == self.row_count()
     }
 
     fn input(&self) -> String {
@@ -574,7 +594,7 @@ impl Inner {
     }
 
     fn move_selection(&self, by: isize) {
-        let total = (self.rows().len() + usize::from(self.has_custom())) as isize;
+        let total = (self.row_count() + usize::from(self.has_custom())) as isize;
         if total == 0 {
             return;
         }
@@ -597,12 +617,12 @@ impl Inner {
             return;
         }
         let selected = self.draft.borrow().selected;
-        let Some(row) = self.rows().into_iter().nth(selected) else { return };
+        let Some(value) = self.row_value(selected) else { return };
         if self.multi() {
-            self.toggle(&value_text(&row.value));
+            self.toggle(&value_text(&value));
             return;
         }
-        self.pick(row.value);
+        self.pick(value);
     }
 
     fn paste_custom(&self, value: &str) -> bool {
@@ -610,7 +630,7 @@ impl Inner {
         if self.is_textual() || !self.has_custom() || self.confirm() {
             return false;
         }
-        self.draft.borrow_mut().selected = self.rows().len();
+        self.draft.borrow_mut().selected = self.row_count();
         self.update_custom(field, &(self.input() + value));
         self.draft.borrow_mut().editing = true;
         true
@@ -984,7 +1004,7 @@ impl Inner {
                     self.command("down,j", "Scroll review", |inner| inner.scroll_review(1.0)),
                 ]);
             } else {
-                let total = self.rows().len() + usize::from(self.has_custom());
+                let total = self.row_count() + usize::from(self.has_custom());
                 for index in 0..total.min(9) {
                     commands.push(
                         TuiCommand::inline(
@@ -1265,13 +1285,14 @@ impl Inner {
         }
         let multi = self.multi();
         let rows = self.rows();
+        let count = rows.len();
         let list = View::new(app).column();
         let picked = |value: &FormValue| match (draft.answers.get(key(field)), value) {
             (Some(FormValue::Array(items)), value) => items.contains(&value_text(value)),
             (Some(answer), value) => answer == value,
             (None, _) => false,
         };
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in rows.into_iter().enumerate() {
             let active = index == draft.selected;
             let picked = picked(&row.value);
             let line = View::new(app).row().child(&number_cell(app, theme, index + 1, active));
@@ -1279,7 +1300,7 @@ impl Inner {
             if multi {
                 choice.add(&checkbox(app, theme, picked, active));
             }
-            choice.add(&Text::new(app, row.label.clone()).fg(if active {
+            choice.add(&Text::new(app, row.label).fg(if active {
                 theme.text.formfield.focused
             } else {
                 theme.text.formfield.base
@@ -1289,19 +1310,19 @@ impl Inner {
                 line.add(&Text::new(app, " ✓").fg(theme.text.formfield.selected));
             }
             let item = View::new(app).column().child(&line);
-            if let Some(description) = &row.description {
+            if let Some(description) = row.description {
                 item.add(
                     &pad(app, if multi { 7 } else { 3 })
-                        .child(&Text::new(app, description.clone()).fg(theme.text.muted)),
+                        .child(&Text::new(app, description).fg(theme.text.muted)),
                 );
             }
             self.option_mouse(&item, index);
             list.add(&item);
         }
         if self.has_custom() {
-            let other = self.other();
+            let other = draft.selected == count;
             let checked = self.custom_picked() || (multi && other && draft.editing);
-            let line = View::new(app).row().child(&number_cell(app, theme, rows.len() + 1, other));
+            let line = View::new(app).row().child(&number_cell(app, theme, count + 1, other));
             let choice = View::new(app).row().grow(1.0).bg(theme.background.raised.base);
             if multi {
                 choice.add(&checkbox(app, theme, checked, other));
@@ -1323,7 +1344,7 @@ impl Inner {
             }
             line.add(&choice);
             let item = View::new(app).column().child(&line);
-            self.option_mouse(&item, rows.len());
+            self.option_mouse(&item, count);
             list.add(&item);
         }
         view.add(&list);
@@ -1393,7 +1414,8 @@ impl Inner {
             .height(Length::Cells(lines.min(max) as f32))
             .child(&content);
         if let Some(tui) = self.tui.upgrade() {
-            opencode_ui::scroll::apply(&review, crate::dialogs::scroll_config(&tui.settings.info()));
+            let config = crate::dialogs::scroll_config(&tui.config().info);
+            opencode_ui::scroll::apply(&review, config);
         }
         *self.review.borrow_mut() = Some(review.clone());
         self.review_lines.set(lines);
@@ -1527,4 +1549,47 @@ fn open_url(input: &str) -> bool {
         return opener(input);
     }
     crate::features::links::open_url(input).is_ok()
+}
+
+
+#[cfg(test)]
+mod row_projection_tests {
+    use super::*;
+    use opencode_api::generated::{FormBooleanField, FormMultiselectField, FormOption, FormStringField};
+
+    #[test]
+    fn cheap_row_count_and_values_match_the_display_rows() {
+        let option = |value: &str, label: &str| FormOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description: Some("description ".repeat(400)),
+        };
+        let options = vec![option("a", "First"), option("a", "Duplicate"), option("語", "Second")];
+        let fields = [
+            FormField::Boolean(FormBooleanField::default()),
+            FormField::String(FormStringField { options: Some(options.clone()), ..Default::default() }),
+            FormField::String(FormStringField::default()),
+            FormField::Multiselect(FormMultiselectField {
+                key: "choice".to_owned(), options, custom: Some(true), ..Default::default()
+            }),
+        ];
+        let mut draft = Draft::default();
+        draft.answers.insert("choice".to_owned(), FormValue::Array(
+            ["a", "mine", "語", "extra", "extra"].map(str::to_owned).to_vec()
+        ));
+        draft.custom.insert("choice".to_owned(), "mine".to_owned());
+        for field in fields.iter().map(Some).chain([None]) {
+            let configured = rows(field);
+            assert_eq!(configured_row_count(field), configured.len());
+            for index in 0..=configured.len() {
+                assert_eq!(configured_row_value(field, index), configured.get(index).map(|row| row.value.clone()));
+            }
+            let extras: Vec<_> = extra_rows(field, &draft).map(String::as_str).collect();
+            if matches!(field, Some(FormField::Multiselect(_))) {
+                assert_eq!(extras, ["extra", "extra"]);
+            } else {
+                assert!(extras.is_empty());
+            }
+        }
+    }
 }

@@ -141,7 +141,15 @@ impl Patch {
                 );
             } else {
                 self.details.visible(true);
-                source.render(cx, &shown, preview.files, inline.error.as_deref(), &self.details, &self.paints);
+                source.render(
+                    cx,
+                    &shown,
+                    preview.files,
+                    preview.raw_ranges,
+                    inline.error.as_deref(),
+                    &self.details,
+                    &self.paints,
+                );
             }
         }
         self.inline.set(inline);

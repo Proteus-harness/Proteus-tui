@@ -2,7 +2,7 @@
 
 mod text;
 use text::{Shown, summary};
-pub(in crate::routes::session) use text::{ShownStream, header_summary, shown, visible};
+pub(in crate::routes::session) use text::{ShownStream, header_summary, visible};
 
 use opencode_api::generated::{
     SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantReasoning,
@@ -25,6 +25,7 @@ struct Inner {
     header: View,
     body: View,
     markdown: Markdown,
+    source: ShownStream,
     /// Whether the inline math hook is on: once the text first may hold inline math.
     hooked: Cell<bool>,
     state: RefCell<State>,
@@ -39,6 +40,7 @@ struct State {
     done: bool,
     duration: Option<String>,
     hide: bool,
+    conceal: bool,
     header: Option<Header>,
 }
 
@@ -84,6 +86,7 @@ impl Reasoning {
             header,
             body,
             markdown,
+            source: ShownStream::default(),
             hooked: Cell::new(false),
             state: RefCell::default(),
             expanded: cx.toggles.switch(),
@@ -136,24 +139,34 @@ impl Reasoning {
         place: usize,
     ) {
         self.0.expanded.key(format!("reasoning {} {}", message.id, place));
-        let content = shown(&part.text);
         let time = part.time.as_ref();
         let done = time.and_then(|time| time.completed).is_some() || message.time.completed.is_some();
         let end = time.and_then(|time| time.completed).or(message.time.completed);
         let start = time.map_or(message.time.created, |time| time.created);
         let markdown = &self.0.markdown;
-        if !self.0.hooked.get() && shown_may_hold_math(content, cx.renderers) {
+        let (content, tail) = markdown.with_markdown(|current| self.0.source.project(&part.text, current));
+        let install_hook = !self.0.hooked.get() && shown_may_hold_math(content, cx.renderers);
+        if install_hook {
             opencode_ui::markdown::inline_hook(markdown, cx.renderers, |spans, _| spans);
             self.0.hooked.set(true);
         }
         markdown.conceal(cx.conceal);
         let mut state = self.0.state.borrow_mut();
         // `ReasoningBody streaming={!isDone()}`: a finished thought's last line is final (#63989).
-        if markdown.with_markdown(str::is_empty) || state.done != done {
+        let switch_stream = markdown.with_markdown(str::is_empty) || state.done != done;
+        if switch_stream {
             markdown.streaming(!done);
         }
-        paint_content(markdown, content, !done);
+        // Options and the final streaming transition can rebuild the document.
+        // Read its source after those changes, just as before; ordinary updates
+        // already know the exact tail from the shared reasoning projector.
+        if switch_stream || install_hook || state.conceal != cx.conceal {
+            paint_content(markdown, content, !done);
+        } else {
+            paint_prepared(markdown, content, tail, !done);
+        }
         state.done = done;
+        state.conceal = cx.conceal;
         state.duration = done.then(|| duration(end.map_or(0.0, |end| (end - start).max(0.0))));
         state.hide = cx.hide_thinking;
         drop(state);

@@ -1,6 +1,6 @@
 //! Scroll commands, history loading, and the jump-to-latest hint.
 
-use opencode_local::cli_config::{Grouping, Info, SubmitScroll, Verbosity};
+use opencode_local::cli_config::{Grouping, SubmitScroll, Verbosity};
 use opentui::input::MouseEventKind;
 
 use super::grouping::DEFAULT_VERBOSITY;
@@ -84,8 +84,8 @@ impl Controls {
     pub fn follow_submits(&self, prompt: &crate::prompt::editor::Prompt) {
         let weak = Rc::downgrade(&self.0);
         prompt.on_submit(move |tui| {
-            let keep =
-                tui.settings.info().session.and_then(|session| session.submit_scroll) == Some(SubmitScroll::Keep);
+            let keep = tui.config().info.session.as_ref().and_then(|session| session.submit_scroll)
+                == Some(SubmitScroll::Keep);
             // Short of the tail, the window would not show the submission at all.
             let Some(inner) = weak.upgrade() else { return };
             let detached = inner
@@ -138,7 +138,7 @@ fn dispose(tui: &Tui, layers: Vec<Disposer>) {
 
 impl Inner {
     fn install(&self, tui: &Tui) {
-        self.configure(&tui.settings.info());
+        self.configure(tui);
         let weak = self.this.clone();
         super::messages::pixel_scroll::install(
             tui,
@@ -153,7 +153,7 @@ impl Inner {
         );
         let weak = self.this.clone();
         *self.settings.borrow_mut() = Some(tui.settings.subscribe(bind!(weak, |inner, tui| {
-            inner.configure(&tui.settings.info());
+            inner.configure(tui);
             inner.register(tui);
             // A verbosity that folds more can leave the rows shorter than the view. At the tail nothing is below them.
             if inner.transcript.at_end() {
@@ -264,9 +264,13 @@ impl Inner {
         self.transcript.scroll().scrollbar_colors(theme.border.base, theme.decrease(&theme.background.raised.base, 1));
     }
 
-    fn configure(&self, info: &Info) {
-        let session = info.session.as_ref();
-        let scrollbar = session.and_then(|session| session.scrollbar).unwrap_or(false);
+    fn configure(&self, tui: &Tui) {
+        let (scrollbar, config) = {
+            let resolved = tui.config();
+            let info = &resolved.info;
+            let scrollbar = info.session.as_ref().and_then(|session| session.scrollbar).unwrap_or(false);
+            (scrollbar, crate::dialogs::scroll_config(info))
+        };
         self.scrollbar.set(scrollbar);
         let scroll = self.transcript.scroll();
         scroll.scrollbars(scrollbar);
@@ -274,7 +278,7 @@ impl Inner {
         let padding = u16::from(scrollbar);
         scroll.content_view().padding_edge(Edge::Right, padding);
         scroll.wrapper_view().padding_edge(Edge::Right, padding);
-        opencode_ui::scroll::apply(scroll, crate::dialogs::scroll_config(info));
+        opencode_ui::scroll::apply(scroll, config);
     }
 
     /// Register scroll commands with their focus and mode restrictions.
@@ -293,10 +297,14 @@ impl Inner {
             .group("Session")
             .bind(Bind::Off)
         };
-        let info = tui.settings.info();
-        let session = info.session.unwrap_or_default();
-        let grouping = session.grouping != Some(Grouping::None);
-        let verbosity = session.verbosity.unwrap_or(DEFAULT_VERBOSITY);
+        let (grouping, verbosity) = {
+            let resolved = tui.config();
+            let session = resolved.info.session.as_ref();
+            (
+                session.and_then(|session| session.grouping) != Some(Grouping::None),
+                session.and_then(|session| session.verbosity).unwrap_or(DEFAULT_VERBOSITY),
+            )
+        };
         let commands = vec![
             command("session.page.up", "Page up", |inner, tui| inner.move_by(tui, -inner.height() / 2.0)),
             command("session.page.down", "Page down", |inner, tui| inner.move_by(tui, inner.height() / 2.0)),
@@ -315,7 +323,7 @@ impl Inner {
                 if grouping { "Show tool calls individually" } else { "Group related tool calls" },
                 |_, tui| {
                     let grouping =
-                        tui.settings.info().session.and_then(|session| session.grouping) != Some(Grouping::None);
+                        tui.config().info.session.as_ref().and_then(|session| session.grouping) != Some(Grouping::None);
                     set(tui, "grouping", Value::from(if grouping { "none" } else { "auto" }));
                 },
             ),
@@ -323,8 +331,10 @@ impl Inner {
                 "session.verbosity.cycle",
                 &format!("Verbosity: {}", opencode_ui::locale::titlecase(verbosity.as_str())),
                 |_, tui| {
-                    let current =
-                        tui.settings.info().session.and_then(|session| session.verbosity).unwrap_or(DEFAULT_VERBOSITY);
+                    let current = {
+                        let resolved = tui.config();
+                        resolved.info.session.as_ref().and_then(|session| session.verbosity).unwrap_or(DEFAULT_VERBOSITY)
+                    };
                     let next = match current {
                         Verbosity::Low => "medium",
                         Verbosity::Medium => "high",

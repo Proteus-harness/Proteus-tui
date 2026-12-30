@@ -1283,9 +1283,9 @@ pub(crate) fn part_output(host: &dyn Host, part: &v2::PartRef) -> Option<String>
                 opencode_ui::tool_info::tool_display_content(&tool.state)
                     .iter()
                     .filter_map(|content| match content {
-                        ToolContent::Text(text) => Some(text.text.clone()),
+                        ToolContent::Text(text) => Some(text.text.as_str()),
                         ToolContent::File(file) => {
-                            Some(file.name.clone().flatten().unwrap_or_else(|| file.uri.clone()))
+                            Some(file.name.as_ref().and_then(Option::as_deref).unwrap_or(file.uri.as_str()))
                         }
                         ToolContent::Unknown(_) => None,
                     })

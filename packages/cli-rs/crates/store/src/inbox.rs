@@ -112,7 +112,7 @@ impl State {
         }
         let key = self.sessions.entry(item.session_id());
         // Pending takes the original; only the transcript projection needs a copy.
-        let projected = projected_row(&item);
+        let projected = projected_row(self, &item);
         let pending = &mut self.sessions[key].pending;
         match pending.iter().position(|entry| entry.id() == item.id()) {
             Some(at) => pending[at] = item,
@@ -120,20 +120,28 @@ impl State {
         }
         self.touch_key(key, Touched::PENDING);
         if let Some((session, row)) = projected {
-            self.upsert_message(&session, row);
+            self.upsert_message_allowed(&session, row);
         }
     }
 
     /// The transcript row of a user or synthetic inbox item (`materializeInboxMessage`).
     pub(crate) fn materialize(&mut self, item: &SessionInboxInfo) {
-        if let Some((session, row)) = projected_row(item) {
-            self.upsert_message(&session, row);
+        if let Some((session, row)) = projected_row(self, item) {
+            self.upsert_message_allowed(&session, row);
         }
     }
 }
 
-fn projected_row(item: &SessionInboxInfo) -> Option<(SessionID, SessionMessageInfo)> {
-    row(item).map(|row| (SessionID::from(item.session_id()), row))
+fn projected_row(state: &State, item: &SessionInboxInfo) -> Option<(SessionID, SessionMessageInfo)> {
+    if !matches!(item, SessionInboxInfo::User(_) | SessionInboxInfo::Synthetic(_)) {
+        return None;
+    }
+    let session = SessionID::from(item.session_id());
+    // An unfollowed transcript discards this row unless the client owns the submission.
+    if !state.can_upsert_message(&session, item.id()) {
+        return None;
+    }
+    row(item).map(|row| (session, row))
 }
 
 /// The transcript row a user or synthetic inbox item shows as once delivered, and shows as before then while the loaded
@@ -247,9 +255,11 @@ impl State {
             || self.transcript(session).is_some_and(|transcript| transcript.contains(inbox));
         // An admitted row a window short of the tail dropped shows again once delivered, at the tail. An evicted
         // transcript reads it with the rest.
-        let row = self.pending(session).iter().find(|item| item.id() == inbox).and_then(row);
-        if let Some(row) = row.filter(|_| admitted && self.follows(session) && !self.beyond_tail(session))
+        if admitted
+            && self.follows(session)
+            && !self.beyond_tail(session)
             && !self.transcript(session).is_some_and(|transcript| transcript.contains(inbox))
+            && let Some(row) = self.pending(session).iter().find(|item| item.id() == inbox).and_then(row)
         {
             self.transcript_mut(session).append(row);
         }
@@ -482,8 +492,8 @@ impl State {
         }
         self.touch(session, Touched::PENDING);
         for index in 0..self.sessions[key].pending.len() {
-            if let Some((session, row)) = projected_row(&self.sessions[key].pending[index]) {
-                self.upsert_message(&session, row);
+            if let Some((session, row)) = projected_row(self, &self.sessions[key].pending[index]) {
+                self.upsert_message_allowed(&session, row);
             }
         }
         if reread {

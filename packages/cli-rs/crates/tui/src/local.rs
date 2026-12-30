@@ -459,26 +459,21 @@ impl Local {
         self.catalog(|data| data?.usage_limits.clone())
     }
 
-    /// The selected model and what the usage limits leave it, when some limit applies (`limits.usage(model)`).
-    pub(crate) fn current_usage(&self) -> Option<(ModelInfo, crate::dialogs::usage::ModelUsage)> {
-        // The limits first: without them there is no selection to work out.
-        let info = self.usage().flatten()?;
-        let model = self.model_info(&self.current()?)?;
-        let provider = self.provider(&model.provider_id.0);
-        let usage = crate::dialogs::usage::model_usage(&info, &model, provider.as_ref())?;
-        Some((model, usage))
-    }
-
     /// `limitLabel` of the selected model for the prompt's metadata row: `$x left` while it runs low, in the error
     /// color (`true`) when it cannot take another request, or `Limit reached`.
     pub fn limit_label(&self) -> Option<(String, bool)> {
-        use crate::dialogs::usage::{Level, format_dollars, level};
-        let (model, usage) = self.current_usage()?;
-        match level(&usage, &model) {
-            Level::Plenty => None,
-            Level::Reached => Some(("Limit reached".to_owned(), true)),
-            level => Some((format!("{} left", format_dollars(usage.left)), level == Level::Out)),
-        }
+        // Read only the label, not the owned budget details used by the explicit usage dialog.
+        self.catalog(|data| {
+            let data = data?;
+            let info = data.usage_limits.as_ref()?.as_ref()?;
+            let current = self.current()?;
+            self.with_model_info(&current, |model| {
+                let model = model?;
+                let provider = data.provider.as_deref().unwrap_or_default()
+                    .iter().find(|item| item.id == model.provider_id);
+                crate::dialogs::usage::prompt_limit_label(info, model, provider)
+            })
+        })
     }
 
     pub fn connected(&self) -> bool {
@@ -520,7 +515,7 @@ impl Local {
         self.with_agent(Clone::clone)
     }
 
-    fn agent_id(&self) -> Option<String> {
+    pub(crate) fn agent_id(&self) -> Option<String> {
         self.with_agent(|agent| agent.id.0.clone())
     }
 

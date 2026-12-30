@@ -413,6 +413,32 @@ impl Tree {
         Some(node)
     }
 
+    /// The parser owns the tree; transfer values that no later tree visitor needs.
+    fn take_value(&mut self, id: usize) -> Value {
+        match self.nodes[id].kind {
+            Kind::Array => Value::Array(
+                std::mem::take(&mut self.nodes[id].children)
+                    .into_iter()
+                    .map(|child| self.take_value(child))
+                    .collect(),
+            ),
+            Kind::Object => {
+                let mut map = Map::new();
+                for property in std::mem::take(&mut self.nodes[id].children) {
+                    let children = &self.nodes[property].children;
+                    if let (Some(&key), Some(&value)) = (children.first(), children.get(1))
+                        && let Value::String(key) = std::mem::take(&mut self.nodes[key].value)
+                    {
+                        map.insert(key, self.take_value(value));
+                    }
+                }
+                Value::Object(map)
+            }
+            Kind::Property => Value::Null,
+            _ => std::mem::take(&mut self.nodes[id].value),
+        }
+    }
+
     /// `getNodeValue`.
     pub fn value(&self, id: usize) -> Value {
         let node = &self.nodes[id];
@@ -454,11 +480,11 @@ pub fn parse_tree(text: &str) -> Tree {
 
 /// `parse(text, errors, { allowTrailingComma: true })`, or `None` when there are errors.
 pub fn parse(text: &str) -> Option<Value> {
-    let tree = parse_tree(text);
+    let mut tree = parse_tree(text);
     if tree.errors > 0 {
         return None;
     }
-    Some(tree.value(tree.root()?))
+    Some(tree.take_value(tree.root()?))
 }
 
 fn node(kind: Kind, offset: usize, parent: Option<usize>, value: Value) -> Node {
@@ -562,12 +588,20 @@ impl Parser<'_> {
         true
     }
 
+    fn take_string(&mut self) -> String {
+        if self.scanner.value.capacity() == self.scanner.value.len() {
+            std::mem::take(&mut self.scanner.value)
+        } else {
+            self.scanner.value().to_string()
+        }
+    }
+
     fn parse_property(&mut self) -> bool {
         if self.scanner.token() != Token::String {
             self.handle_error(&[], &[Token::CloseBrace, Token::Comma]);
             return false;
         }
-        let name = Value::String(self.scanner.value().to_string());
+        let name = Value::String(self.take_string());
         let length = self.scanner.length();
         let property = self.push(Kind::Property, Value::Null);
         self.current = property;
@@ -652,7 +686,7 @@ impl Parser<'_> {
             Token::OpenBracket => self.parse_container(false),
             Token::OpenBrace => self.parse_container(true),
             Token::String => {
-                let value = Value::String(self.scanner.value().to_string());
+                let value = Value::String(self.take_string());
                 self.literal(Kind::String, value);
                 self.scan_next();
                 true
@@ -709,6 +743,18 @@ pub fn stringify(value: &Value) -> String {
     String::from_utf8(out).expect("JSON writer emits UTF-8")
 }
 
+/// Reuse one JSON buffer across records without retaining the whole journal.
+pub(crate) fn write_lines(mut writer: impl std::io::Write, values: &[Value]) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    for value in values {
+        line.clear();
+        write_value(&mut line, value, None, 0);
+        line.push(b'\n');
+        writer.write_all(&line)?;
+    }
+    Ok(())
+}
+
 /// `JSON.stringify(value, null, 2)`.
 pub fn stringify_pretty(value: &Value) -> String {
     let mut out = Vec::new();
@@ -727,6 +773,9 @@ fn write_value(out: &mut Vec<u8>, value: &Value, indent: Option<usize>, depth: u
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
         Value::Number(number) => out.extend_from_slice(number_text(number).as_bytes()),
+        Value::String(text) if text.len() >= 64 * 1024 && text.starts_with("data:application/pdf;base64,") => {
+            write_wide_string(out, text);
+        }
         Value::String(text) => serde_json::to_writer(&mut *out, text).expect("writing a string to Vec cannot fail"),
         Value::Array(items) => {
             if items.is_empty() {
@@ -766,6 +815,25 @@ fn write_value(out: &mut Vec<u8>, value: &Value, indent: Option<usize>, depth: u
             out.push(b'}');
         }
     }
+}
+
+/// Long inline PDF URIs produced by the composer contain no JSON escapes. Check fixed-size
+/// blocks so the compiler can vectorize the proof instead of scanning one
+/// byte at a time in the generic writer. UTF-8 bytes >= 0x20 need no escaping
+/// except quotes and reverse solidus.
+#[inline(never)]
+fn write_wide_string(out: &mut Vec<u8>, text: &str) {
+    let escaped = |byte: u8| (byte < 0x20) | (byte == b'"') | (byte == b'\\');
+    let (blocks, tail) = text.as_bytes().as_chunks::<32>();
+    if blocks.iter().any(|block| block.iter().fold(false, |found, &byte| found | escaped(byte)))
+        || tail.iter().copied().any(escaped)
+    {
+        serde_json::to_writer(&mut *out, text).expect("writing a string to Vec cannot fail");
+        return;
+    }
+    out.push(b'"');
+    out.extend_from_slice(text.as_bytes());
+    out.push(b'"');
 }
 
 // `Number.prototype.toString` for finite numbers.
@@ -1099,6 +1167,37 @@ fn format_range(document: &str, range_start: usize, range_end: usize) -> Vec<Edi
 #[cfg(test)]
 mod tests {
     #[test]
+    fn wide_strings_match_the_ordinary_serde_writer() {
+        let prefix = "A".repeat(64 * 1024);
+        for ch in (0..=127).filter_map(char::from_u32).chain(['界', '🧪', '\u{2028}', '\u{2029}']) {
+            for offset in [0, 1, 31, 32, 33, 65535, 65536] {
+                let mut text = prefix.clone();
+                text.insert(offset, ch);
+                text.push_str("雪");
+                let expected = serde_json::to_vec(&text).unwrap();
+                let mut out = vec![b'['];
+                write_wide_string(&mut out, &text);
+                assert_eq!(&out[1..], expected, "{ch:?} at {offset}");
+                assert_eq!(stringify(&Value::String(text)).as_bytes(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_pdf_dispatch_preserves_compact_pretty_and_lines() {
+        let uri = format!("data:application/pdf;base64,{}=", "A".repeat(64 * 1024));
+        for uri in [uri.clone(), format!("{uri}\"雪\n")] {
+            let value = serde_json::json!({"uri":uri,"name":"a.pdf"});
+            let compact = serde_json::to_string(&value).unwrap();
+            assert_eq!(stringify(&value), compact);
+            assert_eq!(stringify_pretty(&value), serde_json::to_string_pretty(&value).unwrap());
+            let mut lines = Vec::new();
+            write_lines(&mut lines, &[value.clone(), value]).unwrap();
+            assert_eq!(lines, format!("{compact}\n{compact}\n").as_bytes());
+        }
+    }
+
+    #[test]
     fn compact_and_pretty_keep_the_same_string_and_key_escapes() {
         let key = "key\t\"🦀";
         let text = "\0\u{1b}Привет\r\n\"\\";
@@ -1113,6 +1212,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn owned_parse_matches_borrowed_tree_projection() {
+        let wide = "abc雪".repeat(32 * 1024);
+        let text = format!(r#"{{"plugins":[{{"package":"p","options":{{"wide":"{wide}","b":1,"a":2,"b":3}}}}],}}"#);
+        let cases = [text.as_str(), r#"["\uD83D\uDE00","\uD800x","\uDC00",1e+21,-0,true,null]"#,
+            "{/* comment */\"a\": 1, \"b\": [2,3,], \"a\": 4,}", "[1,,2]", "{\"a\":\"unterminated"];
+        for source in cases {
+            let tree = parse_tree(source);
+            let expected = (tree.errors == 0).then(|| tree.root().map(|root| tree.value(root))).flatten();
+            assert_eq!(parse(source), expected);
+            assert_eq!(parse(source).as_ref().map(stringify), expected.as_ref().map(stringify));
+        }
+    }
 
     // Nesting past the bound is a parse error rather than a stack overflow, and an edit fails rather than formatting
     // gigabytes.

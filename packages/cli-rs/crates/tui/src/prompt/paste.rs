@@ -44,6 +44,7 @@ struct Before {
     draft: u64,
     mode: Mode,
     text: String,
+    text_epoch: Option<u64>,
     cursor: u32,
     selection: Option<(u32, u32)>,
 }
@@ -51,10 +52,13 @@ struct Before {
 impl Before {
     fn of(prompt: &Inner) -> Self {
         let textarea = &prompt.textarea;
+        let text = textarea.text();
+        let text_epoch = text_epoch(textarea, &text);
         Self {
             draft: prompt.draft_revision(),
             mode: prompt.mode.get(),
-            text: textarea.text(),
+            text,
+            text_epoch,
             cursor: textarea.cursor_offset(),
             selection: textarea.view().selection().ok().flatten(),
         }
@@ -70,8 +74,33 @@ impl Before {
         prompt.mode.get() != self.mode
             || textarea.cursor_offset() != self.cursor
             || textarea.view().selection().ok().flatten() != self.selection
-            || textarea.text() != self.text
+            || text_changed(textarea, &self.text, self.text_epoch)
     }
+}
+
+// The editor reports a content epoch independently of cursor or selection. Keep the exact snapshot for edits
+// (including edit-away-and-back); only a certified unchanged large buffer can skip the second text read.
+fn text_epoch(textarea: &Textarea, text: &str) -> Option<u64> {
+    if text.len() < 64 * 1024 {
+        return None;
+    }
+    textarea
+        .buffer()
+        .info()
+        .ok()
+        .filter(|info| info.byte_count as usize == text.len())
+        .map(|info| info.content_epoch)
+}
+
+fn text_changed(textarea: &Textarea, text: &str, epoch: Option<u64>) -> bool {
+    if epoch.is_some_and(|epoch| {
+        textarea.buffer().info().is_ok_and(|info| {
+            info.content_epoch == epoch && info.byte_count as usize == text.len()
+        })
+    }) {
+        return false;
+    }
+    textarea.text() != text
 }
 
 pub fn connect(inner: &Rc<Inner>) {
@@ -194,6 +223,45 @@ mod clipboard_decode_tests {
     use super::*;
 
     #[test]
+    fn unchanged_large_editor_epoch_and_edited_fallback_preserve_exact_text() {
+        let app = opentui::testing::TestApp::new(60, 10);
+        let area = Textarea::new(app.app());
+        app.root().add(&area);
+        for text in [
+            "a".repeat(65536),
+            "Café русский 中文😀\n".repeat(8192),
+            "a\r\n".repeat(32768),
+        ] {
+            area.set_text(&text);
+            let snapshot = area.text();
+            let epoch = text_epoch(&area, &snapshot);
+            assert!(epoch.is_some());
+            assert!(!text_changed(&area, &snapshot, epoch));
+            area.set_cursor_offset(0);
+            assert_eq!(text_epoch(&area, &snapshot), epoch);
+            assert!(!text_changed(&area, &snapshot, epoch));
+            area.insert("x");
+            assert_ne!(area.buffer().info().unwrap().content_epoch, epoch.unwrap());
+            assert!(text_changed(&area, &snapshot, epoch));
+            assert!(area.buffer().undo().unwrap());
+            assert_eq!(area.text(), snapshot);
+            assert!(!text_changed(&area, &snapshot, epoch));
+            assert!(area.buffer().redo().unwrap());
+            assert!(text_changed(&area, &snapshot, epoch));
+            area.set_text(&text);
+            assert!(!text_changed(&area, &snapshot, epoch));
+            area.set_text("z".repeat(snapshot.len()));
+            assert_eq!(area.text().len(), snapshot.len());
+            assert!(text_changed(&area, &snapshot, epoch));
+            area.set_text("different");
+            assert!(text_changed(&area, &snapshot, epoch));
+            assert_eq!(text_changed(&area, &snapshot, None), area.text() != snapshot);
+        }
+        area.set_text("ordinary");
+        assert_eq!(text_epoch(&area, "ordinary"), None);
+    }
+
+    #[test]
     fn a_right_sized_clipboard_vector_becomes_the_paste_string() {
         let text = "ordinary clipboard text with UTF-8: α, 🧭 and 文字".repeat(73);
         let data = text.as_bytes().to_vec();
@@ -311,7 +379,9 @@ fn insert(prompt: &Inner, mut normalized: String) {
     let compact = prompt
         .tui
         .upgrade()
-        .is_none_or(|tui| tui.settings.info().prompt.and_then(|prompt| prompt.paste) != Some(PromptPaste::Full));
+        .is_none_or(|tui| {
+            tui.config().info.prompt.as_ref().and_then(|prompt| prompt.paste) != Some(PromptPaste::Full)
+        });
     if !compact {
         prompt.textarea.insert(normalized);
         return;
@@ -520,14 +590,21 @@ impl<'a> PasteShifts<'a> {
     }
 }
 
-/// `expandPromptInputPastedText`: the prompt with its pastes' text in place, and the mentions after
-/// each paste moved by the length it gained, for the external editor. `index` gives the byte index of an offset in
-/// the prompt's text, from the buffer that shows it; the pasted text is in no buffer, so [`measure`] counts it.
-pub fn expand_prompt(app: &App, mut next: Value, index: impl Fn(u32) -> usize) -> Value {
-    // Borrow paste content separately while editing the rest of the owned snapshot in place.
-    let pasted = next.get_mut("pasted").map(Value::take);
-    let ranges: Vec<(u32, u32, &str)> = pasted
-        .as_ref()
+/// Build the external editor's text and mention snapshot (`expandPromptInputPastedText`).
+/// Each paste is expanded and later mentions move by the length it gained.
+/// `index` maps cursor offsets in the displayed prompt; [`measure`] counts paste text outside that buffer.
+pub(super) fn expand_prompt(app: &App, prompt: &Value, text: String, index: impl Fn(u32) -> usize) -> Value {
+    // Realignment after the editor only reads these lists and the expanded
+    // text. The live draft owns the collapsed paste bodies, including when
+    // the editor is cancelled, so don't clone them into its snapshot.
+    let mut next = Value::Object(Map::new());
+    for key in ["files", "agents", "skills"] {
+        if let Some(Value::Array(list)) = prompt.get(key) {
+            next[key] = Value::Array(list.clone());
+        }
+    }
+    let ranges: Vec<(u32, u32, &str)> = prompt
+        .get("pasted")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
@@ -551,15 +628,8 @@ pub fn expand_prompt(app: &App, mut next: Value, index: impl Fn(u32) -> usize) -
             }
         }
     }
-    let text = match next["text"].take() {
-        Value::String(text) => text,
-        _ => String::new(),
-    };
     let ranges = ranges.into_iter().map(|(start, end, text)| (index(start), index(end), text)).collect();
     next["text"] = Value::String(expand_tracked(text, ranges));
-    if let Some(pasted) = pasted {
-        next["pasted"] = pasted;
-    }
     next
 }
 
@@ -679,7 +749,15 @@ mod tests {
             "files": [{ "uri": "file:///a.ts", "mention": { "start": 22, "end": 27, "text": "@a.ts" } }],
             "agents": [],
         });
-        let expanded = expand_prompt(&opentui::testing::TestApp::new(10, 2), prompt, |offset| offset as usize);
+        let original = prompt.clone();
+        let expanded = expand_prompt(
+            &opentui::testing::TestApp::new(10, 2),
+            &prompt,
+            prompt["text"].as_str().unwrap().to_owned(),
+            |offset| offset as usize,
+        );
+        assert_eq!(prompt, original);
+        assert!(expanded.get("pasted").is_none());
         assert_eq!(expanded["text"], "x\ny\nz see @a.ts");
         assert_eq!(expanded["files"][0]["mention"]["start"], 10);
         assert_eq!(expanded["files"][0]["mention"]["end"], 15);

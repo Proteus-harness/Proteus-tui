@@ -45,6 +45,21 @@ fn rgb(raw: [u16; 4], palette: &TerminalPalette, foreground: bool) -> [u8; 3] {
     [resolved.r, resolved.g, resolved.b]
 }
 
+// The palette is fixed for one captured frame. Keep only each plane's latest resolved color.
+fn cached_rgb(
+    raw: [u16; 4],
+    palette: &TerminalPalette,
+    foreground: bool,
+    cache: &mut Option<([u16; 4], [u8; 3])>,
+) -> [u8; 3] {
+    if let Some((previous, value)) = *cache && previous == raw {
+        return value;
+    }
+    let value = rgb(raw, palette, foreground);
+    *cache = Some((raw, value));
+    value
+}
+
 pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<Cell>>> {
     let (x, y, width, height) = rect;
     if width == 0 || height == 0 || height > 4096 || width.checked_mul(height)? > MAX_VIEW {
@@ -87,24 +102,37 @@ pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<C
         )
     };
     let mut resolved = None;
+    let mut foreground_cache = None;
+    let mut background_cache = None;
     let mut rows = Vec::with_capacity(height as usize);
     for row in y..bottom {
-        let mut line = Vec::with_capacity(width as usize);
-        for col in x..right {
-            let i = (row * s.width + col) as usize;
+        let start = (row * s.width + x) as usize;
+        let end = start + width as usize;
+        let chars = chars.get(start..end)?;
+        let foreground = fg.get(start..end)?;
+        let background = bg.get(start..end)?;
+        let attrs = attrs.get(start..end)?;
+        let mut line = Vec::with_capacity(chars.len());
+        for (col, ((&character, &foreground), (&background, &attributes))) in chars
+            .iter()
+            .zip(foreground)
+            .zip(background.iter().zip(attrs))
+            .enumerate()
+        {
             // Use the actual cell footprint. A terminal may give the same
             // character one or two columns depending on presentation.
-            let kind = chars[i] & sys::OT_CELL_CHAR_KIND_MASK;
+            let kind = character & sys::OT_CELL_CHAR_KIND_MASK;
             let wide = kind != sys::OT_CELL_CHAR_CONTINUATION
-                && col + 1 < right
-                && chars[i + 1] & sys::OT_CELL_CHAR_KIND_MASK == sys::OT_CELL_CHAR_CONTINUATION;
+                && chars.get(col + 1).is_some_and(|next| {
+                    next & sys::OT_CELL_CHAR_KIND_MASK == sys::OT_CELL_CHAR_CONTINUATION
+                });
             let (mut ch, mut mark) = match kind {
-                0 => (char::from_u32(chars[i])?, None),
+                0 => (char::from_u32(character)?, None),
                 sys::OT_CELL_CHAR_GRAPHEME => {
                     if resolved.is_none() {
                         resolved = Some(Resolved::read(&lease, total)?);
                     }
-                    resolved.as_mut()?.glyph(i)?
+                    resolved.as_mut()?.glyph(start + col)?
                 }
                 // A crop may start on the second cell. Keep the background.
                 sys::OT_CELL_CHAR_CONTINUATION => (' ', None),
@@ -114,16 +142,19 @@ pub(super) fn capture(app: &App, rect: (u32, u32, u32, u32)) -> Option<Vec<Vec<C
                 ch = ' ';
                 mark = None;
             }
-            let (mut fg, mut bg) = (rgb(fg[i], &palette, true), rgb(bg[i], &palette, false));
-            if attrs[i] & sys::OT_ATTR_INVERSE != 0 {
+            let (mut fg, mut bg) = (
+                cached_rgb(foreground, &palette, true, &mut foreground_cache),
+                cached_rgb(background, &palette, false, &mut background_cache),
+            );
+            if attributes & sys::OT_ATTR_INVERSE != 0 {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            if attrs[i] & sys::OT_ATTR_HIDDEN != 0 {
+            if attributes & sys::OT_ATTR_HIDDEN != 0 {
                 ch = ' ';
                 mark = None;
                 fg = bg;
             }
-            let style = (attrs[i]
+            let style = (attributes
                 & (sys::OT_ATTR_BOLD
                     | sys::OT_ATTR_DIM
                     | sys::OT_ATTR_ITALIC

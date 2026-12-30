@@ -149,6 +149,58 @@ async fn a_subagent_nobody_opened_holds_no_transcript() {
 }
 
 #[tokio::test(flavor = "local")]
+async fn an_unopened_subagent_keeps_pending_attachments_without_materializing_the_transcript() {
+    let data = fixture(None);
+    let session = "ses_sub";
+    emit(
+        &data,
+        json!({
+            "id": "evt_created_sub", "created": 0, "type": "session.created",
+            "durable": { "aggregateID": session, "seq": 0, "version": 1 },
+            "data": { "sessionID": session, "parentID": "ses_new", "projectID": "project",
+                "slug": "s", "location": { "directory": "/project" }, "version": "2" },
+        }),
+    );
+    let encoded = "A".repeat(4 * 1024 * 1024);
+    let event = |inbox: &str, seq| {
+        let mut event = enqueued(session, inbox);
+        event["created"] = json!(seq);
+        event["durable"]["seq"] = json!(seq);
+        event["data"]["item"]["payload"]["files"] = json!([
+            { "data": encoded.as_str(), "mime": "image/png", "source": { "type": "inline" } }
+        ]);
+        event
+    };
+    emit(&data, event("msg_attachment", 1));
+    assert!(messages(&data, session).is_empty());
+    data.read(|state| {
+        let [SessionInboxInfo::User(user)] = state.pending(&id(session)) else {
+            panic!("the unopened subagent must retain its pending user item");
+        };
+        assert_eq!(user.payload.files.as_ref().unwrap()[0].data.0, encoded);
+    });
+    emit(
+        &data,
+        json!({
+            "id": "evt_delivered_attachment", "created": 2, "type": "session.inbox.delivered",
+            "durable": { "aggregateID": session, "seq": 2, "version": 1 },
+            "data": { "sessionID": session, "inboxID": "msg_attachment" },
+        }),
+    );
+    assert!(messages(&data, session).is_empty());
+    assert!(data.read(|state| state.pending(&id(session)).is_empty()));
+    data.message_sync(&id(session)).await.unwrap();
+    assert_eq!(messages(&data, session), ["msg_page"]);
+    emit(&data, event("msg_followed", 3));
+    data.read(|state| {
+        let Some(SessionMessageInfo::User(user)) = state.message(&id(session), "msg_followed") else {
+            panic!("the opened transcript must materialize its pending user item");
+        };
+        assert_eq!(user.files.as_ref().unwrap()[0].data.0, encoded);
+    });
+}
+
+#[tokio::test(flavor = "local")]
 async fn evicting_an_in_flight_read_leaves_the_next_sync_invalidated() {
     let requested = Slot::<()>::default();
     let release = Slot::<()>::default();

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use opencode_api::generated::*;
@@ -124,7 +125,7 @@ pub(crate) struct Session {
     /// tree. Loaded session info only reaches direct children, so parents alone would drop a grandchild's jobs.
     pub(crate) job_tree: Option<HashSet<String>>,
     /// The job read of the tree in flight, with the job events that overtook it.
-    pub(crate) job_read: Option<Overlay<JobInfo>>,
+    pub(crate) job_read: Option<Overlay<Arc<JobInfo>>>,
     /// Live events add no rows while no transcript is loaded or read: a subagent nobody opened, or an evicted session.
     pub(crate) unfollowed: bool,
 }

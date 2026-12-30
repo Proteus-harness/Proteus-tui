@@ -1,8 +1,9 @@
 //! Prompt history, stash and frecency files have other writers that do not take our locks. Append on save, trim only
 //! on load and base rewrites on the current file, never a cached copy. Keep unknown prompt fields.
 
+use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,17 +141,94 @@ fn last<T>(mut items: Vec<T>, limit: usize) -> Vec<T> {
     items
 }
 
-fn body<'a>(entries: impl Iterator<Item = &'a Value>) -> String {
-    entries.map(|entry| jsonc::stringify(entry) + "\n").collect()
-}
-
-/// Whether `text` is [`body`] of `entries`, compared a line at a time rather than built whole.
+/// Whether `text` is the encoded journal of `entries`, compared a line at a time rather than built whole.
 fn holds(text: &str, entries: &[Value]) -> bool {
     let mut rest = text;
     entries.iter().all(|entry| {
         let next = rest.strip_prefix(jsonc::stringify(entry).as_str()).and_then(|rest| rest.strip_prefix('\n'));
         next.inspect(|next| rest = next).is_some()
     }) && rest.is_empty()
+}
+
+enum Journal<'a> {
+    Line(Cow<'a, str>),
+    Entries(Arc<Vec<Value>>),
+}
+
+/// Serialize a single retained entry once, even when healing must rewrite it.
+fn healed_body(text: &str, entries: &Arc<Vec<Value>>) -> Option<Journal<'static>> {
+    match entries.as_slice() {
+        [] => None,
+        [entry] => {
+            let mut line = jsonc::stringify(entry);
+            if text.strip_suffix('\n') == Some(line.as_str()) {
+                return None;
+            }
+            line.push('\n');
+            Some(Journal::Line(Cow::Owned(line)))
+        }
+        _ => (!holds(text, entries)).then(|| Journal::Entries(Arc::clone(entries))),
+    }
+}
+
+/// A bounded proof that serde_json emits the same compact bytes as jsonc.
+fn integer_json(value: &Value, remaining: &mut usize) -> bool {
+    let Some(next) = remaining.checked_sub(1) else { return false };
+    *remaining = next;
+    match value {
+        Value::Number(number) => {
+            // Keep floats (including -0.0) on the JS canonical writer. Verify
+            // integers too so the proof does not depend on serde feature unification.
+            (number.as_i64().is_some() || number.as_u64().is_some())
+                && serde_json::to_string(number).is_ok_and(|text| text == jsonc::stringify(value))
+        }
+        Value::Array(values) => values.iter().all(|value| integer_json(value, remaining)),
+        Value::Object(values) => values.values().all(|value| integer_json(value, remaining)),
+        _ => true,
+    }
+}
+
+/// Compare serialized chunks directly; a mismatch is local to this proof.
+struct MatchBytes<'a>(&'a [u8]);
+
+impl Write for MatchBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.strip_prefix(bytes).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A canonical final large record already lives in the exact read snapshot.
+/// Borrow it through the existing atomic rewrite instead of serializing a
+/// second large string. Any uncertain shape or bytes use the original writer.
+fn healed_view<'a>(text: Cow<'a, str>, entries: &Arc<Vec<Value>>) -> Option<Journal<'a>> {
+    if let Cow::Borrowed(text) = text
+        && text.len() > MAX_HISTORY_BYTES
+    {
+        return healed_view_wide(text, entries);
+    }
+    healed_body(&text, entries)
+}
+
+#[cold]
+fn healed_view_wide<'a>(text: &'a str, entries: &Arc<Vec<Value>>) -> Option<Journal<'a>> {
+    if let [entry] = entries.as_slice()
+        && let Some(without_lf) = text.strip_suffix('\n')
+    {
+        let line = without_lf.rsplit_once('\n').map_or(without_lf, |(_, line)| line);
+        if line.len() >= MAX_HISTORY_BYTES && integer_json(entry, &mut 256) {
+            let mut matched = MatchBytes(line.as_bytes());
+            if serde_json::to_writer(&mut matched, entry).is_ok() && matched.0.is_empty() {
+                let start = text.len() - line.len() - 1;
+                return (start != 0).then(|| Journal::Line(Cow::Borrowed(&text[start..])));
+            }
+        }
+    }
+    healed_body(text, entries)
 }
 
 fn append_text(file: &Path, text: &str) -> io::Result<()> {
@@ -191,17 +269,21 @@ fn append_record(file: &Path, mut record: String) -> io::Result<()> {
 /// Parses from the end, so a file grown long since the last load parses only the entries it keeps.
 pub fn parse_history(text: &str) -> Vec<Value> {
     let mut bytes = 0;
-    let mut entries: Vec<Value> = text
-        .rsplit('\n')
-        .filter_map(|line| Some((line.len(), parse_prompt(serde_json::from_str(line).ok()?)?)))
-        .take_while(|(size, _)| {
-            let first = bytes == 0;
-            bytes += size;
-            first || bytes <= MAX_HISTORY_BYTES
-        })
-        .take(MAX_HISTORY_ENTRIES)
-        .map(|(_, entry)| entry)
-        .collect();
+    let mut entries = Vec::new();
+    let mut lines = text.rsplit('\n');
+    // Once the retained rows fill the budget, no further valid prompt can
+    // fit. Stop before even scanning the next line, let alone decoding a
+    // possibly very large JSON record. The newest prompt remains exempt.
+    while bytes < MAX_HISTORY_BYTES && entries.len() < MAX_HISTORY_ENTRIES {
+        let Some(line) = lines.next() else { break };
+        let Some(entry) = serde_json::from_str(line).ok().and_then(parse_prompt) else { continue };
+        let first = entries.is_empty();
+        bytes += line.len();
+        if !first && bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        entries.push(entry);
+    }
     entries.reverse();
     entries
 }
@@ -323,8 +405,8 @@ fn load_healed(state: &Path, file: &Path, parse: impl Fn(&str) -> Vec<Value>) ->
     let mut kept = None;
     let healed = with_lock(state, file, || {
         rewrite(file, |text| {
-            let entries = parse(text);
-            let healed = (!entries.is_empty() && !holds(text, &entries)).then(|| body(entries.iter()));
+            let entries = Arc::new(parse(&text));
+            let healed = healed_view(text, &entries);
             kept = Some(entries);
             healed
         })
@@ -332,7 +414,8 @@ fn load_healed(state: &Path, file: &Path, parse: impl Fn(&str) -> Vec<Value>) ->
     if let Err(error) = healed {
         log::warn!("{}: {error}", file.display());
     }
-    kept
+    // The rewrite's temporary reference has gone, including on retry or write failure.
+    kept.map(|entries| Arc::try_unwrap(entries).ok().expect("rewrite released the entries"))
 }
 
 fn history_file(state: &Path) -> PathBuf {
@@ -350,7 +433,7 @@ const REWRITE_ATTEMPTS: usize = 5;
 // Rewrites atomically from the current bytes, retrying if they changed during the edit. An unlocked writer can
 // preserve both size and timestamp. Sync before renaming; a concurrent append through the old inode can still be
 // lost between the final check and rename.
-fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::Result<()> {
+fn rewrite(file: &Path, mut change: impl for<'a> FnMut(Cow<'a, str>) -> Option<Journal<'a>>) -> io::Result<()> {
     for _ in 0..REWRITE_ATTEMPTS {
         let mut old = match fs::File::open(file) {
             Ok(old) => Some(old),
@@ -361,7 +444,7 @@ fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::R
         if let Some(old) = old.as_mut() {
             old.read_to_end(&mut bytes)?;
         }
-        let Some(next) = change(&String::from_utf8_lossy(&bytes)) else { return Ok(()) };
+        let Some(next) = change(String::from_utf8_lossy(&bytes)) else { return Ok(()) };
         let temp = PathBuf::from(format!("{}.{}.{}.tmp", file.display(), std::process::id(), crate::id::v4()));
         let replaced = write_synced(&temp, &next).and_then(|()| {
             if !unchanged(file, old.is_some().then_some(bytes.as_slice()))? {
@@ -387,9 +470,16 @@ fn rewrite(file: &Path, mut change: impl FnMut(&str) -> Option<String>) -> io::R
     Err(io::Error::other(format!("{} kept changing while it was rewritten", file.display())))
 }
 
-fn write_synced(file: &Path, text: &str) -> io::Result<()> {
+fn write_synced(file: &Path, journal: &Journal<'_>) -> io::Result<()> {
     let mut new = fs::File::create(file)?;
-    new.write_all(text.as_bytes())?;
+    match journal {
+        Journal::Line(line) => new.write_all(line.as_bytes())?,
+        Journal::Entries(entries) => {
+            let mut writer = BufWriter::new(&mut new);
+            jsonc::write_lines(&mut writer, entries)?;
+            writer.flush()?;
+        }
+    }
     new.sync_all()
 }
 
@@ -510,10 +600,10 @@ pub fn delete_stash(state: &Path, entry: &Value) -> Result<(), lock::Error> {
     let file = stash_file(state);
     with_lock(state, &file, || {
         rewrite(&file, |text| {
-            let mut entries = parse_stash(text);
+            let mut entries = parse_stash(&text);
             let index = entries.iter().rposition(|line| jsonc::same(line, entry))?;
             entries.remove(index);
-            Some(body(entries.iter()))
+            Some(Journal::Entries(Arc::new(entries)))
         })
     })
 }
@@ -709,8 +799,122 @@ fn resolve(flavor: Flavor, cwd: &Path, path: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn full_history_budget_keeps_the_newest_prompt_and_skips_older_records() {
+        let prefix = "{\"text\":\"new:";
+        let suffix = "\",\"pasted\":[]}";
+        for size in [MAX_HISTORY_BYTES - 1, MAX_HISTORY_BYTES, MAX_HISTORY_BYTES + 1] {
+            let mut journal = String::with_capacity(size + 128);
+            journal.push_str("{\"text\":\"old\",\"pasted\":[]}\ninvalid\n");
+            journal.push_str(prefix);
+            journal.extend(std::iter::repeat_n('x', size - prefix.len() - suffix.len()));
+            journal.push_str(suffix);
+            journal.push_str("\n{\"text\":0,\"pasted\":[]}\n");
+            let entries = parse_history(&journal);
+            assert_eq!(entries.len(), 1);
+            let text = entries[0]["text"].as_str().unwrap();
+            assert!(text.starts_with("new:"));
+            assert_eq!(text.len(), size - prefix.len() - suffix.len() + "new:".len());
+        }
+        let tiny = "{\"text\":\"a\",\"pasted\":[]}\ninvalid\n{\"text\":\"b\",\"pasted\":[]}\n";
+        let entries = parse_history(tiny);
+        assert_eq!(entries.iter().map(|entry| entry["text"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
     fn prompt(text: &str) -> Value {
         json!({"text": text, "pasted": [], "extra": 1})
+    }
+
+    fn body(entries: &[Value]) -> String {
+        let mut out = Vec::new();
+        jsonc::write_lines(&mut out, entries).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn render(journal: Journal<'_>) -> Cow<'_, str> {
+        match journal {
+            Journal::Line(line) => line,
+            Journal::Entries(entries) => Cow::Owned(body(&entries)),
+        }
+    }
+
+    #[test]
+    fn healing_borrows_only_the_exact_large_canonical_suffix() {
+        let entry = json!({"text": "emoji 雪\n\t", "pasted": [], "files":[{
+            "uri": format!("data:application/pdf;base64,{}", "A".repeat(MAX_HISTORY_BYTES)),
+            "mention":{"start":0,"end":7}, "name":"r.pdf"
+        }], "integer": u64::MAX, "negative": i64::MIN});
+        let entries = Arc::new(vec![entry]);
+        let line = body(&entries);
+        let text = format!("broken\n{line}");
+        let healed = healed_view(Cow::Borrowed(&text), &entries).map(render).unwrap();
+        assert!(matches!(healed, Cow::Borrowed(_)));
+        assert_eq!(healed.as_ptr(), text.as_bytes()[7..].as_ptr());
+        assert_eq!(healed.as_ref(), line);
+        assert!(healed_view(Cow::Borrowed(&line), &entries).map(render).is_none());
+        assert!(matches!(healed_view(Cow::Owned(text.clone()), &entries).map(render), Some(Cow::Owned(_))));
+        for text in [
+            text.trim_end_matches('\n').to_owned(),
+            text.replace('\n', "\r\n"),
+            format!("{text}bad\n"),
+            format!("broken\n{line}unexpected"),
+        ] {
+            let expected = healed_body(&text, &entries).map(render);
+            let actual = healed_view(Cow::Borrowed(&text), &entries).map(render);
+            assert_eq!(actual.as_deref(), expected.as_deref());
+            assert!(!matches!(actual, Some(Cow::Borrowed(_))));
+        }
+        let mut float = entries[0].clone();
+        float["fraction"] = json!(-0.0);
+        let entries = Arc::new(vec![float]);
+        let canonical = body(&entries);
+        let text = format!("broken\n{canonical}");
+        let actual = healed_view(Cow::Borrowed(&text), &entries).map(render);
+        assert_eq!(actual.as_deref(), Some(canonical.as_str()));
+        assert!(matches!(actual, Some(Cow::Owned(_))));
+    }
+
+    #[test]
+    fn healing_single_entry_reuses_its_exact_canonical_line() {
+        let first = json!({"text": "雪\n\t", "pasted": [], "custom": [1e-7, -0.0, true]});
+        let second = prompt("other");
+        for entries in [Vec::new(), vec![first.clone()], vec![first.clone(), second]] {
+            let entries = Arc::new(entries);
+            let canonical = body(&entries);
+            for text in [
+                canonical.clone(),
+                canonical.trim_end_matches('\n').to_owned(),
+                format!("broken\n{canonical}"),
+                canonical.replace('\n', "\r\n"),
+                format!("{canonical}broken\n"),
+            ] {
+                let previous = (!entries.is_empty() && !holds(&text, &entries))
+                    .then(|| body(&entries));
+                assert_eq!(healed_body(&text, &entries).map(render).as_deref(), previous.as_deref());
+            }
+        }
+        let large = json!({"text": "", "pasted": [], "files": [{
+            "uri": format!("data:application/pdf;base64,{}", "A".repeat(1024 * 1024)),
+            "mime": "application/pdf"
+        }]});
+        let entries = Arc::new(vec![large]);
+        let canonical = body(&entries);
+        assert_eq!(healed_body(&canonical, &entries).map(render), None);
+        assert_eq!(healed_body(&format!("broken\n{canonical}"), &entries).map(render).as_deref(), Some(canonical.as_str()));
+    }
+
+    #[test]
+    fn body_writes_the_same_canonical_lines_without_per_entry_strings() {
+        let values = [
+            json!({"text": "雪\n\t", "pasted": [], "extra": [1e-7, -0.0, true]}),
+            json!({"text": "file", "pasted": [], "files": [{"uri": format!("data:application/pdf;base64,{}", "A".repeat(1024 * 1024))}]}),
+            json!([0, null, {"Nested": "🦀"}]),
+        ];
+        for count in 0..=values.len() {
+            let entries = &values[..count];
+            let expected: String = entries.iter().map(|entry| jsonc::stringify(entry) + "\n").collect();
+            assert_eq!(body(entries), expected);
+        }
     }
 
     #[test]
@@ -1004,6 +1208,22 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn streaming_rewrite_keeps_exact_jsonl_and_a_final_newline() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let file = state.path().join("rewrite.jsonl");
+        let entries = [
+            json!({"text": "a\n\t🦀", "number": -0.0}),
+            json!({"text": "x".repeat(1024 * 1024), "pasted": []}),
+            json!({"text": "b", "number": 1e21, "ordered": {"b": 2, "a": 1}}),
+        ];
+        let expected: String = entries.iter().map(|entry| jsonc::stringify(entry) + "\n").collect();
+        write_synced(&file, &Journal::Entries(Arc::new(entries.into()))).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+        write_synced(&file, &Journal::Entries(Arc::default())).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"");
+    }
+
     /// The TypeScript TUI rewrites the file from memory, without the lock, between this client's read
     /// and its replace: the change is made again against what the file now holds.
     #[test]
@@ -1015,14 +1235,14 @@ mod tests {
         let ts = fs::read_to_string(&file).unwrap().replace("\"b\"", "\"c\"").replace(":2}", ":3}");
         let mut reads = Vec::new();
         rewrite(&file, |text| {
-            reads.push(text.to_owned());
+            reads.push(text.to_string());
             if reads.len() == 1 {
                 // TS pops `b` and stashes `c`: `writeText` truncates and writes its list.
                 fs::write(&file, &ts).unwrap();
             }
-            let mut entries = parse_stash(text);
+            let mut entries = parse_stash(&text);
             entries.retain(|entry| entry["prompt"]["text"] != "a");
-            Some(body(entries.iter()))
+            Some(Journal::Entries(Arc::new(entries)))
         })
         .unwrap();
         assert_eq!(reads.len(), 2);

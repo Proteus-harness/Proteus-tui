@@ -571,10 +571,11 @@ impl Open {
                 .matched
                 .as_ref()
                 .filter(|matched| crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str()));
+            // Ranking already orders these rows by timestamp. Start in store order so
+            // equal timestamps keep their old stable order without an earlier sort.
             // Carry attention on the ranked row: resolving it walks the whole session family.
             let sessions = store
-                .sessions()
-                .into_iter()
+                .loaded_sessions()
                 .chain(state.sessions.iter())
                 .chain(matched)
                 .filter(|&session| {
@@ -1022,6 +1023,114 @@ fn take_end(value: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_session(id: usize, updated: f64, child: bool, archived: bool) -> SessionInfo {
+        let mut info = SessionInfo::default();
+        info.id = format!("ses_{id:032x}").into();
+        info.time.updated = updated;
+        info.parent_id = child.then(|| "ses_parent".to_owned().into());
+        info.time.archived = archived.then_some(5.0);
+        info
+    }
+
+    // Use the same statically dispatched source iterators as the two production paths.
+    fn rank_fixture<'a>(
+        loaded: &'a [SessionInfo],
+        recent: &'a [SessionInfo],
+        matched: Option<&'a SessionInfo>,
+        recent_only: bool,
+        tabs: &HashSet<String>,
+        current: Option<&str>,
+        sorted: bool,
+        mark: impl Fn(&SessionInfo) -> Option<char>,
+    ) -> Vec<(&'a SessionInfo, Option<char>)> {
+        if sorted {
+            let mut temp: Vec<_> = loaded.iter().collect();
+            temp.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
+            rank_source(temp.into_iter(), recent, matched, recent_only, tabs, current, mark)
+        } else {
+            rank_source(loaded.iter(), recent, matched, recent_only, tabs, current, mark)
+        }
+    }
+
+    fn rank_source<'a>(
+        source: impl Iterator<Item = &'a SessionInfo>,
+        recent: &'a [SessionInfo],
+        matched: Option<&'a SessionInfo>,
+        recent_only: bool,
+        tabs: &HashSet<String>,
+        current: Option<&str>,
+        mark: impl Fn(&SessionInfo) -> Option<char>,
+    ) -> Vec<(&'a SessionInfo, Option<char>)> {
+        let mut seen = HashSet::new();
+        let sessions = source
+            .chain(recent.iter())
+            .chain(matched)
+            .filter(|&session| {
+                let exact = Some(&session.id) == matched.map(|matched| &matched.id);
+                (exact || (session.parent_id.is_none() && session.time.archived.is_none())) && seen.insert(&session.id)
+            })
+            .map(|session| (session, mark(session)));
+        ranked_sessions(sessions, recent_only, tabs, current)
+    }
+
+    #[test]
+    fn ranking_needs_no_initial_sort_of_loaded_sessions() {
+        for n in [0, 1, 8, 9, 50, 100, 1000] {
+            let loaded: Vec<_> = (0..n)
+                .map(|id| {
+                    fixture_session(
+                        id,
+                        match id % 29 {
+                            0 => f64::NAN,
+                            1 => -0.0,
+                            _ => (id.wrapping_mul(37) % 13) as f64,
+                        },
+                        id % 17 == 2,
+                        id % 23 == 4,
+                    )
+                })
+                .collect();
+            let recent: Vec<_> =
+                (0..50).map(|i| fixture_session(i + n / 2, ((i * 13) % 5) as f64, false, false)).collect();
+            let matched = fixture_session(2, f64::NAN, true, true);
+            let tabs = ["ses_00000000000000000000000000000005".to_owned()].into_iter().collect();
+            for recent_only in [true, false] {
+                for exact in [None, Some(&matched)] {
+                    for modulo in [1, 2, 7, 10000] {
+                        let mark = |info: &SessionInfo| {
+                            (info.id.as_str().bytes().map(usize::from).sum::<usize>() % modulo == 0).then_some('!')
+                        };
+                        let old = rank_fixture(
+                            &loaded,
+                            &recent,
+                            exact,
+                            recent_only,
+                            &tabs,
+                            tabs.iter().next().map(String::as_str),
+                            true,
+                            mark,
+                        );
+                        let new = rank_fixture(
+                            &loaded,
+                            &recent,
+                            exact,
+                            recent_only,
+                            &tabs,
+                            tabs.iter().next().map(String::as_str),
+                            false,
+                            mark,
+                        );
+                        assert_eq!(old.len(), new.len());
+                        for ((a, am), (b, bm)) in old.into_iter().zip(new) {
+                            assert!(std::ptr::eq(a, b), "source or order changed");
+                            assert_eq!(am, bm);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn deep_path_keeps_nearest_parents_and_ignores_empty_segments() {

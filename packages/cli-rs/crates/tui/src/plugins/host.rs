@@ -861,8 +861,7 @@ impl abi::Read for Reader<'_> {
 
     fn family(&self, id: &str) -> abi::Family {
         self.session(id, |state, id| {
-            let jobs = state.jobs(id);
-            let owned = state.owned_jobs(&jobs);
+            let jobs = state.running_job_counts(id);
             abi::Family {
                 members: state
                     .family(id)
@@ -873,12 +872,12 @@ impl abi::Read for Reader<'_> {
                         parent: info.parent_id.as_ref().map(|parent| parent.0.clone()),
                         status: status(state.status(&info.id)),
                         updated: info.time.updated,
-                        jobs: owned.get(info.id.as_str()).map_or(0, Vec::len),
+                        jobs: jobs.owned(info.id.as_str()),
                     })
                     .collect(),
                 cost: state.cost(id),
                 shells: state.session_shells(id).len(),
-                scripts: jobs.iter().filter(|job| is_script(job, id)).count(),
+                scripts: jobs.scripts(),
             }
         })
     }

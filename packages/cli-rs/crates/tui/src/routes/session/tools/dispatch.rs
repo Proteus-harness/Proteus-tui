@@ -349,6 +349,22 @@ pub struct Inline {
 
 impl Inline {
     pub fn new(props: &Props<'_>, icon: &'static str, pending: &str, complete: bool) -> Self {
+        Self::with_error(props, icon, pending, complete, props.error().map(strip_ansi_sequences))
+    }
+
+    /// Generic tool rows display only the first 512 cleaned bytes of the error. The full error
+    /// stays available on the tool and in its expanded output panel.
+    pub(super) fn new_preview(props: &Props<'_>, icon: &'static str, pending: &str, complete: bool) -> Self {
+        Self::with_error(props, icon, pending, complete, props.error().map(inline_error_preview))
+    }
+
+    fn with_error(
+        props: &Props<'_>,
+        icon: &'static str,
+        pending: &str,
+        complete: bool,
+        error: Option<String>,
+    ) -> Self {
         Self {
             id: props.part.id.clone(),
             icon,
@@ -358,12 +374,33 @@ impl Inline {
             spinner: false,
             text: String::new(),
             permission: props.permission,
-            error: props.error().map(strip_ansi_sequences),
+            error,
             clickable: false,
             badge: None,
             counts: None,
             disclosure: None,
             error_click: false,
+        }
+    }
+}
+
+/// The native ANSI stripper only appends output as it scans. If a bounded
+/// raw prefix supplies the entire visible prefix, later bytes cannot change it.
+fn inline_error_preview(raw: &str) -> String {
+    use crate::features::terminal_text::strip_ansi;
+
+    const LIMIT: usize = 512;
+    let probe = raw.ceil_char_boundary(4 * LIMIT);
+    let cleaned = strip_ansi(&raw[..probe]);
+    let cleaned = if probe == raw.len() || cleaned.len() >= LIMIT { cleaned } else { strip_ansi(raw) };
+    let end = cleaned.floor_char_boundary(LIMIT);
+    match cleaned {
+        Cow::Borrowed(text) => text[..end].to_owned(),
+        Cow::Owned(mut text) => {
+            text.truncate(end);
+            // Even a prefix containing a long terminal control string must
+            // not leave a large allocation behind in the collapsed row.
+            if text.capacity() > 2 * LIMIT { text.into_boxed_str().into_string() } else { text }
         }
     }
 }
@@ -1052,5 +1089,42 @@ mod tests {
         assert_eq!(ErrorKind::of(Some(" ")), ErrorKind::Failed);
         assert_eq!(ErrorKind::of(Some("")), ErrorKind::None);
         assert_eq!(ErrorKind::of(None), ErrorKind::None);
+    }
+}
+
+
+#[cfg(test)]
+mod inline_error_preview_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_error_matches_the_full_native_ansi_projection() {
+        let check = |raw: &str| {
+            let mut expected = strip_ansi_sequences(raw);
+            expected.truncate(expected.floor_char_boundary(512));
+            let actual = inline_error_preview(raw);
+            assert_eq!(actual, expected, "error bytes: {}", raw.len());
+            assert!(actual.capacity() <= 1024);
+        };
+        for plain in ["", "plain", "αβ🧭", "©\u{a0}λ", "\r\n\t", "\u{9c}"] {
+            for count in [0, 1, 171, 511, 512, 513, 2047, 2048, 2049, 50_000] {
+                check(&plain.repeat(count));
+            }
+        }
+        let sequences = [
+            "\x1b[31m", "\x1b[0m", "\x1b(0", "\x1b", "\x1b[", "\u{9b}32m",
+            "\x1b]title\x07", "\x1b]title\x1b\\", "\u{9d}title\u{9c}",
+            "\x1bPpayload\x1b\\", "\x1b]cut", "\x1b[12 α", "\u{90}x\x1b[0m",
+        ];
+        for sequence in sequences {
+            for at in [0, 1, 509, 510, 511, 512, 513, 2045, 2046, 2047, 2048, 2049] {
+                let raw = format!("{}{sequence}{}", "q".repeat(at), "🧭x".repeat(1_000));
+                check(&raw);
+            }
+        }
+        // A control string can consume the entire bounded probe; read the
+        // actual next visible bytes in this case, not an incomplete caption.
+        check(&format!("\x1b]{}\x07{}", "x".repeat(100_000), "a".repeat(100_000)));
+        check(&format!("\u{9d}{}\u{9c}{}", "x".repeat(100_000), "🧭".repeat(50_000)));
     }
 }

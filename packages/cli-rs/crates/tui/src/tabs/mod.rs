@@ -403,9 +403,7 @@ pub fn route_changed(tui: &Tui) {
         update(tui, move |scope| {
             let persisted = scope.tabs.iter().find(|tab| tab.session_id == session).and_then(|tab| tab.title.clone());
             let title = known.clone().or(persisted).or(fallback.clone()).or(timestamped.clone());
-            if let Some(tabs) = model::open(&scope.tabs, Tab::new(session.clone(), title)) {
-                scope.tabs = tabs;
-            }
+            model::open_in_place(&mut scope.tabs, Tab::new(session.clone(), title));
         });
         tabs.new_tab.set(false);
     }
@@ -620,9 +618,7 @@ fn remove(tui: &Tui, session: &str, navigate: bool) {
     };
     let removed = target.clone();
     update(tui, move |scope| {
-        if let Some(tabs) = model::close(&scope.tabs, &removed, None).0 {
-            scope.tabs = tabs;
-        }
+        model::close_in_place(&mut scope.tabs, &removed);
     });
     tabs.pulses.borrow_mut().remove(&target);
     tabs.recent.borrow_mut().retain(|id| !family.contains(&id.0));
@@ -660,9 +656,7 @@ pub fn open(tui: &Tui, session: &str) {
     }
     let title = tui.data.read(|state| title_of(state, &root, None).map(Cow::into_owned));
     update(tui, move |scope| {
-        if let Some(tabs) = model::open(&scope.tabs, Tab::new(root.clone(), title.clone())) {
-            scope.tabs = tabs;
-        }
+        model::open_in_place(&mut scope.tabs, Tab::new(root.clone(), title.clone()));
     });
 }
 
@@ -724,9 +718,7 @@ pub fn reorder(tui: &Tui, session: &str, index: usize) {
         return;
     }
     update(tui, move |scope| {
-        if let Some(tabs) = model::reorder(&scope.tabs, &root, index) {
-            scope.tabs = tabs;
-        }
+        model::reorder_in_place(&mut scope.tabs, &root, index);
     });
 }
 
@@ -774,7 +766,8 @@ fn update(tui: &Tui, mutation: impl Fn(&mut Scope) + Send + Sync + 'static) {
         let Ok(batch) = pending.lock().map(|pending| pending.clone()) else { return };
         let Some(&(revision, _)) = batch.last() else { return };
         let result = storage.update("tabs", &serde_json::json!({}), |value| {
-            let mut file: Persisted = serde_json::from_value(value.clone()).unwrap_or_default();
+            // The locked draft is replaced below; decoding can take ownership of its fields.
+            let mut file: Persisted = serde_json::from_value(value.take()).unwrap_or_default();
             for (_, write) in &batch {
                 write(&mut file);
             }

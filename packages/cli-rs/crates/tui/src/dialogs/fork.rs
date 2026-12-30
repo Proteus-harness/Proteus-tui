@@ -134,11 +134,11 @@ impl ForkDraft {
     }
 
     fn restore(self, app: &App) -> Value {
-        let projected = crate::routes::session::actions::projected(
-            &self.text,
-            self.files.as_deref(),
-            self.agents.as_deref(),
-            self.skills.as_deref(),
+        let projected = crate::routes::session::actions::projected_owned(
+            self.text,
+            self.files,
+            self.agents,
+            self.skills,
         );
         crate::routes::session::actions::restored(app, projected)
     }

@@ -398,10 +398,15 @@ impl<T> State<T> {
     }
 }
 
+enum SharedSource<T> {
+    Static(Rc<Vec<SelectOption<T>>>),
+    Dynamic(Rc<dyn Fn(&str) -> Rc<Vec<SelectOption<T>>>>),
+}
+
 struct Inner<T> {
     cx: Rc<DialogCx>,
     props: SelectProps<T>,
-    shared_options: Option<Rc<Vec<SelectOption<T>>>>,
+    shared_options: Option<SharedSource<T>>,
     closed: Cell<bool>,
     state: RefCell<State<T>>,
     input: Option<Input>,
@@ -411,6 +416,9 @@ struct Inner<T> {
     /// The rows of the positions in `window`, kept across renders as TS `<For>` keeps them. Only the rows near the
     /// view are mounted; `above` and `below` stand in for the others at their height.
     rows: RefCell<Vec<Row<T>>>,
+    shared_rows: RefCell<Vec<MountedRow<SharedOption<T>>>>,
+    /// Shared options are immutable. Explicit replacement switches to normal owned rows.
+    mount_shared: Cell<bool>,
     /// The positions `rows` holds, or `None` while the list's children are not in order.
     window: Cell<Option<(usize, usize)>>,
     above: View,
@@ -437,8 +445,38 @@ struct Inner<T> {
     by_input: Cell<bool>,
 }
 
-struct Row<T> {
-    option: SelectOption<T>,
+type Row<T> = MountedRow<SelectOption<T>>;
+
+struct SharedOption<T> {
+    source: Rc<Vec<SelectOption<T>>>,
+    index: usize,
+}
+
+trait RowOption<T> {
+    fn option(&self) -> &SelectOption<T>;
+    fn same_shared_option(&self, _other: &SelectOption<T>) -> bool {
+        false
+    }
+}
+
+impl<T> RowOption<T> for SelectOption<T> {
+    fn option(&self) -> &SelectOption<T> {
+        self
+    }
+}
+
+impl<T> RowOption<T> for SharedOption<T> {
+    fn option(&self) -> &SelectOption<T> {
+        &self.source[self.index]
+    }
+
+    fn same_shared_option(&self, other: &SelectOption<T>) -> bool {
+        std::ptr::eq(self.option(), other)
+    }
+}
+
+struct MountedRow<O> {
+    option: O,
     description: Option<String>,
     footer: Option<String>,
     active: bool,
@@ -457,17 +495,28 @@ type FooterKey = (bool, Vec<(Group, String, Option<String>, bool, bool)>);
 /// An option as its row draws it: the option, its description, and its footer.
 type Look<'a, T> = (&'a SelectOption<T>, Option<&'a str>, Option<&'a str>);
 
-impl<T: PartialEq> Row<T> {
+impl<O> MountedRow<O> {
     // Whether this row's outer view (its details and mouse handler) can be kept for `option`.
-    fn same_shell(&self, option: &SelectOption<T>) -> bool {
-        self.option.value == option.value
-            && self.option.category == option.category
-            && self.option.details == option.details
+    fn same_shell<T: PartialEq>(&self, option: &SelectOption<T>) -> bool
+    where
+        O: RowOption<T>,
+    {
+        let row = self.option.option();
+        row.value == option.value && row.category == option.category && row.details == option.details
     }
 
     // Whether this row draws `look` as a new row would. Gutters are compared by identity.
-    fn draws(&self, (option, description, footer): Look<'_, T>) -> bool {
-        let row = &self.option;
+    fn draws<T: PartialEq>(&self, (option, description, footer): Look<'_, T>) -> bool
+    where
+        O: RowOption<T>,
+    {
+        if self.option.same_shared_option(option) {
+            // Search can still change the description and footer.
+            return self.option.option().value == option.value
+                && self.description.as_deref() == description
+                && self.footer.as_deref() == footer;
+        }
+        let row = self.option.option();
         self.same_shell(option)
             && self.description.as_deref() == description
             && self.footer.as_deref() == footer
@@ -511,13 +560,22 @@ pub fn select_shared<T: Clone + PartialEq + 'static>(
     props: SelectProps<T>,
     options: Rc<Vec<SelectOption<T>>>,
 ) -> (View, Select<T>) {
-    build(cx, props, Some(options))
+    build(cx, props, Some(SharedSource::Static(options)))
+}
+
+/// Re-read the caller's live immutable options for each filter and reload.
+pub fn select_shared_dynamic<T: Clone + PartialEq + 'static>(
+    cx: &Rc<DialogCx>,
+    props: SelectProps<T>,
+    options: Rc<dyn Fn(&str) -> Rc<Vec<SelectOption<T>>>>,
+) -> (View, Select<T>) {
+    build(cx, props, Some(SharedSource::Dynamic(options)))
 }
 
 fn build<T: Clone + PartialEq + 'static>(
     cx: &Rc<DialogCx>,
     props: SelectProps<T>,
-    shared_options: Option<Rc<Vec<SelectOption<T>>>>,
+    shared_options: Option<SharedSource<T>>,
 ) -> (View, Select<T>) {
     let app = &cx.app;
     let theme = &cx.theme;
@@ -544,6 +602,7 @@ fn build<T: Clone + PartialEq + 'static>(
     let body =
         View::new(app).margin_edge(Edge::Left, -(DIALOG_INSET as i32)).margin_edge(Edge::Right, -(DIALOG_INSET as i32));
     let footer_slot = View::new(app);
+    let mount_shared = shared_options.is_some() && props.search.is_none();
     let inner = Rc::new(Inner {
         cx: cx.clone(),
         props,
@@ -567,6 +626,8 @@ fn build<T: Clone + PartialEq + 'static>(
         scroll,
         footer_slot,
         rows: RefCell::new(Vec::new()),
+        shared_rows: RefCell::new(Vec::new()),
+        mount_shared: Cell::new(mount_shared),
         window: Cell::new(None),
         above: View::new(app),
         below: View::new(app),
@@ -788,7 +849,11 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     /// How many options have their rows mounted: those near the view.
     pub fn mounted(&self) -> usize {
-        self.0.rows.borrow().len()
+        if self.0.mount_shared.get() {
+            self.0.shared_rows.borrow().len()
+        } else {
+            self.0.rows.borrow().len()
+        }
     }
 
     /// Takes over the filter, selection and scroll of the select this one replaces, without running `on_filter` or
@@ -813,6 +878,22 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
 
     /// Replaces the options, keeping the selection on the same value where it can (the TS options effect).
     pub fn set_options(&self, options: Vec<SelectOption<T>>) {
+        if self.0.mount_shared.replace(false) {
+            // Preserve already mounted shells/lines when the static picker is explicitly replaced.
+            let old = std::mem::take(&mut *self.0.shared_rows.borrow_mut());
+            *self.0.rows.borrow_mut() = old
+                .into_iter()
+                .map(|row| MountedRow {
+                    option: row.option.option().clone(),
+                    description: row.description,
+                    footer: row.footer,
+                    active: row.active,
+                    line_stale: row.line_stale,
+                    line: row.line,
+                    view: row.view,
+                })
+                .collect();
+        }
         self.apply_options(Offered::Owned(options));
     }
 
@@ -828,10 +909,33 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
     }
 
     fn read_options(&self, filter: &str) -> Offered<T> {
-        self.0
-            .shared_options
-            .as_ref()
-            .map_or_else(|| Offered::Owned((self.props().options)(filter)), |options| Offered::Shared(options.clone()))
+        match &self.0.shared_options {
+            Some(SharedSource::Static(options)) => Offered::Shared(options.clone()),
+            Some(SharedSource::Dynamic(options)) => Offered::Shared(options(filter)),
+            None => Offered::Owned((self.props().options)(filter)),
+        }
+    }
+
+    // A live provider is not a static catalog. Keep only ranked options,
+    // so a narrow or empty filter cannot retain all its unranked titles.
+    #[inline(never)]
+    fn compact_dynamic_selection(
+        options: Rc<Vec<SelectOption<T>>>,
+        order: Vec<usize>,
+    ) -> Filtered<T> {
+        let options = if order.is_empty() {
+            Vec::new()
+        } else {
+            match Rc::try_unwrap(options) {
+                Ok(options) => {
+                    let mut slots: Vec<_> = options.into_iter().map(Some).collect();
+                    order.into_iter().map(|index| slots[index].take().expect("one result per option")).collect()
+                }
+                Err(options) => order.into_iter().map(|index| options[index].clone()).collect(),
+            }
+        };
+        let order = (0..options.len()).collect();
+        Filtered::Shared { options: Rc::new(options), order }
     }
 
     fn props(&self) -> &SelectProps<T> {
@@ -911,7 +1015,11 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                     } else {
                         rank(&options)
                     };
-                    Filtered::Shared { options, order }
+                    if matches!(self.0.shared_options, Some(SharedSource::Dynamic(_))) && order.len() != options.len() {
+                        Self::compact_dynamic_selection(options, order)
+                    } else {
+                        Filtered::Shared { options, order }
+                    }
                 }
                 Offered::Owned(mut options) if direct => {
                     options.retain(|x| !x.disabled);
@@ -1378,7 +1486,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             body.clear();
             scroll.clear();
             self.0.window.set(None);
-            self.0.rows.borrow_mut().clear();
+            self.clear_rows();
             self.0.headers.borrow_mut().clear();
             self.0.tail.borrow_mut().clear();
             self.0.active.set(None);
@@ -1402,7 +1510,7 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let width = content_width(cx.dialogs.size().width().min(u32::from(app.size().0)));
         if self.0.width.replace(width) != width {
             // Details are cut to the width, so no row is kept.
-            self.0.rows.borrow_mut().clear();
+            self.clear_rows();
             self.0.window.set(None);
             self.0.rows_stale.set(true);
         }
@@ -1415,19 +1523,10 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         let active = (!self.props().locked && state.selected < state.flat.len()).then_some(state.selected);
         let previous = self.0.active.replace(active);
         let lo = self.0.window.get().map_or(0, |(lo, _)| lo);
-        for (offset, row) in self.0.rows.borrow_mut().iter_mut().enumerate() {
-            let position = lo + offset;
-            let want = Some(position) == active;
-            if row.line_stale
-                || (row.active != want && (synced || Some(position) == previous || Some(position) == active))
-            {
-                let line = self.option_line(&row.option, row.description.as_deref(), row.footer.as_deref(), want);
-                row.line.detach();
-                row.view.insert(0, &line);
-                row.line = line;
-                row.active = want;
-                row.line_stale = false;
-            }
+        if self.0.mount_shared.get() {
+            self.update_shared_lines(lo, active, previous, synced);
+        } else {
+            self.update_lines(&mut self.0.rows.borrow_mut(), lo, active, previous, synced);
         }
         let selected = state.flat.get(state.selected).copied();
         // Reserved whenever any option has a detail, so the dialog does not resize as the selection moves.
@@ -1464,6 +1563,45 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         self.render_footer();
     }
 
+    fn clear_rows(&self) {
+        if self.0.mount_shared.get() {
+            self.0.shared_rows.borrow_mut().clear();
+        } else {
+            self.0.rows.borrow_mut().clear();
+        }
+    }
+
+    // Keep the shared specialization out of the ordinary render path.
+    #[inline(never)]
+    fn update_shared_lines(&self, lo: usize, active: Option<usize>, previous: Option<usize>, synced: bool) {
+        self.update_lines(&mut self.0.shared_rows.borrow_mut(), lo, active, previous, synced);
+    }
+
+    fn update_lines<O: RowOption<T>>(
+        &self,
+        rows: &mut [MountedRow<O>],
+        lo: usize,
+        active: Option<usize>,
+        previous: Option<usize>,
+        synced: bool,
+    ) {
+        for (offset, row) in rows.iter_mut().enumerate() {
+            let position = lo + offset;
+            let want = Some(position) == active;
+            if row.line_stale
+                || (row.active != want && (synced || Some(position) == previous || Some(position) == active))
+            {
+                let line =
+                    self.option_line(row.option.option(), row.description.as_deref(), row.footer.as_deref(), want);
+                row.line.detach();
+                row.view.insert(0, &line);
+                row.line = line;
+                row.active = want;
+                row.line_stale = false;
+            }
+        }
+    }
+
     // Only an options refresh can take this path. Keep the ordinary
     // scroll reconciliation separate from the equality check.
     #[inline(never)]
@@ -1484,16 +1622,12 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         if !self.0.headers.borrow().iter().map(|(name, first, _)| (name.as_str(), *first)).eq(headers) {
             return false;
         }
-        let rows = self.0.rows.borrow();
-        // If every pair draws the same, the first unused match for each
-        // old row is its own position, even with duplicate titles.
-        if rows.len() != hi - lo
-            || rows
-                .iter()
-                .zip(&state.flat[lo..hi])
-                .rev()
-                .any(|(row, &index)| !row.draws(look(&state.filtered[index], flattened)))
-        {
+        let same = if self.0.mount_shared.get() {
+            self.shared_rows_draw_same(state, lo, hi, flattened)
+        } else {
+            Self::rows_draw_same(&self.0.rows.borrow(), state, lo, hi, flattened)
+        };
+        if !same {
             return false;
         }
         // The unmounted ranges can change size even if the window didn't.
@@ -1502,17 +1636,87 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
         true
     }
 
+    #[inline(never)]
+    fn shared_rows_draw_same(&self, state: &State<T>, lo: usize, hi: usize, flattened: bool) -> bool {
+        let same = Self::rows_draw_same(&self.0.shared_rows.borrow(), state, lo, hi, flattened);
+        if same {
+            self.rebind_dynamic_shared_rows(state, lo);
+        }
+        same
+    }
+
+    fn rows_draw_same<O: RowOption<T>>(
+        rows: &[MountedRow<O>],
+        state: &State<T>,
+        lo: usize,
+        hi: usize,
+        flattened: bool,
+    ) -> bool {
+        // If every pair draws the same, the first unused match for each old row is its own position.
+        rows.len() == hi - lo
+            && rows
+                .iter()
+                .zip(&state.flat[lo..hi])
+                .rev()
+                .all(|(row, &index)| row.draws(look(&state.filtered[index], flattened)))
+    }
+
     // Matches the rows to the options near the view: a row whose option draws the same stays untouched; one whose outer
     // view matches (same value, category and details) stays mounted and
     // only rebuilds its line. The list's children are put in order again only when the rows or categories changed.
     #[inline(never)]
     fn sync_rows(&self, state: &State<T>) {
-        let cx = &self.0.cx;
         let (top, bottom) = self.in_view(state);
         // A page of rows on each side, so a move or a wheel step mounts rows only every page or so.
         let margin = (bottom - top).max(10);
         let (lo, hi) = Self::span(state, top.saturating_sub(margin), bottom + margin);
         let flattened = self.props().search.is_some() || (self.props().flat && !state.filter.is_empty());
+        if self.0.mount_shared.get() {
+            self.sync_shared_rows(state, lo, hi, flattened);
+        } else {
+            self.sync_rows_of(state, lo, hi, flattened, &self.0.rows, |_, option| option.clone());
+        }
+    }
+
+    #[inline(never)]
+    fn sync_shared_rows(&self, state: &State<T>, lo: usize, hi: usize, flattened: bool) {
+        let Filtered::Shared { options, order } = &state.filtered else {
+            unreachable!("shared mount requires immutable source");
+        };
+        self.sync_rows_of(state, lo, hi, flattened, &self.0.shared_rows, |position, _| {
+            SharedOption { source: options.clone(), index: order[state.flat[lo + position]] }
+        });
+        self.rebind_dynamic_shared_rows(state, lo);
+    }
+
+    // Reused rows draw identically, but must not retain entire previous
+    // dynamic snapshots through unchanged options.
+    fn rebind_dynamic_shared_rows(&self, state: &State<T>, lo: usize) {
+        if !matches!(self.0.shared_options, Some(SharedSource::Dynamic(_))) {
+            return;
+        }
+        let Filtered::Shared { options, order } = &state.filtered else {
+            unreachable!("shared mount requires immutable source");
+        };
+        for (position, row) in self.0.shared_rows.borrow_mut().iter_mut().enumerate() {
+            let index = order[state.flat[lo + position]];
+            if !Rc::ptr_eq(&row.option.source, options) {
+                row.option.source = options.clone();
+            }
+            row.option.index = index;
+        }
+    }
+
+    fn sync_rows_of<O: RowOption<T>>(
+        &self,
+        state: &State<T>,
+        lo: usize,
+        hi: usize,
+        flattened: bool,
+        mounted: &RefCell<Vec<MountedRow<O>>>,
+        retain: impl Fn(usize, &SelectOption<T>) -> O,
+    ) {
+        let cx = &self.0.cx;
         let wanted: Vec<Look<'_, T>> =
             state.flat[lo..hi].iter().map(|&index| look(&state.filtered[index], flattened)).collect();
         // The positions of each title; options that share a title chain through `next`.
@@ -1523,11 +1727,11 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 next[position] = after;
             }
         }
-        let old = std::mem::take(&mut *self.0.rows.borrow_mut());
+        let old = std::mem::take(&mut *mounted.borrow_mut());
         let mut in_place = self.0.window.replace(Some((lo, hi))) == Some((lo, hi));
-        let mut slots: Vec<Option<Row<T>>> = std::iter::repeat_with(|| None).take(wanted.len()).collect();
+        let mut slots: Vec<Option<MountedRow<O>>> = std::iter::repeat_with(|| None).take(wanted.len()).collect();
         for (old_position, mut row) in old.into_iter().enumerate() {
-            let mut position = first.get(row.option.title.as_str()).copied().unwrap_or(usize::MAX);
+            let mut position = first.get(row.option.option().title.as_str()).copied().unwrap_or(usize::MAX);
             let mut fallback = usize::MAX;
             while position != usize::MAX {
                 if slots[position].is_none() {
@@ -1551,15 +1755,21 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
                 continue;
             }
             let (option, description, footer) = wanted[fallback];
-            row.option = option.clone();
+            row.option = retain(fallback, option);
             row.description = description.map(str::to_owned);
             row.footer = footer.map(str::to_owned);
             row.line_stale = true;
             in_place &= fallback == old_position;
             slots[fallback] = Some(row);
         }
-        let rows: Vec<Row<T>> =
-            slots.into_iter().zip(&wanted).map(|(slot, &look)| slot.unwrap_or_else(|| self.new_row(look))).collect();
+        let rows: Vec<MountedRow<O>> = slots
+            .into_iter()
+            .zip(&wanted)
+            .enumerate()
+            .map(|(position, (slot, &look))| {
+                slot.unwrap_or_else(|| self.new_row(look, |option| retain(position, option)))
+            })
+            .collect();
         // The mounted headers, each with the position of its group's first row.
         let first = state.sections.partition_point(|(_, start)| *start < lo);
         let named = state.sections[first..]
@@ -1600,10 +1810,14 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             scroll.add(&self.0.below);
             *self.0.headers.borrow_mut() = headers;
         }
-        *self.0.rows.borrow_mut() = rows;
+        *mounted.borrow_mut() = rows;
     }
 
-    fn new_row(&self, (option, description, footer): Look<'_, T>) -> Row<T> {
+    fn new_row<O>(
+        &self,
+        (option, description, footer): Look<'_, T>,
+        retain: impl FnOnce(&SelectOption<T>) -> O,
+    ) -> MountedRow<O> {
         let cx = &self.0.cx;
         let app = &cx.app;
         let width = self.0.width.get();
@@ -1619,8 +1833,8 @@ impl<T: Clone + PartialEq + 'static> Select<T> {
             );
         }
         self.row_mouse(&view, option.value.clone(), option.category.clone());
-        Row {
-            option: option.clone(),
+        MountedRow {
+            option: retain(option),
             description: description.map(str::to_owned),
             footer: footer.map(str::to_owned),
             active: false,
@@ -1898,6 +2112,179 @@ mod row_reuse_tests {
         assert_eq!(&changed[..8], &original[..8]);
         assert_eq!(changed[8].0, original[8].0);
         assert_ne!(changed[8].1, original[8].1);
+    }
+    #[test]
+    fn dynamic_shared_picker_releases_old_sources_and_keeps_equal_rows() {
+        let app = TestApp::new(96, 30);
+        let keymap = Rc::new(DialogKeymap::new(Keybinds::defaults(), Options::default()));
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let dialogs = Dialogs::new(app.app(), keymap, theme);
+        let options = Rc::new(RefCell::new(Rc::new((0..4).map(|id| {
+            SelectOption::new(format!("prompt-{id} {}", "x".repeat(64 * 1024)), id)
+                .footer(format!("{} of 4", id + 1))
+        }).collect::<Vec<_>>())));
+        let saved = Rc::new(RefCell::new(None));
+        let grip = saved.clone();
+        let source = options.clone();
+        dialogs.replace(move |cx| {
+            let source = source.clone();
+            let (view, list) = select_shared_dynamic(cx, SelectProps::new("Queued prompts", Vec::new()),
+                Rc::new(move |_| source.borrow().clone()));
+            *grip.borrow_mut() = Some(list);
+            view
+        }, None, DialogOptions::new(DialogSize::Large));
+        app.render();
+        let list = saved.borrow().as_ref().unwrap().clone();
+        let shell = list.0.shared_rows.borrow()[1].view.id();
+        for i in 0..6 {
+            let old = options.borrow().clone();
+            let weak = Rc::downgrade(&old);
+            let mut next = old.as_ref().clone();
+            if i % 2 == 0 {
+                next[0].title.push('y');
+            }
+            *options.borrow_mut() = Rc::new(next);
+            drop(old);
+            list.reload();
+            app.render();
+            assert!(weak.upgrade().is_none(), "old source was retained");
+            assert_eq!(list.0.shared_rows.borrow()[1].view.id(), shell);
+            assert_eq!(list.filtered().len(), 4);
+        }
+        list.set_filter("prompt-2");
+        assert_eq!(list.first_filtered_value(), Some(2));
+        let old = options.borrow().clone();
+        let weak = Rc::downgrade(&old);
+        let mut next = old.as_ref().clone();
+        next.remove(2);
+        *options.borrow_mut() = Rc::new(next);
+        drop(old);
+        list.reload();
+        app.render();
+        assert!(weak.upgrade().is_none());
+        assert!(list.filtered().is_empty());
+    }
+
+    #[test]
+    fn dynamic_shared_picker_retains_only_ranked_options() {
+        let app = TestApp::new(96, 30);
+        let keymap = Rc::new(DialogKeymap::new(Keybinds::defaults(), Options::default()));
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let dialogs = Dialogs::new(app.app(), keymap, theme);
+        let weak = Rc::new(RefCell::new(std::rc::Weak::new()));
+        let source = weak.clone();
+        let saved = Rc::new(RefCell::new(None));
+        let grip = saved.clone();
+        dialogs.replace(move |cx| {
+            let source = source.clone();
+            let (view, list) = select_shared_dynamic(cx, SelectProps::new("Queued prompts", Vec::new()),
+                Rc::new(move |_| {
+                    if let Some(options) = source.borrow().upgrade() {
+                        return options;
+                    }
+                    let options = Rc::new((0..32).map(|id| {
+                        SelectOption::new(format!("{} {}", if id == 3 { "unique" } else { "ordinary" }, "x".repeat(250_000)), id)
+                    }).collect::<Vec<_>>());
+                    *source.borrow_mut() = Rc::downgrade(&options);
+                    options
+                }));
+            *grip.borrow_mut() = Some(list);
+            view
+        }, None, DialogOptions::new(DialogSize::Large));
+        app.render();
+        let list = saved.borrow().as_ref().unwrap().clone();
+        assert!(weak.borrow().upgrade().is_some());
+        list.set_filter("unique");
+        app.render();
+        assert!(weak.borrow().upgrade().is_none(), "unranked source was retained");
+        let state = list.0.state.borrow();
+        let Filtered::Shared { options, order } = &state.filtered else { panic!("shared source") };
+        assert_eq!(options.len(), 1);
+        assert_eq!(order, &[0]);
+        assert_eq!(options[0].value, 3);
+        drop(state);
+        list.set_filter("not-present-z");
+        app.render();
+        assert!(weak.borrow().upgrade().is_none());
+        let state = list.0.state.borrow();
+        assert_eq!(state.filtered.len(), 0);
+        let Filtered::Shared { options, .. } = &state.filtered else { panic!("shared source") };
+        assert!(options.is_empty());
+        drop(state);
+        list.set_filter("");
+        app.render();
+        assert!(weak.borrow().upgrade().is_some());
+        assert_eq!(list.filtered().len(), 32);
+    }
+
+    #[test]
+    fn shared_prompt_picker_rows_keep_source_titles_through_selection_and_search() {
+        use crate::dialog::{DialogKeymap, DialogOptions, DialogSize};
+        use crate::keymap::{Keybinds, Options};
+        use crate::theme::{Catalog, ThemeMode};
+        use opentui::testing::TestApp;
+
+        let app = TestApp::new(96, 30);
+        let keymap = Rc::new(DialogKeymap::new(Keybinds::defaults(), Options::default()));
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let dialogs = Dialogs::new(app.app(), keymap, theme);
+        let options = Rc::new(
+            (0..12)
+                .map(|index| {
+                    let title = if index == 7 { "only-target".to_owned() } else { format!("prompt-{index}") };
+                    let mut option = SelectOption::new(format!("{title} {}", "x".repeat(4096)), index);
+                    option.footer = Some("normal".into());
+                    option.search_footer = Some("search".into());
+                    option
+                })
+                .collect::<Vec<_>>(),
+        );
+        let saved = Rc::new(RefCell::new(None));
+        let grip = saved.clone();
+        let source = options.clone();
+        dialogs.replace(
+            move |cx| {
+                let mut props = SelectProps::new("Timeline", Vec::new());
+                props.flat = true;
+                let (view, list) = select_shared(cx, props, source.clone());
+                *grip.borrow_mut() = Some(list);
+                view
+            },
+            None,
+            DialogOptions::new(DialogSize::Large),
+        );
+        app.render();
+        let list = saved.borrow().as_ref().unwrap().clone();
+        let assert_shared = || {
+            let rows = list.0.shared_rows.borrow();
+            assert!(!rows.is_empty());
+            for row in rows.iter() {
+                assert!(std::ptr::eq(row.option.option(), &options[row.option.option().value]));
+            }
+        };
+        assert_shared();
+        list.move_to(&7);
+        app.render();
+        assert_shared();
+        list.set_filter("only-target");
+        app.render();
+        assert_shared();
+        let rows = list.0.shared_rows.borrow();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].option.option().value, 7);
+        assert_eq!(rows[0].footer.as_deref(), Some("search"));
+        let original = (rows[0].view.id(), rows[0].line.id());
+        drop(rows);
+        list.set_options(options.as_ref().clone());
+        assert!(!list.0.mount_shared.get());
+        assert!(list.0.shared_rows.borrow().is_empty());
+        let rows = list.0.rows.borrow();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].view.id(), rows[0].line.id()), original);
+        assert_eq!(rows[0].option.value, 7);
+        drop(rows);
+        list.reload();
+        assert_eq!(list.0.rows.borrow()[0].view.id(), original.0);
     }
 }
 

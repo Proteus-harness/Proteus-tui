@@ -353,6 +353,61 @@ pub fn find_matches(
     }))
 }
 
+/// Exact ASCII literal matches, no intermediate per-hit range array. Keep separate spans for adjacent
+/// hits as the ordinary painter does; reserve the actual number of gaps and hits.
+#[cold]
+pub(super) fn paint_dense_user_find<'a>(
+    source: &'a str,
+    pattern: &FindPattern,
+    current: Option<usize>,
+    theme: &Theme,
+) -> Option<(Vec<Span<'a>>, Option<usize>)> {
+    // The caller's `linked` would produce one raw span without a scheme candidate.
+    // Keep every URL and styled/multi-span case on that original route.
+    let &[needle] = pattern.regex.as_str().as_bytes() else { return None };
+    if !needle.is_ascii_alphanumeric() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let lower = needle.to_ascii_lowercase();
+    let upper = needle.to_ascii_uppercase();
+    let dense = |start| memchr::memchr2_iter(lower, upper, &bytes[start..][..4096]).nth(127).is_some();
+    if bytes.len() < 64 * 1024 || !dense(0) || !dense(bytes.len() / 2) || !source.is_ascii() || source.contains("http") {
+        return None;
+    }
+    let matches = || memchr::memchr2_iter(lower, upper, bytes);
+    let mut pieces = 0;
+    let mut end = 0;
+    for start in matches() {
+        pieces += 1 + usize::from(end < start);
+        end = start + 1;
+    }
+    pieces += usize::from(end < bytes.len());
+    let mut out = Vec::with_capacity(pieces);
+    let piece = |from, to| Span::raw(&source[from..to]);
+    let mut end = 0;
+    let mut offset = None;
+    for (index, start) in matches().enumerate() {
+        if end < start {
+            out.push(piece(end, start));
+        }
+        let mut matched = piece(start, start + 1);
+        if current == Some(index) {
+            matched.style.fg = Some(theme.find.text.current);
+            matched.style.bg = Some(theme.find.background.current);
+            offset = Some(start);
+        } else {
+            matched.style.bg = Some(theme.find.background.r#match);
+        }
+        out.push(matched);
+        end = start + 1;
+    }
+    if end < bytes.len() {
+        out.push(piece(end, bytes.len()));
+    }
+    Some((out, offset))
+}
+
 /// Splits spans at `ranges` (byte offsets into their joined text) and paints each covered piece
 /// with the find match or current-match colors.
 pub fn paint_spans<'a>(
@@ -927,6 +982,49 @@ mod tests {
         assert_eq!(wrapped_row(text, text.find("beta").unwrap(), 11), 0);
         assert_eq!(wrapped_row(text, text.find("gamma").unwrap(), 11), 1);
         assert_eq!(wrapped_row(text, text.find("second").unwrap(), 11), 2);
+    }
+
+    #[test]
+    fn dense_plain_prompt_paint_matches_the_original_pieces_and_locator() {
+        let theme = Catalog::default().load("opencode", ThemeMode::Dark).unwrap().theme;
+        let cases = [
+            "a".repeat(65_536),
+            "Aa".repeat(32_768),
+            "aAb c
+".repeat(12_000),
+            "noise aaA middle a
+".repeat(4_000),
+            "111 gap 1".repeat(8_000),
+        ];
+        for source in &cases {
+            let query = if source.starts_with('1') { "1" } else { "a" };
+            let pattern = find_pattern(query).unwrap();
+            let ranges = find_ranges(source, Some(&pattern));
+            for current in [None, Some(0), Some(1), Some(ranges.len() / 2), Some(ranges.len()), Some(usize::MAX)] {
+                let (painted, offset) = paint_dense_user_find(source, &pattern, current, &theme).unwrap();
+                let old = paint_spans(vec![Span::raw(source.as_str())], &ranges, 0, current, &theme);
+                assert_eq!(offset, current.and_then(|index| ranges.get(index)).map(|range| range.start));
+                assert_eq!(painted.len(), old.len());
+                assert_eq!(painted.capacity(), painted.len());
+                for (new, old) in painted.iter().zip(&old) {
+                    assert_eq!(new.content, old.content);
+                    assert_eq!(new.style, old.style);
+                    assert_eq!(new.link, old.link);
+                }
+            }
+        }
+
+        let pattern = find_pattern("a").unwrap();
+        for source in [
+            "Aa".repeat(100),
+            "a©".repeat(35_000),
+            "a".repeat(65_536) + " http",
+            "a".repeat(65_536) + " https://example.org",
+            "x".repeat(100_000) + "a",
+            "a".repeat(4096) + &"x".repeat(100_000),
+        ] {
+            assert!(paint_dense_user_find(&source, &pattern, None, &theme).is_none());
+        }
     }
 
     #[test]

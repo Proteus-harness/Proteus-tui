@@ -6,7 +6,7 @@ use opencode_api::generated::ShellID;
 use opencode_ui::tool_info::ShellInput;
 
 use super::dispatch::{Props, Status, format_path};
-use super::output::{Command, CommandRow};
+use super::output::{Command, CommandRow, ResultText};
 use crate::prelude::*;
 use crate::routes::session::messages::list::Context;
 use crate::routes::session::shell_output::Output;
@@ -20,7 +20,7 @@ struct Inner {
     call: RefCell<Option<Call>>,
     /// The output of a call without a shell ID, or of a stopped one: kept apart from [`Call`], so an update that
     /// changes nothing compares it instead of copying it.
-    printed: RefCell<Option<String>>,
+    printed: RefCell<Option<ResultText>>,
     output: RefCell<Output>,
     was_running: Cell<bool>,
     listed: Cell<bool>,
@@ -113,7 +113,7 @@ impl Shell {
             _ => self.0.printed.borrow().as_deref() == printed().as_deref(),
         };
         if !same {
-            *self.0.printed.borrow_mut() = printed().map(Cow::into_owned);
+            *self.0.printed.borrow_mut() = printed().map(|text| ResultText::printed(text.into_owned()));
         }
         let input = ShellInput(props.input);
         let exec = props.part.name == "exec_command";
@@ -296,6 +296,7 @@ impl Inner {
             permission: call.permission,
             has_pages: call.shell.is_some(),
             output,
+            shared_output: printed.as_ref().and_then(ResultText::shared),
             error: call.error.as_deref(),
         });
     }

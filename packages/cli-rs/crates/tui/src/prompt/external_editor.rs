@@ -3,7 +3,7 @@
 use std::{borrow::Cow, path::PathBuf};
 
 use opencode_ui::prompt_input;
-use opencode_ui::prompt_input::editor::{Mention, edit, normalize, realign_mentions};
+use opencode_ui::prompt_input::editor::{Mention, edit, normalize_owned, realign_mentions};
 
 use super::editor::Inner;
 
@@ -15,7 +15,8 @@ pub fn open(tui: &Tui, prompt: &Rc<Inner>) {
         failed(tui, "Set $VISUAL or $EDITOR to open an external editor");
         return;
     };
-    let snapshot = super::paste::expand_prompt(&tui.app, prompt.snapshot(), |offset| {
+    let text = prompt.textarea.text();
+    let snapshot = super::paste::expand_prompt(&tui.app, &prompt.prompt.borrow(), text, |offset| {
         prompt_input::index_at(&prompt.textarea, offset)
     });
     let cwd = working_directory(tui, prompt);
@@ -28,9 +29,13 @@ pub fn open(tui: &Tui, prompt: &Rc<Inner>) {
             Err(message) => failed(&tui, &message),
             Ok(None) => {}
             Ok(Some(content)) => {
-                let text = normalize(&content);
-                // The buffer measures the mentions' new offsets, so it shows the text first.
-                prompt.textarea.set_text(&text);
+                let text = normalize_owned(content);
+                // Only mentions need the interim native buffer for offset
+                // queries. With a large mentionless edit, restore will install
+                // the text once, with its usual metadata and lifecycle work.
+                if text.len() < 256 * 1024 || needs_mention_offsets(&snapshot) {
+                    prompt.textarea.set_text(&text);
+                }
                 let mut next = realign_owned(text, snapshot, |index| prompt_input::offset_at(&prompt.textarea, index));
                 next["pasted"] = json!([]);
                 next["mode"] = Value::String(prompt.mode.get().as_str().to_owned());
@@ -127,9 +132,21 @@ fn realign_lists(content: Cow<'_, str>, lists: [Option<Cow<'_, [Value]>>; 3], of
     next
 }
 
-fn mention(part: &Value) -> Option<Mention> {
+fn needs_mention_offsets(prompt: &Value) -> bool {
+    PART_KEYS.iter()
+        .filter_map(|key| prompt.get(key).and_then(Value::as_array))
+        .flatten()
+        .any(|part| mention_text(part).is_some())
+}
+
+fn mention_text(part: &Value) -> Option<(&Value, &str)> {
     let mention = part.get("mention")?;
     let text = mention.get("text")?.as_str().filter(|text| !text.is_empty())?;
+    Some((mention, text))
+}
+
+fn mention(part: &Value) -> Option<Mention> {
+    let (mention, text) = mention_text(part)?;
     let offset = |key: &str| mention.get(key).and_then(Value::as_f64).unwrap_or_default() as u32;
     Some(Mention { start: offset("start"), end: offset("end"), text: text.to_owned() })
 }
@@ -146,6 +163,25 @@ mod tests {
 
     fn realign_default(content: &str, prompt: &Value) -> Value {
         realign(content, prompt, |index| measure(&content[..index]))
+    }
+
+    #[test]
+    fn mentionless_edit_needs_no_native_offsets_and_keeps_unmarked_parts() {
+        let snapshot = json!({
+            "files": [{"uri":"file:///keep"}, {"uri":"file:///empty","mention":{"text":""}}],
+            "agents": [{"name":"agent","mention":{"text":false}}],
+            "skills": [{"id":"skill","mention":null}],
+        });
+        assert!(!needs_mention_offsets(&snapshot));
+        let next = realign_owned("edited".into(), snapshot.clone(), |_| panic!("no mention offset"));
+        for key in PART_KEYS {
+            assert_eq!(next[key], snapshot[key]);
+            let mut mentioned = snapshot.clone();
+            mentioned[key][0]["mention"] = json!({"text":"@x"});
+            assert!(needs_mention_offsets(&mentioned));
+        }
+        assert_eq!(next["text"], "edited");
+        assert!(!needs_mention_offsets(&json!({"files":true,"agents":null,"skills":[]})));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::support::{self, Fake, Harness, Log, WAIT, deref_harness, user};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use opencode_api::generated::SessionMessageInfo;
 use opencode_local::cli_config::{Info, Session, Verbosity};
@@ -158,6 +159,27 @@ fn expanding_finished_shell_row_without_printed_output_reads_its_page() {
     h.app.click(10, h.row("fixture-shell"));
     h.wait_for("poll fixture output");
     assert_eq!(reads(), 1);
+}
+
+#[test]
+fn long_shell_message_keeps_both_title_previews_and_its_output() {
+    let command = format!("fixture-command {} HIDDEN_COMMAND_END", "x ".repeat(64 * 1024));
+    let messages = vec![json!({
+        "id":"msg_1","type":"shell","shellID":"shl_1","command":command,
+        "status":"exited","exit":0,"time":{"created":1000,"completed":1200},
+        "output":{"output":"fixture result\n","cursor":15,"size":15,"truncated":false}
+    })];
+    let h = open(50, session(json!({})), messages, Vec::new(), Info::default());
+    let screen = h.wait_for("fixture-command");
+    assert!(screen.contains('…'));
+    assert!(!screen.contains("HIDDEN_COMMAND_END") && !screen.contains("fixture result"));
+    h.app.click(10, h.row("fixture-command"));
+    let expanded = h.wait_for("fixture result");
+    assert!(expanded.contains("fixture-command") && expanded.contains('…'));
+    assert!(!expanded.contains("HIDDEN_COMMAND_END"));
+    h.app.advance(Duration::from_secs(1));
+    h.app.click(10, h.row("fixture-command"));
+    assert!(h.app.wait_until(WAIT, || !h.app.text().contains("fixture result")));
 }
 
 #[test]

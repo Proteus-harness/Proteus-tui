@@ -54,17 +54,37 @@ pub fn detail(project: &str, current: Option<&str>, default: Option<&str>, workt
 }
 
 pub fn open(tabs: &[Tab], tab: Tab) -> Option<Vec<Tab>> {
-    let Some(index) = tabs.iter().position(|item| item.session_id == tab.session_id) else {
-        let mut next = tabs.to_vec();
-        next.push(tab);
-        return Some(next);
-    };
-    if !updates_title(&tabs[index], &tab) {
-        return None;
-    }
+    let edit = open_edit(tabs, &tab)?;
     let mut next = tabs.to_vec();
-    next[index].title = tab.title;
+    apply_open(&mut next, tab, edit);
     Some(next)
+}
+
+/// A replay owns its scope's tabs already: change only the new or retitled tab.
+pub(super) fn open_in_place(tabs: &mut Vec<Tab>, tab: Tab) {
+    if let Some(edit) = open_edit(tabs, &tab) {
+        apply_open(tabs, tab, edit);
+    }
+}
+
+enum OpenEdit {
+    Append,
+    Retitle(usize),
+}
+
+fn open_edit(tabs: &[Tab], tab: &Tab) -> Option<OpenEdit> {
+    match tabs.iter().position(|item| item.session_id == tab.session_id) {
+        None => Some(OpenEdit::Append),
+        Some(index) if updates_title(&tabs[index], tab) => Some(OpenEdit::Retitle(index)),
+        Some(_) => None,
+    }
+}
+
+fn apply_open(tabs: &mut Vec<Tab>, tab: Tab, edit: OpenEdit) {
+    match edit {
+        OpenEdit::Append => tabs.push(tab),
+        OpenEdit::Retitle(index) => tabs[index].title = tab.title,
+    }
 }
 
 fn updates_title(current: &Tab, next: &Tab) -> bool {
@@ -140,6 +160,15 @@ pub fn close(tabs: &[Tab], session: &str, last_index: Option<usize>) -> (Option<
     (Some(tabs.iter().filter(|tab| tab.session_id != session).cloned().collect()), next)
 }
 
+/// Replay removes every occurrence of the closed ID; the caller already chose the next tab.
+pub(super) fn close_in_place(tabs: &mut Vec<Tab>, session: &str) {
+    let before = tabs.len();
+    tabs.retain(|tab| tab.session_id != session);
+    if tabs.len() != before && (tabs.is_empty() || tabs.capacity() > tabs.len().saturating_mul(2).max(16)) {
+        tabs.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Closed {
     pub tab: Tab,
@@ -196,6 +225,17 @@ pub fn reorder(tabs: &[Tab], session: &str, index: usize) -> Option<Vec<Tab>> {
     let tab = next.remove(from);
     next.insert(to, tab);
     Some(next)
+}
+
+/// Move the same first matching tab while retaining the scope's other allocations.
+pub(super) fn reorder_in_place(tabs: &mut [Tab], session: &str, index: usize) {
+    if let Some((from, to)) = movement(tabs, session, index) {
+        if from < to {
+            tabs[from..=to].rotate_left(1);
+        } else {
+            tabs[to..=from].rotate_right(1);
+        }
+    }
 }
 
 /// A new drag sample replaces the previous one, even when it no longer moves a tab.
@@ -390,6 +430,45 @@ pub fn layout(tabs: &[&str], active: Option<&str>, available: i64, previous_star
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_replay_matches_the_borrowed_operations() {
+        let choices = [
+            Tab::new("a", None),
+            Tab::new("a", Some("new".into())),
+            Tab::new("a", Some(String::new())),
+            Tab::new("missing", Some("新".into())),
+        ];
+        let cases = [
+            vec![],
+            vec![Tab::new("a", None)],
+            vec![Tab::new("a", Some("old".into())), Tab::new("b", None), Tab::new("a", Some("second".into()))],
+        ];
+        for tabs in cases {
+            for tab in &choices {
+                let mut actual = tabs.clone();
+                open_in_place(&mut actual, tab.clone());
+                assert_eq!(actual, open(&tabs, tab.clone()).unwrap_or_else(|| tabs.clone()));
+            }
+            for session in ["a", "b", "missing"] {
+                let mut actual = tabs.clone();
+                close_in_place(&mut actual, session);
+                assert_eq!(actual, close(&tabs, session, None).0.unwrap_or_else(|| tabs.clone()));
+                for target in [0, 1, 2, usize::MAX] {
+                    let mut actual = tabs.clone();
+                    reorder_in_place(&mut actual, session, target);
+                    assert_eq!(actual, reorder(&tabs, session, target).unwrap_or_else(|| tabs.clone()));
+                }
+            }
+        }
+        let mut many = vec![Tab::new("duplicate", None); 4096];
+        many.push(Tab::new("keep", None));
+        close_in_place(&mut many, "duplicate");
+        assert_eq!(many, [Tab::new("keep", None)]);
+        assert!(many.capacity() <= 16);
+        close_in_place(&mut many, "keep");
+        assert_eq!(many.capacity(), 0);
+    }
 
     #[test]
     fn closing_with_only_a_few_tabs_preserves_nearest_visit() {

@@ -9,7 +9,7 @@ use opencode_api::generated::{
 use opencode_ui::theme::ThemeMode;
 use regex::Regex;
 
-use super::super::find::{FindMatch, FindPartKey, find_ranges, paint_spans, wrapped_row};
+use super::super::find::{FindMatch, FindPartKey, find_ranges, paint_dense_user_find, paint_spans, wrapped_row};
 use super::images::Images;
 use super::list::Context;
 
@@ -139,11 +139,15 @@ impl User {
             self.root.border_color(color);
         }
         let shown = match self.rendered.borrow().as_ref() {
-            Some(shown) => shown.refresh(message),
-            None => Some(Shown::of(message)),
+            Some(shown) => shown.refresh(message, cx.image_preview),
+            None => Some(Shown::of(message, cx.image_preview)),
         };
         let files = message.files.as_deref().unwrap_or_default();
-        self.update_images(cx, message, files, shown.is_some());
+        let same_media_inputs = cx.image_preview && cx.rich_media
+            && self.rendered.borrow().as_ref().is_some_and(|old| {
+                shown.as_ref().is_none_or(|next| old.same_media_inputs(next))
+            });
+        self.update_images(cx, message, files, shown.is_some(), same_media_inputs);
         let Some(shown) = shown else {
             self.update_find(cx, message);
             return;
@@ -183,13 +187,14 @@ impl User {
         message: &SessionMessageUser,
         files: &[PromptFileAttachment],
         changed: bool,
+        same_media_inputs: bool,
     ) {
         let options = Some((cx.rich_media, cx.image_preview));
         if self.image_options.replace(options) == options && !changed {
             return;
         }
         if cx.rich_media {
-            self.images.update_media(cx, || crate::media::model::user_media(message));
+            self.images.update_user_media(cx, message, same_media_inputs);
         } else {
             self.images.update_user(cx, files);
         }
@@ -217,16 +222,23 @@ impl User {
         if self.find_applied.get() && self.find_state.borrow().as_deref() == Some(&next) {
             return;
         }
-        let ranges = find_ranges(&message.text, Some(&active.pattern));
-        let spans = paint_spans(linked(&message.text, cx.theme.markdown.link), &ranges, 0, current, cx.theme);
+        let (spans, offset) = if message.text.len() >= 64 * 1024
+            && let Some(painted) = paint_dense_user_find(&message.text, &active.pattern, current, cx.theme)
+        {
+            painted
+        } else {
+            let ranges = find_ranges(&message.text, Some(&active.pattern));
+            let spans = paint_spans(linked(&message.text, cx.theme.markdown.link), &ranges, 0, current, cx.theme);
+            let offset = current.and_then(|index| ranges.get(index)).map(|range| range.start);
+            (spans, offset)
+        };
         self.text.set_text(spans);
         self.find_applied.set(true);
         *self.find_state.borrow_mut() = Some(Box::new(next));
         if let Some(occurrence) = current
-            && let Some(range) = ranges.get(occurrence)
+            && let Some(offset) = offset
         {
             let widget = self.text.downgrade();
-            let offset = range.start;
             // Rewrapping needs the complete matching line, not any later lines.
             let end = message.text[offset..].find('\n').map_or(message.text.len(), |next| offset + next);
             let needed = &message.text[..end];
@@ -254,7 +266,7 @@ impl User {
 }
 
 /// Paint inputs only. Hidden message metadata and skill bodies stay in the store, and attachment bytes are
-/// represented by their existing fingerprints.
+/// represented by their existing fingerprints when image previews are enabled.
 struct Shown {
     id: SessionMessageID,
     text: Rc<String>,
@@ -264,11 +276,19 @@ struct Shown {
 }
 
 impl Shown {
-    fn refresh(&self, message: &SessionMessageUser) -> Option<Self> {
+    fn refresh(&self, message: &SessionMessageUser, image_preview: bool) -> Option<Self> {
         if !self.same_descriptors(message) {
-            return Some(Self::with_hashes(message, Self::hashes(message).collect(), Some(&self.text)));
+            return Some(Self::with_hashes(message, Self::visible_hashes(message, image_preview), Some(&self.text)));
+        }
+        // Hidden media bytes do not affect any painted part. Do not hash the entire inline
+        // payload on mount or refresh; enabling previews checks the bytes before showing them.
+        if !image_preview {
+            return None;
         }
         let mut fresh = Self::hashes(message);
+        if self.hashes.len() != fresh.len() {
+            return Some(Self::with_hashes(message, fresh.collect(), Some(&self.text)));
+        }
         for (index, (&saved, next)) in self.hashes.iter().zip(fresh.by_ref()).enumerate() {
             if saved != next {
                 let hashes = self.hashes[..index].iter().copied().chain(std::iter::once(next)).chain(fresh).collect();
@@ -276,6 +296,14 @@ impl Shown {
             }
         }
         None
+    }
+
+    // The refresh already computed the attachment hashes. Use them only
+    // to avoid comparing known-different payloads; the strip still checks
+    // exact URI bytes before sharing an allocation.
+    fn same_media_inputs(&self, next: &Self) -> bool {
+        self.hashes == next.hashes
+            && self.files.iter().flatten().map(|file| &file.mime).eq(next.files.iter().flatten().map(|file| &file.mime))
     }
 
     fn same_descriptors(&self, message: &SessionMessageUser) -> bool {
@@ -303,12 +331,16 @@ impl Shown {
         message.skills.iter().flatten().map(|skill| &skill.name)
     }
 
-    fn hashes(message: &SessionMessageUser) -> impl Iterator<Item = u64> + '_ {
+    fn hashes(message: &SessionMessageUser) -> impl ExactSizeIterator<Item = u64> + '_ {
         message.files.as_deref().unwrap_or_default().iter().map(|file| attachment_hash(&file.data))
     }
 
-    fn of(message: &SessionMessageUser) -> Self {
-        Self::with_hashes(message, Self::hashes(message).collect(), None)
+    fn visible_hashes(message: &SessionMessageUser, image_preview: bool) -> Vec<u64> {
+        if image_preview { Self::hashes(message).collect() } else { Vec::new() }
+    }
+
+    fn of(message: &SessionMessageUser, image_preview: bool) -> Self {
+        Self::with_hashes(message, Self::visible_hashes(message, image_preview), None)
     }
 
     fn with_hashes(message: &SessionMessageUser, hashes: Vec<u64>, previous: Option<&Rc<String>>) -> Self {
@@ -408,6 +440,35 @@ mod linked_tests {
     use super::*;
 
     #[test]
+    fn media_inputs_gate_allows_metadata_changes_but_rejects_new_bytes_or_mime() {
+        let file = PromptFileAttachment {
+            data: PromptBase64("QQ==".repeat(128)),
+            mime: "image/png".into(),
+            source: PromptFileSource::Inline(Default::default()),
+            name: Some("old".into()),
+            description: None,
+            mention: None,
+        };
+        let old = SessionMessageUser {
+            text: "old".into(),
+            files: Some(vec![file.clone()]),
+            ..Default::default()
+        };
+        let prev = Shown::of(&old, true);
+        let mut next = old.clone();
+        next.text = "new".into();
+        next.files.as_mut().unwrap()[0].name = Some("new".into());
+        assert!(prev.same_media_inputs(&prev.refresh(&next, true).unwrap()));
+        next.files.as_mut().unwrap()[0].data.0.push('x');
+        assert!(!prev.same_media_inputs(&prev.refresh(&next, true).unwrap()));
+        next.files.as_mut().unwrap()[0].data = file.data;
+        next.files.as_mut().unwrap()[0].mime = "image/jpeg".into();
+        assert!(!prev.same_media_inputs(&prev.refresh(&next, true).unwrap()));
+        next.files = None;
+        assert!(!prev.same_media_inputs(&prev.refresh(&next, true).unwrap()));
+    }
+
+    #[test]
     fn plain_prompts_and_prefixed_http_links_keep_borrowed_exact_spans() {
         let color = Color::rgb(10, 100, 220);
         assert!(linked("", color).is_empty());
@@ -429,5 +490,63 @@ mod linked_tests {
             let styled = Span::styled(url, Style::new().fg(color).underline()).link(url);
             assert_eq!(linked(&text, color), [Span::raw(prefix), styled, Span::raw("), summary")]);
         }
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+    use opencode_api::generated::{PromptFileSourceInline, tag};
+
+    #[test]
+    fn hidden_attachments_skip_hashes_but_enabling_checks_current_bytes() {
+        let file = |data: &str| PromptFileAttachment {
+            data: PromptBase64(data.repeat(1 << 18)),
+            mime: "image/png".into(),
+            source: PromptFileSource::Inline(PromptFileSourceInline { r#type: tag::Inline }),
+            name: Some("picture.png".into()),
+            description: None,
+            mention: None,
+        };
+        let mut message = SessionMessageUser {
+            id: SessionMessageID("msg_1".into()),
+            text: "Describe the picture".into(),
+            files: Some(vec![file("A"), file("B")]),
+            ..Default::default()
+        };
+        let hidden = Shown::of(&message, false);
+        assert!(hidden.hashes.is_empty());
+        assert!(hidden.same_descriptors(&message));
+        assert!(hidden.refresh(&message, false).is_none());
+        message.files.as_mut().unwrap()[1].data = file("C").data;
+        assert!(hidden.refresh(&message, false).is_none());
+        let shown = hidden.refresh(&message, true).unwrap();
+        assert_eq!(shown.hashes, Shown::hashes(&message).collect::<Vec<_>>());
+        assert!(!hidden.same_media_inputs(&shown));
+        assert!(Rc::ptr_eq(&shown.text, &hidden.text));
+        assert!(shown.refresh(&message, true).is_none());
+
+        // A whole preview generation may pass with different bytes while hidden, even if
+        // the last visible row's fingerprint still has the same number of attachments.
+        message.files.as_mut().unwrap()[0].data = file("D").data;
+        assert!(shown.refresh(&message, false).is_none());
+        let changed = shown.refresh(&message, true).unwrap();
+        assert_eq!(changed.hashes, Shown::hashes(&message).collect::<Vec<_>>());
+        assert!(!shown.same_media_inputs(&changed));
+
+        message.files.as_mut().unwrap()[0].name = Some("another.png".into());
+        let descriptor = changed.refresh(&message, false).unwrap();
+        assert!(descriptor.hashes.is_empty());
+        assert!(descriptor.same_descriptors(&message));
+        let bytes = &message.files.as_ref().unwrap()[0].data.0;
+        assert_eq!(bytes.len(), 1 << 18);
+        assert!(bytes.bytes().all(|byte| byte == b'D'));
+        let visible = descriptor.refresh(&message, true).unwrap();
+        assert_eq!(visible.hashes, changed.hashes);
+
+        message.files = None;
+        let empty = visible.refresh(&message, false).unwrap();
+        assert!(empty.hashes.is_empty());
+        assert!(empty.refresh(&message, true).is_none());
     }
 }

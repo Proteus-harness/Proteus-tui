@@ -3,7 +3,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use opencode_api::generated::{ModelInfo, ModelInfoStatus, ProviderInfo};
+use opencode_api::generated::{AgentID, ModelInfo, ModelInfoStatus, ProviderInfo};
 use opencode_api::js::locale_compare;
 use opencode_local::model_pref::Model;
 use opencode_ui::fuzzy;
@@ -870,10 +870,27 @@ pub fn usage_alerts(_local: &Local) {}
 pub fn prompt_selection(tui: &Tui) -> Option<crate::prompt::metadata::Selection> {
     let local = &tui.local;
     let agent = local.agent().filter(|_| local.catalog_ready())?;
-    let model = local.selection().map(|selection| crate::prompt::metadata::Choice {
+    let model = prompt_model(local);
+    Some(crate::prompt::metadata::Selection { agent, model })
+}
+
+/// Internal prompt rendering and submission only use the selected agent's ID.
+/// Preserve the full public selection for callers that need its configuration.
+pub(crate) struct PromptSelectionId {
+    pub(crate) agent: AgentID,
+    pub(crate) model: Option<crate::prompt::metadata::Choice>,
+}
+
+pub(crate) fn prompt_selection_id(tui: &Tui) -> Option<PromptSelectionId> {
+    let local = &tui.local;
+    let agent = AgentID(local.agent_id().filter(|_| local.catalog_ready())?);
+    Some(PromptSelectionId { agent, model: prompt_model(local) })
+}
+
+fn prompt_model(local: &Local) -> Option<crate::prompt::metadata::Choice> {
+    local.selection().map(|selection| crate::prompt::metadata::Choice {
         provider_id: selection.model.provider_id,
         model_id: selection.model.model_id,
         variant: selection.variant,
-    });
-    Some(crate::prompt::metadata::Selection { agent, model })
+    })
 }

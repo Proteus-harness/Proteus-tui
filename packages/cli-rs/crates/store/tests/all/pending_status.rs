@@ -250,3 +250,34 @@ async fn optimistic_prompt_admission_preserves_inline_data_attachments_before_th
     gate.resolve(());
     sending.await.unwrap();
 }
+
+#[tokio::test(flavor = "local")]
+async fn delivering_a_resident_user_keeps_its_large_attachment() {
+    let setup = fixture();
+    let encoded = "A".repeat(4 * 1024 * 1024);
+    setup.emit(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_attachment", "item": {
+            "type": "user", "delivery": "queue", "payload": {
+                "text": "Attached",
+                "files": [{"data": encoded.as_str(), "mime": "image/png", "source": {"type": "inline"}}]
+            }
+        } }),
+    );
+    let check = |created| {
+        setup.data.read(|state| {
+            let Some(SessionMessageInfo::User(user)) = state.message(&session(), "msg_attachment") else {
+                panic!("resident user row missing");
+            };
+            let file = &user.files.as_ref().unwrap()[0];
+            assert_eq!(file.data.0, encoded);
+            assert_eq!(user.time.created, created);
+            file.data.0.as_ptr() as usize
+        })
+    };
+    let before = check(1.0);
+    assert!(setup.data.read(|state| state.has_input(&session(), "msg_attachment")));
+    setup.deliver("msg_attachment");
+    assert!(!setup.data.read(|state| state.has_input(&session(), "msg_attachment")));
+    assert_eq!(check(2.0), before);
+}

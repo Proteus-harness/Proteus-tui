@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use opencode_api::generated::V2Event;
 use opencode_api::transport::{BoxFuture, Request, Response, Transport};
-use opencode_local::cli_config::{Bounded, Debug, Info, Markdown, Scroll, Session, TurnTokens, Verbosity, Visibility};
+use opencode_local::cli_config::{Bounded, Debug, Grouping, Info, Markdown, Scroll, Session, TurnTokens, Verbosity, Visibility};
 use opencode_tui::Deps;
 use opentui::widget::Widget;
 use serde_json::{Value, json};
@@ -205,6 +205,53 @@ fn user_markdown_reasoning_and_footer_render_as_the_typescript_rows() {
     let screen = h.wait_for("Plan the fix.");
     assert!(screen.contains("┃ Thought: 1.5s"), "{screen}");
     assert!(screen.contains("┃ Plan the fix."), "{screen}");
+}
+
+// With grouping disabled this is Body::Reasoning, not grouping::Thought.
+#[test]
+fn ungrouped_reasoning_stream_checks_the_first_split_redaction_and_final_source() {
+    let messages = vec![user("msg_1", 1000, "Reasoning test"), assistant("msg_2", 2000, json!([]), None)];
+    let info = Info {
+        session: Some(Session {
+            grouping: Some(Grouping::None),
+            thinking: Some(Visibility::Show),
+            ..medium()
+        }),
+        ..Info::default()
+    };
+    let h = open(100, 35, "ses_s", messages, info);
+    h.wait_for("Reasoning test");
+    h.apply(event(
+        "session.reasoning.started",
+        1,
+        json!({ "sessionID": "ses_s", "assistantMessageID": "msg_2", "ordinal": 0 }),
+    ));
+    let prefix = format!("{}\n\n", "Evidence. ".repeat(40));
+    for (seq, delta, visible) in [
+        (2, prefix.as_str(), "Evidence."),
+        (3, "Stream checkpoint. ", "Stream checkpoint."),
+        (4, "split checkpoint [REDAC", "split checkpoint"),
+        (5, "TED]visible marker. ", "visible marker."),
+        (6, "[REDACTED] second marker.", "second marker."),
+    ] {
+        h.apply(event(
+            "session.reasoning.delta",
+            seq,
+            json!({ "sessionID": "ses_s", "assistantMessageID": "msg_2", "ordinal": 0, "delta": delta }),
+        ));
+        h.wait_for(visible);
+    }
+    let screen = h.app.text();
+    assert_eq!(screen.matches("[REDACTED]").count(), 1, "{screen}");
+    h.apply(event(
+        "session.reasoning.ended",
+        7,
+        json!({ "sessionID": "ses_s", "assistantMessageID": "msg_2", "ordinal": 0,
+                "text": "Final [REDACTED]source survives." }),
+    ));
+    let screen = h.wait_for("Final source survives.");
+    assert!(!screen.contains("second marker."), "{screen}");
+    assert!(!screen.contains("[REDACTED]"), "{screen}");
 }
 
 #[test]

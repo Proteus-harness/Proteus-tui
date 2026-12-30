@@ -23,11 +23,23 @@ pub const SCHEMA_URL: &str = "https://opencode.ai/v2/cli.json";
 /// Decoding of one schema node from JSON. `None` means the value does not match.
 pub trait Decode: Sized {
     fn decode(value: &Value) -> Option<Self>;
+
+    /// Decode a value whose storage the caller no longer needs.
+    fn decode_owned(value: Value) -> Option<Self> {
+        Self::decode(&value)
+    }
 }
 
 impl Decode for String {
     fn decode(value: &Value) -> Option<Self> {
         value.as_str().map(str::to_string)
+    }
+
+    fn decode_owned(value: Value) -> Option<Self> {
+        match value {
+            Value::String(value) => Some(value),
+            _ => None,
+        }
     }
 }
 
@@ -41,11 +53,21 @@ impl<T: Decode> Decode for Vec<T> {
     fn decode(value: &Value) -> Option<Self> {
         value.as_array()?.iter().map(T::decode).collect()
     }
+
+    fn decode_owned(value: Value) -> Option<Self> {
+        let Value::Array(items) = value else { return None };
+        items.into_iter().map(T::decode_owned).collect()
+    }
 }
 
 impl<T: Decode> Decode for IndexMap<String, T> {
     fn decode(value: &Value) -> Option<Self> {
         value.as_object()?.iter().map(|(key, value)| Some((key.clone(), T::decode(value)?))).collect()
+    }
+
+    fn decode_owned(value: Value) -> Option<Self> {
+        let Value::Object(map) = value else { return None };
+        map.into_iter().map(|(key, value)| Some((key, T::decode_owned(value)?))).collect()
     }
 }
 
@@ -54,6 +76,13 @@ impl Decode for Map<String, Value> {
     fn decode(value: &Value) -> Option<Self> {
         value.as_object().cloned()
     }
+
+    fn decode_owned(value: Value) -> Option<Self> {
+        match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        }
+    }
 }
 
 /// An optional field: absent is `Some(None)`, present must decode.
@@ -61,6 +90,14 @@ pub(crate) fn field<T: Decode>(map: &Map<String, Value>, key: &str) -> Option<Op
     match map.get(key) {
         None => Some(None),
         Some(value) => T::decode(value).map(Some),
+    }
+}
+
+/// The same optional field, removed when its containing record is consumed.
+pub(crate) fn field_owned<T: Decode>(map: &mut Map<String, Value>, key: &str) -> Option<Option<T>> {
+    match map.shift_remove(key) {
+        None => Some(None),
+        Some(value) => T::decode_owned(value).map(Some),
     }
 }
 
@@ -117,6 +154,13 @@ macro_rules! section {
                 let map = value.as_object()?;
                 Some(Self {
                     $($field: $crate::cli_config::field(map, $crate::cli_config::section!(@key $field $($key)?))?,)+
+                })
+            }
+
+            fn decode_owned(value: serde_json::Value) -> Option<Self> {
+                let serde_json::Value::Object(mut map) = value else { return None };
+                Some(Self {
+                    $($field: $crate::cli_config::field_owned(&mut map, $crate::cli_config::section!(@key $field $($key)?))?,)+
                 })
             }
         }
@@ -337,6 +381,17 @@ impl Decode for Plugin {
         let map = value.as_object()?;
         Some(Self::Package { package: String::decode(map.get("package")?)?, options: field(map, "options")? })
     }
+
+    fn decode_owned(value: Value) -> Option<Self> {
+        match value {
+            Value::String(name) => Some(Self::Name(name)),
+            Value::Object(mut map) => Some(Self::Package {
+                package: String::decode_owned(map.shift_remove("package")?)?,
+                options: field_owned(&mut map, "options")?,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Valid overrides for known keybinds, in definition order.
@@ -424,9 +479,7 @@ fn binding_object(value: &Value) -> Option<Value> {
 /// `Option.getOrUndefined(decode(parseRecord(text)))`: JSONC text to `Info`, `None` when the text or
 /// the schema fails.
 pub fn decode_text(text: &str) -> Option<Info> {
-    let value = jsonc::parse(text)?;
-    value.as_object()?;
-    Info::decode(&value)
+    Info::decode_owned(jsonc::parse(text)?)
 }
 
 /// `merge(...values)`: normalizes legacy `tabs.enabled`, deep-merges plain objects left to right, and
@@ -440,7 +493,7 @@ fn merge_owned(values: impl IntoIterator<Item = Value>) -> Info {
         Value::Object(overlay) => merge_records(result, overlay),
         _ => result,
     });
-    Info::decode(&Value::Object(merged)).unwrap_or_default()
+    Info::decode_owned(Value::Object(merged)).unwrap_or_default()
 }
 
 // `normalizeLegacyTabs`: `tabs.mode ??= enabled ? "on" : "off"`, then drop `enabled`.
@@ -571,9 +624,11 @@ impl CliConfig {
             change(&mut next);
             let mut edits = Vec::new();
             changes(Some(&current), Some(&next), &mut Vec::new(), &mut edits);
+            drop(next);
             if edits.is_empty() {
-                return Ok(Info::decode(&current).unwrap_or_default());
+                return Ok(Info::decode_owned(current).unwrap_or_default());
             }
+            drop(current);
             let text = crate::read_text(&self.file)
                 .unwrap_or_else(|_| jsonc::stringify_pretty(&serde_json::json!({ "$schema": SCHEMA_URL })));
             let updated = edits.iter().try_fold(text, |text, (path, value)| {
@@ -750,6 +805,32 @@ impl Resolved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_decode_keeps_schema_order_validation_and_plugin_options() {
+        let wide = "雪x".repeat(64 * 1024);
+        let values = [
+            serde_json::json!({"plugins":["plain",{"package":"p","options":{"z":wide,"a":[true,null,3]}}],
+                "theme":{"mode":"dark","name":"n"},"experimental":{"z":false,"a":true},"unknown":42}),
+            serde_json::json!({"plugins":[{"package":"p","options":null}]}),
+            serde_json::json!({"plugins":[{"options":{}}]}),
+            serde_json::json!({"plugins":[false]}),
+            serde_json::json!({"theme":{"mode":"invalid"}}),
+            serde_json::json!({"scroll":{"speed":0}}),
+            serde_json::json!({"keybinds":{"leader":{"key":"ctrl+x","extra":{"data":"x"}}}}),
+            serde_json::json!({"tabs":{"enabled":true},"unknown":[1,2,3]}),
+            Value::Null,
+        ];
+        for value in values {
+            let expected = Info::decode(&value);
+            let actual = Info::decode_owned(value.clone());
+            assert_eq!(actual, expected);
+            assert_eq!(actual.as_ref().map(Info::to_value).map(|value| jsonc::stringify(&value)),
+                       expected.as_ref().map(Info::to_value).map(|value| jsonc::stringify(&value)));
+            assert_eq!(decode_text(&jsonc::stringify(&value)), expected);
+        }
+    }
+
 
     #[test]
     fn owned_layers_keep_nested_overrides_and_legacy_tabs() {

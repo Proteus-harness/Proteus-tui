@@ -737,7 +737,20 @@ impl Data {
     /// sends it; the durable `session.inbox.enqueued` echo upserts the same ID. A failure rolls
     /// back only rows this call admitted and the server has not acknowledged.
     pub fn prompt(&self, prompt: impl Into<Prompt>) -> Task<SessionInboxUser> {
-        let prompt = prompt.into();
+        self.prompt_with(prompt.into(), std::convert::identity)
+    }
+
+    /// Admit and send a prompt when only its success or failure is needed. Decode the same typed
+    /// response as `prompt`, but release its payload before completing the shared admission task.
+    pub fn prompt_discard(&self, prompt: impl Into<Prompt>) -> Task<()> {
+        self.prompt_with(prompt.into(), drop)
+    }
+
+    fn prompt_with<T: Clone + Send + Sync + 'static>(
+        &self,
+        prompt: Prompt,
+        project: impl FnOnce(SessionInboxUser) -> T + Send + 'static,
+    ) -> Task<T> {
         let mut request = prompt.input;
         let session = request.session_id.clone();
         let id = request.id.clone().flatten().unwrap_or_else(|| SessionMessageID(opencode_api::id::message()));
@@ -752,7 +765,7 @@ impl Data {
                 if let Some(prepare) = prepare {
                     prepare().await?;
                 }
-                client.session_prompt(&request).await.map_err(Error::new)
+                client.session_prompt_owned(request).await.map(project).map_err(Error::new)
             },
             move |token, result| Completion::Prompted { session, token, id, fresh, failed: result.is_err() },
             |_, _, _| {},

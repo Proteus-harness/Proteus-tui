@@ -24,7 +24,7 @@ pub(super) fn read(cx: &Context<'_>, props: &Props<'_>) -> Inline {
     Inline {
         spinner: props.status() == Status::Running && path.is_some(),
         text,
-        ..Inline::new(props, icon, if proteus { "Чтение файла…" } else { "Reading file…" }, path.is_some())
+        ..Inline::new_preview(props, icon, if proteus { "Чтение файла…" } else { "Reading file…" }, path.is_some())
     }
 }
 
@@ -76,7 +76,7 @@ fn search(cx: &Context<'_>, props: &Props<'_>, name: &str, pending: &str, matche
         let noun = if matches == 1.0 { "match" } else { "matches" };
         text.push_str(&format!("({} {noun})", number(matches)));
     }
-    Inline { text, ..Inline::new(props, "✱", pending, pattern.is_some_and(|pattern| !pattern.is_empty())) }
+    Inline { text, ..Inline::new_preview(props, "✱", pending, pattern.is_some_and(|pattern| !pattern.is_empty())) }
 }
 
 pub(super) fn grep(cx: &Context<'_>, props: &Props<'_>) -> Inline {
@@ -87,7 +87,7 @@ pub(super) fn grep(cx: &Context<'_>, props: &Props<'_>) -> Inline {
 fn proteus_web(props: &Props<'_>, field: &str) -> Inline {
     let name = &props.part.name;
     let icon = if props.error().is_some() { "✗" } else { "✓" };
-    Inline { text: format!("{name} {field}"), ..Inline::new(props, icon, name, !field.is_empty()) }
+    Inline { text: format!("{name} {field}"), ..Inline::new_preview(props, icon, name, !field.is_empty()) }
 }
 
 pub(super) fn webfetch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
@@ -95,7 +95,7 @@ pub(super) fn webfetch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
     if props.part.name == "web_fetch" {
         return proteus_web(props, url);
     }
-    Inline { text: format!("WebFetch {url}"), ..Inline::new(props, "%", "Fetching from the web…", !url.is_empty()) }
+    Inline { text: format!("WebFetch {url}"), ..Inline::new_preview(props, "%", "Fetching from the web…", !url.is_empty()) }
 }
 
 pub(super) fn websearch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
@@ -109,14 +109,14 @@ pub(super) fn websearch(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
         Some(provider) => format!("Web Search via {}", web_search_provider_name(provider)),
         None => "Web Search".to_owned(),
     };
-    Inline { text: format!("{label} \"{query}\""), ..Inline::new(props, "◈", "Searching web…", !query.is_empty()) }
+    Inline { text: format!("{label} \"{query}\""), ..Inline::new_preview(props, "◈", "Searching web…", !query.is_empty()) }
 }
 
 pub(super) fn skill(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
     let name = props.metadata.get("name").and_then(serde_json::Value::as_str).or(SkillInput(props.input).id().str());
     Inline {
         text: format!("Skill \"{}\"", name.unwrap_or_default()),
-        ..Inline::new(props, "→", "Loading skill…", name.is_some_and(|name| !name.is_empty()))
+        ..Inline::new_preview(props, "→", "Loading skill…", name.is_some_and(|name| !name.is_empty()))
     }
 }
 
