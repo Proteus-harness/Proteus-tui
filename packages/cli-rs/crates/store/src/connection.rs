@@ -1,6 +1,7 @@
 //! Sends a connection's event batches, with its status, to the store's owner.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -11,8 +12,9 @@ use opencode_api::transport::BoxFuture;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::core::Delta;
 use crate::driver::{Data, Mail, Remote};
-use crate::payload::{Payload, Wanted};
+use crate::payload::{Kind, Payload, Wanted};
 
 /// The most events [`run`] holds while the store's mailbox is full. Past that, or past [`HELD_BYTES`] of their JSON, it
 /// stops reading the connection, whose own queue then fills, and the connection drops the stream. The batches queued
@@ -80,6 +82,62 @@ struct Held {
     mail: VecDeque<Mail>,
     events: usize,
     bytes: usize,
+    // Only present for the current last batch, after the original search has fully
+    // decoded its trailing delta run. No unseen Hot payload is skipped.
+    tail_index: Option<TailIndex>,
+}
+
+/// Addresses of the latest possible merge target in one already-decoded suffix.
+/// A hash match is only a hint: the event's normal merge checks the actual identity.
+/// A collision with another address falls back to the original reverse search.
+#[derive(Default)]
+struct TailIndex {
+    latest: HashMap<u64, usize>,
+}
+
+impl TailIndex {
+    fn key(&self, delta: Delta<'_>) -> Option<u64> {
+        let hash = self.latest.hasher();
+        match delta {
+            Delta::Fragment { session, message, part, .. } => Some(hash.hash_one((0u8, session, message, part))),
+            Delta::ToolInput { session, message, tool, .. } => Some(hash.hash_one((1u8, session, message, tool))),
+            Delta::Compaction { .. } => None,
+        }
+    }
+
+    fn remember(&mut self, event: &V2Event, at: usize) {
+        if let Some(key) = Delta::of(event).and_then(|delta| self.key(delta)) {
+            self.latest.insert(key, at);
+        }
+    }
+
+    fn from_decoded(tail: &[Payload], searched: usize) -> Option<Self> {
+        let mut index = Self::default();
+        let start = tail.len().checked_sub(searched)?;
+        for (at, payload) in tail.iter().enumerate().skip(start) {
+            let Kind::Event(event) = &payload.0 else { return None };
+            if Delta::of(event).is_none() {
+                return None;
+            }
+            index.remember(event, at);
+        }
+        Some(index)
+    }
+}
+
+/// Avoid allocating an index for ordinary short runs. A failed linear search of
+/// at least this many deltas proves the whole trailing run already decoded.
+const INDEX_AFTER: usize = 64;
+
+fn merge_tail(tail: &mut [Payload], event: &V2Event, searched: &mut usize) -> Option<usize> {
+    for (at, payload) in tail.iter_mut().enumerate().rev() {
+        let Some(last) = payload.delta() else { break };
+        *searched += 1;
+        if last.merge(event) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 impl Held {
@@ -104,6 +162,7 @@ impl Held {
             }
             (Some(Mail::Online(last)), Mail::Online(online)) if *last == online => return,
             (_, mail) => {
+                self.tail_index = None;
                 self.events += mail.events();
                 self.bytes += mail.bytes();
                 self.mail.push_back(mail);
@@ -115,11 +174,35 @@ impl Held {
             self.bytes += bytes;
             // Text deltas match by ordinal, as the connection's own merge does: a message has one open text part.
             let merged = match payload.delta() {
-                Some(event) => (0..tail.len())
-                    .rev()
-                    .map_while(|at| tail[at].delta().map(|last| (at, last.merge(event))))
-                    .find_map(|(at, merged)| merged.then_some(at)),
-                None => None,
+                Some(event) => {
+                    let mut searched = 0;
+                    let merged = match self.tail_index.as_ref() {
+                        Some(index) => match Delta::of(event).and_then(|delta| index.key(delta)) {
+                            Some(key) => match index.latest.get(&key).copied() {
+                                Some(at) if tail[at].delta().is_some_and(|last| last.merge(event)) => Some(at),
+                                // A same-hash different address cannot rule out an earlier match.
+                                Some(_) => merge_tail(tail, event, &mut searched),
+                                None => None,
+                            },
+                            // A compaction delta will never merge.
+                            None => None,
+                        },
+                        None => merge_tail(tail, event, &mut searched),
+                    };
+                    if merged.is_none() {
+                        if self.tail_index.is_none() && searched >= INDEX_AFTER {
+                            self.tail_index = TailIndex::from_decoded(tail, searched);
+                        }
+                        if let Some(index) = &mut self.tail_index {
+                            index.remember(event, tail.len());
+                        }
+                    }
+                    merged
+                }
+                None => {
+                    self.tail_index = None;
+                    None
+                }
             };
             match merged {
                 Some(at) => tail[at].1 += bytes,
@@ -142,7 +225,12 @@ impl Held {
         while let Some(mail) = self.mail.pop_front() {
             let (events, bytes) = (mail.events(), mail.bytes());
             match remote.try_send(mail) {
-                Ok(()) => (self.events, self.bytes) = (self.events - events, self.bytes - bytes),
+                Ok(()) => {
+                    (self.events, self.bytes) = (self.events - events, self.bytes - bytes);
+                    if self.mail.is_empty() {
+                        self.tail_index = None;
+                    }
+                }
                 Err(Some(mail)) => {
                     self.mail.push_front(mail);
                     return true;
@@ -267,6 +355,59 @@ mod tests {
         assert_eq!(text(&held_batch[2]), (1, "Other part\nIts continuation\n".into()));
         assert_eq!(held_batch[2].1, c_bytes + next_bytes, "the hold merge must charge exactly once");
         assert_eq!(held.mail[0].bytes(), wire_bytes + next_bytes);
+    }
+
+    #[test]
+    fn long_held_runs_keep_nearest_merges_receipts_and_barriers() {
+        use serde_json::json;
+        let wanted = Wanted::default();
+        let tool = |id: usize, delta: &str| Payload::read(json!({
+            "id":"evt_tool","created":1,"type":"session.tool.input.delta",
+            "durable":{"aggregateID":"ses_one","seq":1,"version":1},
+            "data":{"sessionID":"ses_one","assistantMessageID":"msg_one",
+                "id":format!("call_{id}"),"delta":delta},
+        }).to_string(), &wanted).unwrap();
+        let marker = || Payload::read(json!({
+            "id":"evt_marker","created":1,"type":"tui.prompt.append",
+            "data":{"text":"separator"},
+        }).to_string(), &wanted).unwrap();
+        let initial: Vec<_> = (0..INDEX_AFTER).map(|i| tool(i,"x")).collect();
+        let original_first = initial[0].1;
+        let initial_bytes = initial.iter().map(|p| p.1).sum::<usize>();
+        let mut held = Held::default();
+        held.push(Mail::Batch(initial,Some(true)));
+        let miss = tool(INDEX_AFTER,"y");
+        let miss_bytes = miss.1;
+        held.push(Mail::Batch(vec![miss],Some(true)));
+        assert!(held.tail_index.is_some());
+        let next = tool(0,"a");
+        let next_bytes = next.1;
+        // Simulate a same-hash candidate with a different actual address.
+        let index = held.tail_index.as_mut().unwrap();
+        let mut probe = tool(0, "a");
+        let key = index.key(Delta::of(probe.event().unwrap()).unwrap()).unwrap();
+        index.latest.insert(key, INDEX_AFTER);
+        held.push(Mail::Batch(vec![next], Some(true)));
+        assert_eq!(held.events, INDEX_AFTER + 1);
+        assert_eq!(held.bytes, initial_bytes + miss_bytes + next_bytes);
+        let Some(Mail::Batch(tail,_)) = held.mail.back() else { panic!("missing held batch") };
+        let Kind::Event(V2Event::SessionToolInputDelta(first)) = &tail[0].0 else { panic!("first event is not decoded") };
+        assert_eq!(first.data.delta,"xa");
+        assert_eq!(tail[0].1,original_first + next_bytes);
+        let Kind::Event(V2Event::SessionToolInputDelta(last)) = &tail[INDEX_AFTER].0 else {panic!("last event is not decoded")};
+        assert_eq!(last.data.delta,"y");
+        let separator = marker();
+        let more = tool(0,"b");
+        let extra_bytes = separator.1 + more.1;
+        held.push(Mail::Batch(vec![separator,more], Some(true)));
+        assert!(held.tail_index.is_none());
+        assert_eq!(held.events, INDEX_AFTER + 3);
+        assert_eq!(held.bytes, initial_bytes + miss_bytes + next_bytes + extra_bytes);
+        let Some(Mail::Batch(tail,_)) = held.mail.back() else { panic!("missing held batch") };
+        let Kind::Event(V2Event::SessionToolInputDelta(last)) = &tail[INDEX_AFTER+2].0 else {panic!("last event is not decoded")};
+        assert_eq!(last.data.delta,"b");
+        held.push(Mail::Online(false));
+        assert!(held.tail_index.is_none());
     }
 
     /// A stall while a large result streams stops the reading past [`HELD_BYTES`], as past [`HELD`] events.

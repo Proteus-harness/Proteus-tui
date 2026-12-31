@@ -220,6 +220,69 @@ fn faded(text: &str, fg: Color, bg: Color, width: usize) -> Vec<Span<'static>> {
     ]
 }
 
+/// A content projection last shown by `show_tool`. A tool's text is not
+/// duplicated to make this certificate. Only large mounted results need it.
+struct ToolProjection {
+    revision: u64,
+    session: SessionID,
+    message: String,
+    tool: String,
+    width: usize,
+    failed: bool,
+    code_mode: bool,
+}
+
+impl ToolProjection {
+    fn same_source(
+        &self,
+        session: &SessionID,
+        message: &str,
+        tool: &str,
+        width: usize,
+        failed: bool,
+        code_mode: bool,
+    ) -> bool {
+        &self.session == session
+            && self.message == message
+            && self.tool == tool
+            && self.width == width
+            && self.failed == failed
+            && self.code_mode == code_mode
+    }
+
+    fn adjacent(&self, revision: Option<u64>) -> bool {
+        revision.is_some() && self.revision.checked_add(1) == revision
+    }
+}
+
+#[test]
+fn tool_projection_requires_exact_source_and_adjacent_revision() {
+    let session = SessionID("one".into());
+    let mut projected = ToolProjection {
+        revision: 11,
+        session: session.clone(),
+        message: "message".into(),
+        tool: "tool".into(),
+        width: 90,
+        failed: false,
+        code_mode: true,
+    };
+    assert!(projected.same_source(&session, "message", "tool", 90, false, true));
+    assert!(!projected.same_source(&SessionID("two".into()), "message", "tool", 90, false, true));
+    assert!(!projected.same_source(&session, "other", "tool", 90, false, true));
+    assert!(!projected.same_source(&session, "message", "other", 90, false, true));
+    assert!(!projected.same_source(&session, "message", "tool", 91, false, true));
+    assert!(!projected.same_source(&session, "message", "tool", 90, true, true));
+    assert!(!projected.same_source(&session, "message", "tool", 90, false, false));
+    for revision in [None, Some(10), Some(11), Some(13)] {
+        assert!(!projected.adjacent(revision));
+    }
+    assert!(projected.adjacent(Some(12)));
+    projected.revision = u64::MAX;
+    assert!(!projected.adjacent(None));
+    assert!(!projected.adjacent(Some(0)));
+}
+
 /// Bodies are built only for open rows. Dropping a body also drops its text
 /// and handlers. Disclosure state lives in the transcript across remounts.
 pub(crate) struct Panel {
@@ -228,6 +291,7 @@ pub(crate) struct Panel {
     toggles: Toggles,
     events: Events,
     blocks: RefCell<Vec<Rc<Block>>>,
+    tool_projection: Cell<Option<Box<ToolProjection>>>,
 }
 
 impl Panel {
@@ -238,6 +302,7 @@ impl Panel {
             toggles: cx.toggles.clone(),
             events: cx.events.clone(),
             blocks: RefCell::default(),
+            tool_projection: Cell::new(None),
         }
     }
 
@@ -257,6 +322,7 @@ impl Panel {
     }
 
     pub(crate) fn clear(&self) {
+        self.tool_projection.take();
         if !self.blocks.borrow().is_empty() {
             self.root.clear();
             self.blocks.borrow_mut().clear();
@@ -281,14 +347,34 @@ impl Panel {
         self.show_code(key, width, result.into(), error, failed, None);
     }
 
-    pub(super) fn show_tool(&self, width: usize, props: &Props<'_>, failed: bool, code: Option<&str>) {
+    pub(super) fn show_tool(&self, cx: &Context<'_>, props: &Props<'_>, failed: bool, code_mode: bool) {
         let key = &props.part.id;
+        let width = cx.content_width();
+        let mut previous = self.tool_projection.take();
+        // Only the certified text append of this same message can skip reading
+        // the tool's static result. A gap, refit, direct show, source change or
+        // new panel always follows the normal projection/cleaning route.
+        if let Some(projection) = previous.as_mut()
+            && cx.text_append_message.is_some()
+            && cx.lookup.key(props.message) == cx.text_append_message
+            && projection.same_source(cx.session, props.message, key, width, failed, code_mode)
+        {
+            let revision = cx.tui.data.flushed_revision();
+            if projection.adjacent(revision) {
+                projection.revision = revision.expect("checked adjacent source revision");
+                self.tool_projection.set(previous);
+                return;
+            }
+        }
+        let code = code_mode.then(|| props.input.get("code").str()).flatten();
         let reused = self
             .blocks
             .borrow()
             .first()
             .filter(|block| {
-                block.key == *key && matches!(block.part, "result" | "Вывод") && props.joined_output_is(block.text.as_str())
+                block.key == *key
+                    && matches!(block.part, "result" | "Вывод")
+                    && props.joined_output_is(block.text.as_str())
             })
             .cloned();
         // If the exact raw bytes already match the block, they can go through the same cleaning and section
@@ -297,6 +383,25 @@ impl Panel {
             .as_ref()
             .map_or_else(|| props.output().unwrap_or_default(), |block| Cow::Borrowed(block.text.as_str()));
         self.show_code(key, width, raw, props.error(), failed, code);
+        if self.blocks.borrow().iter().any(|block| block.text.len() >= 64 * 1024)
+            && let Some(revision) = cx.tui.data.flushed_revision()
+        {
+            let mut projection = previous
+                .filter(|old| old.same_source(cx.session, props.message, key, width, failed, code_mode))
+                .unwrap_or_else(|| {
+                    Box::new(ToolProjection {
+                        revision,
+                        session: cx.session.clone(),
+                        message: props.message.to_owned(),
+                        tool: key.clone(),
+                        width,
+                        failed,
+                        code_mode,
+                    })
+                });
+            projection.revision = revision;
+            self.tool_projection.set(Some(projection));
+        }
     }
 
     pub(super) fn show_code(
@@ -321,6 +426,7 @@ impl Panel {
         code: Option<&str>,
         shared: Option<&Rc<String>>,
     ) {
+        self.tool_projection.take();
         let Some(tui) = self.tui.upgrade() else { return };
         let result = strip_ansi(result);
         let error = strip_ansi(error.unwrap_or_default());

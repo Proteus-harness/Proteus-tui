@@ -440,6 +440,11 @@ impl Local {
         self.catalog(|data| f(data.and_then(|data| data.provider.as_deref()).unwrap_or_default()))
     }
 
+    /// Keeps the immutable provider owner for a catalog-specific consumer.
+    pub(crate) fn provider_snapshot(&self) -> Option<Arc<[ProviderInfo]>> {
+        self.catalog(|data| data?.provider.clone())
+    }
+
     pub fn provider(&self, id: &str) -> Option<ProviderInfo> {
         self.providers(|providers| providers.iter().find(|item| item.id.0 == id).cloned())
     }
@@ -456,7 +461,26 @@ impl Local {
     /// `useUsageLimits().info`, from the store: `None` until loaded, `Some(None)` when the location is not signed in
     /// to OpenCode Console.
     pub fn usage(&self) -> Option<Option<UsageLimitsInfo>> {
-        self.catalog(|data| data?.usage_limits.clone())
+        self.with_usage(|state| state.map(|info| info.cloned()))
+    }
+
+    /// Borrows the same three-state usage snapshot for a local projection.
+    pub(crate) fn with_usage<R>(&self, read: impl FnOnce(Option<Option<&UsageLimitsInfo>>) -> R) -> R {
+        self.with_usage_catalog(|state, _, _| read(state))
+    }
+
+    /// Limits and the corresponding model/provider catalog, seen in one store read.
+    pub(crate) fn with_usage_catalog<R>(
+        &self,
+        read: impl FnOnce(Option<Option<&UsageLimitsInfo>>, &[ProviderInfo], &[ModelInfo]) -> R,
+    ) -> R {
+        self.catalog(|data| {
+            read(
+                data.and_then(|data| data.usage_limits.as_ref()).map(|info| info.as_ref()),
+                data.and_then(|data| data.provider.as_deref()).unwrap_or_default(),
+                data.and_then(|data| data.model.as_deref()).unwrap_or_default(),
+            )
+        })
     }
 
     /// `limitLabel` of the selected model for the prompt's metadata row: `$x left` while it runs low, in the error

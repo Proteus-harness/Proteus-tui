@@ -25,8 +25,31 @@ const CHECKS: usize = 4;
 /// The media of a message, by its id: `None` for a loaded message, whose media the store has.
 type Group = (String, Option<Vec<MediaItem>>);
 
+/// An exact identity for a gallery projected from a current scan. The token
+/// owns no gallery data and changes whenever the scan can affect its items.
+pub(super) struct ProjectionStamp {
+    scan: Rc<()>,
+    revision: u64,
+    found: usize,
+    memo: u64,
+}
+
+impl ProjectionStamp {
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.scan, &other.scan)
+            && self.revision == other.revision
+            && self.found == other.found
+            && self.memo == other.memo
+    }
+
+    pub(super) fn memo(&self) -> u64 {
+        self.memo
+    }
+}
+
 pub(crate) struct Scan {
     session: SessionID,
+    projection: Rc<()>,
     /// The message of the revert staged when it started.
     boundary: Option<String>,
     /// The transcript window it started in, which a committed revert ends.
@@ -100,6 +123,7 @@ impl Scan {
         let revert = Revert { boundary: boundary.clone(), held: Vec::new() };
         let mut scan = Self {
             session: session.clone(),
+            projection: Rc::new(()),
             boundary,
             incarnation: state.incarnation(session),
             groups: Vec::new(),
@@ -147,6 +171,25 @@ impl Scan {
         };
         self.groups.iter().chain(&self.revert.held).all(|(id, items)| items.is_some() || kept(id))
             && (!history::reaches_tail(state, &self.session) || self.head.as_ref().is_none_or(shown))
+    }
+
+    /// Conservatively invalidate even when new held groups do not yet show,
+    /// or EOF merely clears the boundary. A continuing media-free page with
+    /// an already known head and the same boundary cannot alter arrange().
+    fn projection_changes(&self, page: &Page) -> bool {
+        !page.groups.is_empty()
+            || !page.revert.held.is_empty()
+            || self.revert.boundary != page.revert.boundary
+            || (self.head.is_none() && page.head.is_some())
+            || page.next.is_none()
+    }
+
+    fn stamp(&self, revision: Option<u64>, found: usize, memo: Option<u64>) -> Option<ProjectionStamp> {
+        let revision = revision.filter(|revision| *revision != u64::MAX)?;
+        if found == usize::MAX {
+            return None;
+        }
+        Some(ProjectionStamp { scan: self.projection.clone(), revision, found, memo: memo.filter(|epoch| *epoch != u64::MAX)? })
     }
 
     /// Its gallery, with the store's media for the loaded messages and the prompts waiting in the inbox.
@@ -247,7 +290,7 @@ pub(crate) fn has_media(tui: &Tui, session: &SessionID) -> bool {
             return true;
         }
 
-        !window(tui, state, session, 1).is_empty()
+        window_has_media(tui, state, session)
             || !unchecked(tui, state, session).is_empty()
             || match scans.iter().find(|scan| scan.session == *session && scan.current(state)) {
                 Some(scan) => scan.next.is_some() || scan.groups.iter().any(|(_, items)| items.is_some()),
@@ -379,6 +422,84 @@ struct Page {
     found: HashSet<String>,
 }
 
+/// A compact page row while its referenced videos are checked. The original message can
+/// contain arbitrary inline file data and reply text, neither is needed after projection.
+struct ArchivedRow {
+    id: String,
+    items: Vec<MediaItem>,
+    videos: Vec<VideoMention>,
+}
+
+struct VideoMention {
+    part: usize,
+    index: usize,
+    file: String,
+    mime: &'static str,
+}
+
+fn archive_rows(
+    messages: Vec<SessionMessageInfo>,
+    session: &str,
+    place: &Place,
+    boundary: Option<&str>,
+) -> (Vec<ArchivedRow>, Option<String>, HashSet<String>) {
+    let mut named = HashSet::new();
+    let head = messages.first().map(|message| message.id().to_owned());
+    let location = place.location.as_ref();
+    // Keep parsing the text parts and compacting media bytes as separate
+    // contiguous passes, while each text part is still inspected just once.
+    // Most messages name no videos, so the candidate staging is sparse.
+    let mut mentions = Vec::new();
+    if let Some(location) = location {
+        for (position, message) in messages.iter().enumerate() {
+            if let SessionMessageInfo::Assistant(reply) = message {
+                let mut videos = Vec::new();
+                model::visit_reply_videos(reply, location, place.home.as_deref(), |part, index, file, mime| {
+                    if !place.known.contains(file) && !named.contains(file) {
+                        named.insert(file.to_owned());
+                    }
+                    videos.push(VideoMention { part, index, file: file.to_owned(), mime });
+                });
+                if !videos.is_empty() {
+                    mentions.push((position, videos));
+                }
+            }
+        }
+    }
+    let mut mentions = mentions.into_iter().peekable();
+    let rows = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(position, message)| {
+            let items = model::archived_message_media(message, location, place.local, session);
+            let videos = mentions.next_if(|(at, _)| *at == position).map_or_else(Vec::new, |(_, videos)| videos);
+            // A media-free row has no effect on Revert::feed unless it is
+            // the boundary. Keep that marker even when none of its files exist.
+            if items.is_empty() && videos.is_empty() && boundary != Some(message.id()) {
+                return None;
+            }
+            Some(ArchivedRow { id: message.id().to_owned(), items, videos })
+        })
+        .collect();
+    drop(messages);
+    (rows, head, named)
+}
+
+fn archive_groups(rows: Vec<ArchivedRow>, place: &Place, found: &HashSet<String>, revert: &mut Revert) -> Vec<Group> {
+    let mut groups = Vec::new();
+    for ArchivedRow { id, mut items, videos } in rows {
+        if let Some(location) = place.location.as_ref() {
+            items.extend(videos.into_iter().filter_map(|video| {
+                (place.known.contains(&video.file) || found.contains(&video.file))
+                    .then(|| model::reply_video_item(&id, location, video.part, video.index, &video.file, video.mime))
+            }));
+        }
+        // A row with no media must still be fed: it may be the revert's boundary.
+        revert.feed(&id, Some(items), &mut groups);
+    }
+    groups
+}
+
 /// Reads the page at `cursor` into groups that keep no inline bytes.
 async fn read(
     client: Client,
@@ -389,40 +510,18 @@ async fn read(
 ) -> Result<Page, Error> {
     let mut revert = Revert { boundary, held: Vec::new() };
     let (messages, next) = history::page(&client, &session, cursor, None).await?;
-    let (location, home) = (place.location.as_ref(), place.home.as_deref());
-    // The videos replies name are checked first, so that a group holds those that exist.
-    let found: HashSet<_> = match location {
-        Some(location) => {
-            let named = std::sync::Mutex::new(HashSet::new());
-            let ask = |file: &str, _: &LocationRef| {
-                if !place.known.contains(file) {
-                    named.lock().unwrap_or_else(|poison| poison.into_inner()).insert(file.to_owned());
-                }
-                false
-            };
-            for reply in messages.iter().filter_map(|message| match message {
-                SessionMessageInfo::Assistant(reply) => Some(reply),
-                _ => None,
-            }) {
-                model::reply_media(reply, location, &model::Mentioned { home, exists: &ask });
-            }
-            let named = named.into_inner().unwrap_or_else(|poison| poison.into_inner());
-            let answers = check(&client, named, location, place.local).await;
-            answers.into_iter().filter_map(|(file, found)| found.then_some(file)).collect()
-        }
+    let (rows, head, named) = archive_rows(messages, &session.0, &place, revert.boundary.as_deref());
+    // The decoded page no longer lives across the file checks, even if it
+    // arrived with embedded data URIs instead of media refs.
+    let found = match place.location.as_ref() {
+        Some(location) => check(&client, named, location, place.local)
+            .await
+            .into_iter()
+            .filter_map(|(file, found)| found.then_some(file))
+            .collect(),
         None => HashSet::new(),
     };
-    let exists = |file: &str, _: &LocationRef| place.known.contains(file) || found.contains(file);
-    let mentioned = model::Mentioned { home, exists: &exists };
-    let mut groups = Vec::new();
-    for message in &messages {
-        let mut items = model::archived_message_media(message, location, place.local, &session.0);
-        if let (SessionMessageInfo::Assistant(reply), Some(location)) = (message, location) {
-            items.extend(model::reply_media(reply, location, &mentioned));
-        }
-        revert.feed(message.id(), Some(items), &mut groups);
-    }
-    let head = messages.first().map(|message| message.id().to_owned());
+    let groups = archive_groups(rows, &place, &found, &mut revert);
     Ok(Page { groups, head, revert, next, found })
 }
 
@@ -541,6 +640,9 @@ fn merge(tui: &Rc<Tui>, session: &SessionID, result: Result<Page, Error>) {
             return show(tui, session);
         }
     };
+    if scan.projection_changes(&page) {
+        scan.projection = Rc::new(());
+    }
     scan.groups.extend(page.groups);
     scan.head = scan.head.take().or(page.head);
     // One page at a time; replacing or pausing a scan aborts its task and removes this completion.
@@ -576,7 +678,26 @@ fn merge(tui: &Rc<Tui>, session: &SessionID, result: Result<Page, Error>) {
 fn show(tui: &Rc<Tui>, session: &SessionID) {
     let viewer = tui.media.viewer.borrow().clone();
     if let Some(viewer) = viewer.filter(|viewer| viewer.follows(session)) {
-        return viewer.update_items(tui, gallery(tui, session), reading(tui, session));
+        let (revision, found, memo) = (tui.data.flushed_revision(), checks::found_count(tui), model::key_epoch());
+        let (items, stamp) = tui.data.read(|state| {
+            let scans = tui.media.scans.borrow();
+            match scans.iter().find(|scan| scan.session == *session && scan.current(state)) {
+                Some(scan) => {
+                    let stamp = scan.stamp(revision, found, memo);
+                    let items = if stamp.as_ref().is_some_and(|stamp| viewer.gallery_matches(stamp)) {
+                        None
+                    } else {
+                        Some(scan.items(tui, state))
+                    };
+                    (items, stamp)
+                }
+                None => (Some(window(tui, state, session, usize::MAX)), None),
+            }
+        });
+        return match items {
+            Some(items) => viewer.update_items(tui, items, reading(tui, session), stamp),
+            None => viewer.update_progress(tui, reading(tui, session)),
+        };
     }
     let mut scans = tui.media.scans.borrow_mut();
     let Some(scan) = scans.iter_mut().find(|scan| scan.session == *session && scan.open.is_some()) else { return };
@@ -606,6 +727,49 @@ fn show(tui: &Rc<Tui>, session: &SessionID) {
     }
     let index = index.unwrap_or(items.len() - 1);
     open_viewer(tui, session, items, index);
+}
+
+/// The keymap needs only existence. A staged boundary can hide a large
+/// prefix of newest rows; locate it before projecting any of their media.
+fn window_has_media(tui: &Tui, state: &State, session: &SessionID) -> bool {
+    let boundary = boundary(state, session);
+    let hidden: HashSet<_> = hidden_ids(state.pending(session), boundary.is_some()).collect();
+    let (location, local) = (location(state, session), tui.startup.args.local);
+    let messages = state.messages(session).iter().rev().filter(|message| !hidden.contains(message.id()));
+    let complete = !state.has_more_messages(session) && !state.has_newer_messages(session);
+    window_any(messages, boundary, complete, |message| message.id(), |message| {
+        if model::message_has_media(message, location.as_ref(), local) {
+            return true;
+        }
+        if let (SessionMessageInfo::Assistant(reply), Some(location)) = (message, location.as_ref()) {
+            // This is the same read-only check used by the gallery. Full video
+            // projection remains necessary when a tool did not establish existence.
+            let found = |file: &str, _: &LocationRef| checks::found(tui, file);
+            let mentioned = super::mentioned(tui, &found);
+            return !model::reply_media(reply, location, &mentioned).is_empty();
+        }
+        false
+    })
+}
+
+/// The boolean equivalent of feeding Revert newest first and keeping one
+/// nonempty group. An absent boundary reveals held groups only at full EOF.
+fn window_any<T>(
+    messages: impl Iterator<Item = T> + Clone,
+    boundary: Option<&str>,
+    complete: bool,
+    id: impl Fn(&T) -> &str,
+    has_media: impl FnMut(T) -> bool,
+) -> bool {
+    let start = match boundary {
+        Some(boundary) => match messages.clone().position(|message| id(&message) == boundary) {
+            Some(at) => at + 1,
+            None if complete => 0,
+            None => return false,
+        },
+        None => 0,
+    };
+    messages.skip(start).any(has_media)
 }
 
 /// The media of the loaded messages of `session`, as far as `limit` messages with some from the newest.
@@ -666,6 +830,60 @@ mod tests {
     use super::super::model::{MediaItem, MediaKind, viewer_media};
 
     #[test]
+    fn media_page_projection_certificate_changes_only_on_possible_item_changes() {
+        use super::*;
+
+        let mut scan = Scan {
+            session: SessionID("ses".into()),
+            projection: Rc::new(()),
+            boundary: None,
+            incarnation: 1,
+            groups: Vec::new(),
+            head: Some("newest".into()),
+            revert: Revert::default(),
+            next: Some(Some(("cursor".into(), false))),
+            seen: HashSet::new(),
+            task: None,
+            check: None,
+            open: None,
+        };
+        let page = || Page {
+            groups: Vec::new(),
+            head: Some("older".into()),
+            revert: Revert::default(),
+            next: Some(("next".into(), false)),
+            found: HashSet::new(),
+        };
+        assert!(!scan.projection_changes(&page()));
+        let stamp = scan.stamp(Some(3), 2, Some(1)).unwrap();
+        assert!(stamp.matches(&scan.stamp(Some(3), 2, Some(1)).unwrap()));
+        assert!(!stamp.matches(&scan.stamp(Some(4), 2, Some(1)).unwrap()));
+        assert!(!stamp.matches(&scan.stamp(Some(3), 3, Some(1)).unwrap()));
+        assert!(!stamp.matches(&scan.stamp(Some(3), 2, Some(2)).unwrap()));
+        assert!(scan.stamp(Some(3), 2, None).is_none());
+        assert!(scan.stamp(Some(3), 2, Some(u64::MAX)).is_none());
+        assert!(scan.stamp(None, 2, Some(1)).is_none());
+        assert!(scan.stamp(Some(u64::MAX), 2, Some(1)).is_none());
+        assert!(scan.stamp(Some(3), usize::MAX, Some(1)).is_none());
+        let mut changed = page();
+        changed.groups.push(("older".into(), Some(vec![image("a")])));
+        assert!(scan.projection_changes(&changed));
+        let mut held = page();
+        held.revert.held.push(("older".into(), Some(vec![image("b")])));
+        assert!(scan.projection_changes(&held));
+        let mut boundary = page();
+        boundary.revert.boundary = Some("later".into());
+        assert!(scan.projection_changes(&boundary));
+        let mut eof = page();
+        eof.next = None;
+        assert!(scan.projection_changes(&eof));
+        scan.head = None;
+        assert!(scan.projection_changes(&page()));
+        scan.projection = Rc::new(());
+        assert!(!stamp.matches(&scan.stamp(Some(3), 2, Some(1)).unwrap()));
+    }
+
+    #[test]
     fn gallery_hides_only_queued_users_unless_a_revert_is_staged() {
         use opencode_api::generated::SessionInboxInfo;
         use serde_json::json;
@@ -684,6 +902,34 @@ mod tests {
         let pending = [user("queued", "queue"), user("steered", "steer"), synthetic];
         assert_eq!(super::hidden_ids(&pending, false).collect::<Vec<_>>(), ["queued"]);
         assert_eq!(super::hidden_ids(&pending, true).collect::<Vec<_>>(), ["queued", "steered", "synthetic"]);
+    }
+
+    #[test]
+    fn existence_matches_the_window_revert_and_hidden_rows() {
+        // Newest first; duplicate IDs are intentional. A hidden boundary is
+        // not part of the visible window and must follow the absent rule.
+        let ids = ["new", "dup", "boundary", "dup", "old"];
+        for media in 0..(1 << ids.len()) {
+            for hidden in 0..(1 << ids.len()) {
+                let rows: Vec<_> = ids.iter().enumerate()
+                    .filter(|(index, _)| hidden & (1 << index) == 0)
+                    .map(|(index, id)| (*id, media & (1 << index) != 0))
+                    .collect();
+                for boundary in [None, Some("new"), Some("dup"), Some("boundary"), Some("old"), Some("missing")] {
+                    for complete in [false, true] {
+                        let mut revert = super::Revert { boundary: boundary.map(str::to_owned), held: Vec::new() };
+                        let mut kept = Vec::new();
+                        for (id, has_media) in &rows {
+                            revert.feed(id, Some(if *has_media { vec![image(id)] } else { Vec::new() }), &mut kept);
+                            if kept.len() == 1 { break; }
+                        }
+                        if complete { revert.end(&mut kept); }
+                        let actual = super::window_any(rows.iter(), boundary, complete, |row| row.0, |row| row.1);
+                        assert_eq!(actual, !kept.is_empty(), "{rows:?} {boundary:?} {complete}");
+                    }
+                }
+            }
+        }
     }
 
     fn image(id: &str) -> MediaItem {
@@ -710,6 +956,67 @@ mod tests {
         let loaded = live.iter().map(|(id, _)| *id).collect();
         let items = super::arrange(&groups, Some("msg_3"), None, vec![vec![image("row")]], live, &loaded);
         assert_eq!(items.into_iter().map(|item| item.id).collect::<Vec<_>>(), ["msg_1", "msg_3", "msg_4", "row"]);
+    }
+
+    #[test]
+    fn archived_projection_keeps_first_video_mentions_and_empty_revert_boundary() {
+        use opencode_api::generated::{
+            LocationRef, SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageAssistantText,
+            SessionMessageInfo, SessionMessageUser,
+        };
+        use std::collections::HashSet;
+        let make = |id: &str, texts: &[&str], complete: bool| {
+            let mut assistant = SessionMessageAssistant {
+                id: id.into(),
+                content: texts
+                    .iter()
+                    .map(|text| {
+                        SessionMessageAssistantContentItem::Text(SessionMessageAssistantText {
+                            text: (*text).to_owned(),
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assistant.time.completed = complete.then_some(2.0);
+            SessionMessageInfo::Assistant(assistant)
+        };
+        let messages = vec![
+            make("new", &["/work/a.mp4 /work/b.mov", "/work/a.mp4 /work/c.m4v"], true),
+            SessionMessageInfo::User(SessionMessageUser { id: "boundary".into(), ..Default::default() }),
+            make("older", &["/work/b.mov /work/c.m4v"], true),
+            make("unfinished", &["/work/ignored.mp4"], false),
+        ];
+        for boundary in [None, Some("boundary"), Some("missing"), Some("new")] {
+            let place = super::Place {
+                location: Some(LocationRef { directory: "/work".into(), workspace_id: None }),
+                local: true,
+                home: None,
+                known: HashSet::from(["/work/a.mp4".to_owned()]),
+            };
+            let found = HashSet::from(["/work/b.mov".to_owned()]);
+            let location = place.location.as_ref().unwrap();
+            let exists = |file: &str, _: &LocationRef| place.known.contains(file) || found.contains(file);
+            let mentioned = super::model::Mentioned { home: None, exists: &exists };
+            let mut previous = super::Revert { boundary: boundary.map(str::to_owned), held: Vec::new() };
+            let mut expected = Vec::new();
+            for message in &messages {
+                let mut items = super::model::archived_message_media(message, Some(location), true, "ses_archive");
+                if let SessionMessageInfo::Assistant(reply) = message {
+                    items.extend(super::model::reply_media(reply, location, &mentioned));
+                }
+                previous.feed(message.id(), Some(items), &mut expected);
+            }
+            let (rows, head, named) = super::archive_rows(messages.clone(), "ses_archive", &place, boundary);
+            assert_eq!(head.as_deref(), Some("new"));
+            assert_eq!(named, HashSet::from(["/work/b.mov".to_owned(), "/work/c.m4v".to_owned()]));
+            let mut projected = super::Revert { boundary: boundary.map(str::to_owned), held: Vec::new() };
+            let groups = super::archive_groups(rows, &place, &found, &mut projected);
+            assert_eq!(groups, expected);
+            assert_eq!(projected.boundary, previous.boundary);
+            assert_eq!(projected.held, previous.held);
+        }
     }
 
     /// An inline image and the compact item of its bytes on an unloaded page are one file.

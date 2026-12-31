@@ -210,8 +210,7 @@ impl Generic {
         });
         self.inline.set(inline);
         if open {
-            let code = code_mode.then(|| ToolInput::of(&props.part.state).get("code").str()).flatten();
-            self.panel.show_tool(width, props, props.error().is_some(), code);
+            self.panel.show_tool(cx, props, props.error().is_some(), code_mode);
         } else {
             self.panel.clear();
         }

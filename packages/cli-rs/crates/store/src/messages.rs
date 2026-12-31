@@ -236,6 +236,77 @@ pub struct Transcript {
     index: HashMap<String, MessageKey>,
     /// Parts whose start we saw while their assistant was loaded.
     streaming: HashSet<(MessageKey, StreamPart)>,
+    /// An index for one wide live assistant, never for historical rows.
+    parts: Option<Box<PartIndex>>,
+}
+
+const INDEX_PARTS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct PartIndex {
+    message: MessageKey,
+    covered: usize,
+    text: usize,
+    reasoning: usize,
+    tools: HashMap<String, usize>,
+}
+
+impl PartIndex {
+    fn new(message: MessageKey) -> Self {
+        Self { message, covered: 0, text: 0, reasoning: 0, tools: HashMap::new() }
+    }
+
+    /// Live edits change a part in place or append a part; message replacement clears the index.
+    #[inline]
+    fn current<'a>(
+        cached: &'a mut Option<Box<Self>>,
+        message: MessageKey,
+        assistant: &SessionMessageAssistant,
+    ) -> Option<&'a Self> {
+        if assistant.content.len() < INDEX_PARTS || assistant.time.completed.is_some() {
+            return None;
+        }
+        Some(Self::wide(cached, message, &assistant.content))
+    }
+
+    #[inline(never)]
+    fn wide<'a>(
+        cached: &'a mut Option<Box<Self>>,
+        message: MessageKey,
+        parts: &[SessionMessageAssistantContentItem],
+    ) -> &'a Self {
+        if cached.as_ref().is_none_or(|index| index.message != message || index.covered > parts.len()) {
+            *cached = Some(Box::new(Self::new(message)));
+        }
+        let index = cached.as_mut().expect("wide live parts are indexed");
+        for (offset, part) in parts[index.covered..].iter().enumerate() {
+            let at = index.covered + offset;
+            match part {
+                SessionMessageAssistantContentItem::Text(_) => index.text += 1,
+                SessionMessageAssistantContentItem::Reasoning(_) => index.reasoning += 1,
+                SessionMessageAssistantContentItem::Tool(tool) => {
+                    index.tools.insert(tool.id.clone(), at);
+                }
+                _ => {}
+            }
+        }
+        index.covered = parts.len();
+        index
+    }
+
+    #[inline(never)]
+    fn find_wide_tool<'a>(
+        cached: &mut Option<Box<Self>>,
+        message: MessageKey,
+        parts: &'a mut [SessionMessageAssistantContentItem],
+        tool: &str,
+    ) -> Option<&'a mut SessionMessageAssistantTool> {
+        let at = *Self::wide(cached, message, parts).tools.get(tool)?;
+        match &mut parts[at] {
+            SessionMessageAssistantContentItem::Tool(part) => Some(part),
+            _ => unreachable!("only tool positions are indexed"),
+        }
+    }
 }
 
 impl Transcript {
@@ -286,16 +357,21 @@ impl Transcript {
 
     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut SessionMessageInfo> {
         let position = self.id_position(id)?;
+        if self.parts.as_ref().is_some_and(|index| index.message == self.keys[position]) {
+            self.parts = None;
+        }
         self.items.get_mut(position)
     }
 
     /// The items to change in place: their number and order stay.
     pub(crate) fn items_mut(&mut self) -> &mut [SessionMessageInfo] {
+        self.parts = None;
         &mut self.items
     }
 
     /// Replaces every item. One that was here by ID keeps its key, so its rows stay.
     pub(crate) fn replace(&mut self, items: Vec<SessionMessageInfo>) {
+        self.parts = None;
         // A uniquely indexed prefix that stays in order already has the right
         // keys and positions. Keep those positions occupied: a duplicate in
         // the incoming suffix must still get a new key.
@@ -386,6 +462,7 @@ impl Transcript {
 
     /// Keeps the requested IDs with their keys, and gives back the room of the rest.
     pub(crate) fn retain_ids(&mut self, retained: &HashSet<String>) {
+        self.parts = None;
         let mut keys = self.keys.iter();
         self.items.retain(|item| {
             let key = keys.next();
@@ -421,6 +498,9 @@ impl Transcript {
     pub(crate) fn upsert(&mut self, item: SessionMessageInfo) {
         match self.id_position(item.id()) {
             Some(position) => {
+                if self.parts.as_ref().is_some_and(|index| index.message == self.keys[position]) {
+                    self.parts = None;
+                }
                 self.streaming.retain(|(key, _)| *key != self.keys[position]);
                 self.items[position] = item;
             }
@@ -430,8 +510,38 @@ impl Transcript {
         }
     }
 
+    /// A text-only pending user can update an existing, exactly sized
+    /// transcript buffer without materializing another owned message.
+    #[inline(never)]
+    pub(crate) fn refresh_plain_inbox(&mut self, user: &SessionInboxUser) -> Option<MessageKey> {
+        let payload = &user.payload;
+        if payload.text.len() < 64 * 1024 || payload.files.is_some() || payload.agents.is_some()
+            || payload.skills.is_some() || payload.metadata.is_some()
+        {
+            return None;
+        }
+        let position = self.id_position(user.id.as_str())?;
+        let SessionMessageInfo::User(current) = &mut self.items[position] else { return None };
+        if current.id != user.id || current.id.0.capacity() != user.id.0.len()
+            || current.text.capacity() != payload.text.len() || current.files.is_some()
+            || current.agents.is_some() || current.skills.is_some() || current.metadata.is_some()
+        {
+            return None;
+        }
+        current.time.created = user.time.created;
+        current.text.clone_from(&payload.text);
+        let key = self.keys[position];
+        // The same invalidation as upsert, even when only text/time changed.
+        if self.parts.as_ref().is_some_and(|index| index.message == key) {
+            self.parts = None;
+        }
+        self.streaming.retain(|(stream, _)| *stream != key);
+        Some(key)
+    }
+
     /// Removes `id` and returns its former position, if present.
     pub(crate) fn remove(&mut self, id: &str) -> Option<usize> {
+        self.parts = None;
         let complete = self.index.len() == self.items.len();
         let key = self.index.remove(id)?;
         let position = self.position(key)?;
@@ -463,6 +573,7 @@ impl Transcript {
 
     /// Drops the first `count` items.
     fn drain_front(&mut self, count: usize) {
+        self.parts = None;
         for (item, key) in self.items.drain(..count).zip(self.keys.drain(..count)) {
             self.positions.set(key, u32::MAX);
             self.index.remove(item.id());
@@ -474,6 +585,7 @@ impl Transcript {
 
     /// Drops every item from `position` on.
     pub(crate) fn truncate(&mut self, position: usize) {
+        self.parts = None;
         for key in self.keys.drain(position..) {
             self.positions.set(key, u32::MAX);
         }
@@ -500,6 +612,7 @@ impl Transcript {
 
     /// The last assistant message that has not completed (`activeAssistant`).
     pub(crate) fn active_assistant(&mut self) -> Option<&mut SessionMessageAssistant> {
+        self.parts = None;
         self.items.iter_mut().rev().find_map(|item| match item {
             SessionMessageInfo::Assistant(assistant) if assistant.time.completed.is_none() => Some(assistant),
             _ => None,
@@ -1173,6 +1286,7 @@ impl State {
         record.cursor_asc &= kept_cursor;
         record.reattaching = false;
         let transcript = record.transcript.get_or_insert_default();
+        transcript.parts = None;
         // Like TS `reconcile`: the same IDs in the same order only update the changed messages.
         let same = paged
             && transcript.items.len() == prefix.len() + rest.len()
@@ -1250,26 +1364,32 @@ impl State {
     }
 
     /// Edits one loaded assistant message; drops the edit when it is not loaded (`editAssistant`).
+    /// The edit preserves part order, kind and tool IDs. Part starts use `edit_parts` to grow the content.
     pub(crate) fn edit_assistant(
         &mut self,
         session: &(impl AsRef<str> + ?Sized),
         message: &(impl AsRef<str> + ?Sized),
         f: impl FnOnce(&mut SessionMessageAssistant),
     ) {
-        self.edit_parts(session, message, |assistant, _, _| f(assistant));
+        self.edit_parts(session, message, |assistant, _, _, _| f(assistant));
     }
 
     fn edit_parts(
         &mut self,
         session: &(impl AsRef<str> + ?Sized),
         message: &(impl AsRef<str> + ?Sized),
-        f: impl FnOnce(&mut SessionMessageAssistant, MessageKey, &mut HashSet<(MessageKey, StreamPart)>),
+        f: impl FnOnce(
+            &mut SessionMessageAssistant,
+            MessageKey,
+            &mut HashSet<(MessageKey, StreamPart)>,
+            &mut Option<Box<PartIndex>>,
+        ),
     ) {
         let Some((key, position)) = self.edited(session.as_ref(), message.as_ref()) else { return };
         let Some(transcript) = &mut self.sessions[key].transcript else { return };
         let SessionMessageInfo::Assistant(assistant) = &mut transcript.items[position] else { return };
         let message = transcript.keys[position];
-        f(assistant, message, &mut transcript.streaming);
+        f(assistant, message, &mut transcript.streaming, &mut transcript.parts);
         self.touch_message(key, message);
     }
 
@@ -1290,7 +1410,7 @@ impl State {
         Some((key, position))
     }
 
-    /// Edits the latest tool part with `tool` (`editTool`).
+    /// Edits the latest tool part with `tool` (`editTool`), preserving its ID.
     fn edit_tool(
         &mut self,
         session: &(impl AsRef<str> + ?Sized),
@@ -1298,11 +1418,17 @@ impl State {
         tool: &str,
         f: impl FnOnce(&mut SessionMessageAssistantTool),
     ) {
-        self.edit_assistant(session, message, |assistant| {
-            let part = assistant.content.iter_mut().rev().find_map(|part| match part {
-                SessionMessageAssistantContentItem::Tool(part) if part.id == tool => Some(part),
-                _ => None,
-            });
+        self.edit_parts(session, message, |assistant, key, _, cached| {
+            let wide = assistant.content.len() >= INDEX_PARTS && assistant.time.completed.is_none();
+            let mut parts = assistant.content.iter_mut().rev();
+            let part = match parts.next() {
+                Some(SessionMessageAssistantContentItem::Tool(part)) if part.id == tool => Some(part),
+                _ if wide => PartIndex::find_wide_tool(cached, key, &mut assistant.content, tool),
+                _ => parts.find_map(|part| match part {
+                    SessionMessageAssistantContentItem::Tool(part) if part.id == tool => Some(part),
+                    _ => None,
+                }),
+            };
             if let Some(part) = part {
                 f(part);
             }
@@ -1364,7 +1490,10 @@ impl State {
 
     pub(crate) fn on_step_ended(&mut self, event: &SessionStepEnded) {
         let data = &event.data;
-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
+            if cached.as_ref().is_some_and(|index| index.message == key) {
+                *cached = None;
+            }
             assistant.time.completed = Some(event.created);
             assistant.finish = Some(data.finish.clone());
             assistant.cost = Some(data.cost);
@@ -1374,7 +1503,10 @@ impl State {
 
     pub(crate) fn on_step_failed(&mut self, event: &SessionStepFailed) {
         let data = &event.data;
-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
+            if cached.as_ref().is_some_and(|index| index.message == key) {
+                *cached = None;
+            }
             assistant.time.completed = Some(event.created);
             assistant.finish = Some(SessionMessageAssistantFinish::from(data.finish.as_deref().unwrap_or("error")));
             assistant.error = Some(data.error.clone());
@@ -1389,13 +1521,16 @@ impl State {
     /// A start the snapshot already holds (its `ordinal` counts the message's text parts) is skipped, so a replay
     /// over a fresh page does not show the part twice.
     pub(crate) fn on_text_started(&mut self, session: &SessionID, message: &SessionMessageID, ordinal: i64) {
-        self.edit_parts(session, message, |assistant, key, streaming| {
+        self.edit_parts(session, message, |assistant, key, streaming, cached| {
             streaming.insert((key, StreamPart::Text(ordinal)));
-            let held = assistant
-                .content
-                .iter()
-                .filter(|part| matches!(part, SessionMessageAssistantContentItem::Text(_)))
-                .count();
+            let held = match PartIndex::current(cached, key, assistant) {
+                Some(index) => index.text,
+                None => assistant
+                    .content
+                    .iter()
+                    .filter(|part| matches!(part, SessionMessageAssistantContentItem::Text(_)))
+                    .count(),
+            };
             if held as i64 > ordinal {
                 return;
             }
@@ -1407,7 +1542,7 @@ impl State {
     }
 
     pub(crate) fn on_text_ended(&mut self, data: &SessionTextEndedData) {
-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, _| {
             streaming.remove(&(key, StreamPart::Text(data.ordinal)));
             if let Some(part) = last_text(assistant) {
                 settle_text(&mut part.text, &data.text);
@@ -1417,13 +1552,16 @@ impl State {
 
     pub(crate) fn on_reasoning_started(&mut self, event: &SessionReasoningStarted) {
         let data = &event.data;
-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, cached| {
             streaming.insert((key, StreamPart::Reasoning(data.ordinal)));
-            let held = assistant
-                .content
-                .iter()
-                .filter(|part| matches!(part, SessionMessageAssistantContentItem::Reasoning(_)))
-                .count();
+            let held = match PartIndex::current(cached, key, assistant) {
+                Some(index) => index.reasoning,
+                None => assistant
+                    .content
+                    .iter()
+                    .filter(|part| matches!(part, SessionMessageAssistantContentItem::Reasoning(_)))
+                    .count(),
+            };
             if held as i64 > data.ordinal {
                 return;
             }
@@ -1438,7 +1576,7 @@ impl State {
 
     pub(crate) fn on_reasoning_ended(&mut self, event: &SessionReasoningEnded) {
         let data = &event.data;
-        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming| {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, streaming, _| {
             streaming.remove(&(key, StreamPart::Reasoning(data.ordinal)));
             let Some(reasoning) = last_reasoning(assistant) else { return };
             settle_text(&mut reasoning.text, &data.text);
@@ -1451,12 +1589,15 @@ impl State {
 
     pub(crate) fn on_tool_input_started(&mut self, event: &SessionToolInputStarted) {
         let data = &event.data;
-        self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
-            if assistant
-                .content
-                .iter()
-                .any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if tool.id == data.id))
-            {
+        self.edit_parts(&data.session_id, &data.assistant_message_id, |assistant, key, _, cached| {
+            let exists = match PartIndex::current(cached, key, assistant) {
+                Some(index) => index.tools.contains_key(&data.id),
+                None => assistant
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, SessionMessageAssistantContentItem::Tool(tool) if tool.id == data.id)),
+            };
+            if exists {
                 return;
             }
             assistant.content.push(SessionMessageAssistantContentItem::Tool(SessionMessageAssistantTool {
@@ -1691,10 +1832,13 @@ impl State {
     pub(crate) fn apply_delta_with(&mut self, delta: Delta<'_>, append: impl FnOnce(&mut String)) {
         self.event_seq = None;
         match delta {
+            Delta::Fragment { session, message, part: part @ StreamPart::Text(_), .. } => {
+                self.append_text(session, message, part, append);
+            }
             Delta::Fragment { session, message, part, .. } => {
-                self.edit_parts(session, message, |assistant, key, streaming| {
+                self.edit_parts(session, message, |assistant, key, streaming, _| {
                     let text = match part {
-                        StreamPart::Text(_) => last_text(assistant).map(|p| &mut p.text),
+                        StreamPart::Text(_) => unreachable!("text deltas have their own branch"),
                         StreamPart::Reasoning(_) => last_reasoning(assistant).map(|p| &mut p.text),
                     };
                     if let Some(text) = text
@@ -1710,6 +1854,41 @@ impl State {
                 }
             }),
             Delta::Compaction { session, .. } => self.on_compaction_delta(session, append),
+        }
+    }
+
+    /// The live wide assistant already keeps an exact count of text parts. A nonblank part stays
+    /// visible on an append, so the renderer need not verify the shape of the entire message.
+    fn append_text(&mut self, session: &str, message: &str, part: StreamPart, append: impl FnOnce(&mut String)) {
+        let Some((key, position)) = self.edited(session, message) else { return };
+        let Some(transcript) = &mut self.sessions[key].transcript else { return };
+        let SessionMessageInfo::Assistant(assistant) = &mut transcript.items[position] else { return };
+        let message = transcript.keys[position];
+        let ordinal = if transcript.parts.as_ref().is_some_and(|cached| cached.message == message) {
+            PartIndex::current(&mut transcript.parts, message, assistant)
+                .and_then(|index| index.text.checked_sub(1))
+        } else {
+            None
+        };
+        let mut address = None;
+        if let Some((index, SessionMessageAssistantContentItem::Text(text))) =
+            assistant.content.iter_mut().enumerate().rev().find(|(_, item)|
+                matches!(item, SessionMessageAssistantContentItem::Text(_)))
+            && (!text.text.is_empty() || transcript.streaming.contains(&(message, part)))
+        {
+            if let Some(ordinal) = ordinal
+                && assistant.retry.is_none()
+                && assistant.error.is_none()
+                && !text.text.trim_start().is_empty()
+            {
+                address = Some((index, ordinal));
+            }
+            append(&mut text.text);
+        }
+        if let Some((index, ordinal)) = address {
+            self.touch_text_append(key, message, index, ordinal);
+        } else {
+            self.touch_message(key, message);
         }
     }
 
@@ -2505,7 +2684,96 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_inbox_refresh_keeps_key_and_invalidates_earlier_part_state() {
+        let mut item: SessionInboxInfo = serde_json::from_value(serde_json::json!({
+            "id":"user", "sessionID":"ses", "type":"user", "delivery":"queue",
+            "time":{"created":1}, "payload":{"text":"x".repeat(65536)},
+        })).unwrap();
+        let mut transcript = Transcript::default();
+        transcript.append(crate::inbox::row(&item).unwrap());
+        let key = transcript.key("user").unwrap();
+        transcript.parts = Some(Box::new(PartIndex::new(key)));
+        transcript.streaming.insert((key, StreamPart::Text(0)));
+        let SessionInboxInfo::User(user) = &mut item else { panic!("user fixture") };
+        user.time.created = -0.0;
+        user.payload.text.pop();
+        user.payload.text.push('z');
+        assert_eq!(transcript.refresh_plain_inbox(user), Some(key));
+        assert!(transcript.parts.is_none());
+        assert!(!transcript.streaming.contains(&(key, StreamPart::Text(0))));
+        let Some(SessionMessageInfo::User(current)) = transcript.get("user") else { panic!("user row") };
+        assert_eq!(current.time.created.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(current.text, user.payload.text);
+        // Explicit empty optional fields are not equivalent to absent fields.
+        user.payload.metadata = Some(Default::default());
+        assert_eq!(transcript.refresh_plain_inbox(user), None);
+        assert!(matches!(transcript.get("user"), Some(SessionMessageInfo::User(row)) if row.metadata.is_none()));
+    }
+
     use super::*;
+
+    #[test]
+    fn wide_live_part_index_preserves_duplicates_and_replacement() {
+        use serde_json::{Value, json};
+        let (mut state, session) = (State::default(), SessionID::from("ses_parts"));
+        state.remember(SessionInfo { id: session.clone(), ..Default::default() });
+        let event = |kind: &str, seq: usize, extra: Value| {
+            let mut data = json!({"sessionID":"ses_parts","assistantMessageID":"msg_parts"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<V2Event>(json!({
+                "id":format!("evt_{seq}"),"created":seq,"type":kind,
+                "durable":{"aggregateID":"ses_parts","seq":seq,"version":1},"data":data
+            })).unwrap()
+        };
+        let mut seq = 1;
+        let mut apply = |state: &mut State, kind: &str, data: Value| {
+            state.apply(&event(kind, seq, data), &mut Vec::new());
+            seq += 1;
+        };
+        apply(&mut state, "session.step.started", json!({
+            "agent":"build","model":{"providerID":"p","id":"m"},"started":1
+        }));
+        for i in 0..INDEX_PARTS+16 {
+            apply(&mut state, "session.tool.input.started", json!({"id":format!("call_{i}"),"name":"read_file"}));
+            apply(&mut state, "session.tool.called", json!({"id":format!("call_{i}"),"input":{},"executed":true}));
+        }
+        apply(&mut state, "session.text.started", json!({"ordinal":0}));
+        apply(&mut state, "session.text.started", json!({"ordinal":0}));
+        apply(&mut state, "session.reasoning.started", json!({"ordinal":0}));
+        apply(&mut state, "session.reasoning.started", json!({"ordinal":0}));
+        let transcript = state.transcript(&session).unwrap();
+        let index = transcript.parts.as_ref().expect("wide live assistant indexed");
+        assert_eq!((index.text, index.reasoning), (1, 1));
+        let SessionMessageInfo::Assistant(assistant) = transcript.get("msg_parts").unwrap() else { panic!() };
+        assert_eq!(assistant.content.len(), INDEX_PARTS + 18);
+        // Snapshot duplicates keep the latest matching tool, even after a same-ID row replacement.
+        let mut replacement = assistant.clone();
+        let SessionMessageAssistantContentItem::Tool(mut duplicate) = replacement.content[0].clone() else { panic!() };
+        duplicate.executed = None;
+        replacement.content.insert(3, SessionMessageAssistantContentItem::Tool(duplicate));
+        state.transcript_mut(&session).upsert(SessionMessageInfo::Assistant(replacement));
+        assert!(state.transcript(&session).unwrap().parts.is_none());
+        apply(&mut state, "session.tool.input.started", json!({"id":"call_0","name":"ignored duplicate"}));
+        apply(&mut state, "session.tool.called", json!({"id":"call_0","input":{"chosen":true},"executed":true}));
+        let transcript = state.transcript(&session).unwrap();
+        let SessionMessageInfo::Assistant(assistant) = transcript.get("msg_parts").unwrap() else { panic!() };
+        assert_eq!(assistant.content.len(), INDEX_PARTS + 19);
+        let SessionMessageAssistantContentItem::Tool(first) = &assistant.content[0] else { panic!() };
+        let SessionMessageAssistantContentItem::Tool(last) = &assistant.content[3] else { panic!() };
+        let SessionMessageAssistantToolState::Running(first) = &first.state else { panic!() };
+        let SessionMessageAssistantToolState::Running(last) = &last.state else { panic!() };
+        assert!(!first.input.contains_key("chosen"));
+        assert_eq!(last.input.get("chosen"), Some(&Value::Bool(true)));
+        assert!(transcript.parts.is_some());
+        apply(&mut state, "session.step.ended", json!({
+            "finish":"stop","cost":0,"tokens":TokenUsageInfo::default()
+        }));
+        assert!(state.transcript(&session).unwrap().parts.is_none());
+        // Late edits to a completed assistant retain the old linear semantics, without indexing it again.
+        apply(&mut state, "session.tool.called", json!({"id":"call_0","input":{},"executed":true}));
+        assert!(state.transcript(&session).unwrap().parts.is_none());
+    }
 
     /// `End` ends a `Home` still in flight, and a revert that removes the page a window stops at returns it to the
     /// tail, from a head read.

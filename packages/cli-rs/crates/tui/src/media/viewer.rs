@@ -10,6 +10,7 @@ use opentui::style::{Span, Style};
 
 use super::files;
 use super::model::{MediaItem, MediaKind, is_playable_video, media_name, media_path, media_source};
+use super::scan::ProjectionStamp;
 use super::seek::{Control, Controls, Transport};
 use super::tile::{format_duration, on_click};
 use super::zoom::{self, Geometry, Layout};
@@ -79,6 +80,8 @@ pub struct Viewer {
     this: Weak<Viewer>,
     root: View,
     items: RefCell<Vec<MediaItem>>,
+    /// A successful selection from a current gallery scan, not the initial or fallback window.
+    projection: RefCell<Option<ProjectionStamp>>,
     index: Cell<usize>,
     /// Counts the loads of the stage: a load's result shows only while it is the last, as items may move under it.
     load_gen: Cell<u64>,
@@ -228,6 +231,7 @@ impl Viewer {
             this: this.clone(),
             root,
             items: RefCell::new(items),
+            projection: RefCell::default(),
             index: Cell::new(index),
             load_gen: Cell::new(0),
             session: RefCell::default(),
@@ -517,6 +521,7 @@ impl Viewer {
     /// Shows the gallery of `session` from now on, as a scan reads more of it.
     pub(crate) fn follow(&self, session: &SessionID, scanning: bool) {
         *self.session.borrow_mut() = Some(session.clone());
+        self.projection.borrow_mut().take();
         self.scanning.set(scanning);
         self.paint_count();
     }
@@ -527,12 +532,36 @@ impl Viewer {
 
     /// Shows `items`, the gallery as read so far, around the current item, which goes on playing or staying zoomed.
     /// Until the scan ends, a gallery without the current item waits.
-    pub(crate) fn update_items(&self, tui: &Tui, items: Vec<MediaItem>, scanning: bool) {
-        let (items, index) = super::model::selection(items, Some(&self.current()));
+    pub(super) fn update_items(
+        &self,
+        tui: &Tui,
+        items: Vec<MediaItem>,
+        scanning: bool,
+        stamp: Option<ProjectionStamp>,
+    ) {
+        let (items, index, stamp) = if let Some(stamp) = stamp {
+            let (items, index, stable) = super::model::selection_certified(items, Some(&self.current()), stamp.memo());
+            (items, index, stable.then_some(stamp))
+        } else {
+            let (items, index) = super::model::selection(items, Some(&self.current()));
+            (items, index, None)
+        };
         if let Some(index) = index {
             *self.items.borrow_mut() = items;
             self.index.set(index);
+            *self.projection.borrow_mut() = stamp;
+        } else {
+            // A missing current item leaves the previous gallery intact.
+            self.projection.borrow_mut().take();
         }
+        self.update_progress(tui, scanning);
+    }
+
+    pub(super) fn gallery_matches(&self, stamp: &ProjectionStamp) -> bool {
+        self.projection.borrow().as_ref().is_some_and(|known| known.matches(stamp))
+    }
+
+    pub(super) fn update_progress(&self, tui: &Tui, scanning: bool) {
         self.scanning.set(scanning);
         self.paint_count();
         self.build_filmstrip(tui);

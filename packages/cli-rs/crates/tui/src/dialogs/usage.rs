@@ -160,6 +160,29 @@ pub fn model_usage(info: &UsageLimitsInfo, model: &ModelInfo, provider: Option<&
     })
 }
 
+fn model_summary(
+    info: &UsageLimitsInfo,
+    model: &ModelInfo,
+    provider: Option<&ProviderInfo>,
+) -> Option<Summary> {
+    matching_limits(info, model, provider)
+        .map(|item| Summary::of(item.budget, item.spent))
+        .reduce(Summary::merge)
+}
+
+/// Sidebar uses a compact amount/color, not the owned list of covered models.
+pub(crate) fn sidebar_limit_label(
+    info: &UsageLimitsInfo,
+    model: &ModelInfo,
+    provider: Option<&ProviderInfo>,
+) -> Option<(String, bool)> {
+    let usage = model_summary(info, model, provider)?;
+    Some((
+        format_dollars(usage.left),
+        matches!(usage_level(usage.left, usage.reached, model), Level::Out | Level::Reached),
+    ))
+}
+
 /// The prompt uses just the tightest balance and whether any matching limit
 /// is reached. Borrow the budget's covered-model list instead of cloning it.
 pub(crate) fn prompt_limit_label(
@@ -167,9 +190,7 @@ pub(crate) fn prompt_limit_label(
     model: &ModelInfo,
     provider: Option<&ProviderInfo>,
 ) -> Option<(String, bool)> {
-    let usage = matching_limits(info, model, provider)
-        .map(|item| Summary::of(item.budget, item.spent))
-        .reduce(Summary::merge)?;
+    let usage = model_summary(info, model, provider)?;
     match usage_level(usage.left, usage.reached, model) {
         Level::Plenty => None,
         Level::Reached => Some(("Limit reached".to_owned(), true)),
@@ -261,9 +282,9 @@ fn limit_models(budget: &UsageLimitsBudget) -> String {
         (Some(vendors), None) => format!("All {vendors} models"),
         (None, Some(price)) => format!("Models over {price}"),
         (None, None) => {
-            let names: Vec<&str> = budget.models.iter().map(|model| model.name.as_str()).collect();
-            if names.len() > 3 {
-                return format!("{} +{} more", names[..3].join(", "), names.len() - 3);
+            let names: Vec<&str> = budget.models.iter().take(3).map(|model| model.name.as_str()).collect();
+            if budget.models.len() > 3 {
+                return format!("{} +{} more", names.join(", "), budget.models.len() - 3);
             }
             names.join(", ")
         }
@@ -281,8 +302,11 @@ fn list(items: &[String]) -> String {
 
 impl Local {
     pub fn model_usage(&self, model: &ModelInfo) -> Option<ModelUsage> {
-        let info = self.usage()??;
-        model_usage(&info, model, self.provider(&model.provider_id.0).as_ref())
+        self.with_usage_catalog(|state, providers, _| {
+            let info = state??;
+            let provider = providers.iter().find(|provider| provider.id == model.provider_id);
+            model_usage(info, model, provider)
+        })
     }
 }
 
@@ -309,24 +333,22 @@ fn key(model: &ModelInfo) -> String {
 
 fn rows(local: &Local) -> Vec<Row> {
     // The limits and providers are read once for the catalog, not copied for each model.
-    let Some(Some(info)) = local.usage() else { return Vec::new() };
-    let catalog = CatalogUsage::new(&info);
-    let mut rows: Vec<Row> = local.providers(|providers| {
+    let mut rows: Vec<Row> = local.with_usage_catalog(|state, providers, models| {
+        let Some(Some(info)) = state else { return Vec::new() };
+        let catalog = CatalogUsage::new(info);
         let mut by_id = HashMap::with_capacity(providers.len());
         for provider in providers {
             by_id.entry(provider.id.0.as_str()).or_insert(provider);
         }
-        local.models(|models| {
-            models
-                .iter()
-                .filter_map(|model| {
-                    let provider = by_id.get(model.provider_id.0.as_str()).copied();
-                    let usage = catalog.get(model, provider)?;
-                    let level = usage_level(usage.left, usage.reached, model);
-                    Some(Row { model: model.clone(), usage, level })
-                })
-                .collect()
-        })
+        models
+            .iter()
+            .filter_map(|model| {
+                let provider = by_id.get(model.provider_id.0.as_str()).copied();
+                let usage = catalog.get(model, provider)?;
+                let level = usage_level(usage.left, usage.reached, model);
+                Some(Row { model: model.clone(), usage, level })
+            })
+            .collect()
     });
     rows.sort_by(|a, b| locale_compare(&a.model.name, &b.model.name));
     rows
@@ -334,10 +356,11 @@ fn rows(local: &Local) -> Vec<Row> {
 
 fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
     let error = cx.theme.text.feedback.error.base;
-    let state = local.usage();
+    let state =
+        local.with_usage(|state| state.map(|info| info.map(|info| (info.workspace.name.clone(), info.go.is_some()))));
     // Reopen on a state change because signed-out, loading, and ready states use different layouts, and the header
     // reads differently with a Go allowance.
-    let layout = |local: &Local| local.usage().map(|info| info.map(|info| info.go.is_some()));
+    let layout = |local: &Local| local.with_usage(|state| state.map(|info| info.map(|info| info.go.is_some())));
     let shown = layout(local);
     let weak = Rc::downgrade(local);
     let reopened = Rc::new(Cell::new(false));
@@ -364,7 +387,7 @@ fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
         }
     })));
     let Some(info) = state else { return message(cx, "Usage", "Loading…", false) };
-    let Some(info) = info else {
+    let Some((workspace, go)) = info else {
         return message(
             cx,
             "Usage",
@@ -374,9 +397,9 @@ fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
     };
     let resets = listed.borrow().iter().map(|row| row.usage.resets_at).fold(f64::INFINITY, f64::min);
     let description = [
-        info.workspace.name.as_ref().map(|name| format!("Workspace: {name}")),
+        workspace.as_ref().map(|name| format!("Workspace: {name}")),
         (!listed.borrow().is_empty()).then(|| {
-            let label = if info.go.is_some() { "Console limits reset" } else { "Resets" };
+            let label = if go { "Console limits reset" } else { "Resets" };
             format!("{label} {}", format_reset(resets))
         }),
     ]
@@ -442,7 +465,7 @@ fn build(cx: &Rc<DialogCx>, local: &Rc<Local>) -> View {
 
 /// The workspace's Go allowance, then what the Console limits leave each model.
 fn options(local: &Local, rows: &[Row], active: &Option<String>, error: Color) -> Vec<SelectOption<String>> {
-    let go = local.usage().flatten().and_then(|info| info.go.clone());
+    let go = local.with_usage(|state| state.flatten().and_then(|info| info.go.clone()));
     let category = go.is_some().then(|| "Console limits".to_owned());
     let mut options = go.map_or_else(Vec::new, |go| {
         [("5-hour", go.rolling), ("Weekly", go.weekly), ("Monthly", go.monthly)]
@@ -527,6 +550,23 @@ mod prompt_label_tests {
     }
 
     #[test]
+    fn limit_model_names_only_need_the_first_three_and_the_total() {
+        let mut info = limits();
+        let budget = &mut info.budgets[1];
+        let template = budget.models[0].clone();
+        for len in [0, 1, 2, 3, 4, 1024] {
+            budget.models = (0..len).map(|i| {
+                let mut item = template.clone();
+                item.name = format!("model-{i}");
+                item
+            }).collect();
+            let all: Vec<&str> = budget.models.iter().map(|model| model.name.as_str()).collect();
+            let expected = if len > 3 { format!("{} +{} more", all[..3].join(", "), len - 3) } else { all.join(", ") };
+            assert_eq!(limit_models(budget), expected);
+        }
+    }
+
+    #[test]
     fn prompt_label_matches_the_complete_detailed_limits() {
         let (console,go) = (provider("opencode"),provider("opencode-go"));
         let mut model=model();
@@ -540,6 +580,11 @@ mod prompt_label_tests {
                     if shared {info.budgets[1].per=UsageLimitsBudgetPer::Set;info.budgets[1].spent=spent;}
                     for provider in [None,Some(&console),Some(&go)] {
                         assert_eq!(prompt_limit_label(&info,&model,provider),detailed_label(&info,&model,provider));
+                        let expected = model_usage(&info, &model, provider).map(|usage| (
+                            format_dollars(usage.left), matches!(level(&usage, &model), Level::Out | Level::Reached),
+                        ));
+                        assert_eq!(sidebar_limit_label(&info, &model, provider), expected);
+
                     }
                     info.budgets.clear();
                     assert_eq!(prompt_limit_label(&info,&model,Some(&console)),None);

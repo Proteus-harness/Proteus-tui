@@ -269,6 +269,9 @@ struct Admitted {
 pub(crate) struct Held {
     pub above: Option<String>,
     pub depth: u16,
+    /// Whether the exact mounted subtree has a live tool output to re-admit.
+    /// List item data is not built by this tree.
+    pub dynamic: bool,
     pub nodes: u64,
     pub item: Option<(String, String)>,
 }
@@ -895,7 +898,8 @@ impl Tree {
                         // they are now: one admitted otherwise than it shows asks for a whole tree.
                         let mut rows = self.tree.admitted.rows.get(key.as_str()).copied().unwrap_or(0);
                         if let (true, None) = (built, missing)
-                            && let Some(kept) = find(&self.tree.nodes, key).filter(|kept| kept.dynamic)
+                            && held.is_some_and(|held| held.dynamic)
+                            && let Some(kept) = find(&self.tree.nodes, key)
                         {
                             let (shown, now, changed) = outputs(self.env, kept, &self.limits);
                             if changed {
@@ -1442,7 +1446,10 @@ fn collect_ids(nodes: &[Mounted], above: Option<&str>, ids: &mut HashMap<String,
         }
         let (depth, nodes) = (weight(&node.node) + inner, 1 + within);
         if let Some(id) = id {
-            ids.insert(id.to_owned(), Held { above: above.map(str::to_owned), depth, nodes, item: None });
+            ids.insert(
+                id.to_owned(),
+                Held { above: above.map(str::to_owned), depth, dynamic: node.dynamic, nodes, item: None },
+            );
         }
         (deepest, count) = (deepest.max(depth), count + nodes);
     }
@@ -2528,7 +2535,7 @@ fn same_kind(old: &Node, new: &Node) -> bool {
 }
 
 /// The node without its children, which are kept apart.
-fn shell(node: &Node) -> Node {
+pub(crate) fn shell(node: &Node) -> Node {
     match node {
         Node::Box {
             id,

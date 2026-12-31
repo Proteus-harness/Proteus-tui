@@ -5,7 +5,7 @@ pub use opencode_ui::prompt_input::parse;
 pub mod parts;
 
 use opencode_api::generated::{
-    AgentInfoMode, FileFindInput, FileListInput, FileSystemEntryType, LocationQueryInput, ReferenceSource,
+    AgentInfoMode, FileFindInput, FileListInput, FileSystemEntryType, LocationQueryInput, ReferenceInfo, ReferenceSource,
 };
 use opencode_api::js::locale_compare;
 use opencode_local::jsonl::{self, Frecency};
@@ -609,33 +609,24 @@ impl State {
             self.confirming.replace(None);
         }
         let location = prompt.location(&tui);
-        if mode != Mode::Command && self.reference_match(&tui, &location, mode).is_none() {
+        // Only mention completion consumes the reference catalog. Keep its
+        // immutable snapshot for both alias matching and option projection.
+        let references = if mode == Mode::Reference {
+            tui.data.read(|state| state.location(Some(&location)).and_then(|data| data.reference.clone()))
+        } else {
+            None
+        };
+        let references = references.as_deref().unwrap_or_default();
+        let alias = if mode == Mode::Reference { reference_alias(&search, references) } else { None };
+        if mode != Mode::Command && alias.is_none() {
             self.fetch(&tui, mode, &search, &location);
         } else {
             self.cancel_search();
         }
-        let options = self.compute(&tui, &prompt, &location, mode, &search);
+        let options = self.compute(&tui, &prompt, &location, mode, &search, references, alias);
         self.selected.set(self.selected.get().min(options.len().saturating_sub(1)));
         *self.options.borrow_mut() = options;
         self.render(&tui);
-    }
-
-    fn reference_match(&self, tui: &Tui, location: &Location, mode: Mode) -> Option<String> {
-        if mode != Mode::Reference {
-            return None;
-        }
-        let search = self.search.borrow().clone();
-        let base = parse::file_line_range(&search).0;
-        let alias = base.split('/').next().unwrap_or_default().to_owned();
-        tui.data.read(|state| {
-            state
-                .location(Some(location))?
-                .reference
-                .as_ref()?
-                .iter()
-                .find(|reference| reference.hidden != Some(true) && reference.name == alias)
-                .map(|reference| reference.name.clone())
-        })
     }
 
     fn cancel_search(&self) -> bool {
@@ -714,7 +705,16 @@ impl State {
         self.search_task.replace(Some(task));
     }
 
-    fn compute(&self, tui: &Tui, prompt: &Inner, location: &Location, mode: Mode, search: &str) -> Vec<Item> {
+    fn compute(
+        &self,
+        tui: &Tui,
+        prompt: &Inner,
+        location: &Location,
+        mode: Mode,
+        search: &str,
+        references: &[ReferenceInfo],
+        alias: Option<&str>,
+    ) -> Vec<Item> {
         if mode == Mode::Directory {
             let results = self.results.borrow();
             let matching = results.mode == Some(mode);
@@ -730,17 +730,16 @@ impl State {
                 .chain(files.iter().filter(|item| !seen.contains(&item.absolute)).cloned())
                 .collect();
         }
-        let references = reference_items(tui, location);
-        if let Some(name) = self.reference_match(tui, location, mode) {
-            let display = format!("@{name}");
-            return references.into_iter().filter(|item| item.display == display).collect();
+        if let Some(alias) = alias {
+            return reference_items(references.iter().filter(|reference| reference.name == alias));
         }
         // Search results remain borrowed until the output actually needs a row (after filtering and the row cap).
         let results = self.results.borrow();
         let files = if mode == Mode::Reference && results.mode == Some(mode) { results.items.as_slice() } else { &[] };
         let others: Vec<Item> = match mode {
             Mode::Reference => {
-                skill_items(tui, location).into_iter().chain(references).chain(agent_items(tui, location)).collect()
+                skill_items(tui, location).into_iter().chain(reference_items(references.iter()))
+                    .chain(agent_items(tui, location)).collect()
             }
             _ if self.index.get() == 0 => command_items(tui, location),
             _ => Vec::new(),
@@ -1281,12 +1280,14 @@ fn skill_items(tui: &Tui, location: &Location) -> Vec<Item> {
         .collect()
 }
 
-fn reference_items(tui: &Tui, location: &Location) -> Vec<Item> {
-    let references = tui
-        .data
-        .read(|state| state.location(Some(location)).and_then(|data| data.reference.clone()).unwrap_or_default());
+fn reference_alias<'s>(search: &'s str, references: &[ReferenceInfo]) -> Option<&'s str> {
+    let base = parse::file_line_range(search).0;
+    let alias = base.split('/').next().unwrap_or_default();
+    references.iter().any(|reference| reference.hidden != Some(true) && reference.name == alias).then_some(alias)
+}
+
+fn reference_items<'a>(references: impl Iterator<Item = &'a ReferenceInfo>) -> Vec<Item> {
     references
-        .iter()
         .filter(|reference| reference.hidden != Some(true))
         .map(|reference| {
             let source = match &reference.source {
@@ -1438,6 +1439,32 @@ fn home() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_reference_projects_only_visible_matching_names_in_catalog_order() {
+        let reference = |name: &str, path: &str, source: Value, hidden: bool| -> ReferenceInfo {
+            serde_json::from_value(json!({"name":name,"path":path,"source":source,"hidden":hidden})).unwrap()
+        };
+        let references = [
+            reference("docs", "/refs/one file", json!({"type":"local","path":"/refs/one file"}), false),
+            reference("docs", "/refs/hidden", json!({"type":"local","path":"/refs/hidden"}), true),
+            reference("док", "/refs/док", json!({"type":"git","repository":"https://example.invalid/repo"}), false),
+            reference("docs", "/refs/second#part", json!({"type":"future","path":"opaque"}), false),
+        ];
+        for (query, alias) in [("docs", Some("docs")), ("docs/a#7-", Some("docs")),
+            ("док/файл", Some("док")), ("missing", None), ("Docs", None)]
+        {
+            assert_eq!(reference_alias(query, &references), alias);
+            if let Some(alias) = alias {
+                let expected: Vec<_> = reference_items(references.iter()).into_iter()
+                    .filter(|item| item.display == format!("@{alias}")).collect();
+                let actual = reference_items(references.iter().filter(|reference| reference.name == alias));
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
+        }
+        assert_eq!(reference_items(references.iter().filter(|reference| reference.name == "docs")).len(), 2);
+        assert_eq!(reference_alias("docs", &references[1..2]), None);
+    }
+
     use super::*;
 
     #[cfg(unix)]

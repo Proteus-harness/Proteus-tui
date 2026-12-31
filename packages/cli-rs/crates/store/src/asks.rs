@@ -99,6 +99,37 @@ impl<T: Ask> Pending<T> {
         self.list.iter().filter(move |item| item.info.owner() == owner)
     }
 
+    /// Whether an actual pending owner belongs to this exact family. The
+    /// question side uses None for the global location, so its global forms
+    /// never qualify. No result rows or persistent owner index are needed.
+    pub(crate) fn any_member(&self, root: &str, family: &[SessionID], exclude_global: bool) -> bool {
+        let mut owners = self
+            .list
+            .iter()
+            .map(|item| item.info.owner())
+            .filter(|owner| !exclude_global || *owner != GLOBAL);
+        let contains = |owner: &str| owner == root || family.iter().any(|id| id.as_str() == owner);
+        if self.list.len() < 64 || family.len() < 64 {
+            return owners.any(contains);
+        }
+        // Keep immediate matches cheap. For two large unrelated sets, do not
+        // compare every waiting owner against every family member.
+        if owners.by_ref().take(4).any(contains) {
+            return true;
+        }
+        let Some(next) = owners.next() else { return false };
+        if contains(next) {
+            return true;
+        }
+        if family.len() <= self.list.len() {
+            let members: std::collections::HashSet<&str> = family.iter().map(SessionID::as_str).collect();
+            owners.any(|owner| owner == root || members.contains(owner))
+        } else {
+            let waiting: std::collections::HashSet<&str> = owners.collect();
+            waiting.contains(root) || family.iter().any(|member| waiting.contains(member.as_str()))
+        }
+    }
+
     /// The sessions that wait.
     pub(crate) fn sessions(&self) -> IndexSet<&str> {
         self.list.iter().map(|item| item.info.owner()).filter(|owner| *owner != GLOBAL).collect()
@@ -261,6 +292,53 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_waiting_members_match_old_owner_queries() {
+        let where_at = Location::new("/project");
+        for size in [0, 1, 5, 63, 64, 65, 256] {
+            for count in [0usize, 1, 5, 63, 64, 65, 256] {
+                let members: Vec<_> = (0..size).map(|i| SessionID(format!("ses_{i}"))).collect();
+                let root = "root";
+                for location in [None, Some(0), Some(count / 2), Some(count.saturating_sub(1))] {
+                    let mut pending = Pending::<FormInfo>::default();
+                    pending.list = (0..count)
+                        .map(|i| {
+                            let owner = if Some(i) == location {
+                                if size == 0 { root.to_owned() } else { members[size - 1].0.clone() }
+                            } else if i % 7 == 0 {
+                                GLOBAL.to_owned()
+                            } else {
+                                format!("foreign_{i}")
+                            };
+                            Waiting {
+                                info: FormInfo {
+                                    id: FormID(format!("form_{i}")),
+                                    session_id: owner,
+                                    ..Default::default()
+                                },
+                                location: where_at.clone(),
+                            }
+                        })
+                        .collect();
+                    // Include duplicates in the actual stored family and a root that may
+                    // be an odd sentinel. Compare against the former Vec existence path.
+                    let mut family = members.clone();
+                    if size > 0 {
+                        family.extend([members[0].clone(), SessionID(root.to_owned()), SessionID(GLOBAL.to_owned())]);
+                    }
+                    for exclude_global in [false, true] {
+                        let expected = std::iter::once(root).chain(family.iter().map(SessionID::as_str).filter(|id| *id != root))
+                            .any(|id| !pending.of(id).filter(|_| !exclude_global || id != GLOBAL).collect::<Vec<_>>().is_empty());
+                        assert_eq!(pending.any_member(root, &family, exclude_global), expected);
+                        let expected_global = std::iter::once(GLOBAL).chain(family.iter().map(SessionID::as_str).filter(|id| *id != GLOBAL))
+                            .any(|id| !pending.of(id).filter(|_| !exclude_global || id != GLOBAL).collect::<Vec<_>>().is_empty());
+                        assert_eq!(pending.any_member(GLOBAL, &family, exclude_global), expected_global);
+                    }
+                }
+            }
+        }
+    }
 
     /// Worktrees may hold requests under one ID: answering one keeps the other, and a moved session drops its own.
     #[test]

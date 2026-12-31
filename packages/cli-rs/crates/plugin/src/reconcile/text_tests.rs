@@ -140,3 +140,56 @@ fn same_text_rebinds_literal_handle_and_dynamic_snapshots() {
         });
     }
 }
+
+#[test]
+fn wide_keeps_skip_static_search_and_still_read_live_output() {
+    let output = RefCell::new(Rc::<str>::from("before"));
+    let read = |source: &Source| match source {
+        Source::PartOutput(_) => Some(output.borrow().clone()),
+        _ => None,
+    };
+    with_host(&read, |host, env, root| {
+        eprintln!("Held layout: {} bytes", std::mem::size_of::<Held>());
+        let mut nodes: Vec<_> = (0..128)
+            .map(|i| Node::column(Vec::new()).with_id(format!("static-{i}")))
+            .collect();
+        for i in 0..8 {
+            let part = PartRef { session: "test-session".into(), part: format!("call-{i}") };
+            let code = Node::Code {
+                id: Some(format!("code-{i}")),
+                content: Source::PartOutput(part),
+                filetype: None,
+                numbers: false,
+                layout: abi::Layout::default(),
+            };
+            nodes.push(Node::column(vec![code]).with_id(format!("dynamic-{i}")));
+        }
+        let keeps: Vec<_> = nodes.iter().map(|node| Node::Keep { key: node.id().unwrap().to_owned() }).collect();
+        let mut tree = Tree::default();
+        tree.apply(env, root, &nodes).unwrap();
+        host.app.render();
+        assert!(!tree.is_static());
+        for (id, held) in &tree.ids {
+            assert_eq!(held.dynamic, find(&tree.nodes, id).unwrap().dynamic);
+        }
+        *output.borrow_mut() = Rc::from("after");
+        let before = work();
+        tree.apply(env, root, &keeps).unwrap();
+        assert!(work().since(before).scanned > 0);
+        for i in 0..8 {
+            let mounted = find(&tree.nodes, &format!("code-{i}")).unwrap();
+            let Node::Code { content: source, .. } = &mounted.node else { panic!("code node") };
+            let Extra::Code(_, shown) = &mounted.extra else { panic!("code widget") };
+            assert_eq!(shown.get(source), "after");
+        }
+        host.app.render();
+        // No dynamic source may retain a new over-limit output through a Keep.
+        *output.borrow_mut() = Rc::from("x".repeat(1 << 20) + "x");
+        assert!(matches!(tree.apply(env, root, &keeps), Err(Refused::Unknown(_))));
+        // The refusal did not mutate the previously admitted widgets.
+        let mounted = find(&tree.nodes, "code-7").unwrap();
+        let Node::Code { content: source, .. } = &mounted.node else { panic!("code node") };
+        let Extra::Code(_, shown) = &mounted.extra else { panic!("code widget") };
+        assert_eq!(shown.get(source), "after");
+    });
+}

@@ -151,7 +151,9 @@ impl Permission {
         let asked = inner.prompt.borrow().request().map(|request| changes.has(&request.session_id, content));
         let waiting = || {
             let family = inner.family.borrow();
-            tui.data.read(|state| family.iter().any(|id| !state.permissions(id).is_empty()))
+            tui.data.read(|state| {
+                family.split_first().is_some_and(|(root, members)| state.family_has_permission(root.as_str(), members))
+            })
         };
         let members = inner.family.borrow().iter().any(|id| changes.has(id, Touched::INFO | Touched::PERMISSIONS));
         if !(autoaccept || members || changes.all() || asked.unwrap_or_else(waiting)) {

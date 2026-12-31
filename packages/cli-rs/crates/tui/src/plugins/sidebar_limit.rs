@@ -5,7 +5,7 @@ use opencode_plugin::abi::{self, Placement, Span};
 use opencode_plugin::slot;
 
 use super::{hidden, kept};
-use crate::dialogs::usage::{Level, format_dollars, level, model_usage};
+use crate::dialogs::usage::sidebar_limit_label;
 
 pub fn plugin() -> abi::Plugin {
     abi::Plugin { id: "opencode.sidebar.limit", setup }
@@ -42,6 +42,5 @@ fn model(read: &dyn abi::Read) -> Option<(String, bool)> {
     let providers = read.providers(None);
     let provider =
         providers.as_deref().and_then(|providers| providers.iter().find(|item| item.id == model.provider_id));
-    let usage = model_usage(&info, model, provider)?;
-    Some((format_dollars(usage.left), matches!(level(&usage, model), Level::Out | Level::Reached)))
+    sidebar_limit_label(&info, model, provider)
 }

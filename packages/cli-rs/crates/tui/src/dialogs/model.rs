@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use opencode_api::generated::{AgentID, ModelInfo, ModelInfoStatus, ProviderInfo};
 use opencode_api::js::locale_compare;
@@ -61,9 +62,36 @@ impl Row {
     }
 }
 
+const REUSE_CATALOG_ROWS: usize = 256;
+
+/// Exact immutable owners for the rows and search targets. An old owner
+/// cannot be confused with a new catalog at a reused address.
+#[derive(Clone)]
+struct CatalogOwners {
+    models: Rc<ModelIndex>,
+    providers: Option<Arc<[ProviderInfo]>>,
+}
+
+struct CatalogIdentity {
+    owners: CatalogOwners,
+    favorites: Vec<Model>,
+    recents: Vec<Model>,
+}
+
+impl CatalogIdentity {
+    fn same_owners(&self, models: &Rc<ModelIndex>, providers: Option<&Arc<[ProviderInfo]>>) -> bool {
+        Rc::ptr_eq(&self.owners.models, models) && match (&self.owners.providers, providers) {
+            (Some(old), Some(next)) => Arc::ptr_eq(old, next),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The model list of one catalog: built when the dialog opens and again when the catalog, the favorites or the
 /// recents change, and searched on each keystroke.
 struct Catalog {
+    identity: Option<Box<CatalogIdentity>>,
     connected: bool,
     favorites: Vec<SelectOption<Model>>,
     recents: Vec<SelectOption<Model>>,
@@ -256,7 +284,8 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
         if reopened.get() {
             return;
         }
-        if local.connected() != connected {
+        let connected_now = local.connected();
+        if connected_now != connected {
             reopened.set(true);
             let integration = integration.clone();
             let again = local.clone();
@@ -264,7 +293,10 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
             local.app.defer(move |_| open(&again, integration, filter));
             return;
         }
-        catalog.take();
+        if !catalog.borrow().as_ref().is_some_and(|catalog| catalog.same_inputs(&local, connected_now)) {
+            catalog.take();
+        }
+        // Preserve the select's options effect, including selection resets.
         handle.set_options(options(&handle.filter()));
     })));
     view
@@ -273,8 +305,25 @@ fn build(cx: &Rc<opencode_ui::dialog::DialogCx>, local: &Rc<Local>, integration:
 impl Catalog {
     fn new(local: &Local, integration: Option<&str>, favorites_at_open: &[Model], marker: Color) -> Self {
         let index = local.model_index();
-        local
-            .providers(|providers| Self::of(local, index.as_deref(), providers, integration, favorites_at_open, marker))
+        if let Some(index) = index.as_ref().filter(|index| index.models().len() >= REUSE_CATALOG_ROWS) {
+            let owners = CatalogOwners { models: index.clone(), providers: local.provider_snapshot() };
+            return Self::of(local, Some(index), owners.providers.as_deref().unwrap_or_default(),
+                integration, favorites_at_open, marker, Some(owners.clone()));
+        }
+        local.providers(|providers| Self::of(local, index.as_deref(), providers, integration, favorites_at_open, marker, None))
+    }
+
+    fn same_inputs(&self, local: &Local, connected: bool) -> bool {
+        if self.connected != connected {
+            return false;
+        }
+        let Some(identity) = &self.identity else { return false };
+        let Some(models) = local.model_index() else { return false };
+        let providers = local.provider_snapshot();
+        identity.same_owners(&models, providers.as_ref())
+            && identity.favorites == local.favorite()
+            && identity.recents == local.recent()
+            && self.current == local.current()
     }
 
     fn of(
@@ -284,6 +333,7 @@ impl Catalog {
         integration: Option<&str>,
         favorites_at_open: &[Model],
         marker: Color,
+        owners: Option<CatalogOwners>,
     ) -> Self {
         let connected = local.connected();
         let favorite_now = local.favorite();
@@ -374,6 +424,7 @@ impl Catalog {
         });
         let providers = fuzzy::Targets::new(&rows, |row| [Some(row.provider_name()), Some(row.provider_id())]);
         Self {
+            identity: owners.map(|owners| Box::new(CatalogIdentity { owners, favorites: favorite_now, recents })),
             connected,
             favorites: favorite_options,
             recents: recent_options,

@@ -9,7 +9,7 @@ use opencode_plugin_abi::v2::{AnchorAt, ListItem, Node, Source};
 use opentui::prelude::*;
 
 use crate::behave::visited;
-use crate::reconcile::{Env, Held, Tree, count_item, count_kept, weight_of};
+use crate::reconcile::{Env, Held, Tree, count_item, count_kept, shell, weight_of};
 
 /// One item of a list.
 pub(crate) struct Item {
@@ -773,14 +773,14 @@ fn write_out(node: &Node, last: &Node) -> Node {
         match node {
             Node::Keep { key } => find(last, key).cloned().unwrap_or_else(|| node.clone()),
             Node::Box { children, .. } | Node::Scroll { children, .. } => {
-                let mut out = node.clone();
+                let mut out = shell(node);
                 if let Node::Box { children: written, .. } | Node::Scroll { children: written, .. } = &mut out {
                     *written = children.iter().map(|child| walk(child, last)).collect();
                 }
                 out
             }
             Node::List { items, .. } => {
-                let mut out = node.clone();
+                let mut out = shell(node);
                 if let Node::List { items: written, .. } = &mut out {
                     *written = items
                         .iter()
@@ -843,7 +843,55 @@ fn held_ids(node: &Node, above: Option<&str>, item: &str, list: &str, held: &mut
     let depth = weight_of(node) + deepest;
     if let Some(id) = id {
         let item = Some((list.to_owned(), item.to_owned()));
-        held.insert(id.to_owned(), Held { above: above.map(str::to_owned), depth, nodes, item });
+        held.insert(id.to_owned(), Held { above: above.map(str::to_owned), depth, dynamic: false, nodes, item });
     }
     (depth, nodes)
+}
+
+#[cfg(test)]
+mod write_out_tests {
+    use super::*;
+
+    fn wrap(mut node: Node, depth: usize) -> Node {
+        for i in 0..depth {
+            let id = format!("container-{i}");
+            node = match if depth > 16 { 0 } else { i % 3 } {
+                0 => Node::row(vec![node]).with_id(id),
+                1 => Node::scroll(vec![node]).watched("scroll-anchor").with_id(id),
+                _ => Node::list(vec![ListItem { node, estimate: (i + 1) as u16 }])
+                    .watched("list-anchor")
+                    .with_id(id),
+            };
+        }
+        node
+    }
+
+    #[test]
+    fn write_out_preserves_container_metadata_and_keep_resolution() {
+        let payload = Node::Markdown {
+            id: Some("payload".into()),
+            source: Source::Text("large text β\n".repeat(8192)),
+        };
+        let keep = Node::Keep { key: "payload".into() };
+        for depth in [0, 1, 2, 3, 8, 24, 48] {
+            let last = Node::column(vec![payload.clone()]).with_id("previous");
+            let expanded = wrap(payload.clone(), depth);
+            let offered = wrap(keep.clone(), depth);
+            assert_eq!(write_out(&offered, &last), expanded);
+            assert_eq!(write_out(&expanded, &last), expanded);
+            let missing = wrap(Node::Keep { key: "unknown".into() }, depth);
+            assert_eq!(write_out(&missing, &last), missing);
+        }
+        // A keep may find a nested list item; preserve first match even on a
+        // malformed duplicate key, and never recursively resolve a retained keep.
+        let other = Node::Markdown { id: Some("payload".into()), source: Source::Text("other".into()) };
+        let last = Node::list(vec![
+            ListItem { node: Node::column(vec![payload.clone()]).with_id("first"), estimate: 2 },
+            ListItem { node: other, estimate: 1 },
+        ]).with_id("items");
+        assert_eq!(write_out(&keep, &last), payload);
+        let remembered = Node::column(vec![Node::Keep { key: "later".into() }]).with_id("retained");
+        let use_remembered = Node::Keep { key: "retained".into() };
+        assert_eq!(write_out(&use_remembered, &remembered), remembered);
+    }
 }

@@ -160,7 +160,7 @@ struct Model {
     /// The rows, oldest first. Shared, so rows update from them while the model is not borrowed.
     specs: Rc<Vec<Spec>>,
     weights: Vec<usize>,
-    /// Store flush used by the last full projection. Content-only patches do not advance it.
+    /// Store flush whose structure this projection represents. A certified adjacent append can advance it.
     projected_at: Option<u64>,
     /// Each visible message's key and [`shape`] at the last render, by position.
     shapes: Vec<(MessageKey, u64)>,
@@ -1027,6 +1027,24 @@ impl Transcript {
 }
 
 impl Model {
+    /// A certified append can reuse the current projection only if it belongs to this mounted
+    /// transcript. A session switch invalidates projected_at before replacing its local message keys.
+    fn certifies_append(&self, lookup: Messages<'_>, message: MessageKey) -> bool {
+        self.projected_at.is_some()
+            && self.shapes.len() == lookup.visible.len()
+            && lookup.position(message).is_some_and(|at| self.shapes[at].0 == message)
+    }
+
+    /// An adjacent, already-applied text append changed neither the projected rows nor their weights.
+    /// Do not certify a gap: an earlier broad content patch might have left the projection stale.
+    fn promote_append_projection(&mut self, revision: Option<u64>) {
+        if let (Some(projected), Some(revision)) = (self.projected_at, revision)
+            && projected.checked_add(1) == Some(revision)
+        {
+            self.projected_at = Some(revision);
+        }
+    }
+
     /// Find, message jumps and tab restoration center on the same weighted interval. Only restoration
     /// must also center a row that is already mounted.
     fn around(&self, index: usize) -> (Start, Option<End>) {
@@ -1940,13 +1958,47 @@ impl Inner {
         tui.data.read(|state| {
             let visible = Visible::of(state, session);
             let lookup = visible.lookup;
+            let append = changes.text_append(state, session);
+            // A single fine-grained batch changes neither row membership nor any shape hash.
+            // Keep the existing sibling refresh when those widgets are mounted; in particular, tool
+            // claims and asynchronous media may have other reasons to repaint during an update.
+            if let Some((message, index, ordinal)) = append {
+                let model = self.model.borrow();
+                if !model.certifies_append(lookup, message) {
+                    return false;
+                }
+                let part = Part::Text(ordinal);
+                let key = RowKey::Part(message, part);
+                let sole = model.refs.get(&message).is_none_or(|refs| {
+                    let rows = refs.as_slice();
+                    rows.is_empty() || (rows.len() == 1 && model.specs[rows[0]].key() == key)
+                });
+                if sole && find.is_none() && self.find_pinned.borrow().is_empty() {
+                    let legacy = model.legacy;
+                    drop(model);
+                    let cx = self.context(tui, state, &visible, (&paint, &keys), legacy, None);
+                    if let Some(row) = self.rows.borrow().get(&key) {
+                        let Some(assistant) = cx.assistant(message) else { return false };
+                        let Some(SessionMessageAssistantContentItem::Text(text)) = assistant.content.get(index) else {
+                            return false;
+                        };
+                        let Body::Text(view) = &row.body else { return false };
+                        view.update(&cx, assistant, ordinal, text);
+                    }
+                    self.trailing(tui, &visible, &keys);
+                    self.promote_append_projection(tui);
+                    return true;
+                }
+            }
+
             let (specs, legacy, mut stale) = {
                 let mut model = self.model.borrow_mut();
                 // Each changed message is where the last render saw it, in the same shape.
-                let same = model.shapes.len() == lookup.visible.len()
-                    && changes.message_keys(state, session).all(|key| {
-                        lookup.position(key).is_some_and(|at| model.shapes[at] == (key, shape(&lookup.visible[at])))
-                    });
+                let same = append.is_some()
+                    || (model.shapes.len() == lookup.visible.len()
+                        && changes.message_keys(state, session).all(|key| {
+                            lookup.position(key).is_some_and(|at| model.shapes[at] == (key, shape(&lookup.visible[at])))
+                        }));
                 if !same {
                     return false;
                 }
@@ -1958,13 +2010,30 @@ impl Inner {
             };
             stale.sort_unstable();
             stale.dedup();
-            let cx = self.context(tui, state, &visible, (&paint, &keys), legacy, find.as_ref());
+            let mut cx = self.context(tui, state, &visible, (&paint, &keys), legacy, find.as_ref());
+            // The same message's tools did not change. Keep its sibling row
+            // refresh (claims, media, permissions and headings); individual
+            // content projections can reuse only an adjacent validated source.
+            if tui.synced() {
+                cx.text_append_message = append.map(|(message, _, _)| message);
+            }
             self.update(&cx, stale.iter().map(|index| &specs[*index]), Row::update);
             self.trailing(tui, &visible, &keys);
             stale.clear();
             self.model.borrow_mut().stale = stale;
+            if append.is_some() {
+                self.promote_append_projection(tui);
+            }
             true
         })
+    }
+
+    /// No other store writes may be awaiting this view. A later window-only move can then keep the
+    /// specs and weights, just as it would after an append that did not create a new flush.
+    fn promote_append_projection(&self, tui: &Tui) {
+        if tui.synced() {
+            self.model.borrow_mut().promote_append_projection(tui.data.flushed_revision());
+        }
     }
 
     /// Renders the window at a new width. A row's spec does not depend on the width, so while the store holds nothing
@@ -2093,6 +2162,7 @@ impl Inner {
             lookup: visible.lookup,
             legacy,
             find,
+            text_append_message: None,
         }
     }
 
@@ -2829,6 +2899,8 @@ pub struct Context<'a> {
     pub legacy: bool,
     /// Active Find state when Find is open with a query; `None` while closed.
     pub find: Option<&'a FindSnapshot>,
+    /// Only the fine text-append sibling refresh in an already synced view.
+    pub(crate) text_append_message: Option<MessageKey>,
 }
 
 impl Context<'_> {
@@ -3423,6 +3495,50 @@ mod tests {
             message["tokens"] = json!({ "input": 1, "output": 1, "reasoning": 0, "cache": { "read": 0, "write": 0 } });
         }
         message
+    }
+
+    #[test]
+    fn certified_append_only_advances_an_adjacent_projection() {
+        let mut model = Model::default();
+        model.promote_append_projection(Some(1));
+        assert_eq!(model.projected_at, None); // unprojected or a session switch
+        model.projected_at = Some(7);
+        model.promote_append_projection(None);
+        assert_eq!(model.projected_at, Some(7)); // no flushed revision
+        model.promote_append_projection(Some(7));
+        assert_eq!(model.projected_at, Some(7)); // already projected
+        model.promote_append_projection(Some(9));
+        assert_eq!(model.projected_at, Some(7)); // another revision may not be certified
+        model.promote_append_projection(Some(8));
+        assert_eq!(model.projected_at, Some(8));
+        model.promote_append_projection(Some(9));
+        assert_eq!(model.projected_at, Some(9)); // repeated single adjacent appends
+        model.projected_at = Some(u64::MAX);
+        model.promote_append_projection(Some(0));
+        assert_eq!(model.projected_at, Some(u64::MAX));
+    }
+
+    #[test]
+    fn fine_append_rejects_unprojected_session_with_colliding_message_keys() {
+        let previous = messages(json!([assistant("msg_previous", json!([{ "type": "text", "text": "old" }]), None)]));
+        let current = messages(json!([assistant("msg_current", json!([{ "type": "text", "text": "new" }]), None)]));
+        let key = MessageKey(0);
+        assert_eq!(Messages::of(&previous).key_at(0), Messages::of(&current).key_at(0));
+        assert_ne!(shape(&previous[0]), shape(&current[0]));
+        let mut model = Model {
+            projected_at: Some(1),
+            shapes: vec![(key, shape(&previous[0]))],
+            ..Default::default()
+        };
+        assert!(model.certifies_append(Messages::of(&previous), key));
+        // A route switch first invalidates the projection; it can leave the old shapes and keys here.
+        model.projected_at = None;
+        assert!(!model.certifies_append(Messages::of(&current), key));
+        // Once projected, an ordinary text append can use its precise address again.
+        model.shapes[0] = (key, shape(&current[0]));
+        model.projected_at = Some(2);
+        assert!(model.certifies_append(Messages::of(&current), key));
+        assert!(!model.certifies_append(Messages::of(&current), MessageKey(1)));
     }
 
     #[test]

@@ -30,6 +30,25 @@ enum Copied {
     Output,
 }
 
+/// A clipboard action owns only what cannot safely remain borrowed.
+/// The live code already has an immutable owner; retain it just for the action
+/// instead of cloning its entire contents or holding a snapshot borrow.
+enum CopyText<'a> {
+    Borrowed(&'a str),
+    Shared(Rc<String>),
+    Owned(String),
+}
+
+impl CopyText<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Shared(text) => text.as_str(),
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Draw {
     All,
@@ -39,10 +58,15 @@ enum Draw {
 impl Live {
     pub(crate) fn set_borrowed(&self, part: &SessionMessageAssistantTool) {
         let phase = Phase::of(part);
-        if self.snapshot.borrow().as_ref().is_some_and(|snapshot| snapshot.matches(&part.state, phase)) {
-            return;
+        let mut slot = self.snapshot.borrow_mut();
+        if let Some(snapshot) = slot.as_mut() {
+            if !snapshot.refresh(&part.state, phase) {
+                return;
+            }
+        } else {
+            *slot = Some(Snapshot::project(&part.state, phase));
         }
-        *self.snapshot.borrow_mut() = Some(Snapshot::project(&part.state, phase));
+        drop(slot);
         self.redraw(Draw::All);
     }
 
@@ -62,22 +86,21 @@ impl Live {
         }
     }
 
-    fn copy_text(&self, kind: Copied) -> Option<Cow<'_, str>> {
+    fn copy_text(&self, kind: Copied) -> Option<CopyText<'_>> {
         if let Some(given) = &self.given {
             return match kind {
                 Copied::Code => given.code.as_deref().map(String::as_str),
                 Copied::Output => given.text.as_deref(),
             }
-            .map(Cow::Borrowed);
+            .map(CopyText::Borrowed);
         }
         let snapshot = self.snapshot.borrow();
         let snapshot = snapshot.as_ref()?;
         // Copy needs only one source field, not the displayed code, pretty JSON and its layout.
         match kind {
-            Copied::Code => snapshot.code.as_deref().cloned(),
-            Copied::Output => snapshot.cleaned_output(),
+            Copied::Code => snapshot.code.clone().map(CopyText::Shared),
+            Copied::Output => snapshot.cleaned_output().map(CopyText::Owned),
         }
-        .map(Cow::Owned)
     }
 }
 
@@ -157,7 +180,7 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
         Rc::new(move |kind| {
             let (Some(tui), Some(live)) = (tui.upgrade(), live.upgrade()) else { return };
             let Some(text) = live.copy_text(kind) else { return };
-            if !crate::features::selection::put(&tui.app, &text) {
+            if !crate::features::selection::put(&tui.app, text.as_str()) {
                 tui.toasts.error("Failed to copy to clipboard");
                 return;
             }
@@ -192,6 +215,8 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
     let draw: Rc<dyn Fn(Draw)> = {
         let (cx, live) = (Rc::downgrade(cx), Rc::downgrade(live));
         let (scroll, foot, copy) = (scroll.clone(), foot.clone(), copy.clone());
+        // Scoped to this dialog build, including its page and syntax theme.
+        let code_pane = RefCell::new(None);
         Rc::new(move |region| {
             let (Some(cx), Some(live)) = (cx.upgrade(), live.upgrade()) else { return };
             if matches!(region, Draw::All) {
@@ -208,7 +233,15 @@ fn view(cx: &Rc<DialogCx>, tui: Weak<Tui>, live: &Rc<Live>, page: Theme) -> View
                 let digits = shown.digits();
                 scroll.height(shown.height(width, digits, max_height as usize) as u32);
                 scroll.content_view().clear();
-                scroll.content_view().add(&content(&cx.app, &page, &syntax, &shown, width, digits));
+                scroll.content_view().add(&content(
+                    &cx.app,
+                    &page,
+                    &syntax,
+                    &shown,
+                    width,
+                    digits,
+                    &mut code_pane.borrow_mut(),
+                ));
             }
             foot.clear();
             foot.add(&footer(
@@ -355,28 +388,43 @@ impl Snapshot {
     }
 
     fn project(state: &SessionMessageAssistantToolState, phase: Phase) -> Self {
-        let output = match state {
+        Self { code: tool_code(state).map(|code| Rc::new(code.to_owned())), output: Self::output(state), phase }
+    }
+
+    fn output(state: &SessionMessageAssistantToolState) -> Option<String> {
+        match state {
             SessionMessageAssistantToolState::Error(state) => Some(state.error.message.clone()),
             SessionMessageAssistantToolState::Completed(state) => {
                 Some(text::joined(&state.content, Files::Omit).into_owned())
             }
             _ => None,
-        };
-        Self { code: tool_code(state).map(|code| Rc::new(code.to_owned())), output, phase }
+        }
     }
 
-    fn matches(&self, state: &SessionMessageAssistantToolState, phase: Phase) -> bool {
-        self.phase == phase
-            && self.code.as_deref().map(String::as_str) == tool_code(state)
-            && match state {
-                SessionMessageAssistantToolState::Error(state) => {
-                    self.output.as_deref() == Some(state.error.message.as_str())
-                }
-                SessionMessageAssistantToolState::Completed(state) => {
-                    self.output.as_deref().is_some_and(|shown| text::matches_join(&state.content, Files::Omit, shown))
-                }
-                _ => self.output.is_none(),
+    /// A phase/output change does not replace the exact immutable code owner.
+    fn refresh(&mut self, state: &SessionMessageAssistantToolState, phase: Phase) -> bool {
+        let code = tool_code(state);
+        let same_code = self.code.as_deref().map(String::as_str) == code;
+        let same_output = match state {
+            SessionMessageAssistantToolState::Error(state) => {
+                self.output.as_deref() == Some(state.error.message.as_str())
             }
+            SessionMessageAssistantToolState::Completed(state) => {
+                self.output.as_deref().is_some_and(|shown| text::matches_join(&state.content, Files::Omit, shown))
+            }
+            _ => self.output.is_none(),
+        };
+        if self.phase == phase && same_code && same_output {
+            return false;
+        }
+        if !same_code {
+            self.code = code.map(|code| Rc::new(code.to_owned()));
+        }
+        if !same_output {
+            self.output = Self::output(state);
+        }
+        self.phase = phase;
+        true
     }
 
     fn cleaned_output(&self) -> Option<String> {
@@ -431,10 +479,48 @@ impl Phase {
     }
 }
 
-fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, width: usize, digits: usize) -> View {
+/// The previous code pane belongs to this view build's page and syntax theme.
+/// The weak String owner retains only the RC header when the code changes, not its buffer.
+struct CodePane {
+    source: Option<Weak<String>>,
+    label: &'static str,
+    filetype: Option<&'static str>,
+    width: usize,
+    digits: usize,
+    view: View,
+}
+
+impl CodePane {
+    fn matches(&self, shown: &Shown, width: usize, digits: usize) -> bool {
+        self.width == width
+            && self.digits == digits
+            && self.label == shown.label
+            && self.filetype == shown.filetype
+            && match (&self.source, &shown.code) {
+                (Some(old), Some(code)) => old.upgrade().is_some_and(|old| Rc::ptr_eq(&old, code)),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+fn code_pane(
+    app: &App,
+    theme: &Theme,
+    syntax: &Arc<SyntaxTheme>,
+    shown: &Shown,
+    width: usize,
+    digits: usize,
+    previous: &mut Option<CodePane>,
+) -> View {
+    if let Some(pane) = previous.as_ref().filter(|pane| pane.matches(shown, width, digits)) {
+        return pane.view.clone();
+    }
+    // The old pane has already been detached by the caller. Release its
+    // widget handles before constructing a replacement.
+    *previous = None;
     let code_width = width.saturating_sub(digits + 1).max(1);
-    let heading = |label: &str| Text::new(app, label).fg(theme.text.muted).bold();
-    let code = View::new(app).column().child(&heading(shown.label));
+    let code = View::new(app).column().child(&Text::new(app, shown.label).fg(theme.text.muted).bold());
     match (&shown.code, shown.filetype) {
         (Some(value), Some(filetype)) => {
             code.add(&guttered(app, theme, syntax, value.as_str(), filetype, digits, code_width))
@@ -444,6 +530,31 @@ fn content(app: &App, theme: &Theme, syntax: &Arc<SyntaxTheme>, shown: &Shown, w
         }
         (None, _) => code.add(&Text::new(app, "Waiting for code…").fg(theme.text.muted)),
     };
+    *previous = Some(CodePane {
+        source: shown.code.as_ref().map(Rc::downgrade),
+        label: shown.label,
+        filetype: shown.filetype,
+        width,
+        digits,
+        view: code.clone(),
+    });
+    code
+}
+
+fn content(
+    app: &App,
+    theme: &Theme,
+    syntax: &Arc<SyntaxTheme>,
+    shown: &Shown,
+    width: usize,
+    digits: usize,
+    previous_code: &mut Option<CodePane>,
+) -> View {
+    let code_width = width.saturating_sub(digits + 1).max(1);
+    // The outer subtree is still removed from the scrollbox before every draw,
+    // preserving its previous selection, focus and pointer-capture clearing.
+    let code = code_pane(app, theme, syntax, shown, width, digits, previous_code);
+    let heading = |label: &str| Text::new(app, label).fg(theme.text.muted).bold();
     let output = View::new(app).column().child(&heading("Output"));
     let text_fg = if shown.failed { theme.text.feedback.error.base } else { theme.text.base };
     match shown.highlighted_output() {
@@ -630,6 +741,96 @@ mod sizing_tests {
             assert_eq!(shown.text.as_deref(), Some("unchanged result"));
             assert_eq!(shown.status, "Running");
         }
+    }
+
+    #[test]
+    fn execute_copy_retains_the_exact_code_owner_without_a_snapshot_borrow() {
+        let code = Rc::new("const a = 'α';\r\n".repeat(20_000));
+        let live = Live {
+            snapshot: RefCell::new(Some(Snapshot {
+                code: Some(code.clone()),
+                output: Some(" \u{1b}[32mresult\u{1b}[0m \n".into()),
+                phase: Phase::Finished { failed: false, completed: true, took_ms: None },
+            })),
+            given: None,
+            back: None,
+            copied: Cell::new(None),
+            draw: RefCell::default(),
+        };
+        let copied = live.copy_text(Copied::Code).unwrap();
+        assert_eq!(copied.as_str().as_ptr(), code.as_ptr());
+        assert_eq!(copied.as_str(), code.as_str());
+        // A callback may refresh the snapshot while the copy action retains
+        // the exact pre-callback text; no cell borrow may remain across it.
+        live.snapshot.borrow_mut().as_mut().unwrap().code = Some(Rc::new("updated".into()));
+        assert_eq!(copied.as_str(), code.as_str());
+        assert_eq!(live.copy_text(Copied::Code).unwrap().as_str(), "updated");
+        drop(copied);
+        assert_eq!(Rc::strong_count(&code), 1);
+        assert_eq!(live.copy_text(Copied::Output).unwrap().as_str(), "result");
+        live.snapshot.borrow_mut().take();
+        assert!(live.copy_text(Copied::Code).is_none());
+        assert!(live.copy_text(Copied::Output).is_none());
+    }
+
+    #[test]
+    fn execute_refresh_keeps_only_the_exact_code_owner() {
+        let state = |code: &str, output: Option<&str>, failed| {
+            serde_json::from_value::<SessionMessageAssistantToolState>(if let Some(output) = output {
+                json!({"status": "completed", "input": {"code": code}, "metadata": {"error": failed},
+                    "content": [{"type": "text", "text": output}]})
+            } else {
+                json!({"status": "running", "input": {"code": code}, "metadata": {"error": failed}})
+            })
+            .unwrap()
+        };
+        let running = Phase::Running { failed: false };
+        let finished = Phase::Finished { failed: false, completed: true, took_ms: Some(12.0) };
+        let code = "const a = 'α'".repeat(2048);
+        let mut snapshot = Snapshot::project(&state(&code, None, false), running);
+        let owner = Rc::downgrade(snapshot.code.as_ref().unwrap());
+        assert!(!snapshot.refresh(&state(&code, None, false), running));
+        assert!(snapshot.refresh(&state(&code, Some("result"), false), finished));
+        assert!(Weak::ptr_eq(&owner, &Rc::downgrade(snapshot.code.as_ref().unwrap())));
+        assert_eq!(snapshot.output.as_deref(), Some("result"));
+        let revised = code.replacen('α', "β", 1);
+        assert_eq!(code.len(), revised.len());
+        assert!(snapshot.refresh(&state(&revised, Some("result"), false), finished));
+        assert!(owner.upgrade().is_none());
+        assert_eq!(snapshot.code.as_deref().map(String::as_str), Some(revised.as_str()));
+        assert_eq!(snapshot.output.as_deref(), Some("result"));
+    }
+
+    #[test]
+    fn execute_code_pane_reuses_only_exact_source_and_geometry() {
+        let app = opentui::testing::TestApp::new(100, 35);
+        let theme =
+            opencode_ui::theme::Catalog::default().load("opencode", opencode_ui::theme::ThemeMode::Dark).unwrap().theme;
+        let syntax = opencode_ui::code::syntax_theme(&theme);
+        let owner = Rc::new(String::from("let a = 1;"));
+        let mut shown = Shown {
+            title: "execute".to_owned(),
+            label: "Code",
+            filetype: Some("typescript"),
+            code: Some(owner.clone()),
+            text: None,
+            highlighted: None,
+            failed: false,
+            completed: false,
+            status: "Running".to_owned(),
+        };
+        let mut previous = None;
+        let first = code_pane(&app, &theme, &syntax, &shown, 90, 1, &mut previous).element().id();
+        shown.text = Some("new output".to_owned());
+        let updated = code_pane(&app, &theme, &syntax, &shown, 90, 1, &mut previous).element().id();
+        assert_eq!(first, updated);
+        let narrow = code_pane(&app, &theme, &syntax, &shown, 80, 1, &mut previous).element().id();
+        assert_ne!(updated, narrow);
+        let wide_gutter = code_pane(&app, &theme, &syntax, &shown, 80, 2, &mut previous).element().id();
+        assert_ne!(narrow, wide_gutter);
+        shown.code = Some(Rc::new("let a = 2;".to_owned()));
+        let revised = code_pane(&app, &theme, &syntax, &shown, 80, 2, &mut previous).element().id();
+        assert_ne!(wide_gutter, revised);
     }
 
     #[test]

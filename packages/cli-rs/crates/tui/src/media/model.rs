@@ -118,6 +118,31 @@ pub fn message_media(
     project_message_media(message, location, local_server, None)
 }
 
+/// The gallery's admission test without building an item or copying an
+/// inline URI. Deduplication cannot remove the first admitted attachment:
+/// a duplicate has the same MIME and name used to decide its media kind.
+pub(super) fn message_has_media(
+    message: &SessionMessageInfo,
+    location: Option<&LocationRef>,
+    local_server: bool,
+) -> bool {
+    match message {
+        SessionMessageInfo::User(user) => user.files.as_deref().unwrap_or_default().iter().any(|file| {
+            media_kind(&file.mime, file.name.as_deref()) != MediaKind::Other
+        }),
+        SessionMessageInfo::Assistant(assistant) => assistant.content.iter().any(|part| {
+            let SessionMessageAssistantContentItem::Tool(tool) = part else { return false };
+            tool_display_content(&tool.state).iter().filter_map(display_tool_file).any(|file| {
+                media_kind(&file.mime, file.name.as_ref().and_then(Option::as_deref)) != MediaKind::Other
+            })
+        }),
+        SessionMessageInfo::Synthetic(synthetic) => {
+            generated(&synthetic.id.0, &synthetic.text, synthetic.metadata.as_ref(), location, local_server).is_some()
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn archived_message_media(
     message: &SessionMessageInfo,
     location: Option<&LocationRef>,
@@ -434,37 +459,61 @@ fn reply_media_selected(
     mentioned: &Mentioned<'_>,
     ordinal: Option<usize>,
 ) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    visit_reply_videos(message, location, mentioned.home, |part, index, file, mime| {
+        if (mentioned.exists)(file, location) && ordinal.is_none_or(|ordinal| ordinal == part) {
+            items.push(reply_video_item(message.id.as_str(), location, part, index, file, mime));
+        }
+    });
+    items
+}
+
+/// The unique first mentions, in the same order and with the same original part/index
+/// used by the live row. Archive readers can retain these paths across asynchronous checks
+/// instead of retaining and parsing the full reply again.
+pub(super) fn visit_reply_videos(
+    message: &opencode_api::generated::SessionMessageAssistant,
+    location: &LocationRef,
+    home: Option<&str>,
+    mut visit: impl FnMut(usize, usize, &str, &'static str),
+) {
     if message.time.completed.is_none() {
-        return Vec::new();
+        return;
     }
     let mut named = std::collections::HashSet::new();
     let texts = message.content.iter().filter_map(|part| match part {
         SessionMessageAssistantContentItem::Text(text) => Some(text),
         _ => None,
     });
-    let mut items = Vec::new();
     for (part, text) in texts.enumerate() {
-        let videos = mentioned_videos(&text.text, &location.directory.0, mentioned.home);
-        for (index, (file, mime)) in videos.into_iter().enumerate() {
+        for (index, (file, mime)) in mentioned_videos(&text.text, &location.directory.0, home).into_iter().enumerate() {
             if named.contains(&file) {
                 continue;
             }
-            if (mentioned.exists)(&file, location) && ordinal.is_none_or(|ordinal| ordinal == part) {
-                items.push(MediaItem {
-                    id: format!("{}:text:{part}:{index}", message.id.0),
-                    kind: MediaKind::Video,
-                    mime: mime.to_owned(),
-                    uri: file_url(&file).into(),
-                    name: Some(Flavor::of(&file).basename(&file).to_owned()),
-                    path: None,
-                    source: None,
-                    location: Some(location.clone()),
-                });
-            }
+            visit(part, index, &file, mime);
             named.insert(file);
         }
     }
-    items
+}
+
+pub(super) fn reply_video_item(
+    message: &str,
+    location: &LocationRef,
+    part: usize,
+    index: usize,
+    file: &str,
+    mime: &str,
+) -> MediaItem {
+    MediaItem {
+        id: format!("{message}:text:{part}:{index}"),
+        kind: MediaKind::Video,
+        mime: mime.to_owned(),
+        uri: file_url(file).into(),
+        name: Some(Flavor::of(file).basename(file).to_owned()),
+        path: None,
+        source: None,
+        location: Some(location.clone()),
+    }
 }
 
 /// `mentionedVideos`: the playable videos `text` names, deduplicated with the first mention first, as server paths in
@@ -838,6 +887,16 @@ pub fn lazy(uri: &str) -> Option<(&str, &str)> {
     uri.strip_prefix("lazy:")?.rsplit_once(':')
 }
 
+// The memo below is thread-local and clears as a unit. A gallery which
+// reused its previous projection must observe every clear, including one
+// caused by a different tile or the selection itself.
+thread_local!(static KEY_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+pub(super) fn key_epoch() -> Option<u64> {
+    let epoch = KEY_EPOCH.get();
+    (epoch != u64::MAX).then_some(epoch)
+}
+
 /// The hash of an inline file's bytes, which a data URI, a [`lazy_uri`] and a media ref of the same bytes share. A
 /// data URI hashes once: its hash is kept by its item and the end of its bytes, which a draft's next file changes.
 pub fn content_key(item: &MediaItem) -> Option<std::sync::Arc<str>> {
@@ -858,6 +917,7 @@ pub fn content_key(item: &MediaItem) -> Option<std::sync::Arc<str>> {
     KEYS.with_borrow_mut(|keys| {
         if keys.len() >= 1024 {
             keys.clear();
+            KEY_EPOCH.set(KEY_EPOCH.get().saturating_add(1));
         }
         keys.insert(memo, key.clone());
     });
@@ -964,16 +1024,50 @@ pub fn viewer_media(items: &[MediaItem], item: Option<&MediaItem>) -> (Vec<Media
 
 /// Only the caller knows if a missing item means "wait for a page", "show the
 /// last file" or "keep the current viewer". Compute its position while deduplicating.
-pub(super) fn selection(mut items: Vec<MediaItem>, item: Option<&MediaItem>) -> (Vec<MediaItem>, Option<usize>) {
+pub(super) fn selection(items: Vec<MediaItem>, item: Option<&MediaItem>) -> (Vec<MediaItem>, Option<usize>) {
+    let (items, index, _) = select_items::<false>(items, item);
+    (items, index)
+}
+
+/// Whether the same projection could run again without mutating or seeing
+/// different memo entries. Any failed data-URI lookup or clear disqualifies
+/// it: another source may later insert the same approximate key.
+pub(super) fn selection_certified(
+    items: Vec<MediaItem>,
+    item: Option<&MediaItem>,
+    memo: u64,
+) -> (Vec<MediaItem>, Option<usize>, bool) {
+    let (items, index, stable) = select_items::<true>(items, item);
+    (items, index, stable && key_epoch() == Some(memo))
+}
+
+fn select_items<const CERTIFY: bool>(
+    mut items: Vec<MediaItem>,
+    item: Option<&MediaItem>,
+) -> (Vec<MediaItem>, Option<usize>, bool) {
     if items.is_empty() {
-        return (items, None);
+        return (items, None, true);
     }
     let mut sources = indexmap::IndexSet::new();
-    items.retain(|entry| sources.insert(media_source(entry)));
-    let index = selected_index(&sources, item);
+    let mut stable = true;
+    let mut source = |entry: &MediaItem| {
+        let key = media_source(entry);
+        // For a data URI, only the unchanged URI fallback reuses this Arc.
+        // File-path precedence and successful memo/hash lookups return a
+        // distinct key. A fallback may become a memo hit later.
+        if CERTIFY && Arc::ptr_eq(&key, &entry.uri) && entry.uri.starts_with("data:") {
+            stable = false;
+        }
+        key
+    };
+    items.retain(|entry| sources.insert(source(entry)));
+    let index = match item {
+        Some(item) => sources.get_index_of(&source(item)),
+        None => sources.len().checked_sub(1),
+    };
     // The viewer can outlive a page with many references to just one file.
     items.shrink_to_fit();
-    (items, index)
+    (items, index, stable)
 }
 
 fn selected_index(sources: &IndexSet<std::sync::Arc<str>>, item: Option<&MediaItem>) -> Option<usize> {
@@ -1063,6 +1157,66 @@ mod pending_tests {
     use serde_json::json;
 
     #[test]
+    fn selection_certificate_observes_memo_evictions_and_unresolved_data() {
+        let data = |id: &str, first: &str| MediaItem {
+            id: id.into(),
+            kind: MediaKind::Image,
+            mime: "image/png".into(),
+            uri: format!("data:image/png;base64,{first}{}", "AAAA".repeat(20)).into(),
+            name: None,
+            path: None,
+            source: None,
+            location: None,
+        };
+        let evict = |prefix: &str| {
+            let before = key_epoch();
+            for index in 0..=1024 {
+                content_key(&data(&format!("{prefix}-{index}"), "AAAA")).unwrap();
+                if key_epoch() != before {
+                    return;
+                }
+            }
+            panic!("expected memo eviction");
+        };
+        evict("initial");
+        let a = data("collision", "QUJD");
+        let b = data("collision", "REVG");
+        assert_eq!(a.uri.len(), b.uri.len());
+        assert_eq!(&a.uri[a.uri.len() - 64..], &b.uri[b.uri.len() - 64..]);
+        let hash = content_key(&a).unwrap();
+        let reference = MediaItem { uri: hash.replacen("sha256:", "media:", 1).into(), id: "ref".into(), ..a.clone() };
+        let before = key_epoch();
+        let (items, index, stable) = selection_certified(vec![b.clone(), reference.clone()], Some(&b), key_epoch().unwrap());
+        assert!(stable);
+        assert_eq!(items.len(), 1);
+        assert_eq!(index, Some(0));
+        assert_eq!(before, key_epoch());
+        evict("external");
+        let (items, index, stable) = selection_certified(vec![b.clone(), reference.clone()], Some(&b), key_epoch().unwrap());
+        assert!(stable);
+        assert_eq!(items.len(), 2);
+        assert_eq!(index, Some(0));
+        assert_ne!(before, key_epoch());
+        let invalid = data("malformed", "!AAA");
+        let valid = data("malformed", "AAAA");
+        let before = key_epoch();
+        let (_, _, stable) = selection_certified(vec![invalid.clone()], Some(&invalid), key_epoch().unwrap());
+        assert!(!stable);
+        let valid_hash = content_key(&valid).unwrap();
+        assert_eq!(before, key_epoch(), "an insert, not a clear");
+        assert_eq!(content_key(&invalid).unwrap(), valid_hash, "the existing approximate key can now hit");
+        let selected_only = data("unresolved-selected", "!AAA");
+        let (_, index, stable) = selection_certified(vec![valid.clone()], Some(&selected_only), key_epoch().unwrap());
+        assert_eq!(index, None);
+        assert!(!stable);
+        let before = key_epoch();
+        let many = (0..=1024).map(|index| data(&format!("self-{index}"), "AAAA")).collect();
+        let (_, _, stable) = selection_certified(many, None, key_epoch().unwrap());
+        assert!(!stable, "selection cleared its own memo");
+        assert_ne!(before, key_epoch());
+    }
+
+    #[test]
     fn streaming_data_uri_digest_matches_the_existing_decoder() {
         use base64::Engine;
         use opencode_ui::prompt_input::attach::data_uri;
@@ -1142,6 +1296,58 @@ mod pending_tests {
     }
 
     #[test]
+    fn gallery_existence_matches_full_file_projection() {
+        use opencode_api::generated::{SessionMessageAssistant, SessionMessageAssistantContentItem, SessionMessageSystem, SessionMessageUser};
+        let system = SessionMessageInfo::System(SessionMessageSystem { text: "image.png".into(), ..Default::default() });
+        assert!(!message_has_media(&system, None, false));
+        assert!(message_media(&system, None, false).is_empty());
+        let attachments = [
+            json!({ "data":"QUJD", "mime":"application/pdf", "name":"report.pdf", "source":{"type":"inline"} }),
+            json!({ "data":"QUJD", "mime":"application/octet-stream", "name":"clip.MP4", "source":{"type":"inline"} }),
+            json!({ "data":"QUJD", "mime":"image/png", "name":"image.png", "source":{"type":"inline"},
+                "mention":{"text":"@image", "start":0, "end":6} }),
+            json!({ "data":"QUJD", "mime":"IMAGE/PNG", "source":{"type":"inline"} }),
+            json!({ "data":"bad payload", "mime":"text/plain", "name":"name.png", "source":{"type":"inline"} }),
+        ];
+        for first in 0..attachments.len() {
+            for last in 0..attachments.len() {
+                for duplicate in [false, true] {
+                    let mut files = vec![attachments[first].clone(), attachments[last].clone()];
+                    if duplicate { files.push(attachments[last].clone()); }
+                    let message = SessionMessageInfo::User(SessionMessageUser {
+                        id: "user".into(),
+                        files: Some(serde_json::from_value(json!(files)).unwrap()),
+                        ..Default::default()
+                    });
+                    assert_eq!(message_has_media(&message, None, false), !message_media(&message, None, false).is_empty());
+                }
+            }
+        }
+        for state in ["completed", "error", "future-state"] {
+            for (mime, name, uri) in [
+                ("image/png", "a.png", "data:image/png;base64,"),
+                ("image/png", "a.png", "data:image/png;base64,QUJD"),
+                ("image/png", "a.png", "file:///work/a.png"),
+                ("application/octet-stream", "clip.MP4", "data:application/octet-stream;base64,QUJD"),
+                ("text/plain", "a.png", "data:text/plain;base64,QUJD"),
+            ] {
+                let tool: SessionMessageAssistantTool = serde_json::from_value(json!({
+                    "type":"tool", "id":"call", "name":"demo", "time":{"created":1},
+                    "state":{"status":state, "input":{}, "error":{"type":"tool","message":"error"}, "content":[
+                        {"type":"text","text":"before"}, {"type":"file","mime":mime,"name":name,"uri":uri}
+                    ]}
+                })).unwrap();
+                let message = SessionMessageInfo::Assistant(SessionMessageAssistant {
+                    id: "assistant".into(),
+                    content: vec![SessionMessageAssistantContentItem::Tool(tool)],
+                    ..Default::default()
+                });
+                assert_eq!(message_has_media(&message, None, false), !message_media(&message, None, false).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn non_media_files_are_skipped_without_changing_visible_attachment_indices() {
         let files: Vec<PromptFileAttachment> = serde_json::from_value(json!([
             { "data": "QUJD", "mime": "application/pdf", "name": "report.pdf", "source": { "type": "inline" } },
@@ -1216,6 +1422,13 @@ mod pending_tests {
                 for local in [false, true] {
                     let prior = opencode_store::inbox::row(item).map(|row| message_media(&row, location, local));
                     assert_eq!(pending_media(item, location, local), prior, "{item:?}");
+                    if let Some(message) = opencode_store::inbox::row(item) {
+                        assert_eq!(
+                            message_has_media(&message, location, local),
+                            !message_media(&message, location, local).is_empty(),
+                            "{item:?}"
+                        );
+                    }
                 }
             }
         }

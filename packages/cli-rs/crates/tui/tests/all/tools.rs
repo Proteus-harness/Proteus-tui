@@ -1285,6 +1285,28 @@ fn a_patch_without_a_diff_shows_its_counts_like_a_script() {
     assert!(!screen.contains("−0") && !screen.contains("+0"), "{screen}");
 }
 
+#[test]
+fn execute_dialog_copies_the_exact_code_and_cleaned_output() {
+    let sink = opencode_tui::features::links::testing::capture();
+    let code = "const a = 'α';\r\n".repeat(4096);
+    let output = " \u{1b}[32mresult\u{1b}[0m \n";
+    let messages = turn(vec![timed(
+        "c1",
+        "execute",
+        completed(json!({ "code": code }), output, json!({ "toolCalls": [] })),
+    )]);
+    let h = open(120, 40, messages, Vec::new());
+    h.wait_for("✓ execute");
+    let (x, y) = h.find("✓ execute");
+    h.app.click(x + 2, y);
+    h.app.advance(Duration::from_millis(1));
+    h.wait_for_all(&["Completed", "copy code", "copy output"]);
+    h.app.press("c");
+    assert_eq!(sink.0.copied.borrow().last().map(String::as_str), Some(code.as_str()));
+    h.app.press("o");
+    assert_eq!(sink.0.copied.borrow().last().map(String::as_str), Some("result"));
+}
+
 /// The dialog's scroll box is as tall as the code and output wrapped by character: the last row shows unscrolled.
 #[test]
 fn the_execute_dialog_fits_wrapped_code() {

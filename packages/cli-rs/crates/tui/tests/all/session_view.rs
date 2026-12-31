@@ -403,6 +403,31 @@ fn the_sidebar_limit_follows_the_selected_model() {
     h.wait_for("$5 remaining");
 }
 
+#[test]
+fn usage_dialog_projects_the_same_catalog_and_model_details() {
+    let h = mount_with(170, "ses_a", json!({ "animations": false }), routes());
+    // Proteus disables the legacy Console refresh/warning hooks. Populate
+    // the real store catalog through the fixture HTTP transport, without
+    // relying on the removed client-side account discovery.
+    use opencode_store::{Catalog, Location};
+    let location = Location::new(DIRECTORY);
+    let read = h.tui.data.catalog_sync(Catalog::UsageLimits, Some(&location));
+    h.tui.app.runtime().spawn(read);
+    h.wait("the supplied usage catalog", || {
+        h.tui.local.usage().flatten().is_some_and(|info| info.workspace.name.as_deref() == Some("Acme"))
+    });
+    h.wait_for("$5 remaining");
+    // Exercise the client-side feature directly, rather than depending on
+    // whether the account command is enabled in this product profile.
+    opencode_tui::dialogs::usage::show(&h.tui.local);
+    h.wait_for("Workspace: Acme");
+    h.wait_for("Big Pickle");
+    h.wait_for("$5 left");
+    h.app.press("enter");
+    h.wait_for("$5 used of $10");
+    h.wait_for("Only you");
+}
+
 /// Holds the usage limits answer until the test releases it.
 struct Gated {
     memory: Memory,

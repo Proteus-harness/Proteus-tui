@@ -149,7 +149,7 @@ impl Execute {
 
         // Keep the code dialog and nested calls. A result is useful independently
         // of the dialog, including successful calls and failed calls with stdout.
-        inner.output.show_tool(cx.content_width(), props, failed, None);
+        inner.output.show_tool(cx, props, failed, false);
 
         // One block per change a script made, in order, also while it runs. A change past the size cap or to a binary
         // file has no patch. Its error and permission request stay on its own row, so its changes take no part.

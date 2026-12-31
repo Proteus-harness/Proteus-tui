@@ -236,6 +236,44 @@ impl Mount {
     }
 }
 
+/// The newest part is owned directly until a view needs an independent snapshot.
+/// A view may finish with an old revision while the host replaces the newest one.
+enum PartSnapshot {
+    Owned(Part),
+    Shared(Rc<Part>),
+}
+
+impl PartSnapshot {
+    fn part(&self) -> &Part {
+        match self {
+            Self::Owned(part) => part,
+            Self::Shared(part) => part,
+        }
+    }
+
+    fn replace(slot: &RefCell<Option<Self>>, part: Part) -> (bool, bool) {
+        let mut slot = slot.borrow_mut();
+        let previous = slot.as_ref().map(Self::part);
+        let equal = previous == Some(&part);
+        let same_phase = previous.is_some_and(|previous| previous.phase() == part.phase());
+        *slot = Some(Self::Owned(part));
+        (equal, same_phase)
+    }
+
+    fn for_view(slot: &RefCell<Option<Self>>) -> Rc<Part> {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref().expect("a part to view") {
+            Self::Shared(part) => part.clone(),
+            Self::Owned(_) => {
+                let Some(Self::Owned(part)) = slot.take() else { unreachable!() };
+                let part = Rc::new(part);
+                *slot = Some(Self::Shared(part.clone()));
+                part
+            }
+        }
+    }
+}
+
 struct Core {
     claim: Rc<Registered>,
     id: v2::MountId,
@@ -244,7 +282,7 @@ struct Core {
     state: RefCell<Held>,
     /// The images its content and inline sources decode to, a source each, as a surface holds them.
     images: Pictures,
-    part: RefCell<Option<Part>>,
+    part: RefCell<Option<PartSnapshot>>,
     /// The frame of the last view ([`App::frame_number`]).
     viewed: Cell<Option<u64>>,
     /// A view of the newest content waits for the next paint.
@@ -336,20 +374,23 @@ impl Core {
     }
 
     fn show_projected(self: &Rc<Self>, part: Part) -> bool {
-        let phase = part.phase();
         // The newest revision is kept also where the host's row draws it: a fence's owner draws it from here.
-        let previous = self.part.replace(Some(part));
         if self.fallen.get() {
+            self.part.replace(Some(PartSnapshot::Owned(part)));
             return false;
         }
-        let Some(host) = self.claim.owner.upgrade() else { return false };
+        let Some(host) = self.claim.owner.upgrade() else {
+            self.part.replace(Some(PartSnapshot::Owned(part)));
+            return false;
+        };
+        let (equal, same_phase) = PartSnapshot::replace(&self.part, part);
         // The same part at the width the last view got is answered: a view of it would see nothing new.
-        if previous.as_ref() == self.part.borrow().as_ref() && self.input_width() == self.width.get() {
+        if equal && self.input_width() == self.width.get() {
             return self.shows.get();
         }
         // A part that streams is viewed as the next paint starts, whichever row shows it: once, with the newest content
         // and what the plugin's handlers changed meanwhile.
-        if previous.is_some_and(|previous| previous.phase() == phase) {
+        if same_phase {
             self.wait();
             return self.shows.get();
         }
@@ -490,7 +531,7 @@ impl Core {
     }
 
     fn call_view(&self, host: &dyn Host, theme: &Theme, full: bool) -> Attempt {
-        let part = self.part.borrow().clone().expect("a part to view");
+        let part = PartSnapshot::for_view(&self.part);
         let width = self.input_width();
         self.width.set(width);
         // Only a claim that declares the palette gets it, as a surface: it is most of a request's bytes.
@@ -561,7 +602,7 @@ impl Core {
         // A fence claim's tree may show the host's code view of its part once, with the newest revision.
         // Read as the node is built, with no copy of the part: a tool call's mount has no code view.
         let code = self.fence.borrow().clone();
-        let fence_view = |bg: Option<Color>| match (&code, &*self.part.borrow()) {
+        let fence_view = |bg: Option<Color>| match (&code, self.part.borrow().as_ref().map(PartSnapshot::part)) {
             (Some(code), Some(Part::Fence(fence))) => {
                 code.bg.set(bg);
                 Some(code.show(fence).as_any())
@@ -908,7 +949,7 @@ impl Fence {
             return self.code.hide();
         }
         let part = self.core.part.borrow();
-        let Some(Part::Fence(fence)) = &*part else { return };
+        let Some(Part::Fence(fence)) = part.as_ref().map(PartSnapshot::part) else { return };
         // The host's own row is on the transcript's background; a fence node's on the one its tree gave.
         if !shows {
             self.code.bg.set(None);
@@ -922,4 +963,87 @@ impl Fence {
             self.slot.add(&holder);
         }
     }
+}
+
+
+#[cfg(test)]
+mod part_snapshot_tests {
+    use super::*;
+
+    fn fence(code: String, streaming: bool) -> Part {
+        Part::Fence(FencePart {
+            language: "probe".into(),
+            info: "probe,custom".into(),
+            code,
+            streaming,
+            closed: !streaming,
+        })
+    }
+
+    fn tool(input: String, permission: bool) -> Part {
+        Part::Tool(Box::new(ToolPart {
+            session: "ses_x".into(),
+            message: "msg_y".into(),
+            state: State::Pending,
+            permission,
+            tool: serde_json::from_value(serde_json::json!({
+                "type":"tool","name":"read","id":"call_1","executed":true,
+                "time":{"created":42}, "state":{"status":"streaming","input":input}
+            }))
+            .unwrap(),
+        }))
+    }
+
+    #[test]
+    fn claimed_part_snapshot_keeps_old_revision_while_host_replaces_it() {
+        for make in [fence as fn(String, bool) -> Part, tool] {
+            for size in [0, 64, 262144] {
+                let old = make("β".repeat(size), true);
+                let next = make("x".repeat(size + 1), false);
+                let slot = RefCell::new(Some(PartSnapshot::Owned(old.clone())));
+                let snapshot = PartSnapshot::for_view(&slot);
+                assert_eq!(&*snapshot, &old);
+                assert!(Rc::ptr_eq(&snapshot, &PartSnapshot::for_view(&slot)));
+
+                // No borrow is held across a plugin view: a host callback can
+                // replace the newest revision while the old view still reads it.
+                assert_eq!(PartSnapshot::replace(&slot, next.clone()), (false, false));
+                assert_eq!(&*snapshot, &old);
+                assert_eq!(slot.borrow().as_ref().map(PartSnapshot::part), Some(&next));
+                let current = PartSnapshot::for_view(&slot);
+                assert_eq!(&*current, &next);
+                assert_ne!(current.phase(), snapshot.phase());
+                assert!(!Rc::ptr_eq(&current, &snapshot));
+                assert_eq!(Rc::strong_count(&snapshot), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn claimed_part_replacement_keeps_equality_phase_and_newest_snapshot() {
+        for make in [fence as fn(String, bool) -> Part, tool] {
+            let slot = RefCell::new(None);
+            let mut previous = None;
+            // Same logical revision, changed bytes with same phase, phase
+            // change, then another change with the new phase. Occasionally a
+            // view takes ownership, as after a paint or an immediate phase.
+            for (index, (code, phase)) in [
+                ("abc", true), ("abc", true), ("abd", true), ("abd", false),
+                ("abd", false), ("abc", false), ("abc", true),
+            ].into_iter().enumerate() {
+                let part = make(code.into(), phase);
+                let expect = (
+                    previous.as_ref() == Some(&part),
+                    previous.as_ref().is_some_and(|old: &Part| old.phase() == part.phase()),
+                );
+                assert_eq!(PartSnapshot::replace(&slot, part.clone()), expect);
+                assert_eq!(slot.borrow().as_ref().map(PartSnapshot::part), Some(&part));
+                if index % 2 == 0 {
+                    assert_eq!(&*PartSnapshot::for_view(&slot), &part);
+                }
+                previous = Some(part);
+            }
+        }
+    }
+
 }

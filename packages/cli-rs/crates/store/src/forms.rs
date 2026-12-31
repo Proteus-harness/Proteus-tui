@@ -21,6 +21,12 @@ impl State {
         self.forms.of(owner).filter(|form| owner != GLOBAL || Some(&form.location) == location).collect()
     }
 
+    /// Does this family have a pending session form? Like forms(owner, None),
+    /// this excludes global elicitations which require a matching location.
+    pub fn family_has_form(&self, root: &str, members: &[SessionID]) -> bool {
+        self.forms.any_member(root, members, true)
+    }
+
     /// Sessions with pending forms.
     pub fn form_sessions(&self) -> impl Iterator<Item = &str> {
         self.forms.sessions().into_iter()

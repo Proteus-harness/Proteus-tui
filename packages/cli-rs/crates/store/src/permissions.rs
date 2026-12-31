@@ -12,6 +12,11 @@ impl State {
         self.permissions.of(session.as_ref()).map(|item| &item.info).collect()
     }
 
+    /// Does the exact family, including its root, have a pending permission?
+    pub fn family_has_permission(&self, root: &str, members: &[SessionID]) -> bool {
+        self.permissions.any_member(root, members, false)
+    }
+
     /// Sessions with pending permission requests.
     pub fn permission_sessions(&self) -> impl Iterator<Item = &str> {
         self.permissions.sessions().into_iter()

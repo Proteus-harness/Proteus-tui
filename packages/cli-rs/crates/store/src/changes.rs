@@ -92,6 +92,8 @@ pub struct Dirty {
     messages: Vec<(SessionKey, MessageKey)>,
     /// The log ceased to be one session's increasing sequence of message keys.
     unordered_messages: bool,
+    /// A batch containing only appends to the same already visible live text part.
+    text_append: Option<(SessionKey, MessageKey, usize, usize)>,
     /// Each agent or model selection, in order: a batch can hold this client's acknowledgment and then another
     /// client's switch.
     selected: Vec<(SessionKey, Selected)>,
@@ -112,6 +114,7 @@ impl Dirty {
             touched: Vec::new(),
             messages: Vec::new(),
             unordered_messages: false,
+            text_append: None,
             selected: Vec::new(),
             locations: Vec::new(),
         }
@@ -133,6 +136,7 @@ impl Dirty {
         self.touched.clear();
         self.messages.clear();
         self.unordered_messages = false;
+        self.text_append = None;
         self.selected.clear();
         self.locations.clear();
     }
@@ -198,6 +202,7 @@ impl Log {
     /// Records message `message` of the session `key` as changed in place; the session must be touched.
     pub(crate) fn message(&mut self, key: SessionKey, message: MessageKey) {
         let dirty = &mut self.dirty;
+        dirty.text_append = None;
         if dirty.all {
             return;
         }
@@ -234,6 +239,15 @@ impl Log {
         dirty.messages.push((key, message));
     }
 
+
+    fn appended(&mut self, key: SessionKey, message: MessageKey, index: usize, ordinal: usize) {
+        let address = (key, message, index, ordinal);
+        let only_append = self.dirty.messages.is_empty() || self.dirty.text_append == Some(address);
+        self.message(key, message);
+        if only_append && !self.dirty.all {
+            self.dirty.text_append = Some(address);
+        }
+    }
 
     #[cold]
     #[inline(never)]
@@ -277,6 +291,56 @@ impl Log {
 mod message_order_tests {
     use super::*;
     use crate::sessions::Sessions;
+
+    #[test]
+    fn text_append_is_only_evidence_for_one_unchanged_address_per_batch() {
+        let mut sessions = Sessions::default();
+        let a = sessions.entry("ses_append_a");
+        let b = sessions.entry("ses_append_b");
+        let message = MessageKey(7);
+        let address = Some((a, message, 301, 2));
+        let mut log = Log::default();
+        let mut taken = Dirty::default();
+
+        log.appended(a, message, 301, 2);
+        log.appended(a, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, address);
+        assert_eq!(taken.messages, [(a, message)]);
+
+        // A full edit must poison evidence even when it names the same message.
+        log.appended(a, message, 301, 2);
+        log.message(a, message);
+        log.appended(a, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, None);
+        assert_eq!(taken.messages, [(a, message)]);
+
+        log.message(a, message);
+        log.appended(a, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, None);
+
+        // Same message, different part, or different session/address, takes the broad path.
+        log.appended(a, message, 301, 2);
+        log.appended(a, message, 302, 3);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, None);
+        log.appended(a, message, 301, 2);
+        log.appended(b, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, None);
+
+        // Reusing the handoff buffer starts a new batch without old evidence.
+        log.appended(a, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert_eq!(taken.text_append, address);
+        log.everything();
+        log.appended(a, message, 301, 2);
+        log.take(&mut sessions, &mut taken);
+        assert!(taken.all);
+        assert_eq!(taken.text_append, None);
+    }
 
     #[test]
     fn unordered_index_keeps_order_and_releases_members_at_handoff() {
@@ -444,6 +508,13 @@ impl<'a> Changes<'a> {
         self.dirty.messages.iter().filter(move |(touched, _)| Some(*touched) == key).map(|(_, message)| *message)
     }
 
+    /// Exact physical and logical address when every in-place change was an append to this visible text.
+    /// Consumers must still honor structural, session, settings and other invalidations.
+    pub fn text_append(&self, state: &State, session: &SessionID) -> Option<(MessageKey, usize, usize)> {
+        let (key, message, index, ordinal) = self.dirty.text_append?;
+        (!self.dirty.all && state.sessions.key(session) == Some(key)).then_some((message, index, ordinal))
+    }
+
     /// The agent and model selections of `id`, in order.
     pub fn selected<'s>(&self, state: &'s State, id: &SessionID) -> impl Iterator<Item = &'a Selected> + use<'s, 'a> {
         let key = state.sessions.key(id);
@@ -482,6 +553,11 @@ impl State {
     pub(crate) fn touch_message(&mut self, key: SessionKey, message: MessageKey) {
         self.touch_key(key, Touched::CONTENT);
         self.log.message(key, message);
+    }
+
+    pub(crate) fn touch_text_append(&mut self, key: SessionKey, message: MessageKey, index: usize, ordinal: usize) {
+        self.touch_key(key, Touched::CONTENT);
+        self.log.appended(key, message, index, ordinal);
     }
 
     /// Records `id`'s agent and model as selected.

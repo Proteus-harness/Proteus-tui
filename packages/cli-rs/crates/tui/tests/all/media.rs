@@ -1513,6 +1513,89 @@ fn the_viewer_adds_unloaded_pages_without_their_bytes() {
     assert!(h.app.wait_until(support::WAIT, || reads("/msg_1") == 1 && reads("/msg_2") == 1));
 }
 
+#[test]
+fn media_keymap_existence_matches_gallery_across_staged_revert() {
+    let mut newest = user("msg_3", 3000, "newest image prompt");
+    let file = json!({
+        "data": fixture("image.png"), "mime": "image/png", "name": "image.png",
+        "source": {"type":"inline"}, "mention":{"text":"@image","start":0,"end":6}
+    });
+    newest["files"] = json!([file, file]);
+    let mut oldest = user("msg_1", 1000, "oldest text prompt");
+    oldest["files"] = json!([{
+        "data":"QUJD", "mime":"text/plain", "name":"not-media.png", "source":{"type":"inline"}
+    }]);
+    let info = support::decode(r#"{"experimental":{"rich_media":true}, "session":{"image_preview":false}}"#);
+    let (h, _home, _) = mount(100, 40, info, move |seen| {
+        seen.path.ends_with("/message").then(|| json!({
+            "data":[newest, user("msg_2", 2000, "revert boundary"), oldest],
+            "cursor":{}
+        }))
+    });
+    h.wait_for("newest image prompt");
+    let session = opencode_api::generated::SessionID(ID.into());
+    let has_media = || opencode_tui::media::has_media(&h.tui, &session);
+    let gallery = || opencode_tui::media::gallery(&h.tui, &session);
+    assert!(has_media());
+    assert_eq!(gallery().len(), 1);
+
+    h.tui.data.apply(vec![support::event(ID, "session.revert.staged", 1, json!({
+        "sessionID": ID, "revert":{"messageID":"msg_2"}
+    }))]);
+    assert!(h.app.wait_until(support::WAIT, || !has_media()));
+    assert!(gallery().is_empty());
+
+    h.tui.data.apply(vec![support::event(ID, "session.revert.cleared", 2, json!({"sessionID": ID}))]);
+    assert!(h.app.wait_until(support::WAIT, has_media));
+    assert_eq!(gallery().len(), 1);
+}
+
+/// Two continuing pages have no media, then an older image appears. The
+/// following viewer keeps its current image and still finishes scanning.
+#[test]
+fn media_viewer_keeps_selection_through_media_free_pages() {
+    let picture = |id: &str, created: u64, name: &str, data: &str| {
+        let mut prompt = user(id, created, name);
+        prompt["files"] = json!([{ "data": data, "mime": "image/png", "name": name, "source": { "type": "inline" } }]);
+        prompt
+    };
+    let newest = picture("msg_4", 4000, "newest-photo.png", &fixture("image.png"));
+    let oldest = picture(
+        "msg_1",
+        1000,
+        "oldest-photo.png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    );
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let (h, _home, log) = mount(100, 40, rich(), move |seen| match (seen.path.rsplit('/').next(), &seen.query) {
+        (Some("message"), query) if query.contains("cursor=c3") => {
+            gate.lock().unwrap().recv_timeout(support::WAIT).ok().map(|()| json!({ "data": [oldest], "cursor": {} }))
+        }
+        (Some("message"), query) if query.contains("cursor=c2") => {
+            Some(json!({ "data": [user("msg_2", 2000, "plain older")], "cursor": { "next": "c3" } }))
+        }
+        (Some("message"), query) if query.contains("cursor=c1") => {
+            Some(json!({ "data": [user("msg_3", 3000, "plain newer")], "cursor": { "next": "c2" } }))
+        }
+        (Some("message"), _) => Some(json!({ "data": [newest], "cursor": { "next": "c1" } })),
+        (Some("msg_1"), _) => Some(json!({ "data": oldest })),
+        _ => None,
+    });
+    h.wait_for("newest-photo.png");
+    h.dispatch("session.media.view");
+    h.wait_for("1 of 1…");
+    let seen_page = |cursor: &str| log.lock().unwrap().iter().any(|seen| seen.query.contains(cursor));
+    assert!(h.app.wait_until(support::WAIT, || seen_page("cursor=c3")));
+    h.wait_for("1 of 1…");
+    release.send(()).unwrap();
+    h.wait_for("2 of 2");
+    let gallery = opencode_tui::media::gallery(&h.tui, &opencode_api::generated::SessionID(ID.into()));
+    assert_eq!(gallery.iter().map(|item| item.name.as_deref()).collect::<Vec<_>>(), [Some("oldest-photo.png"), Some("newest-photo.png")]);
+    h.app.press("left");
+    h.wait_for("1 of 2");
+}
+
 /// `<leader>i` stays on while pages no scan has read may hold media, and goes off once one finds none, as for a whole
 /// session without.
 #[test]

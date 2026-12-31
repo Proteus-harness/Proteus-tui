@@ -36,6 +36,7 @@ enum Reading {
 pub(crate) struct Pages {
     chunks: Vec<String>,
     cursor: i64,
+    // A cursor jump or a full page discarded earlier visible text.
     skipped: bool,
     more: bool,
 }
@@ -46,6 +47,23 @@ pub(crate) struct Finished {
     pub(crate) again: bool,
     /// Visible text changed, or the clipped-output notice became visible.
     pub(crate) changed: bool,
+}
+
+/// A full plain ASCII page necessarily displaces all text before it. Discard
+/// earlier pages while still on the worker, but preserve whether they would
+/// have set the clipping notice. Keep all uncertain pages on the old path.
+#[inline(never)]
+fn discard_before_full_page(chunks: &mut Vec<String>, page: &str, skipped: &mut bool) {
+    if !page.is_ascii() || crate::features::terminal_text::has_ansi(page) {
+        return;
+    }
+    debug_assert!(page.len() >= LIMIT);
+    *skipped = *skipped || page.len() > LIMIT
+        || chunks.iter().any(|page| {
+            !page.is_empty()
+                && (!crate::features::terminal_text::has_ansi(page) || !strip_ansi_sequences(page).is_empty())
+        });
+    chunks.clear();
 }
 
 impl Output {
@@ -104,6 +122,9 @@ impl Output {
                     return Pages { chunks, cursor, skipped, more: false };
                 }
                 if !data.output.is_empty() {
+                    if drain && data.output.len() >= LIMIT && !chunks.is_empty() {
+                        discard_before_full_page(&mut chunks, &data.output, &mut skipped);
+                    }
                     chunks.push(data.output);
                 }
                 cursor = data.cursor;
@@ -446,6 +467,66 @@ mod tests {
         assert!(!output.truncated);
     }
 
+    #[tokio::test]
+    async fn full_plain_pages_are_pruned_in_completed_and_growing_drains() {
+        use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+        use std::sync::{Arc, Mutex};
+
+        struct FullPages {
+            seen: Mutex<Vec<i64>>,
+            count: i64,
+        }
+        impl Transport for FullPages {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+                Box::pin(async move {
+                    let cursor: i64 = request.url.query_pairs()
+                        .find_map(|(key, value)| (key == "cursor").then(|| value.parse().unwrap()))
+                        .unwrap();
+                    self.seen.lock().unwrap().push(cursor);
+                    let page = cursor / LIMIT as i64;
+                    let next = cursor + LIMIT as i64;
+                    // A completed two-page shell has just its second page left;
+                    // the growing shell publishes one more each time we read.
+                    let size = (next + LIMIT as i64).min(self.count * LIMIT as i64);
+                    let text = char::from(b'a' + page as u8).to_string().repeat(LIMIT);
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "location":{"directory":"/workspace"},
+                        "data":{"output":text,"cursor":next,"size":size,"truncated":false}
+                    })).unwrap();
+                    Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: Box::pin(futures_util::stream::once(async move { Ok(payload.into()) })),
+                    })
+                })
+            }
+        }
+
+        for count in [2, 5] {
+            let transport = Arc::new(FullPages { seen: Mutex::new(Vec::new()), count });
+            let client = Client::with_transport("http://localhost:4096", transport.clone()).unwrap();
+            let mut output = Output::default();
+            let first = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
+            let read = count.min(DRAIN_PAGE_BUDGET as i64);
+            // Only the newest full page must cross to the UI.
+            assert_eq!(first.chunks.len(), 1);
+            assert!(first.skipped);
+            assert_eq!(first.cursor, read * LIMIT as i64);
+            let finished = output.finish(first);
+            assert!(finished.changed);
+            assert_eq!(finished.again, read < count);
+            assert_eq!(output.tail.as_str(), char::from(b'a' + (read - 1) as u8).to_string().repeat(LIMIT));
+            assert!(output.truncated);
+            if finished.again {
+                let final_page = output.start(&client, ShellID("sh_one".into()), None, true).unwrap().await;
+                assert_eq!(final_page.chunks.len(), 1);
+                assert!(!output.finish(final_page).again);
+                assert_eq!(output.tail.as_str(), "e".repeat(LIMIT));
+            }
+            assert_eq!(*transport.seen.lock().unwrap(), (0..count).map(|page| page * LIMIT as i64).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn cursor_jump_replaces_the_previous_tail_even_without_a_new_page() {
         let mut out = Output::default();
@@ -509,6 +590,55 @@ mod tests {
         skipped.finish(Pages { chunks: vec![], cursor: 4, skipped: true, more: false });
         skipped.finish(Pages { chunks: vec![full], cursor: 5, skipped: false, more: false });
         assert!(skipped.truncated);
+    }
+
+    #[test]
+    fn full_ascii_page_prunes_only_text_that_the_ui_would_clip() {
+        let full = "x".repeat(LIMIT);
+        let sentinel = "final🌊".to_owned();
+        for prefix in ["", "\x1b[m", "\u{9d}unfinished", "before", "😀\x1b[", "é\x1b[m"] {
+            for later in ["", "終", "\x1b[m"] {
+                for prior in ["", "previous🌊"] {
+                    for skip in [false, true] {
+                        let mut before = Output::default();
+                        let mut after = Output::default();
+                        for output in [&mut before, &mut after] {
+                            output.finish(Pages { chunks: vec![prior.into()], cursor: 7, skipped: false, more: false });
+                            output.reading = Reading::ThenDrain;
+                        }
+                        let raw = vec![prefix.into(), full.clone(), later.into(), sentinel.clone()];
+                        let expected = before.finish(Pages { chunks: raw.clone(), cursor: 19, skipped: skip, more: false });
+                        let mut chunks = Vec::new();
+                        let mut skipped = skip;
+                        for page in raw {
+                            if page.is_empty() {
+                                continue;
+                            }
+                            if page.len() >= LIMIT && !chunks.is_empty() {
+                                discard_before_full_page(&mut chunks, &page, &mut skipped);
+                            }
+                            chunks.push(page);
+                        }
+                        let actual = after.finish(Pages { chunks, cursor: 19, skipped, more: false });
+                        assert_eq!(after.tail.as_str(), before.tail.as_str());
+                        assert_eq!(after.tail.units(), before.tail.units());
+                        assert_eq!(after.truncated, before.truncated);
+                        assert_eq!(after.cursor, before.cursor);
+                        assert_eq!((actual.changed, actual.again), (expected.changed, expected.again));
+                        assert!(after.reading == Reading::Idle);
+                    }
+                }
+            }
+        }
+
+        // A raw page at the byte limit is not necessarily a full visible page.
+        for page in ["文".repeat(LIMIT / 3 + 1), "\x1b[m".repeat(LIMIT / 3 + 1)] {
+            let mut chunks = vec!["still visible".to_owned()];
+            let mut skipped = false;
+            discard_before_full_page(&mut chunks, &page, &mut skipped);
+            assert_eq!(chunks, ["still visible"]);
+            assert!(!skipped);
+        }
     }
 
     #[test]

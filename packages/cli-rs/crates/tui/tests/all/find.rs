@@ -170,6 +170,40 @@ fn bounded_transcript_window_finds_and_reveals_unmounted_matches_and_plain_fence
 }
 
 #[test]
+fn long_unmounted_find_recounts_warm_queries_and_same_row_edits() {
+    let filler = "filler words that contain no match.\n\n".repeat(2000);
+    let mut messages = vec![assistant_msg("wide", &format!("marker\n\n{filler}"), 1)];
+    for index in 0..80 {
+        messages.push(user_msg(&format!("f{index}"), "short filler", index + 2));
+    }
+    messages.push(user_msg("tail", "tail needle", 100));
+    let h = mount_session(100, 30, messages, true);
+    h.wait_for("tail needle");
+    assert!(!h.app.text().contains("marker"));
+    h.app.press("ctrl+x");
+    h.app.press("f");
+    h.wait_for("Find in session...");
+    h.app.type_text("needle");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((1, 1))));
+    h.app.type_text("s");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((0, 0))));
+    h.app.press("backspace");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((1, 1))));
+    // Same physical row, same-sized source, different bytes: stale digest reuse would hide this hit.
+    h.tui.data.apply(vec![support::event(
+        SESSION,
+        "session.text.ended",
+        1,
+        json!({ "sessionID": SESSION, "assistantMessageID": "wide", "ordinal": 0, "text": format!("needle\n\n{filler}") }),
+    )]);
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()).is_some_and(|(_, total)| total == 2)));
+    h.app.type_text("s");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()) == Some((0, 0))));
+    h.app.press("backspace");
+    assert!(h.app.wait_until(WAIT, || find_counter(&h.app.text()).is_some_and(|(_, total)| total == 2)));
+}
+
+#[test]
 fn equivalent_find_edits_do_not_rebuild_the_loaded_history_matches() {
     let mut messages: Vec<_> = (1..=180).map(|index| user_msg(&format!("m{index}"), "one needle", index)).collect();
     messages.push(assistant_msg("later", "other text", 181));

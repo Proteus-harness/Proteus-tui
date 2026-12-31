@@ -112,14 +112,23 @@ impl State {
         }
         let key = self.sessions.entry(item.session_id());
         // Pending takes the original; only the transcript projection needs a copy.
-        let projected = projected_row(self, &item);
+        // An existing transcript is already followed. Reuse only a
+        // precisely sized plain-text row; any other payload still projects.
+        let reused = match &item {
+            SessionInboxInfo::User(user) if user.payload.text.len() >= 64 * 1024 => self.sessions[key].transcript.as_mut()
+                .and_then(|transcript| transcript.refresh_plain_inbox(user)),
+            _ => None,
+        };
+        let projected = if reused.is_some() { None } else { projected_row(self, &item) };
         let pending = &mut self.sessions[key].pending;
         match pending.iter().position(|entry| entry.id() == item.id()) {
             Some(at) => pending[at] = item,
             None => pending.push(item),
         }
         self.touch_key(key, Touched::PENDING);
-        if let Some((session, row)) = projected {
+        if let Some(message) = reused {
+            self.touch_message(key, message);
+        } else if let Some((session, row)) = projected {
             self.upsert_message_allowed(&session, row);
         }
     }
@@ -492,6 +501,18 @@ impl State {
         }
         self.touch(session, Touched::PENDING);
         for index in 0..self.sessions[key].pending.len() {
+            let record = &mut self.sessions[key];
+            let item = &record.pending[index];
+            // Keep the old cross-session fallback for a malformed reply.
+            if let SessionInboxInfo::User(user) = item
+                && user.payload.text.len() >= 64 * 1024
+                && item.session_id() == session.as_str()
+                && let Some(message) = record.transcript.as_mut()
+                    .and_then(|transcript| transcript.refresh_plain_inbox(user))
+            {
+                self.touch_message(key, message);
+                continue;
+            }
             if let Some((session, row)) = projected_row(self, &self.sessions[key].pending[index]) {
                 self.upsert_message_allowed(&session, row);
             }
@@ -699,6 +720,70 @@ mod tests {
         let merged = reconcile_pending(pending, updates);
         assert_eq!(merged.iter().map(SessionInboxInfo::id).collect::<Vec<_>>(), ["b", "c"]);
         assert_eq!(serde_json::to_value(&merged).unwrap()[0]["delivery"], "queue");
+    }
+
+    #[test]
+    fn large_plain_echo_and_pending_read_reuse_only_the_exact_owned_buffer() {
+        use super::{State, SessionID, SessionMessageInfo, Ticket};
+        use crate::{changes::Dirty, reads::{ReadKey, SessionRead}};
+        let session = SessionID::from("ses_remote");
+        let body = "x".repeat(128 * 1024);
+        let initial = listed_item("large", &body);
+        let mut reuse = State::default();
+        let mut fallback = State::default();
+        for state in [&mut reuse, &mut fallback] {
+            state.admit_local(initial.clone());
+            state.take(&mut Dirty::default());
+        }
+        let pointer = |state: &State| {
+            let SessionMessageInfo::User(row) = state.transcript(&session).unwrap().get("large").unwrap() else {
+                panic!("expected user row");
+            };
+            row.text.as_ptr()
+        };
+        let start = pointer(&reuse);
+        let mut changed = body;
+        changed.pop();
+        changed.push('z');
+        let next = listed_item("large", &changed);
+        // Force the unmodified projection route on the control, without
+        // changing the visible value or the stable message key.
+        let reserve = |state: &mut State| {
+            let Some(SessionMessageInfo::User(row)) = state.transcript_mut(&session).get_mut("large") else {
+                panic!("expected user row");
+            };
+            row.text.reserve_exact(1);
+        };
+        reserve(&mut fallback);
+        for state in [&mut reuse, &mut fallback] {
+            state.admit_local(next.clone());
+        }
+        assert_eq!(pointer(&reuse), start);
+        assert_eq!(reuse.messages(&session), fallback.messages(&session));
+        assert_eq!(reuse.pending(&session), fallback.pending(&session));
+        let mut a = Dirty::default();
+        let mut b = Dirty::default();
+        reuse.take(&mut a);
+        fallback.take(&mut b);
+        assert!(!a.is_empty());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+
+        reserve(&mut fallback);
+        for state in [&mut reuse, &mut fallback] {
+            let key = state.sessions.key(&session).unwrap();
+            let ticket = Ticket { key: ReadKey::Session(key, SessionRead::Pending), token: 99 };
+            let read = state.begin_pending(ticket);
+            state.complete_pending(read, Ok(vec![next.clone()]), &mut Vec::new());
+        }
+        assert_eq!(pointer(&reuse), start);
+        assert_eq!(reuse.messages(&session), fallback.messages(&session));
+        assert_eq!(reuse.pending(&session), fallback.pending(&session));
+        let mut a = Dirty::default();
+        let mut b = Dirty::default();
+        reuse.take(&mut a);
+        fallback.take(&mut b);
+        assert!(!a.is_empty());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
     }
 
     /// Queued prompts and optimistic sessions take their time from the sim's fixed clock (`OPENCODE_DRIVE_NOW`). A

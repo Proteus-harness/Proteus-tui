@@ -589,6 +589,76 @@ impl Activity<'_> {
     }
 }
 
+/// A single borrowed reasoning walk for a wide activity group. The
+/// ordinal includes hidden/blank parts. A reordered or repeated ordinal,
+/// another assistant, or an exhausted run starts an exact new walk.
+#[derive(Default)]
+struct ActivityReasoning<'a> {
+    run: Option<ReasoningRun<'a>>,
+}
+
+struct ReasoningRun<'a> {
+    assistant: &'a SessionMessageAssistant,
+    next: usize,
+    parts: std::slice::Iter<'a, SessionMessageAssistantContentItem>,
+}
+
+impl<'a> ActivityReasoning<'a> {
+    fn resolve(
+        &mut self,
+        assistant: &'a SessionMessageAssistant,
+        ordinal: usize,
+    ) -> Option<&'a SessionMessageAssistantReasoning> {
+        if self.run.as_ref().is_none_or(|run| !std::ptr::eq(run.assistant, assistant) || ordinal < run.next) {
+            self.run = Some(ReasoningRun { assistant, next: 0, parts: assistant.content.iter() });
+        }
+        let run = self.run.as_mut()?;
+        let part = run.parts.by_ref().filter_map(|item| match item {
+            SessionMessageAssistantContentItem::Reasoning(part) => Some(part),
+            _ => None,
+        }).nth(ordinal - run.next);
+        match part {
+            Some(part) => {
+                run.next = ordinal + 1;
+                Some(part)
+            }
+            None => {
+                // An invalid ordinal must not hide a later valid one.
+                self.run = None;
+                None
+            }
+        }
+    }
+}
+
+fn activity_items<'a, const WIDE: bool>(
+    group: &Group,
+    index: Messages<'a>,
+    pending: &[Spec],
+) -> (Vec<Activity<'a>>, usize) {
+    let mut files = HashSet::new();
+    let mut thoughts = ActivityReasoning::default();
+    let items = group.select_entries(|spec| {
+        if let Spec::Message(key) = spec {
+            files.extend(instruction_path_refs(index.get(*key)));
+        }
+        if pending.contains(spec) {
+            return None;
+        }
+        let Spec::Part { message, part } = spec else { return None };
+        let assistant = index.assistant(*message)?;
+        if WIDE && let Part::Reasoning(ordinal) = part && assistant.content.len() >= 128 {
+            return thoughts.resolve(assistant, *ordinal).map(|part| Activity::Thought(assistant, part));
+        }
+        match part.resolve(assistant)? {
+            SessionMessageAssistantContentItem::Reasoning(part) => Some(Activity::Thought(assistant, part)),
+            SessionMessageAssistantContentItem::Tool(tool) => Some(Activity::Tool(tool)),
+            _ => None,
+        }
+    });
+    (items, files.len())
+}
+
 /// Show a single result for a completed block of tools. Mixed groups and
 /// running calls keep their own summary, including any text about pending work.
 fn finished_tools(items: &[Activity<'_>]) -> Option<bool> {
@@ -1052,21 +1122,11 @@ impl GroupView {
         expanded: bool,
         pending: &[Spec],
     ) -> (Option<Header>, Option<Mode>) {
-        let mut files = HashSet::new();
-        let items = group.select_entries(|spec| {
-            collect_instructions(cx, spec, &mut files);
-            if pending.contains(spec) {
-                return None;
-            }
-            let Spec::Part { message, part } = spec else { return None };
-            let assistant = cx.assistant(*message)?;
-            match part.resolve(assistant)? {
-                SessionMessageAssistantContentItem::Reasoning(part) => Some(Activity::Thought(assistant, part)),
-                SessionMessageAssistantContentItem::Tool(tool) => Some(Activity::Tool(tool)),
-                _ => None,
-            }
-        });
-        let files = files.len();
+        let (items, files) = if group.size >= 128 {
+            activity_items::<true>(group, cx.lookup, pending)
+        } else {
+            activity_items::<false>(group, cx.lookup, pending)
+        };
         if files == 0
             && pending.is_empty()
             && let Some(failed) = finished_tools(&items)
@@ -1562,6 +1622,59 @@ mod tests {
             group.each_thought(index, &mut |_, part| actual.push(part as *const _));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn wide_activity_resolves_mixed_reasoning_in_exact_depth_first_order() {
+        let mut content = Vec::new();
+        let mut rows = Vec::new();
+        for ordinal in 0..300 {
+            content.push(json!({"type":"text","text":""}));
+            content.push(json!({
+                "type":"reasoning","text":if ordinal % 7 == 0 {" "} else {"thought"},
+                "time":{"created":1,"completed":if ordinal == 299 {None} else {Some(2)}},
+            }));
+            if ordinal % 7 != 0 {
+                rows.push(part(0, Part::Reasoning(ordinal)));
+            }
+            let index = content.len();
+            content.push(tool(&format!("call_{ordinal}"), if ordinal % 2 == 0 {"read"} else {"shell"}));
+            rows.push(part(0, Part::Tool(index)));
+        }
+        rows.push(Spec::Message(MessageKey(1)));
+        rows.push(part(2, Part::Reasoning(0)));
+        let assistant = |id: &str| json!({
+            "id":id,"type":"assistant","agent":"build",
+            "model":{"providerID":"p","id":"m"},"time":{"created":1},"content":content,
+        });
+        let list = messages(json!([
+            assistant("m1"),
+            {"id":"instruction","type":"synthetic","text":"","description":"Instructions",
+                "metadata":{"instruction":{"paths":["/a","/b","/a"]}},"time":{"created":1}},
+            assistant("m2"),
+        ]));
+        let index = Messages::of(&list);
+        let mut specs = project(rows, index, Verbosity::Low);
+        partition_pending(&mut specs, &HashSet::from(["call_20","call_21"]), index);
+        let Spec::Group(group) = &mut specs[0] else { panic!("activity group") };
+        assert_eq!(group.kind, Kind::Activity);
+        assert!(group.size >= 128);
+        // Include user-visible valid but nonmonotone/duplicate lookups, a
+        // missing ordinal, and then another valid ordinal after exhaustion.
+        for (key, ordinal) in [(0,0),(0,299),(0,1),(2,usize::MAX),(2,2),(2,2),(0,2)] {
+            group.push(part(key, Part::Reasoning(ordinal)), &[Kind::Reasoning]);
+        }
+        let (old, files) = activity_items::<false>(group, index, &group.pending);
+        let (new, next_files) = activity_items::<true>(group, index, &group.pending);
+        assert_eq!((files, next_files), (2,2));
+        assert_eq!(old.len(), new.len());
+        assert!(old.iter().zip(&new).all(|(old, new)| match (old, new) {
+            (Activity::Thought(a, b), Activity::Thought(c, d)) => std::ptr::eq(*a, *c) && std::ptr::eq(*b, *d),
+            (Activity::Tool(a), Activity::Tool(b)) => std::ptr::eq(*a, *b),
+            _ => false,
+        }));
+        assert_eq!(activity_summary(&old, files, false), activity_summary(&new, next_files, false));
+        assert_eq!(activity_summary(&old, files, true), activity_summary(&new, next_files, true));
     }
 
     #[test]

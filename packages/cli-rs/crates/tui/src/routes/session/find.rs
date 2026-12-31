@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use opencode_api::generated::{SessionMessageAssistantContentItem, SessionMessageInfo};
+use opencode_store::MessageKey;
 use opencode_ui::theme::Theme;
 use opentui::style::Span;
 use opentui::widget::InlineSpan;
@@ -45,11 +46,17 @@ impl FindPartKey {
 
 /// Borrowed transcript key used during a store scan, promoted only when retained.
 pub(super) struct FindPartRef<'a> {
+    physical: MessageKey,
     message_id: &'a str,
     part: FindPartId,
 }
 
 impl FindPartRef<'_> {
+    // Only assistant text mutations are certified by their exact row key.
+    pub(super) fn text_message(&self) -> Option<MessageKey> {
+        matches!(self.part, FindPartId::Text(_)).then_some(self.physical)
+    }
+
     pub(super) fn into_key(self) -> FindPartKey {
         FindPartKey { message_id: self.message_id.to_owned(), part: self.part }
     }
@@ -303,12 +310,12 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                 let Some(message) = lookup.get(*key) else { continue };
                 match message {
                     SessionMessageInfo::User(user) if !user.text.is_empty() => {
-                        visit(FindPartRef { message_id: &user.id.0, part: FindPartId::Message }, &user.text, false);
+                        visit(FindPartRef { physical: *key, message_id: &user.id.0, part: FindPartId::Message }, &user.text, false);
                     }
                     SessionMessageInfo::Compaction(compaction) => {
                         let text = compaction::summary_text(compaction);
                         if !text.is_empty() {
-                            visit(FindPartRef { message_id: message.id(), part: FindPartId::Message }, text, true);
+                            visit(FindPartRef { physical: *key, message_id: message.id(), part: FindPartId::Message }, text, true);
                         }
                     }
                     _ => {}
@@ -332,7 +339,7 @@ pub(super) fn visit_parts(specs: &[Spec], lookup: Messages<'_>, mut visit: impl 
                 next = *ordinal + 1;
                 let trimmed = text.text.trim();
                 if !trimmed.is_empty() {
-                    visit(FindPartRef { message_id: &assistant.id.0, part: FindPartId::Text(*ordinal) }, trimmed, true);
+                    visit(FindPartRef { physical: *message, message_id: &assistant.id.0, part: FindPartId::Text(*ordinal) }, trimmed, true);
                 }
             }
             _ => {}

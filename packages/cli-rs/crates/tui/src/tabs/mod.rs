@@ -841,10 +841,9 @@ pub(crate) fn session_attention(state: &State, session: &SessionID) -> Option<At
 }
 
 fn family_attention(state: &State, root: &str, family: &[SessionID]) -> Option<Attention> {
-    let members = || std::iter::once(root).chain(family.iter().map(SessionID::as_str).filter(|id| *id != root));
-    if members().any(|id| !state.permissions(id).is_empty()) {
+    if state.family_has_permission(root, family) {
         Some(Attention::Permission)
-    } else if members().any(|id| !state.forms(id, None).is_empty()) {
+    } else if state.family_has_form(root, family) {
         Some(Attention::Question)
     } else {
         None

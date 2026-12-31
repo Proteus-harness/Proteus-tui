@@ -815,6 +815,68 @@ fn equal_title_matches_keep_the_profile_order() {
     assert_eq!(h.tui.local.current(), Some(Model::new("local", "Pickle 3")));
 }
 
+#[test]
+fn a_large_model_picker_keeps_its_filter_and_variant_selection_on_local_refresh() {
+    use opencode_store::{Catalog, Location};
+    use std::sync::Mutex;
+    let rows: Vec<_> = (0..300).map(|i| {
+        profile_model("local", &format!("m{i}"), &format!("Model {i}"), &["low", "high"])
+    }).collect();
+    let models = Arc::new(Mutex::new(json!(rows)));
+    let providers = Arc::new(Mutex::new(json!([profile_provider("local")])));
+    let (model_reply, provider_reply) = (models.clone(), providers.clone());
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(DIRECTORY)),
+        ("GET", "/api/session") => (200, json!({"data":[],"cursor":{}})),
+        ("GET", "/api/model") => (200, support::list(DIRECTORY, model_reply.lock().unwrap().clone())),
+        ("GET", "/api/provider") => (200, support::list(DIRECTORY, provider_reply.lock().unwrap().clone())),
+        _ => support::base(seen, DIRECTORY),
+    });
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: DIRECTORY.into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount(100, 34, deps);
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || {
+        local.ready() && local.catalog_ready() && local.models(|models| models.len() == 300)
+            && local.connected() && !local.agents().is_empty()
+    }));
+    local.set(&Model::new("local", "m0"), false);
+    model::show(&local, None);
+    h.wait_for("Search models");
+    h.app.type_text("Model 299 high");
+    h.wait_for("Model 299");
+    // A variant-only change notifies Local's listeners without changing
+    // the model list, providers, favorite/recent order or current model.
+    local.set_variant(Some("low"));
+    h.wait_for("Model 299");
+    local.toggle_favorite(&Model::new("local", "m299"));
+    h.wait_for("Model 299");
+
+    // Changed owner identities must rebuild the derived catalog, even
+    // though the highlighted model ID and the query remain unchanged.
+    let location = Location::new(DIRECTORY);
+    models.lock().unwrap()[299]["name"] = json!("Model 299 updated");
+    h.tui.data.catalog_invalidate(Catalog::Model, Some(&location));
+    let read = h.tui.data.catalog_sync(Catalog::Model, Some(&location));
+    h.tui.app.runtime().spawn(read);
+    h.wait_for("Model 299 updated");
+    providers.lock().unwrap()[0]["name"] = json!("Renamed provider");
+    h.tui.data.catalog_invalidate(Catalog::Provider, Some(&location));
+    let read = h.tui.data.catalog_sync(Catalog::Provider, Some(&location));
+    h.tui.app.runtime().spawn(read);
+    h.wait_for("Renamed provider");
+    h.app.press("return");
+    h.wait_gone("Search models");
+    assert_eq!(local.current(), Some(Model::new("local", "m299")));
+    assert_eq!(local.variant().as_deref(), Some("high"));
+    assert!(local.is_favorite(&Model::new("local", "m299")));
+}
+
 /// The model picker's measure: each query a person types for a model lists that
 /// model on row 1.
 #[test]

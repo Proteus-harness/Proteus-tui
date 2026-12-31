@@ -394,6 +394,10 @@ impl Pictures {
 
     /// Drops the pictures of inline images `tree` no longer shows: nothing can name them again but their bytes.
     pub(crate) fn keep_shown(&self, tree: &Tree) {
+        // With no pictures held, walking the mounted tree cannot discard any picture or charge.
+        if self.held.borrow().is_empty() {
+            return;
+        }
         let mut shown = HashSet::new();
         tree.each_image(&mut |source, _| shown.extend(ImageKey::of(source)));
         let gone: Vec<ImageKey> = self
@@ -1415,5 +1419,61 @@ impl Admission<'_> {
         }
         limits::recharge(self.plugin, limits::Kind::Content, 0, self.admitted);
         self.owner.measures.retain(|handle| self.owner.held.contains_key(handle));
+    }
+}
+
+#[cfg(test)]
+mod picture_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn inline_picture_cleanup_keeps_shown_and_never_discards_content() {
+        let host = crate::tests::host();
+        let theme = host.theme();
+        let act: Act = Rc::new(|_| ());
+        let env = Env {
+            host: host.as_ref(),
+            theme: &theme,
+            act: &act,
+            slot: &|_| None,
+            source: &|_| None,
+            measure: &|_| Measure::default(),
+            content: &|handle| handle == ContentRef(7),
+            dropped: &|_| false,
+            image: &|_| Picture::Pending,
+            full: false,
+            draw: None,
+            owner: None,
+            plugin: None,
+            item: false,
+            fence: None,
+        };
+        let root = View::new(host.app()).width(Length::Percent(100.0));
+        host.app.root().add(&root);
+        let mut tree = Tree::default();
+        let inline = Source::Text("inline picture".into());
+        let kept = ImageKey::of(&inline).unwrap();
+        let gone = ImageKey::of(&Source::Text("another picture".into())).unwrap();
+        let content = ImageKey::Content(ContentRef(7));
+        let image = |content| Node::Image { id: None, content, fit: v2::Fit::Contain, layout: abi::Layout::default() };
+        tree.apply(&env, &root, &[Node::column(vec![image(inline), image(Source::Content(ContentRef(7)))])]).unwrap();
+
+        let pictures = Pictures::new(Rc::from("inline-cleanup-test"));
+        pictures.keep_shown(&tree);
+        assert!(pictures.held.borrow().is_empty());
+        pictures.put(content, (Picture::Pending, Charge::Job(1)));
+        pictures.keep_shown(&tree);
+        assert_eq!(pictures.held.borrow().len(), 1);
+        pictures.put(kept, (Picture::Pending, Charge::Job(2)));
+        pictures.put(gone, (Picture::Pending, Charge::Job(3)));
+        pictures.keep_shown(&tree);
+        assert!(pictures.held.borrow().contains_key(&kept));
+        assert!(pictures.held.borrow().contains_key(&content));
+        assert!(!pictures.held.borrow().contains_key(&gone));
+        tree.clear(&root);
+        pictures.keep_shown(&tree);
+        assert_eq!(pictures.held.borrow().len(), 1);
+        assert!(pictures.held.borrow().contains_key(&content));
+        pictures.release_all();
     }
 }
