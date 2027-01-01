@@ -696,17 +696,18 @@ impl Component for Rail {
             let title_width = if hovered { resting.saturating_sub(1).max(1) } else { resting };
             let scrolling = marquee_session.as_deref() == Some(session);
             let label = self.marquee.title(&item.title, title_width, scrolling, now);
-            label.draw(painter, (prefix as i32, y), pulse_bg, item.selected, |character| {
-                if item.glows {
+            let position = (prefix as i32, y);
+            if item.glows {
+                label.draw(painter, position, pulse_bg, item.selected, |character| {
                     tint(
                         foreground,
                         glow_color,
                         0.12 * pulse::unread_glow_intensity(1 + number_width + character, width as usize),
                     )
-                } else {
-                    foreground
-                }
-            });
+                });
+            } else {
+                label.draw_uniform(painter, position, pulse_bg, item.selected, foreground);
+            }
             if hovered {
                 let color = if self.close_hovered { theme.text.base } else { theme.text.muted };
                 painter.text(width as i32 - 2, y, "✕", Style::new().fg(color));
@@ -725,7 +726,7 @@ impl Component for Rail {
             paint_cells(painter, y + 1, || pulse::paint(&detail_pulse, &detail_colors, None, width as usize));
             let detail_color = tint(theme.text.muted, pulse_bg, 0.35);
             let detail = self.marquee.title(&item.detail, title_width, false, now);
-            detail.draw(painter, (prefix as i32, y + 1), pulse_bg, false, |_| detail_color);
+            detail.draw_uniform(painter, (prefix as i32, y + 1), pulse_bg, false, detail_color);
         }
         // A tab's pulses, labels and markers leave with the tab; compact mode has no pulses.
         retain_rail(&items, compact, &mut pulses, &mut markers, &mut titles);

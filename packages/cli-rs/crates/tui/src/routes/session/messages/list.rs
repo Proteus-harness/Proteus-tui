@@ -532,6 +532,13 @@ impl Transcript {
             || pending
             || permissions
             || children;
+        if force && changes.usage_only(session) && self.0.reuse_usage_projection(tui) {
+            // Session cost and token totals do not participate in the transcript
+            // structure. Reuse only the adjacent projection, but keep the full
+            // existing mounted-row refresh, callbacks and trailing checks.
+            self.0.render_window(tui, |_| true);
+            return;
+        }
         if !force && !changes.has(session, Touched::SHAPE | Touched::CONTENT) {
             return;
         }
@@ -1026,6 +1033,11 @@ impl Transcript {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static USAGE_LAYOUT_PROBE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
 impl Model {
     /// A certified append can reuse the current projection only if it belongs to this mounted
     /// transcript. A session switch invalidates projected_at before replacing its local message keys.
@@ -1123,6 +1135,11 @@ impl Model {
         if self.projected_at == Some(revision) {
             return self.window(Rows::Current(self.specs.clone()), self.legacy, layout);
         }
+        #[cfg(test)]
+        USAGE_LAYOUT_PROBE.with(|probe| {
+            let (plans, rows) = probe.get();
+            probe.set((plans + 1, rows));
+        });
         let lookup = visible.lookup;
         // Queued prompts belong to the dock rather than the transcript.
         let queued: HashSet<MessageKey> =
@@ -1818,6 +1835,19 @@ impl Inner {
             Ok(disposer) => self.hooks.borrow_mut().layer = Some(disposer),
             Err(error) => log::error!("transcript keymap layer: {error}"),
         }
+    }
+
+    fn reuse_usage_projection(&self, tui: &Tui) -> bool {
+        if !tui.synced() || !self.find_pinned.borrow().is_empty() || self.find.borrow().snapshot().is_some() {
+            return false;
+        }
+        let Some(revision) = tui.data.flushed_revision() else { return false };
+        let mut model = self.model.borrow_mut();
+        if model.projected_at.and_then(|prior| prior.checked_add(1)) != Some(revision) {
+            return false;
+        }
+        model.projected_at = Some(revision);
+        true
     }
 
     /// A store sync or a local change (settings, group disclosure, tool claims) can change row structure
@@ -3308,6 +3338,11 @@ impl Row {
     }
 
     pub(crate) fn update(&self, cx: &Context<'_>, spec: &Spec) {
+        #[cfg(test)]
+        USAGE_LAYOUT_PROBE.with(|probe| {
+            let (plans, rows) = probe.get();
+            probe.set((plans, rows + 1));
+        });
         match (&self.body, spec) {
             (Body::Group(view), Spec::Group(group)) => view.update(cx, group, group.completed),
             (Body::User(view), Spec::Message(id)) => {
@@ -3495,6 +3530,105 @@ mod tests {
             message["tokens"] = json!({ "input": 1, "output": 1, "reasoning": 0, "cache": { "read": 0, "write": 0 } });
         }
         message
+    }
+
+    #[test]
+    fn usage_events_keep_the_projection_but_refresh_the_mounted_rows() {
+        use opencode_api::client::Client;
+        use opencode_api::generated::V2Event;
+        use opencode_api::memory::{Memory, Route as MemoryRoute};
+        use opencode_local::cli_config::{Info, Resolved};
+        use opentui::testing::TestApp;
+        use std::sync::Arc;
+
+        let session = SessionID("ses_usage".into());
+        let tokens = json!({ "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } });
+        let location = json!({ "directory": "/work", "project": { "id": "project", "directory": "/work", "canonical": "/work" } });
+        let info = json!({
+            "id": session, "projectID": "project", "cost": 0, "tokens": tokens,
+            "time": { "created": 1, "updated": 1 }, "location": { "directory": "/work" },
+        });
+        let mut content: Vec<_> = (0..300).map(|i| json!({
+            "type": "tool", "id": format!("call_usage_{i}"), "name": "read_file",
+            "time": { "created": 1, "ran": 1, "completed": 2 }, "executed": true,
+            "state": { "status": "completed", "input": { "path": "fixture.txt" },
+                       "content": [{ "type": "text", "text": "fixture" }] }
+        })).collect();
+        content.push(json!({ "type": "text", "text": "visible usage tail" }));
+        let mut history = vec![assistant("msg_usage_live", json!(content), None)];
+        history.extend((0..59).map(|index| json!({
+            "id": format!("msg_usage_{index}"), "type": "user", "text": "previous prompt",
+            "time": { "created": 1 }
+        })));
+        let mut routes = vec![
+            MemoryRoute::json("GET", "/api/location", 200, &location),
+            MemoryRoute::json("GET", "/api/config", 200, &json!([])),
+            MemoryRoute::json("GET", "/api/info", 200,
+                &json!({ "version": "test", "pid": 0, "urls": [], "paths": { "tmp": "/tmp" },
+                         "capabilities": { "persistentPty": false } })),
+            MemoryRoute::json("GET", "/api/experimental/migration/v1", 200, &json!({ "status": "completed" })),
+            MemoryRoute::json("GET", "/api/session/active", 200, &json!({ "data": {} })),
+            MemoryRoute::json("GET", "/api/session", 200, &json!({"data": [], "cursor": {}})),
+            MemoryRoute::json("GET", "/api/session/ses_usage", 200, &json!({"data": info})),
+            MemoryRoute::json("GET", "/api/session/ses_usage/message", 200, &json!({"data": history, "cursor": {}})),
+        ];
+        for path in ["agent", "model", "provider", "integration", "form", "permission/request", "command", "skill", "reference"] {
+            routes.push(MemoryRoute::json("GET", &format!("/api/{path}"), 200,
+                &json!({"location": location, "data": []})));
+        }
+        for path in ["inbox", "permission", "form"] {
+            routes.push(MemoryRoute::json("GET", &format!("/api/session/ses_usage/{path}"), 200, &json!({"data": []})));
+        }
+        let app = TestApp::new(100, 30);
+        let tui = crate::app::mount(
+            &app,
+            crate::app::Deps {
+                client: Client::with_transport("http://localhost:4096", Arc::new(Memory::new(routes))).unwrap(),
+                directory: "/work".into(),
+                config: Resolved::new(Info::default(), |_| None),
+                roots: None,
+                route: Route::Session { id: session.clone() },
+                continue_: false,
+                events: false,
+                builtins: Vec::new(),
+            },
+        );
+        assert!(app.wait_until(Duration::from_secs(5), || {
+            tui.synced() && tui.data.read(|state| state.messages(&session).len() == 60)
+                && app.render().text().contains("visible usage tail")
+        }));
+        let usage = |cost: u32| -> V2Event { serde_json::from_value(json!({
+            "id": format!("evt_usage_{cost}"), "created": cost + 5, "type": "session.usage.updated",
+            "location": { "directory": "/work" },
+            "data": { "sessionID": session, "cost": cost, "tokens": tokens }
+        })).unwrap() };
+        let apply = |batch: Vec<V2Event>| {
+            tui.hold_sync(true);
+            tui.data.apply(batch);
+            tui.hold_sync(false);
+            assert!(tui.synced());
+        };
+        // A preceding unrelated read may have left the projection behind.
+        // Warm the usage path once, then update again without another event
+        // loop turn; the second handoff is exactly adjacent.
+        apply(vec![usage(1)]);
+        let before = USAGE_LAYOUT_PROBE.with(Cell::get);
+        apply(vec![usage(2)]);
+        let after = USAGE_LAYOUT_PROBE.with(Cell::get);
+        assert_eq!(after.0, before.0, "usage must not rebuild grouping or shape projection");
+        assert!(after.1 > before.1, "mounted rows still receive the full refresh");
+        assert_eq!(tui.data.read(|state| state.session(&session).unwrap().cost), 2.0);
+
+        // Another INFO write in the same batch must force the old path.
+        let metadata: V2Event = serde_json::from_value(json!({
+            "id": "evt_usage_metadata", "created": 8, "type": "session.metadata.updated",
+            "durable": { "aggregateID": session, "seq": 100, "version": 1 },
+            "location": { "directory": "/work" },
+            "data": { "sessionID": session, "metadata": { "fixture": true } }
+        })).unwrap();
+        apply(vec![usage(3), metadata]);
+        assert!(USAGE_LAYOUT_PROBE.with(Cell::get).0 > after.0);
+        assert!(app.render().text().contains("visible usage tail"));
     }
 
     #[test]

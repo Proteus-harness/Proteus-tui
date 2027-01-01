@@ -701,13 +701,17 @@ impl State {
     }
 
     fn edit_info(&mut self, id: &SessionID, f: impl FnOnce(&mut SessionInfo)) {
+        self.edit_info_with(id, Touched::INFO, f);
+    }
+
+    fn edit_info_with(&mut self, id: &SessionID, touched: Touched, f: impl FnOnce(&mut SessionInfo)) {
         let Some(key) = self.sessions.key(id) else { return };
         let Some(info) = &mut self.sessions[key].info else { return };
         f(info);
-        self.touch_key(key, Touched::INFO);
+        self.touch_key(key, touched);
         // A child's cost is part of its root's.
         let root = self.root_key(key);
-        self.touch_key(root, Touched::INFO);
+        self.touch_key(root, touched);
     }
 
     /// True when a session read is worth revalidating: its info is loaded or a read is active.
@@ -746,7 +750,7 @@ impl State {
     }
 
     pub(crate) fn on_usage_updated(&mut self, data: &SessionUsageUpdatedData) {
-        self.edit_info(&data.session_id, |info| {
+        self.edit_info_with(&data.session_id, Touched::USAGE, |info| {
             info.cost = data.cost;
             info.tokens = data.tokens.clone();
         });

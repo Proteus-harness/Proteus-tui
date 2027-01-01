@@ -71,6 +71,29 @@ enum Parts<'a> {
 }
 
 impl Title<'_> {
+    /// A resting, unshaded printable ASCII label has one style and one cell per byte. Record the borrowed title
+    /// as text once, rather than constructing a separate native record for each glyph.
+    pub(super) fn draw_uniform(
+        &self,
+        painter: &mut Painter<'_>,
+        (x, y): (i32, i32),
+        background: Color,
+        bold: bool,
+        foreground: Color,
+    ) {
+        if !self.fades
+            && let Parts::Resting { text, .. } = &self.parts
+            && text.len() > 1
+            && text.bytes().all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            let style = Style::new().fg(foreground);
+            painter.text(x, y, text, if bold { style.bold() } else { style });
+            return;
+        }
+        // Keep the old glyph-by-glyph renderer for fades, scrolling and non-printable or non-ASCII text.
+        self.draw(painter, (x, y), background, bold, |_| foreground);
+    }
+
     pub(super) fn draw(
         &self,
         painter: &mut Painter<'_>,
@@ -348,6 +371,110 @@ mod tests {
                 assert_eq!(text.as_ptr(), value.as_ptr());
                 assert_eq!(chars, expected.chars().count());
                 assert_eq!(title.fades, width > FADE_WIDTH && overflows(value, width));
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_title_matches_the_per_glyph_native_paint() {
+        use opentui::app::HeadlessOptions;
+
+        #[derive(Clone, Copy)]
+        struct Label {
+            value: &'static str,
+            width: usize,
+            scrolling: bool,
+            x: i32,
+            clipped: bool,
+            bold: bool,
+            color: Color,
+            batched: bool,
+        }
+
+        impl Component for Label {
+            fn paint(&self, painter: &mut Painter<'_>) {
+                let background = Color::rgb(30, 40, 50);
+                // A title paints over the tab's pulse/background. Compare every cell (including colors and
+                // attributes), not just the visible characters.
+                painter.fill(0, 0, painter.width(), painter.height(), background);
+                painter.fill(5, 0, 5, 1, Color::rgb(70, 80, 90));
+                painter.text(1, 0, "界", Style::new().fg(Color::WHITE));
+                let marquee = Marquee::default();
+                marquee.0.borrow_mut().offset = 2;
+                let title = marquee.title(self.value, self.width, self.scrolling, Instant::now());
+                let paint = |painter: &mut Painter<'_>| {
+                    if self.batched {
+                        title.draw_uniform(painter, (self.x, 0), background, self.bold, self.color);
+                    } else {
+                        title.draw(painter, (self.x, 0), background, self.bold, |_| self.color);
+                    }
+                };
+                if self.clipped {
+                    painter.clip(3, 0, 12, 1, paint);
+                } else {
+                    paint(painter);
+                }
+            }
+        }
+
+        let app = App::headless(HeadlessOptions { width: 28, height: 2, ..HeadlessOptions::default() }).unwrap();
+        let label = Custom::new(
+            &app,
+            Label {
+                value: "",
+                width: 0,
+                scrolling: false,
+                x: 0,
+                clipped: false,
+                bold: false,
+                color: Color::WHITE,
+                batched: false,
+            },
+        )
+        .width(24)
+        .height(1);
+        app.root().add(&label);
+        for opacity in [1.0, 0.5] {
+            let label = label.opacity(opacity);
+            for value in [
+                "",
+                "A",
+                "    ",
+                "A long session",
+                "  A & B  ",
+                "abc123!?",
+                "a\r\nb",
+                "a\t\x1b",
+                "界",
+                "e\u{301}f",
+                "👩🏾‍💻",
+            ] {
+                for (width, scrolling, x, clipped) in [
+                    (0, false, 0, false),
+                    (2, false, 0, false),
+                    (4, false, 0, false),
+                    (5, false, 0, false),
+                    (24, false, 0, false),
+                    (24, false, 2, false),
+                    (24, false, -2, false),
+                    (24, false, 20, false),
+                    (24, false, 0, true),
+                    (24, false, 2, true),
+                    (24, true, 0, false),
+                ] {
+                    for (bold, color) in [(false, Color::rgb(220, 30, 70)), (true, Color::rgba(120, 200, 50, 128))] {
+                        label.update(|label| {
+                            *label = Label { value, width, scrolling, x, clipped, bold, color, batched: false }
+                        });
+                        let expected = app.capture().unwrap();
+                        label.update(|label| label.batched = true);
+                        assert_eq!(
+                            app.capture().unwrap(),
+                            expected,
+                            "{value:?} width={width} scrolling={scrolling} x={x} clipped={clipped} opacity={opacity} bold={bold}"
+                        );
+                    }
+                }
             }
         }
     }

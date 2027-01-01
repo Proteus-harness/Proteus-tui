@@ -26,7 +26,12 @@ const MESSAGE_INDEX_AT: usize = 192;
 pub struct Touched(u16);
 
 impl Touched {
-    pub const INFO: Self = Self(1);
+    /// Either usage or another session-info change. Existing consumers of
+    /// INFO continue to see both, including root family totals and retries.
+    pub const INFO: Self = Self(Self::USAGE.0 | Self::OTHER_INFO.0);
+    /// A session-info change not certified to update only cost and tokens.
+    const OTHER_INFO: Self = Self(1 << 9);
+    pub(crate) const USAGE: Self = Self(1);
     pub const STATUS: Self = Self(1 << 1);
     /// The message list changed shape: insert, remove, reorder, reload, page.
     pub const SHAPE: Self = Self(1 << 2);
@@ -139,6 +144,20 @@ impl Dirty {
         self.text_append = None;
         self.selected.clear();
         self.locations.clear();
+    }
+
+    /// A complete handoff containing only cost/token updates, including
+    /// family roots touched by a child's usage. All other writes defeat it.
+    fn usage_only(&self, key: impl FnOnce() -> Option<SessionKey>) -> bool {
+        !self.all
+            && !self.projects
+            && !self.global_forms
+            && self.locations.is_empty()
+            && self.selected.is_empty()
+            && self.messages.is_empty()
+            && !self.touched.is_empty()
+            && self.touched.iter().all(|(_, bits)| *bits == Touched::USAGE)
+            && key().is_some_and(|key| self.touched.iter().any(|(touched, _)| *touched == key))
     }
 
     fn touched(&self, key: Option<SessionKey>) -> Touched {
@@ -293,6 +312,56 @@ mod message_order_tests {
     use crate::sessions::Sessions;
 
     #[test]
+    fn usage_only_handoff_preserves_coarse_info_for_root_and_child_and_rejects_other_changes() {
+        use opencode_api::generated::{SessionID, SessionInfo, SessionUsageUpdatedData};
+        let mut state = State::default();
+        let root = SessionID("ses_usage_root".into());
+        let child = SessionID("ses_usage_child".into());
+        state.remember(SessionInfo { id: root.clone(), ..Default::default() });
+        state.remember(SessionInfo { id: child.clone(), parent_id: Some(root.clone()), ..Default::default() });
+        let root_key = state.sessions.key(&root);
+        let child_key = state.sessions.key(&child);
+        let mut taken = Dirty::default();
+        state.log.take(&mut state.sessions, &mut taken);
+        assert!(!taken.usage_only(|| root_key));
+
+        let update: SessionUsageUpdatedData = serde_json::from_value(serde_json::json!({
+            "sessionID": child, "cost": 0.25,
+            "tokens": { "input": 2, "output": 3, "reasoning": 4, "cache": { "read": 0, "write": 0 } }
+        })).unwrap();
+        state.on_usage_updated(&update);
+        state.log.take(&mut state.sessions, &mut taken);
+        assert!(taken.sessions);
+        assert!(taken.touched(root_key).any(Touched::INFO) && taken.touched(child_key).any(Touched::INFO));
+        assert!(taken.usage_only(|| root_key) && taken.usage_only(|| child_key));
+        assert_eq!(state.session(&child).unwrap().cost, 0.25);
+        assert_eq!(state.session(&child).unwrap().tokens.output, 3.0);
+        assert!(!taken.usage_only(|| None));
+
+        // OR coalescing, including a change on the other family member,
+        // must never promote a projection on a mixed handoff.
+        for bits in [Touched::INFO, Touched::STATUS, Touched::SHAPE, Touched::CONTENT,
+            Touched::PENDING, Touched::PERMISSIONS, Touched::FORMS, Touched::JOBS, Touched::SELECTED] {
+            for first in [false, true] {
+                if first { state.touch(&root, bits); }
+                state.on_usage_updated(&update);
+                if !first { state.touch(&root, bits); }
+                state.log.take(&mut state.sessions, &mut taken);
+                assert!(!taken.usage_only(|| root_key) && !taken.usage_only(|| child_key));
+            }
+        }
+        state.on_usage_updated(&update);
+        state.log.everything();
+        state.log.take(&mut state.sessions, &mut taken);
+        assert!(!taken.usage_only(|| root_key));
+        state.on_usage_updated(&update);
+        state.log.take(&mut state.sessions, &mut taken);
+        assert!(taken.usage_only(|| root_key));
+        state.log.take(&mut state.sessions, &mut taken);
+        assert!(!taken.usage_only(|| root_key));
+    }
+
+    #[test]
     fn text_append_is_only_evidence_for_one_unchanged_address_per_batch() {
         let mut sessions = Sessions::default();
         let a = sessions.entry("ses_append_a");
@@ -440,6 +509,12 @@ impl<'a> Changes<'a> {
     /// Session `id` has any of `bits`; all of them when everything changed.
     pub fn has(&self, id: &(impl AsRef<str> + ?Sized), bits: Touched) -> bool {
         self.dirty.all || self.data.read(|state| self.dirty.touched(state.sessions.key(id)).any(bits))
+    }
+
+    /// Only cost/token totals changed in this complete handoff, and this
+    /// session (or one of its children) was among those updates.
+    pub fn usage_only(&self, id: &(impl AsRef<str> + ?Sized)) -> bool {
+        self.dirty.usage_only(|| self.data.read(|state| state.sessions.key(id)))
     }
 
     /// Some session has any of `bits`.

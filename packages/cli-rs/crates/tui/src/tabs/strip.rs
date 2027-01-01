@@ -316,17 +316,18 @@ impl Component for Strip {
             }
             let scrolling = marquee_session.as_deref() == Some(session);
             let label = self.marquee.title(title, available, scrolling, now);
-            label.draw(painter, (left + number_width as i32 + 1, 0), background, bold, |character| {
-                if glows {
+            let position = (left + number_width as i32 + 1, 0);
+            if glows {
+                label.draw(painter, position, background, bold, |character| {
                     tint(
                         foreground,
                         glow_color,
                         0.12 * pulse::unread_glow_intensity(1 + number_width + character, tab_width),
                     )
-                } else {
-                    foreground
-                }
-            });
+                });
+            } else {
+                label.draw_uniform(painter, position, background, bold, foreground);
+            }
             if hovered && tab_width >= 2 {
                 let color =
                     if self.close_hovered { theme.text.base } else { tint(theme.text.muted, theme.text.base, 0.6) };

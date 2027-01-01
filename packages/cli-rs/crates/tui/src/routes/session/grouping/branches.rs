@@ -34,12 +34,22 @@ impl Settings {
     /// A child that arrived without its parent still appears. Never hide a
     /// request waiting for a decision, even under a collapsed ancestor.
     pub(crate) fn nest(&self, rows: &mut Vec<Spec>, lookup: Messages<'_>, toggles: &Toggles, blocked: &HashSet<&str>) {
-        // Short projections cannot fill the bounded index. Keep the lookup loop unchanged for those pages.
+        // Preserve the short, non-pruning path.
         if rows.len() <= CALL_LIMIT {
-            self.nest_rows::<false>(rows, lookup, toggles, blocked);
-        } else {
-            self.nest_rows::<true>(rows, lookup, toggles, blocked);
+            self.nest_rows::<false>(rows, lookup, toggles, blocked, 0);
+            return;
         }
+        // Without a parent reference, no row can be folded or acquire a depth.
+        // Earlier independent calls matter only within the first child's horizon.
+        let Some(first_child) = rows.iter().position(|spec| {
+            matches!(spec, Spec::Part { message, part: part @ Part::Tool(_) }
+                if tool(lookup, *message, part).and_then(parent).is_some())
+        }) else {
+            self.depths.borrow_mut().clear();
+            return;
+        };
+        let skip = first_child.saturating_sub(CALL_SPAN);
+        self.nest_rows::<true>(rows, lookup, toggles, blocked, skip);
     }
 
     fn nest_rows<const PRUNE: bool>(
@@ -48,6 +58,7 @@ impl Settings {
         lookup: Messages<'_>,
         toggles: &Toggles,
         blocked: &HashSet<&str>,
+        skip: usize,
     ) {
         let mut depths = self.depths.borrow_mut();
         depths.clear();
@@ -55,6 +66,9 @@ impl Settings {
         let mut position = 0;
         rows.retain(|spec| {
             position += 1;
+            if PRUNE && position <= skip {
+                return true;
+            }
             if let Spec::Message(key) = spec
                 && matches!(lookup.get(*key), Some(SessionMessageInfo::User(_)))
             {
@@ -94,6 +108,88 @@ impl Settings {
 mod tests {
     use super::{Branch, CALL_SPAN, discard_expired};
     use std::collections::HashMap;
+
+    #[test]
+    fn first_parent_uses_only_the_inclusive_horizon_and_respects_blocked_rows() {
+        use super::{Messages, Part, Settings, Spec, Toggles};
+        use opencode_api::generated::SessionMessageInfo;
+        use opencode_local::cli_config::Info;
+        use opencode_store::MessageKey;
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        for distance in [CALL_SPAN - 1, CALL_SPAN, CALL_SPAN + 1] {
+            let root = CALL_SPAN + 37;
+            let child = root + distance;
+            // More than CALL_LIMIT rows and a first child past the prune threshold.
+            let content = (0..=child)
+                .map(|i| {
+                    let mut state = json!({"status":"completed","input":{},"content":[]});
+                    if i == child {
+                        state["metadata"] = json!({"proteus":{"parentCallId":"root"}});
+                    } else if i % 11 == 0 {
+                        state["metadata"] = json!({"proteus":{"parentCallId":""}});
+                    }
+                    json!({"type":"tool","id":if i == root { "root".to_owned() } else { format!("tool_{i}") },
+                    "name":if i == root {"code_mode"} else {"read_file"},
+                    "state":state,"time":{"created":1,"completed":2}})
+                })
+                .collect::<Vec<_>>();
+            let messages: Vec<SessionMessageInfo> = serde_json::from_value(json!([
+                {"type":"assistant","id":"msg_a","agent":"build","model":{"providerID":"p","id":"m"},
+                 "time":{"created":1},"content":content},
+                {"type":"user","id":"msg_user","time":{"created":1},"text":"boundary"}
+            ]))
+            .unwrap();
+            let lookup = Messages::of(&messages);
+            let original =
+                (0..=child).map(|i| Spec::Part { message: MessageKey(0), part: Part::Tool(i) }).collect::<Vec<_>>();
+            let settings = Settings::new(&Info::default());
+            let toggles = Toggles::default();
+            let child_key = format!("tool_{child}");
+            let mut rows = original.clone();
+            settings.nest(&mut rows, lookup, &toggles, &HashSet::new());
+            let hidden = distance <= CALL_SPAN;
+            assert_eq!(rows.len(), original.len() - usize::from(hidden));
+            assert_eq!(settings.depth(MessageKey(0), Part::Tool(child)), u16::from(!hidden));
+
+            // A permission request remains visible, even below a folded parent.
+            rows.clone_from(&original);
+            settings.nest(&mut rows, lookup, &toggles, &HashSet::from([child_key.as_str()]));
+            assert_eq!(rows, original);
+            assert_eq!(settings.depth(MessageKey(0), Part::Tool(child)), 1);
+
+            // A user row clears earlier calls, and the child's missing parent
+            // does not prevent showing it at depth one.
+            rows.insert(child, Spec::Message(MessageKey(1)));
+            let expected = rows.clone();
+            settings.nest(&mut rows, lookup, &toggles, &HashSet::new());
+            assert_eq!(rows, expected);
+            assert_eq!(settings.depth(MessageKey(0), Part::Tool(child)), 1);
+
+            // A newer duplicate call ID shadows the earlier folded call.
+            let mut duplicate = messages.clone();
+            let SessionMessageInfo::Assistant(assistant) = &mut duplicate[0] else { unreachable!() };
+            let opencode_api::generated::SessionMessageAssistantContentItem::Tool(tool) =
+                &mut assistant.content[child - 1]
+            else {
+                unreachable!()
+            };
+            tool.id = "root".into();
+            rows.clone_from(&original);
+            settings.nest(&mut rows, Messages::of(&duplicate), &toggles, &HashSet::new());
+            assert_eq!(rows, original);
+            assert_eq!(settings.depth(MessageKey(0), Part::Tool(child)), 1);
+
+            // A no-child pass clears the old depth hints as before; it does
+            // not consult the old map or hide the independent CodeMode row.
+            let mut no_child = original[..child].to_vec();
+            let expected = no_child.clone();
+            settings.nest(&mut no_child, lookup, &toggles, &HashSet::new());
+            assert_eq!(no_child, expected);
+            assert_eq!(settings.depth(MessageKey(0), Part::Tool(child)), 0);
+        }
+    }
 
     #[test]
     fn branch_pruning_keeps_the_exact_parent_horizon() {
